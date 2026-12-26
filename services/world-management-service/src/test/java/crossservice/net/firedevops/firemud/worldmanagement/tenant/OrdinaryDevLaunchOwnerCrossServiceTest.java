@@ -45,6 +45,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -64,6 +65,7 @@ import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessio
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionWorldParticipationSettlementClient;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
+import net.firedevops.firemud.common.authoring.WorldContent;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorClient;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
@@ -89,6 +91,7 @@ import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceGrpcCodec;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.common.world.GrpcWorldOriginalStartSessionActivationTerminalReadClient;
 import net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminalReadClient;
 import net.firedevops.firemud.gamedesign.v1.AuthoredWorldSourceReadServiceGrpc;
@@ -490,12 +493,19 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    *       completed tenant creation and initial Draft, which are fixtures.
    * </ul>
    *
+   * <p>The world is as large as a content file may make it, because every step carries its content.
+   *
    * <p>The character is ordered through Account's real operator listener: the creator signs in, and
    * a separate account that has joined receives it.
    */
   @Test
   void aCharacterWalksToTheNextRoomAndIsStillThereAfterARestart() throws Exception {
-    try (var launch = new Composition(temporary, new LossyChannels())) {
+    try (var launch =
+        new Composition(
+            temporary,
+            new LossyChannels(),
+            Duration.ofMinutes(5),
+            Optional.of(WorldContentFixture.largest(13, "words ")))) {
       var launched = launch.owner().launch(launch.claim, launch.request);
       launch.assertCommitted(launched);
       launch.restartGameSession();
@@ -646,8 +656,17 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       this(directory, channels, Duration.ofMinutes(5));
     }
 
-    /** {@code attemptLifetime} bounds Account's authorization and Game Session's original lease. */
     private Composition(Path directory, LossyChannels channels, Duration attemptLifetime)
+        throws Exception {
+      this(directory, channels, attemptLifetime, Optional.empty());
+    }
+
+    /** {@code attemptLifetime} bounds Account's authorization and Game Session's original lease. */
+    private Composition(
+        Path directory,
+        LossyChannels channels,
+        Duration attemptLifetime,
+        Optional<WorldContent> further)
         throws Exception {
       this.attemptLifetime = attemptLifetime;
       this.directory = directory;
@@ -682,7 +701,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         issuer =
             new AccountOriginalStartSessionAuthorizationProofFixture(
                 account, directory.resolve("issuer"), NAMESPACE, attemptLifetime);
-        published = publishWorld(world, issuer.creatorAccountId(), source, "PRESEEDED_ONLY");
+        published =
+            publishWorld(world, issuer.creatorAccountId(), source, "PRESEEDED_ONLY", further);
         var set = published.publishedSet();
         request =
             new OrdinaryFirstWalkLaunchRequest(

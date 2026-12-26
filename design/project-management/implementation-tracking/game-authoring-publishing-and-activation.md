@@ -18,7 +18,7 @@ The #3097 receiving slice passed fifteen hosted-terms service and environment-bi
 
 ### Playable-dev reviewed Draft commit and publication
 
-The private [`playable-dev` operator path](../../architecture/microservices/account-service/runtime-and-data.md#explicit-non-paid-developer-world-completion) can now show and record the installer's creator terms, commit one reviewed two-room world and publish it in a separate step. The listeners are not installed anywhere, and nothing here starts a world.
+The private [`playable-dev` operator path](../../architecture/microservices/account-service/runtime-and-data.md#explicit-non-paid-developer-world-completion) can now show and record the installer's creator terms, commit one reviewed world from a [content file](../../architecture/microservices/game-design-service/api-contracts.md#world-content-file) and publish it in a separate step. The listeners are not installed anywhere, and nothing here starts a world.
 
 - `DevReviewedDraftPhasesPostgresIntegrationTest` runs the actual Account, Game Design, World, Game Logic, Entity and Automation listeners over mTLS against real PostgreSQL and Redis. It covers the exact commit and its repeats, lost commit and publish replies, World stopping mid-commit, publishing only when asked and only once, leaving one template that a launch can name, and continuing an interrupted publication. The creator, legal, signer and initial-Draft grant inputs are controlled test values.
 - `AccountDevCreatorTermsInstallationPostgresIntegrationTest` covers installing, showing and accepting the terms against real PostgreSQL.

@@ -14,10 +14,13 @@ import java.util.stream.Stream;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.common.EmailCanonicalization;
+import net.firedevops.firemud.common.authoring.WorldContent.Topic;
 import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
 import net.firedevops.firemud.gamesession.client.InstalledFixtureLookClient;
+import net.firedevops.firemud.gamesession.command.text.DirectTextHelp;
+import net.firedevops.firemud.gamesession.command.text.DirectTextHelp.Place;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.ExpiredWorldSelectionException;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.StaleWorldSelectionException;
@@ -327,6 +330,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
               ordinary != null || connection.joinedOrdinary != null
                   ? moveOrdinary(connection, command, ordinary)
                   : failure("FEATURE_UNAVAILABLE", "Command unavailable");
+          case HELP -> help(connection, command, ordinary);
           case LOGOUT -> {
             if ((connection.ordinaryAttempt != null || connection.admittedOrdinary != null)
                 && !connection.endOrdinaryAdmission()) {
@@ -760,6 +764,44 @@ public final class AuthenticatedDirectTextCommandReceiver {
     connection.requireOrdinaryAdmission(owner);
     return new TextCommandInterpretationResult(
         CommandEnqueueResult.success(), List.of(output.orElseThrow()));
+  }
+
+  /** Answers for itself at every stage; only the world's own topics need another owner. */
+  private TextCommandInterpretationResult help(
+      AuthenticatedDirectTextSessions.Connection connection,
+      TextCommand command,
+      OrdinaryGameplayAdmissionOwner owner) {
+    if (command.args().size() > 1) return failure("INVALID_ARGUMENT", "Usage: HELP [topic]");
+    var place = connection.isLoggedIn() ? Place.LOBBY : Place.SIGNED_OUT;
+    Map<String, Topic> topics = Map.of();
+    boolean topicsMissing = false;
+    if (connection.admittedOrdinary != null) {
+      place = Place.WORLD;
+      var gameplay = ordinaryCommands == null ? null : ordinaryCommands.getIfAvailable();
+      try {
+        connection.requireOrdinaryAdmission(owner);
+        if (gameplay == null) throw new IllegalStateException("ORDINARY_COMMANDS_UNAVAILABLE");
+        topics = gameplay.helpTopics(connection.joinedOrdinary.scope().publicTarget());
+      } catch (RuntimeException unavailable) {
+        LOG.warn("HELP topics unavailable causes={}", FailureCauses.of(unavailable));
+        topicsMissing = true;
+      }
+    }
+    if (command.args().isEmpty()) {
+      String list = DirectTextHelp.list(place, topics);
+      return help(
+          topicsMissing ? list + "\nThis world's own topics can't be read right now." : list);
+    }
+    var answer = DirectTextHelp.read(command.args().getFirst(), topics);
+    if (answer.isPresent()) return help(answer.orElseThrow());
+    return topicsMissing
+        ? failure("UNAVAILABLE", "This world's own topics can't be read right now")
+        : failure("HELP_UNKNOWN_TOPIC", "There is no help on that. Type HELP for the list");
+  }
+
+  private static TextCommandInterpretationResult help(String text) {
+    return new TextCommandInterpretationResult(
+        CommandEnqueueResult.success(), List.of(PlayerOutput.notice(text)));
   }
 
   private TextCommandInterpretationResult moveOrdinary(

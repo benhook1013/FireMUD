@@ -21,6 +21,7 @@ import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.Fr
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence;
+import net.firedevops.firemud.common.gamedesign.RealmPolicyPublishedEvidence;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -242,8 +243,7 @@ public record PublishedRealmEntryPolicySetEvidence(
           "publishWorkflowId",
           "manifestHash",
           "publicationVersionStateEpoch",
-          "operationBytesBase64",
-          "captureBytesBase64",
+          "sourceSnapshotBase64",
           "terminalEvidenceBytesBase64",
           "policyCount",
           "policySetDigest",
@@ -260,9 +260,12 @@ public record PublishedRealmEntryPolicySetEvidence(
       String workflowId = requiredText(root, "publishWorkflowId");
       String manifestHash = requiredText(root, "manifestHash");
       long publicationEpoch = positiveLongString(root, "publicationVersionStateEpoch");
-      byte[] operationBytes = requiredBase64(root, "operationBytesBase64");
-      byte[] captureBytes = requiredBase64(root, "captureBytesBase64");
       byte[] terminalBytes = requiredBase64(root, "terminalEvidenceBytesBase64");
+      byte[] operationBytes =
+          GameDesignPublicationTerminalEvidence.fromStored(terminalBytes).operationBytes();
+      byte[] captureBytes =
+          RealmPolicyPublishedEvidence.captureBytes(
+              operationBytes, requiredBase64(root, "sourceSnapshotBase64"));
       int policyCount = positiveInt(root, "policyCount");
       String setDigest = requiredText(root, "policySetDigest");
       JsonNode policyNodes = requiredArray(root, "policies");
@@ -625,8 +628,12 @@ public record PublishedRealmEntryPolicySetEvidence(
     root.put("publishWorkflowId", publishWorkflowId);
     root.put("manifestHash", manifestHash);
     root.put("publicationVersionStateEpoch", Long.toString(publicationVersionStateEpoch));
-    root.put("operationBytesBase64", Base64.getEncoder().encodeToString(operationBytes));
-    root.put("captureBytesBase64", Base64.getEncoder().encodeToString(captureBytes));
+    // The terminal already holds the operation, and the capture is that operation plus the
+    // snapshot. Both grow with the world, so the carrier sends each of them once.
+    root.put(
+        "sourceSnapshotBase64",
+        Base64.getEncoder()
+            .encodeToString(RealmPolicyPublishedEvidence.snapshotBytes(captureBytes)));
     root.put(
         "terminalEvidenceBytesBase64", Base64.getEncoder().encodeToString(terminalEvidenceBytes));
     root.put("policyCount", policyCount);

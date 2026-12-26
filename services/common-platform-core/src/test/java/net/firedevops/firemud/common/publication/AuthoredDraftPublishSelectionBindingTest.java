@@ -49,7 +49,7 @@ class AuthoredDraftPublishSelectionBindingTest {
                 "\"expectedVersionStateEpoch\":\"900719925474099312346\""),
             json.replace("\"notes\":\"notes\"", "\"notes\":\"changed\""),
             json.replace("2026-10-05T00:00:00Z", "2026-10-05T00:00:01Z"),
-            json.replace("\"resultVectorJson\":\"[]\"", "\"resultVectorJson\":\"[1]\""))) {
+            json.replace(original.fenceResultVectorDigest(), "sha256:" + "0".repeat(64)))) {
       String digest =
           DraftAuthorizationFenceBinding.digest(
               changed.getBytes(java.nio.charset.StandardCharsets.UTF_8));

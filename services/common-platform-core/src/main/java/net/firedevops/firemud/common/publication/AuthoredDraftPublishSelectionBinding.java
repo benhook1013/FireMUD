@@ -37,7 +37,7 @@ public final class AuthoredDraftPublishSelectionBinding {
   private final UUID fenceRequestId;
   private final UUID fenceCommitId;
   private final String fenceInputDigest;
-  private final String fenceResultVectorJson;
+  private final String fenceResultVectorDigest;
   private final String fenceCreatedAt;
   private final String canonicalJson;
   private final byte[] canonicalBytes;
@@ -47,7 +47,7 @@ public final class AuthoredDraftPublishSelectionBinding {
       PublishIntent intent,
       TargetProof target,
       DraftCommitBinding selectedCommit,
-      VisibilityFence fence) {
+      RetainedFence fence) {
     this.intent = Objects.requireNonNull(intent, "intent");
     this.target = Objects.requireNonNull(target, "target");
     this.selectedCommit = Objects.requireNonNull(selectedCommit, "selectedCommit");
@@ -65,11 +65,11 @@ public final class AuthoredDraftPublishSelectionBinding {
       throw new IllegalArgumentException(
           "Authored Draft publication selection differs from its exact synchronized commit fence");
     }
-    requireCanonicalArray(fence.resultVectorJson());
+    requireDigest(fence.resultVectorDigest(), "resultVectorDigest");
     this.fenceRequestId = fence.requestId();
     this.fenceCommitId = fence.commitId();
     this.fenceInputDigest = fence.inputDigest();
-    this.fenceResultVectorJson = fence.resultVectorJson();
+    this.fenceResultVectorDigest = fence.resultVectorDigest();
     this.fenceCreatedAt = fence.createdAt().toInstant().toString();
     try {
       canonicalBytes =
@@ -88,7 +88,19 @@ public final class AuthoredDraftPublishSelectionBinding {
    */
   public static AuthoredDraftPublishSelectionBinding capture(
       PublishIntent intent, TargetProof target, DraftCommitBinding binding, VisibilityFence fence) {
-    return new AuthoredDraftPublishSelectionBinding(intent, target, binding, fence);
+    Objects.requireNonNull(fence, "fence");
+    requireCanonicalArray(fence.resultVectorJson());
+    return new AuthoredDraftPublishSelectionBinding(
+        intent,
+        target,
+        binding,
+        new RetainedFence(
+            fence.target(),
+            fence.requestId(),
+            fence.commitId(),
+            fence.inputDigest(),
+            sha256(fence.resultVectorJson().getBytes(StandardCharsets.UTF_8)),
+            fence.createdAt()));
   }
 
   /** Reconstructs a retained selection and rejects malformed or noncanonical stored bytes. */
@@ -137,15 +149,13 @@ public final class AuthoredDraftPublishSelectionBinding {
               requiredText(root, "selectedCommitBindingJson"),
               requiredText(root, "selectedCommitDigest"));
       JsonNode fenceNode = requiredObject(root, "synchronizedFence");
-      String fenceResultVectorJson = requiredText(fenceNode, "resultVectorJson");
-      requireCanonicalArray(fenceResultVectorJson);
-      VisibilityFence fence =
-          new VisibilityFence(
+      RetainedFence fence =
+          new RetainedFence(
               target,
               UUID.fromString(requiredText(fenceNode, "requestId")),
               UUID.fromString(requiredText(fenceNode, "commitId")),
               requiredText(fenceNode, "inputDigest"),
-              fenceResultVectorJson,
+              requiredText(fenceNode, "resultVectorDigest"),
               OffsetDateTime.parse(requiredText(fenceNode, "createdAt")));
       AuthoredDraftPublishSelectionBinding selection =
           new AuthoredDraftPublishSelectionBinding(intent, target, selectedCommit, fence);
@@ -186,8 +196,12 @@ public final class AuthoredDraftPublishSelectionBinding {
     return fenceInputDigest;
   }
 
-  public String fenceResultVectorJson() {
-    return fenceResultVectorJson;
+  /**
+   * The digest of the exact owner result vector. Game Design keeps the vector itself in its fence;
+   * it grows with the world, and every release and every PLAY carries this selection.
+   */
+  public String fenceResultVectorDigest() {
+    return fenceResultVectorDigest;
   }
 
   public String fenceCreatedAt() {
@@ -230,7 +244,7 @@ public final class AuthoredDraftPublishSelectionBinding {
     fence.put("requestId", fenceRequestId.toString());
     fence.put("commitId", fenceCommitId.toString());
     fence.put("inputDigest", fenceInputDigest);
-    fence.put("resultVectorJson", fenceResultVectorJson);
+    fence.put("resultVectorDigest", fenceResultVectorDigest);
     fence.put("createdAt", fenceCreatedAt);
     root.put("synchronizedFence", fence);
     return root;
@@ -364,6 +378,15 @@ public final class AuthoredDraftPublishSelectionBinding {
       UUID commitId,
       String inputDigest,
       String resultVectorJson,
+      OffsetDateTime createdAt) {}
+
+  /** The part of the captured fence that the selection retains. */
+  private record RetainedFence(
+      TargetProof target,
+      UUID requestId,
+      UUID commitId,
+      String inputDigest,
+      String resultVectorDigest,
       OffsetDateTime createdAt) {}
 
   private static void requireNonNil(UUID value, String label) {

@@ -1,6 +1,6 @@
 # First-walk install tool
 
-Installs FireMUD's ordinary first walk in its own Kind cluster (`firemud-playable-dev`, namespace `playable-dev`) and walks two players between a schoolroom and a forest clearing. The world, the characters and their positions are kept: running the tool again continues where it stopped.
+Installs FireMUD's ordinary first walk in its own Kind cluster (`firemud-playable-dev`, namespace `playable-dev`) and walks two players between its first room and the one beside it. The world, the characters and their positions are kept: running the tool again continues where it stopped.
 
 The manifests are in [`k8s/overlays/playable-dev`](../../../../k8s/overlays/playable-dev). Everything there is off (zero replicas) until this tool starts it.
 
@@ -52,8 +52,11 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
    ```bash
    python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py install \
        --folder ~/.local/state/firemud-first-walk --kind ~/.local/state/firemud-gameplay/installed-smoke/bin/kind-0.33.0 \
-       --creator-terms ~/creator-terms.json --creator-terms-document ~/creator-terms.txt
+       --creator-terms ~/creator-terms.json --creator-terms-document ~/creator-terms.txt \
+       --world-content ~/src/FireMUD-games/content/first-playable/built/step-1.json
    ```
+
+   Leave `--world-content` out to publish the small example world. The first run fixes the choice; see Content under [Steps](#steps).
 
    It stops at `creator-terms` and shows the terms as Account installed them. If you accept them, run it again with `--accept-creator-terms`; the other options are no longer needed:
 
@@ -177,7 +180,7 @@ A backup returns only to the installation it came from. World's launch is tied t
 
 ## Steps
 
-`keys`, `terms`, `cluster`, `images`, `manifests`, `backing`, `migration`, `databases`, `coordination`, `account-and-design`, `signer`, `creator`, `creator-terms`, `players`, `tenant`, `draft`, `target`, `owners`, `deliver`, `commit`, `publish`, `game-session`, `register`, `launch`, `issuer`, `ingress`, `browser`, `join`, `assignment`, `walk`.
+`keys`, `terms`, `content`, `cluster`, `images`, `manifests`, `backing`, `migration`, `databases`, `coordination`, `account-and-design`, `signer`, `creator`, `creator-terms`, `players`, `tenant`, `draft`, `target`, `owners`, `deliver`, `commit`, `publish`, `game-session`, `register`, `launch`, `issuer`, `ingress`, `browser`, `join`, `assignment`, `walk`.
 
 - **Signer.** Account orders its own signing key and [the materializer](../../../../k8s/account-jwt-materializer/README.md) writes it; this tool never has it. Game Session runs once in a mode that only proves it knows the public key, then stops until its own turn. The order is that of [ADR 0014](../../../../design/architecture/decisions/adr-0014-phased-jwt-signing-key-rotation-and-readiness.md).
 - **People.** The tool registers three accounts through Account's own registration code: the world's creator and two players. Each has its own password in the private folder. Their email addresses stay unverified and the tool claims nothing else: only sign-in by emailed code needs a verified address, and this walk signs in with a password. Account allows eight accounts in one installation and refuses more.
@@ -186,13 +189,13 @@ A backup returns only to the installation it came from. World's launch is tied t
 - **Browser.** A browser connects with a single-use token ([ADR 0029](../../../../design/architecture/decisions/adr-0029-single-use-gameplay-connect-token-carriage.md)). A new Coordination Redis can't say which tokens were already spent, so Gateway refuses all browsers until every older token has expired. The tool waits for that and then opens it, here and after `restart-services` and `reregister`. The same wait starts when Gateway loses an answer from Redis while it spends a token, or finds Redis above 90% of its memory limit. If browsers are refused for more than a minute while Telnet works, run `reregister`. Telnet doesn't depend on any of this.
 - **Join.** Gateway and TCP Proxy start first. Then each player joins over Telnet as anyone would: LOGIN, WORLDS, REALMS, JOIN, LOGOUT. Joining needs no INITIAL signer; only PLAY does.
 - **Character.** You choose nothing. The creator signs in and orders one preseeded character for each player, Account records the order and Game Session carries it out. If Account answers that a player hasn't joined or may not play, nothing was ordered: the tool stops, and the next run lets the players join first.
-- **Walk.** Telnet over TLS for the first player: LOGIN, WORLDS, REALMS, JOIN, PLAY, LOOK, MOVE EAST, LOOK, MOVE WEST, LOOK, once more to the forest. While the first is still connected, the second player does the same, and the first must still be in the forest. LOOK never lists other players. The second player then comes back as a browser does and walks on from there. Then all services restart, the tool waits 60 seconds for the stopped Game Session's hold on the region to end, and both players must still be in the forest, the first over Telnet and the second from the browser connection. A public WebSocket without a connect token must be refused.
+- **Walk.** Telnet over TLS for the first player: LOGIN, WORLDS, REALMS, JOIN, PLAY, HELP, LOOK, one step to the room beside, LOOK, back, LOOK, and once more to the other room. The way comes from the content file: the first exit of the starting room that leads to a room with another name. While the first is still connected, the second player does the same, and the first must still be in the other room. LOOK never lists other players. The second player then comes back as a browser does and walks on from there. Then all services restart, the tool waits 60 seconds for the stopped Game Session's hold on the region to end, and both players must still be in that room, the first over Telnet and the second from the browser connection. A public WebSocket without a connect token must be refused.
 - **Only changer.** One lock per folder. Don't change the namespace by hand while an installation exists.
 - **Revoke first.** Every cluster change first revokes World's current registration and reads that back. If World still serves the old one, nothing is changed. After a registration that was cut off before World answered, the tool first waits 70 seconds: World writes none after its call's 60-second deadline, so its answer is final then. Only a new observation, registered as a new artifact, restores it. Starting Gateway and TCP Proxy counts as a change too.
 - **No blind retries.** Operation IDs are written down before use. A lost reply is read back, or the same operation ID is repeated where its owner defines that as the exact retry. `publish` also keeps its sign-in and repeats it for a minute, because Account lets only that sign-in continue a publication that stopped halfway. A launch claim that was never used is replaced only after its 30 seconds are over and Game Session shows no attempt for it.
 - **Keys.** A private key is mounted only in its own service's Pods; the tool refuses a manifest that says otherwise. The two CA keys, the operator key and the INITIAL signing key stay in the folder. Secrets reach `kubectl`, `psql` and `redis-cli` through standard input.
 - **INITIAL barrier.** The tool signs Game Session's INITIAL reads with this installation's own RSA key while `walk` or `play` runs. It answers for the exact accounts of its two players and for nobody else. When a PLAY starts and when it ends, the tool checks that World's registration is unchanged and that both Coordination Redis processes are still the registered ones. It doesn't compare the other services' Pods; the answers in between reread only their own row. `play` can't know when you type PLAY, so there one such check window follows another, each ending 30 seconds after the last answer. It refuses run-owned fixture trust, the fixture request format and a Redis that restarted after the registration.
-- **Content.** [`school-and-forest.json`](school-and-forest.json) is the reviewed world. The Draft that Game Design prepares must match it exactly before the tool commits it.
+- **Content.** `--world-content` on the first run names the built content file of the world to publish: its zones, rooms, exits, starting room and HELP topics. Without it the tool uses the small [`example-world.json`](example-world.json). The tool keeps a private copy, writes down its SHA-256 and the Git commit that holds it, and never prints its text, so the file can stay in a private repository. Account checks the content, and the Draft that Game Design prepares must match it exactly before the tool commits it. If Account refuses the file, it names the entry and the rule and nothing is published: correct the file and repeat with `--world-content`. After `commit` the file can't be replaced here.
 
 ## When a step was cut off
 

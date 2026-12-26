@@ -182,9 +182,16 @@ class OrdinaryFirstWalkPlayConfiguration {
   OrdinaryGameplayCommandOwner firstWalkGameplayCommands(
       GameplayCommandRepository commands,
       OrdinaryFirstWalkAdmission admission,
-      ObjectProvider<OrdinaryGameplayCommandOwner.Look> look) {
+      ObjectProvider<OrdinaryGameplayCommandOwner.Look> look,
+      OrdinaryFirstWalkPlayerSources players) {
     return new OrdinaryGameplayCommandOwner(
-        commands, admission::serves, look.getIfAvailable(), MOVE_WAIT, Clock.systemUTC());
+        commands,
+        admission::serves,
+        look.getIfAvailable(),
+        new OrdinaryGameplayHelpTopics(
+            target -> players.published().readCurrent(target).policySetEvidence()),
+        MOVE_WAIT,
+        Clock.systemUTC());
   }
 
   @Bean

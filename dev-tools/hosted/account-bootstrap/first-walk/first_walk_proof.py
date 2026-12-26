@@ -1,4 +1,4 @@
-"""Join and walk between the two rooms over Telnet and as a browser does, and find the positions after a restart."""
+"""Join and walk between the first room and the one beside it over Telnet and as a browser does, and find the positions after a restart."""
 
 import http.client
 import json
@@ -14,9 +14,6 @@ from kind_native_backing import require
 from smoke_common import open_telnet_socket, send_telnet_command_and_expect, send_websocket_command_and_expect
 
 TELNET_PORT, WEBSOCKET_PORT = 2323, 8080
-_ROOMS = (layout.START_ROOM, layout.FAR_ROOM)
-_DIRECTION = {layout.START_ROOM: "EAST", layout.FAR_ROOM: "WEST"}
-_OTHER = {layout.START_ROOM: layout.FAR_ROOM, layout.FAR_ROOM: layout.START_ROOM}
 LOCAL_ORIGIN = "http://localhost:8080"  # One of the overlay's allowed origins, unless a public one replaces them.
 _COOKIE = "Firemud-Connect-Token"
 _REGION_LEASE_SECONDS = 60
@@ -24,10 +21,11 @@ _COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 _ROOM_LINE = re.compile(r"^Room: (.+?)(?: \(ID: [^)]*\))?$", re.MULTILINE)
 
 
-def shown_room(response):
+def shown_room(response, route):
     """The room that LOOK names. Its description may well mention the other one."""
     rooms = _ROOM_LINE.findall(_COLOUR.sub("", response).replace("\r", ""))
-    require(len(rooms) == 1 and rooms[0] in _ROOMS, "LOOK did not show exactly one of the two rooms")
+    require(len(rooms) == 1 and rooms[0] in (route.start, route.far),
+            "LOOK did not show exactly one of the two rooms")
     return rooms[0]
 
 
@@ -59,17 +57,24 @@ class Player:
         with playing():
             self.say(f"PLAY {layout.WORLD_CHOICE}", "OK PLAY", "PLAY", 110)
 
-    def look(self):
-        return shown_room(self.say("LOOK", "OK LOOK", "LOOK"))
+    def help(self, topics):
+        """HELP lists what works here and the world's own topics, and shows one of them."""
+        self.say("HELP", "OK HELP", "HELP", 30, "LOOK", *(f"HELP {key.upper()}" for key in topics))
+        for key, title in sorted(topics.items())[:1]:
+            self.say(f"HELP {key.upper()}", "OK HELP", "HELP", 30, title)
 
-    def walk(self, room, *, seconds=20, pause=1, clock=time.monotonic, sleep=time.sleep):
+    def look(self, route):
+        return shown_room(self.say("LOOK", "OK LOOK", "LOOK"), route)
+
+    def walk(self, room, route, *, seconds=20, pause=1, clock=time.monotonic, sleep=time.sleep):
         """Send one MOVE, then only LOOK until its result shows."""
-        self.say(f"MOVE {_DIRECTION[room]}", "OK MOVE", "MOVE")
+        direction, other = (route.direction, route.far) if room == route.start else (route.back, route.start)
+        self.say(f"MOVE {direction}", "OK MOVE", "MOVE")
         deadline = clock() + seconds
-        while self.look() == room:
-            require(clock() < deadline, f"MOVE {_DIRECTION[room]} did not leave {room}")
+        while self.look(route) == room:
+            require(clock() < deadline, f"MOVE {direction} did not leave the room")
             sleep(pause)
-        return _OTHER[room]
+        return other
 
 
 @contextmanager
@@ -172,25 +177,27 @@ def join_world(cluster, keys, person, *, telnet=telnet_player):
         player.leave()
 
 
-def round_trip(player, person, sign_in, *, expected=None, playing=nullcontext, checked=lambda _person: None,
+def round_trip(player, person, sign_in, route, *, expected=None, topics=None, playing=nullcontext, checked=lambda _person: None,
                arrived=lambda: None):
-    """Enter, check where the character is, walk there and back, and stop in the forest.
+    """Enter, check where the character is, walk there and back, and stop in the far room.
 
     ``checked`` is told before the first MOVE, because after that the start can never be checked again.
     ``arrived`` is told after every MOVE.
     """
     player.enter(sign_in, playing)
-    room = player.look()
-    require(expected in (None, room), f"The {person} started in {room}, expected {expected}")
+    if topics is not None:
+        player.help(topics)
+    room = player.look(route)
+    require(expected in (None, room), f"The {person} started in another room")
     if expected is not None:
         checked(person)
     visited = [room]
     for _ in range(2):
-        visited.append(player.walk(visited[-1]))
+        visited.append(player.walk(visited[-1], route))
         arrived()
-    require(visited[0] == visited[2] and visited[1] == _OTHER[room], "The player did not come back")
-    if visited[-1] != layout.FAR_ROOM:
-        visited.append(player.walk(visited[-1]))
+    require(visited[0] == visited[2] and visited[1] != room, "The player did not come back")
+    if visited[-1] != route.far:
+        visited.append(player.walk(visited[-1], route))
     return {"transport": player.transport, "player": person, "rooms": visited}
 
 
@@ -204,7 +211,7 @@ def still_there(cluster, keys, answering, *, out=print, telnet=telnet_player, tr
             try:
                 with answering() as attestor, telnet(cluster, keys) as player:
                     player.enter(keys.sign_in(person), attestor.play)
-                    player.look()
+                    player.say("LOOK", "OK LOOK", "LOOK")
                     player.leave()
                 break
             except (RuntimeError, OSError) as failure:
@@ -215,29 +222,29 @@ def still_there(cluster, keys, answering, *, out=print, telnet=telnet_player, tr
                 sleep(_REGION_LEASE_SECONDS / 2)
 
 
-def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_player, browser=browser_player,
+def walking_proof(cluster, keys, restart, *, route, topics, unchecked, checked, telnet=telnet_player, browser=browser_player,
                   websocket=require_public_websocket_closed, sleep=time.sleep, playing=nullcontext):
     """Two players walk while both are connected, the second also from a browser. A restart moves neither.
 
-    ``unchecked`` are the players whose first room nobody has seen yet: each must start in the school.
+    ``unchecked`` are the players whose first room nobody has seen yet: each must start in the first room.
     """
     first, second = layout.PLAYERS
 
     def start(connected, person, **options):
-        return round_trip(connected, person, keys.sign_in(person), playing=playing, checked=checked, **options,
-                          expected=layout.START_ROOM if person in unchecked else None)
+        return round_trip(connected, person, keys.sign_in(person), route, playing=playing, checked=checked, **options,
+                          expected=route.start if person in unchecked else None)
 
     with telnet(cluster, keys) as player:
-        sessions = [start(player, first)]
+        sessions = [start(player, first, topics=topics)]
 
         def stayed():
-            require(player.look() == layout.FAR_ROOM, "The other player's walk moved the first player")
+            require(player.look(route) == route.far, "The other player's walk moved the first player")
 
         with telnet(cluster, keys) as other:
             sessions.append(start(other, second, arrived=stayed))
             other.leave()
         with browser(cluster, keys) as other:
-            sessions.append(round_trip(other, second, keys.sign_in(second), expected=layout.FAR_ROOM,
+            sessions.append(round_trip(other, second, keys.sign_in(second), route, expected=route.far,
                                        playing=playing))
             other.leave()
         stayed()
@@ -249,8 +256,8 @@ def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_p
     for person, connect in zip(layout.PLAYERS, (telnet, browser), strict=True):
         with connect(cluster, keys) as player:
             player.enter(keys.sign_in(person), playing)
-            room = player.look()
-            require(room == layout.FAR_ROOM, f"The position of the {person} did not survive the restart: {room}")
+            room = player.look(route)
+            require(room == route.far, f"The position of the {person} did not survive the restart")
             player.leave()
             sessions.append({"transport": player.transport, "player": person, "rooms": [room], "afterRestart": True})
     return sessions

@@ -149,7 +149,7 @@ class AccountSelectedDraftPublicationOrderServiceTest {
                               original.fenceRequestId(),
                               original.fenceCommitId(),
                               original.fenceInputDigest(),
-                              original.fenceResultVectorJson(),
+                              "[]",
                               OffsetDateTime.parse(original.fenceCreatedAt())));
                   return fixtureEvidence(
                       new AuthoredDraftPublishSelectionReadEvidence.Request(

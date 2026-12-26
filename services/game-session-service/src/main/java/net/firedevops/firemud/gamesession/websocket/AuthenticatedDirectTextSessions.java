@@ -414,6 +414,17 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
       }
     }
 
+    /** Whether LOGIN has succeeded here. It proves nothing to an owner; use {@link #withLogin}. */
+    boolean isLoggedIn() {
+      lifetime.readLock().lock();
+      try {
+        requireLive();
+        return outcome != null;
+      } finally {
+        lifetime.readLock().unlock();
+      }
+    }
+
     /** Borrows the genuine installed result and pins this exact transport for the entire action. */
     public <T> T withLogin(
         BiFunction<InitialGameplayLoginAttemptCoordinates, CanonicalGameplayLoginResult, T>

@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "first-walk"))
 
 import first_walk_attestor as attestor
 import first_walk_cluster as clusters
+import first_walk_content as world_content
 import first_walk_coordination as coordination
 import first_walk_install as installer
 import first_walk_keys as keyring
@@ -1243,6 +1244,7 @@ class FakeServiceOperators(FakeOperators):
     def __init__(self, events, cluster):
         super().__init__(events)
         self.cluster, self.fail_after, self.refuse_players = cluster, None, False
+        self.refuse_content = False
         self.browser_open = False
 
     def _event(self, name, value):
@@ -1272,10 +1274,15 @@ class FakeServiceOperators(FakeOperators):
     def deliver(self, _receipt):
         return self._event("deliver", b"identity")
 
-    def prepare(self, _receipt):
-        return self._event("prepare", (reviewed_draft(), SHA))
+    def prepare(self, _receipt, content):
+        if self.refuse_content:
+            self.refuse_content = False
+            raise owners.ContentRefused("room schoolroom: name is missing")
+        self.prepared = content
+        return self._event("prepare", (prepared_draft(json.loads(content)), SHA))
 
-    def commit(self, _receipt, _digest):
+    def commit(self, _receipt, content, _digest):
+        assert content == self.prepared
         return self._event("commit", A)
 
     def publish(self, _receipt):
@@ -1307,16 +1314,27 @@ class FakeServiceOperators(FakeOperators):
         return self._event(f"assign {person}", {"character": "x"})
 
 
-def reviewed_draft(**changes):
-    content = {**installer.reviewed_content(), **changes}
-    rows = [{"region": {"name": content["region"]}}, {"zone": {"name": content["zone"], "regionId": "r"}}]
-    rows += [{"aggregateId": room["name"], "room": {"zoneId": "z", **room}} for room in content["rooms"]]
-    rows += [{"roomExit": {"fromRoomId": row["from"], "toRoomId": row["to"], "direction": row["direction"]}}
-             for row in content["exits"]]
-    return wire.canonical({"revisions": [
-        {"owner": "WORLD_MANAGEMENT", "payload": json.dumps({"aggregateType": "x", "logicalRevisionId": A, **row})}
-        for row in rows]})
+def example_world():
+    return json.loads(world_content.EXAMPLE.read_bytes())
 
+
+def prepared_draft(content):
+    """The Draft as Game Design answers it: payloads are JSON text inside JSON."""
+    rows = [("region", "region", {"region": {"name": "The world"}, "freshGraphDeclaration": {
+        "startLocation": {"roomTemplateId": "room " + content["start"]}}})]
+    rows += [("zone", key, {"zone": {"name": name}}) for key, name in content["zones"].items()]
+    for key, room in content["rooms"].items():
+        rows.append(("room", key, {"room": {
+            "zoneId": "zone " + room["zone"], "name": room["name"], "description": room["description"]}}))
+        rows += [("exit", f"{key} {direction}", {"roomExit": {
+            "fromRoomId": "room " + key, "toRoomId": "room " + target, "direction": direction.upper()}})
+            for direction, target in room["exits"].items()]
+    template = {"config": json.dumps({"supportedSettings": [], "content": {
+        **content, "rooms": {key: {**room, "description": "{ not JSON"} for key, room in content["rooms"].items()}}})}
+    return wire.canonical({"revisions": [{"owner": "GAME_DESIGN_CONTROL_PLANE", "payload": json.dumps(template)}, *(
+        {"owner": "WORLD_MANAGEMENT", "payload": json.dumps({
+            "aggregateType": kind, "aggregateId": f"{kind} {key}", "logicalRevisionId": A, **row})}
+        for kind, key, row in rows)]})
 
 TERMS = {
     "operatorLegalIdentity": "Example Person", "operatorIdentityVersion": 1, "publicationEvidenceReference": "file 1",
@@ -1405,7 +1423,8 @@ class InstallOrderTest(unittest.TestCase):
         self.events.append("join " + person)
         self.maybe_fail("join " + person)
 
-    def fake_walk(self, _cluster, _keys, _restart, *, unchecked, checked, playing):
+    def fake_walk(self, _cluster, _keys, _restart, *, route, topics, unchecked, checked, playing):
+        self.assertEqual((route.start, route.far, topics), ("Schoolroom", "Forest Clearing", {"clearing": "The forest clearing"}))
         self.events.append("walk")
         self.maybe_fail("walk before the first look")
         for person in unchecked:
@@ -1427,17 +1446,35 @@ class InstallOrderTest(unittest.TestCase):
                 self.cluster, self.operators, tool.journal, sleep=self.sleeps.append)
         return tool.cluster
 
-    def run_tool(self, **options):
+    def run_tool(self, last="walk", **options):
         for name, content in (("operator-terms.json", json.dumps(TERMS)), ("operator-terms.txt", "Your terms.")):
             (self.folder / name).write_text(content)
         chosen = argparse.Namespace(service=False, **{
-            "accept_creator_terms": True, "new_launch": False, "creator_terms": self.folder / "operator-terms.json",
+            "accept_creator_terms": True, "new_launch": False, "world_content": None, "creator_terms": self.folder / "operator-terms.json",
             "creator_terms_document": self.folder / "operator-terms.txt", **options})
         self.tool = installer.FirstWalkInstall(self.folder, chosen, sleep=self.sleeps.append, out=lambda _line: None)
         self.tool.keys = shared_keys()
         with patch.object(installer.FirstWalkInstall, "bind", lambda tool: self.bind(tool)):
-            self.tool.install()
+            self.tool.install(last)
         return self.tool
+
+    def test_a_refused_content_file_is_replaced_and_a_published_one_is_not(self):
+        source = self.folder / "mine.json"
+        source.write_bytes(world_content.EXAMPLE.read_bytes())
+        self.run_tool(world_content=source, last="deliver")
+        self.operators.refuse_content = True
+        with self.assertRaisesRegex(RuntimeError, r"mine\.json was refused: room schoolroom: name is missing\. Nothing"):
+            self.run_tool()
+        self.assertNotIn("commit", self.events)
+        with self.assertRaisesRegex(RuntimeError, "again with --world-content"):
+            self.run_tool()
+        source.write_bytes(source.read_bytes() + b"\n")
+        self.run_tool(world_content=source)
+        self.assertEqual(self.operators.prepared, source.read_bytes())
+        self.events.clear()
+        with self.assertRaisesRegex(RuntimeError, "Nothing was changed"):
+            self.run_tool(world_content=world_content.EXAMPLE)
+        self.assertEqual(self.events, [])
 
     def test_exact_order(self):
         self.run_tool()
@@ -1771,19 +1808,68 @@ class InstallOrderTest(unittest.TestCase):
 
 
 class InstallRefusalTest(unittest.TestCase):
-    def test_only_the_reviewed_world_is_committed(self):
-        installer.require_reviewed_content(reviewed_draft())
-        with self.assertRaisesRegex(RuntimeError, "not the reviewed"):
-            installer.require_reviewed_content(reviewed_draft(zone="Elsewhere"))
-        with self.assertRaisesRegex(RuntimeError, "not the reviewed"):
-            installer.require_reviewed_content(reviewed_draft(exits=[]))
+    def test_only_the_world_in_the_content_file_is_committed(self):
+        raw = world_content.EXAMPLE.read_bytes()
+        world_content.require_prepared(prepared_draft(example_world()), raw)
+        for change in (
+            lambda world: world["zones"].update(school="Elsewhere"),
+            lambda world: world["rooms"]["schoolroom"].update(description="Another."),
+            lambda world: world["rooms"]["schoolroom"].update(exits={}),
+            lambda world: world["rooms"].update(attic={**world["rooms"]["schoolroom"], "name": "Attic", "exits": {}}),
+            lambda world: world.update(start="forest-clearing"),
+            lambda world: world.update(topics={}),
+        ):
+            world = example_world()
+            change(world)
+            with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
+                world_content.require_prepared(prepared_draft(world), raw)
 
-    def test_the_owners_fixed_input_is_the_reviewed_world(self):
-        source = (layout.REPO / "services/game-design-service/src/main/java/net/firedevops/firemud/gamedesign/draft"
-                  / "PlayableDevTwoRoomWorldInput.java").read_text(encoding="utf-8")
-        content = installer.reviewed_content()
-        for text in (content["region"], content["zone"], *(v for room in content["rooms"] for v in room.values())):
-            self.assertIn(json.dumps(text), source)
+    def test_the_content_file_is_copied_once_and_none_of_its_text_is_shown(self):
+        folder, source = private_temporary(self), private_temporary(self) / "step-1.json"
+        source.write_bytes(world_content.EXAMPLE.read_bytes())
+        retained = world_content.retain(folder, source)
+        self.assertEqual(retained, {
+            "sha256": wire.digest(source.read_bytes()), "commit": None, "file": str(source)})
+        self.assertEqual((folder / "world-content.json").stat().st_mode & 0o777, 0o600)
+        source.unlink()
+        raw = world_content.read(folder, retained)
+        self.assertEqual(world_content.route(raw), ("Schoolroom", "EAST", "Forest Clearing", "WEST"))
+        (folder / "world-content.json").write_bytes(raw + b" ")
+        self.assertRaisesRegex(RuntimeError, "was changed", world_content.read, folder, retained)
+
+        alone = example_world()
+        alone["rooms"]["schoolroom"]["exits"] = {}
+        broken = example_world()
+        broken["rooms"]["schoolroom"]["exits"] = {"east": "Secret Attic"}
+        for written, refusal in (
+            (b"\xff", "not UTF-8 JSON"), (b"Secret Attic", "not UTF-8 JSON"), (b"[]", "not a built world"),
+            (json.dumps(broken).encode(), "can't be read"), (json.dumps(alone).encode(), "walking proof"),
+            (b" " * (256 * 1024 + 1), "larger than 256 KiB"),
+        ):
+            source.write_bytes(written)
+            with self.assertRaisesRegex(RuntimeError, refusal) as refused:
+                world_content.retain(folder, source)
+            self.assertNotIn("Secret", str(refused.exception))
+        source.unlink()
+        self.assertRaisesRegex(RuntimeError, "can't be read", world_content.retain, folder, source)
+        self.assertRaisesRegex(RuntimeError, "--world-content", world_content.retain, folder, None)
+
+    def test_a_content_file_in_git_is_named_by_its_commit_only_while_unchanged(self):
+        checkout = private_temporary(self)
+
+        def git(*command):
+            return subprocess.run(["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                   "-c", "commit.gpgsign=false", *command], check=True, capture_output=True, text=True).stdout.strip()
+
+        git("init", "--quiet")
+        source = checkout / "world.json"
+        source.write_bytes(world_content.EXAMPLE.read_bytes())
+        self.assertIsNone(world_content.retain(private_temporary(self), source)["commit"])
+        git("add", "world.json")
+        git("commit", "--quiet", "-m", "world")
+        self.assertEqual(world_content.retain(private_temporary(self), source)["commit"], git("rev-parse", "HEAD"))
+        source.write_bytes(source.read_bytes() + b"\n")
+        self.assertIsNone(world_content.retain(private_temporary(self), source)["commit"])
 
     def test_first_run_needs_its_tools(self):
         folder = private_temporary(self)
@@ -2248,8 +2334,8 @@ class OperatorCallsTest(unittest.TestCase):
                         wire.message((1, 1), (2, commit), (3, "COMMITTED"), (4, B)),
                         wire.message((1, 1), (2, commit), (3, "COMMITTED"), (4, name))]
         self.assertEqual(self.operators.publish(b"receipt"), name)
-        self.assertEqual(self.operators.commit(b"receipt", SHA), B)
-        self.assertRaises(RuntimeError, self.operators.commit, b"receipt", SHA)
+        self.assertEqual(self.operators.commit(b"receipt", b"{}", SHA), B)
+        self.assertRaises(RuntimeError, self.operators.commit, b"receipt", b"{}", SHA)
 
     def test_the_release_is_read_by_the_commit_the_owner_named(self):
         asked = []
@@ -2476,10 +2562,13 @@ class OverlayAgainstSourcesTest(unittest.TestCase):
         self.settle({str(port) for port in opened.keys() - known.keys()}, "Ports")
 
 
+ROUTE = world_content.route(world_content.EXAMPLE.read_bytes())
+
+
 class ScriptedWorld:
     """Members and positions of each account, as typed over one connection per player."""
 
-    def __init__(self, room=layout.START_ROOM):
+    def __init__(self, room=ROUTE.start):
         self.rooms = dict.fromkeys(layout.PLAYERS, room)
         self.lines, self.stuck, self.members, self.together = [], False, set(), 0
         self.playing, self.brackets = set(), 0
@@ -2503,9 +2592,12 @@ class ScriptedWorld:
                 self.playing.discard(who[0])
                 assert expected == ["OK LOGOUT", *(["DISCONNECT logout"] if name == "telnet" else [])]
             elif verb == "MOVE" and not self.stuck:
-                self.rooms[who[0]] = layout.FAR_ROOM if line.endswith("EAST") else layout.START_ROOM
+                self.rooms[who[0]] = ROUTE.far if line.endswith("EAST") else ROUTE.start
+            elif verb == "HELP":
+                topic = "HELP CLEARING" if line == "HELP" else "The clearing"
+                assert topic in expected
             return (f"{expected[0]}\n\x1b[1mRoom: {self.rooms.get(who[0])} (ID: 7)\x1b[0m\r\n"
-                    f"Long: Between the {layout.START_ROOM} and the {layout.FAR_ROOM}.\r\n")
+                    f"Long: Between the {ROUTE.start} and the {ROUTE.far}.\r\n")
 
         yield proof.Player(name, send)
 
@@ -2531,7 +2623,7 @@ class WalkingProofTest(unittest.TestCase):
             self.assertEqual(len(world.playing), before + 1)
             world.brackets += 1
 
-        return proof.walking_proof(None, self.keys, restart, unchecked=unchecked,
+        return proof.walking_proof(None, self.keys, restart, unchecked=unchecked, route=ROUTE, topics={"clearing": "The clearing"},
                                    checked=lambda person: world.lines.append(f"{person}: CHECKED"),
                                    telnet=world.telnet, browser=world.browser, websocket=world.websocket, playing=playing,
                                    sleep=lambda seconds: world.lines.append(f"WAIT {seconds}"))
@@ -2550,13 +2642,14 @@ class WalkingProofTest(unittest.TestCase):
             ("telnet", "player"), ("telnet", "second-player"), ("websocket", "second-player"), ("websocket", None),
             ("telnet", "player"), ("websocket", "second-player")])
         for row in sessions[:2]:
-            self.assertEqual(row["rooms"], [layout.START_ROOM, layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
-        self.assertEqual(sessions[2]["rooms"], [layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
+            self.assertEqual(row["rooms"], [ROUTE.start, ROUTE.far, ROUTE.start, ROUTE.far])
+        self.assertEqual(sessions[2]["rooms"], [ROUTE.far, ROUTE.start, ROUTE.far])
         self.assertEqual((world.together, world.playing, world.brackets), (2, set(), 5))
         self.assertEqual(sum(line.endswith("LOGIN") for line in world.lines), 5)
         self.assertEqual(world.lines[restarts[0]:][:2], ["WAIT 60", "player: LOGIN"])
-        self.assertEqual(world.lines[:9], [f"player: {line}" for line in (
-            "LOGIN", "WORLDS", "REALMS first-walk/school-and-forest", "JOIN first-walk/school-and-forest", "PLAY first-walk/school-and-forest", "LOOK",
+        self.assertEqual(world.lines[:11], [f"player: {line}" for line in (
+            "LOGIN", "WORLDS", "REALMS first-walk/school-and-forest", "JOIN first-walk/school-and-forest", "PLAY first-walk/school-and-forest", "HELP",
+            "HELP CLEARING", "LOOK",
             "CHECKED", "MOVE EAST", "LOOK")])
         self.assertEqual([line for line in world.lines if "CHECKED" in line], [
             f"{person}: CHECKED" for person in layout.PLAYERS])
@@ -2614,16 +2707,16 @@ class WalkingProofTest(unittest.TestCase):
         for person in layout.PLAYERS:
             world = ScriptedWorld()
             with self.assertRaisesRegex(RuntimeError, f"of the {person} did not survive"):
-                self.walk(world, lambda world=world, person=person: world.rooms.update({person: layout.START_ROOM}))
+                self.walk(world, lambda world=world, person=person: world.rooms.update({person: ROUTE.start}))
 
     def test_wrong_first_room_and_a_stuck_move_fail(self):
         with self.assertRaisesRegex(RuntimeError, "started in"):
-            self.walk(ScriptedWorld(layout.FAR_ROOM))
+            self.walk(ScriptedWorld(ROUTE.far))
         world = ScriptedWorld()
         world.stuck = True
         with world.player("telnet", "player") as player, self.assertRaisesRegex(RuntimeError, "did not leave"):
             clock = iter(range(0, 1000, 5))
-            player.walk(layout.START_ROOM, clock=lambda: next(clock), sleep=lambda _s: None)
+            player.walk(ROUTE.start, ROUTE, clock=lambda: next(clock), sleep=lambda _s: None)
         self.assertEqual(world.lines.count("player: MOVE EAST"), 1)
 
 

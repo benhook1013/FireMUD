@@ -10,6 +10,7 @@ import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Publish
 import net.firedevops.firemud.common.authoring.DraftBaseReference;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityClient;
+import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceValues;
 import net.firedevops.firemud.gamedesign.draft.DevReviewedDraftProposal;
 import net.firedevops.firemud.gamedesign.draft.DraftCommitCoordinatorRepository;
 import net.firedevops.firemud.gamedesign.draft.GameDesignDraftTerminalOutcome;
@@ -24,9 +25,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Proposes, commits and publishes the one fixed playable-dev World. Game Design is the only source
- * of the proposal: a commit rebuilds it from current owner evidence and refuses anything different,
- * so Account's authorization cannot introduce content of its own.
+ * Proposes, commits and publishes one playable-dev World from its content file. Game Design is the
+ * only source of the proposal: a commit rebuilds it from the content it carries and current owner
+ * evidence and refuses anything different, so nothing beside that content can be introduced.
  */
 final class DevReviewedDraftService {
   private final DevInitialDraftCreationService drafts;
@@ -88,7 +89,10 @@ final class DevReviewedDraftService {
       coordinator.lockVersion(binding.target());
       // A claimed proposal was checked when it was first retained; never re-resolve its base.
       if (reviewedBases.read(binding).isPresent()) return;
-      var proposal = new ProposalRequest(request.operationId(), request.initial());
+      var content =
+          TemplateConfigSourceValues.content(binding)
+              .orElseThrow(() -> new IllegalArgumentException("Authored world content required"));
+      var proposal = new ProposalRequest(request.operationId(), request.initial(), content);
       var base = currentBase(proposal);
       if (!propose(proposal, base).equals(binding)) {
         throw new IllegalArgumentException("Commit differs from the exact reviewed proposal");

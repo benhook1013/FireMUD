@@ -16,6 +16,7 @@ import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.So
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayload;
 import net.firedevops.firemud.common.testing.DevInitialDraftReceiptFixture;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
 import org.junit.jupiter.api.Test;
@@ -29,7 +30,8 @@ class DevReviewedDraftGrpcCodecTest {
           .build();
   private final DevInitialDraftCreationReceipt initial = DevInitialDraftReceiptFixture.create();
   private final UUID operation = UUID.randomUUID();
-  private final ProposalRequest proposal = new ProposalRequest(operation, initial);
+  private final ProposalRequest proposal =
+      new ProposalRequest(operation, initial, WorldContentFixture.twoRooms());
   private final DraftCommitBinding reviewed = reviewed(initial.target());
 
   @Test
@@ -44,8 +46,11 @@ class DevReviewedDraftGrpcCodecTest {
     refused(
         () -> DevReviewedDraftGrpcCodec.fromRequest(wire.toBuilder().setSchemaVersion(2).build()));
     refused(() ->
+        DevReviewedDraftGrpcCodec.fromRequest(
+            wire.toBuilder().setCanonicalWorldContent(WorldContentFixture.twoRoomsJson()).build()));
+    refused(() ->
         DevReviewedDraftGrpcCodec.fromResponse(
-            new ProposalRequest(UUID.randomUUID(), initial), response));
+            new ProposalRequest(UUID.randomUUID(), initial, proposal.content()), response));
     refused(() ->
         DevReviewedDraftGrpcCodec.fromResponse(
             proposal,
@@ -64,7 +69,7 @@ class DevReviewedDraftGrpcCodecTest {
             initial.request().action().targetOperationId(),
             initial.target().canonicalVersionId(),
             initial.source().operationId())) {
-      refused(() -> new ProposalRequest(reused, initial));
+      refused(() -> new ProposalRequest(reused, initial, proposal.content()));
     }
   }
 

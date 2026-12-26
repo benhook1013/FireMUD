@@ -112,7 +112,8 @@ CREATE FUNCTION template_config_supported(config_json TEXT, base_id UUID) RETURN
 DECLARE cfg JSONB := config_json::JSONB; input JSONB;
 BEGIN
     IF NOT template_config_unique_json(config_json::JSON)
-        OR (SELECT count(*) FROM jsonb_object_keys(cfg)) <> 7
+        OR (SELECT count(*) FROM jsonb_object_keys(cfg - 'content')) <> 7
+        OR (cfg ? 'content' AND jsonb_typeof(cfg->'content') IS DISTINCT FROM 'object')
         OR config_json::JSON->>'schemaVersion' IS DISTINCT FROM '1'
         OR cfg->'schemaVersion' IS DISTINCT FROM '1'::JSONB OR cfg->>'baseVersionId' IS DISTINCT FROM base_id::TEXT
         OR (SELECT count(*) FROM jsonb_object_keys(cfg->'world')) <> 2

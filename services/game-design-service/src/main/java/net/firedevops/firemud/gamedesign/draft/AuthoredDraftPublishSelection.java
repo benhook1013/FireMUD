@@ -75,8 +75,8 @@ public final class AuthoredDraftPublishSelection {
     return binding.fenceInputDigest();
   }
 
-  public String fenceResultVectorJson() {
-    return binding.fenceResultVectorJson();
+  public String fenceResultVectorDigest() {
+    return binding.fenceResultVectorDigest();
   }
 
   public String fenceCreatedAt() {

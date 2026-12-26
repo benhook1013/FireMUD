@@ -227,7 +227,7 @@ BEGIN
         OR NOT (selected->'target' ?& ARRAY['canonicalTenantId','canonicalVersionId','gameDesignVersionRowId','gameDesignVersionTenantKey','sourceGameRowId','sourceGameTenantKey','sourceProvenanceKind'])
         OR jsonb_typeof(selected->'synchronizedFence') IS DISTINCT FROM 'object'
         OR (SELECT count(*) FROM jsonb_object_keys(selected->'synchronizedFence')) <> 5
-        OR NOT (selected->'synchronizedFence' ?& ARRAY['requestId','commitId','inputDigest','resultVectorJson','createdAt'])
+        OR NOT (selected->'synchronizedFence' ?& ARRAY['requestId','commitId','inputDigest','resultVectorDigest','createdAt'])
         OR applied->>'status' IS DISTINCT FROM 'APPLIED'
         OR jsonb_typeof(inventory) IS DISTINCT FROM 'object'
         OR inventory->>'schema' IS DISTINCT FROM 'world-selected-publication-artifact-inventory/v1'

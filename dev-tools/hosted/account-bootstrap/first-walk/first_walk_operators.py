@@ -32,6 +32,7 @@ _SAME_SIGN_IN_SECONDS = 90
 _DRAFT_NOT_APPLIED = 1
 REGISTER_SECONDS = 60  # The deadline World itself enforces before it writes a registration.
 _PLAYER_NOT_ELIGIBLE = 1
+_CONTENT_REFUSED = "World content refused: "  # Account then names only an entry's key and the broken rule.
 
 
 class NotApplied(OutcomeUnknown):
@@ -48,6 +49,10 @@ class Refused(RuntimeError):
     def __init__(self, method, code):
         super().__init__(f"{method} was refused: {code}")
         self.code = code
+
+
+class ContentRefused(RuntimeError):
+    """Account found a mistake in the world content and changed nothing."""
 
 
 def call(port, keys, method, request, *, timeout, identity="operator"):
@@ -67,8 +72,10 @@ def call(port, keys, method, request, *, timeout, identity="operator"):
         try:
             return send(request, timeout=timeout)
         except grpc.RpcError as failure:
-            code = failure.code().name
-        # The owner's text is not printed: it is not ours to vouch for.
+            code, detail = failure.code().name, failure.details() or ""
+        # The owner's other text is not printed: it is not ours to vouch for.
+        if code == "INVALID_ARGUMENT" and detail.startswith(_CONTENT_REFUSED):
+            raise ContentRefused(detail.removeprefix(_CONTENT_REFUSED))
         if code in _REFUSED:
             raise Refused(method, code)
         if code == "FAILED_PRECONDITION":
@@ -198,9 +205,9 @@ class Operators:
     def deliver(self, receipt):
         return self._phase("DeliverInitialDraftSource", (3, receipt), reply={2: ("identity", bytes)})["identity"]
 
-    def prepare(self, receipt):
+    def prepare(self, receipt, content):
         commit = self.journal.operation("draft-commit")
-        answer = self._phase("PrepareReviewedDraft", (3, receipt), (4, commit), reply={
+        answer = self._phase("PrepareReviewedDraft", (3, receipt), (4, commit), (5, content), reply={
             2: ("operation", str), 3: ("draft", bytes), 4: ("digest", str)})
         require(answer["operation"] == commit and digest(answer["draft"]) == answer["digest"],
                 "Account prepared another Draft")
@@ -213,10 +220,11 @@ class Operators:
         require(answer["outcome"] == wanted and answer["id"], f"The owner ended the operation as {answer['outcome']}")
         return answer["id"]
 
-    def commit(self, receipt, reviewed_digest):
+    def commit(self, receipt, content, reviewed_digest):
         commit = self.journal.operation("draft-commit")
-        answer = self._phase("CommitReviewedDraft", (3, receipt), (4, commit), (5, reviewed_digest), reply={
-            2: ("operation", str), 3: ("outcome", str), 4: ("id", str)}, timeout=300)
+        answer = self._phase(
+            "CommitReviewedDraft", (3, receipt), (4, commit), (5, reviewed_digest), (6, content),
+            reply={2: ("operation", str), 3: ("outcome", str), 4: ("id", str)}, timeout=300)
         return exact_uuid(self._settled(answer, commit, "COMMITTED"))
 
     def publish(self, receipt):
