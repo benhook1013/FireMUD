@@ -3,10 +3,10 @@ package net.firedevops.firemud.gamesession.presentation;
 import org.springframework.util.StringUtils;
 
 /** Shared conservative normalization for spoken dialogue presentation. */
-final class SpeechPresentationNormalizer {
+public final class SpeechPresentationNormalizer {
   private SpeechPresentationNormalizer() {}
 
-  static String normalize(String text) {
+  public static String normalize(String text) {
     if (!StringUtils.hasText(text)) {
       return "";
     }
