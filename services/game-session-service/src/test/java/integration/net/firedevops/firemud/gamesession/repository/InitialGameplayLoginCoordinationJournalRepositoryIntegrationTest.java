@@ -3,8 +3,13 @@ package integration.net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import com.google.protobuf.ByteString;
+import com.zaxxer.hikari.HikariDataSource;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -18,11 +23,14 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -30,14 +38,17 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import net.firedevops.firemud.account.v1.AuthenticateRequest;
 import net.firedevops.firemud.account.v1.AuthenticateResponse;
 import net.firedevops.firemud.account.v1.GameplayLoginSourceContext;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
+import net.firedevops.firemud.account.v1.RetireInitialGameplayLoginRequest;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
+import net.firedevops.firemud.gamesession.client.CanonicalGameplayLoginAccountClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginDisposalResult;
@@ -48,6 +59,13 @@ import net.firedevops.firemud.gamesession.repository.GameSessionLoginCleanupConf
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.JournalConflictException;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.JournalUnavailableException;
+import net.firedevops.firemud.gamesession.service.InitialGameplayLoginAttemptClosure;
+import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupOwner;
+import net.firedevops.firemud.gamesession.service.InitialGameplayLoginContextRedisClient;
+import net.firedevops.firemud.gamesession.service.InitialGameplayLoginContextState;
+import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCredentialPresentation;
+import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
+import net.firedevops.firemud.gamesession.websocket.AuthenticatedDirectTextIngress;
 import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
 import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
 import org.jooq.DSLContext;
@@ -58,6 +76,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -625,6 +646,190 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
         first.coordinates().requestId());
     assertThat(journal.claimDueAbandonments(64)).containsExactly(first.coordinates());
     assertThat(journal.claimDueAbandonments(64)).isEmpty();
+  }
+
+  // Each invocation gets its own migrated PostgreSQL database via @BeforeEach. Simulate
+  // Account coming back with a final receipt for every guard, using identical per-row work.
+  @ParameterizedTest(name = "10,000 due refusals, bounded={0}")
+  @ValueSource(booleans = {false, true})
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void timingDueRefusals(boolean bounded) throws Exception {
+    seedWaitingRefusals(10_000);
+    assertThat(dsl.execute("UPDATE " + TABLE + " SET next_try_at=now()")).isEqualTo(10_000);
+    dsl.execute("ANALYZE " + TABLE);
+    var operations = new HashMap<UUID, UUID>();
+    for (var row : dsl.fetch("SELECT request_id, disposal_operation_id FROM " + TABLE
+        + " WHERE next_try_at <= now() AND abandoned AND disposal_disposition='PENDING'")) {
+      operations.put(row.get(0, UUID.class), row.get(1, UUID.class));
+    }
+    assertThat(operations).hasSize(10_000);
+
+    try (var pool = new HikariDataSource()) {
+      pool.setDataSource(dataSource);
+      pool.setMaximumPoolSize(2);
+      var sql = DSL.using(new TransactionAwareDataSourceProxy(pool), SQLDialect.POSTGRES);
+      var sweep = new DueSweep(pool, sql, operations);
+      var ingress = mock(AuthenticatedDirectTextIngress.class);
+      when(ingress.clientAddress()).thenReturn("203.0.113.10");
+      when(ingress.loginTransport())
+          .thenReturn(GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_TRUSTED_TCP_PROXY);
+      for (int i = 0; i < 15; i++) sweep.freshLogin(ingress);
+      var baseline = new ArrayList<Long>();
+      for (int i = 0; i < 100; i++) {
+        baseline.add(sweep.freshLogin(ingress));
+        Thread.sleep(25);
+      }
+      var concurrent = new ArrayList<Long>();
+      try (var worker = Executors.newSingleThreadExecutor()) {
+        var drain = worker.submit(() -> sweep.drain(bounded));
+        assertThat(sweep.started.await(10, TimeUnit.SECONDS)).isTrue();
+        int completedDuringFirst = 0;
+        while (!drain.isDone()) {
+          concurrent.add(sweep.freshLogin(ingress));
+          if (sweep.firstFinished.getCount() != 0) completedDuringFirst++;
+          Thread.sleep(25);
+        }
+        drain.get();
+        assertThat(sql.fetchSingle("SELECT count(*) FROM " + TABLE
+                + " WHERE abandoned AND disposal_disposition='EXPIRED'"
+                + " AND finished_at IS NOT NULL AND next_try_at IS NULL").get(0, Long.class))
+            .isEqualTo(10_000L);
+        System.out.printf(Locale.ROOT,
+            "REFUSED_LOGIN bounded=%s during_first=%d baseline=%s concurrent=%s%n",
+            bounded, completedDuringFirst, latency(baseline), latency(concurrent));
+        assertThat(completedDuringFirst).isPositive();
+      }
+    }
+  }
+
+  private static String latency(List<Long> nanos) {
+    assertThat(nanos).isNotEmpty();
+    nanos.sort(Long::compare);
+    return String.format(Locale.ROOT, "n=%d,p50_ms=%.3f,p95_ms=%.3f,p99_ms=%.3f,max_ms=%.3f",
+        nanos.size(), nanos.get((nanos.size()-1)/2) / 1e6,
+        nanos.get((nanos.size()*95-1)/100) / 1e6, nanos.get((nanos.size()*99-1)/100) / 1e6,
+        nanos.getLast() / 1e6);
+  }
+
+  private static final class DueSweep implements InitialGameplayLoginAttemptClosure {
+    private final CountDownLatch started = new CountDownLatch(1);
+    private final CountDownLatch firstFinished = new CountDownLatch(1);
+    private final DSLContext sql;
+    private final InitialGameplayLoginCleanupOwner cleanup;
+    private final InitialGameplayLoginOwner logins;
+    private int rows;
+    private int calls;
+
+    DueSweep(HikariDataSource pool, DSLContext sql, Map<UUID, UUID> operations) {
+      this.sql = sql;
+      var account = mock(CanonicalGameplayLoginAccountClient.class, withSettings().stubOnly());
+      when(account.retireInitialGameplayLogin(any())).thenAnswer(invocation -> {
+        calls++;
+        var request = invocation.getArgument(0, RetireInitialGameplayLoginRequest.class);
+        var id = UUID.fromString(request.getRequestId());
+        return new InitialGameplayLoginDisposalResult(
+            id, UUID.fromString(request.getCallerContextId()), operations.get(id),
+            Disposition.EXPIRED, ProofKind.GUARD_WINDOW_ELAPSED);
+      });
+      when(account.authenticate(any(), any())).thenAnswer(invocation -> {
+        var request = invocation.getArgument(0, AuthenticateRequest.class);
+        var original = new InitialGameplayLoginAttemptCoordinates(
+            UUID.fromString(request.getRequestId()),
+            UUID.fromString(request.getSourceContext().getCallerContextId()), 1);
+        return validatedResult(original, UUID.randomUUID());
+      });
+      var redis = mock(InitialGameplayLoginContextRedisClient.class, withSettings().stubOnly());
+      when(redis.createPending(any())).thenAnswer(invocation ->
+          Optional.of(InitialGameplayLoginContextState.pending(invocation.getArgument(0))));
+      when(redis.install(any(), any())).thenAnswer(invocation ->
+          Optional.of(InitialGameplayLoginContextState.installed(
+              invocation.getArgument(0), invocation.getArgument(1))));
+      cleanup = new InitialGameplayLoginCleanupOwner(
+          new InitialGameplayLoginCoordinationJournalRepository(sql), this, account,
+          new DataSourceTransactionManager(pool));
+      logins = new InitialGameplayLoginOwner(redis, cleanup, account);
+    }
+
+    @Override
+    public <T> Optional<T> withAcknowledgedClosure(InitialGameplayLoginAttemptCoordinates original,
+        Function<AcknowledgedClosure, T> continuation) {
+      rows++;
+      started.countDown();
+      return Optional.of(continuation.apply(new AcknowledgedClosure(original)));
+    }
+
+    long freshLogin(AuthenticatedDirectTextIngress ingress) {
+      long start = System.nanoTime();
+      try (var outcome = logins.receive(InitialGameplayLoginCredentialPresentation.fromAuthenticatedIngress(
+          ingress, "player@example.test", "fixture-transient-secret".toCharArray()))) {
+        assertThat(outcome.status()).isEqualTo(InitialGameplayLoginOwner.Status.INSTALLED_NON_ADMITTING);
+        outcome.takePrivateResult().orElseThrow().close();
+      }
+      return System.nanoTime() - start;
+    }
+
+    void drain(boolean bounded) {
+      long start = System.nanoTime();
+      int passes = 0;
+      long max = 0;
+      long last;
+      int firstRows = 0;
+      int firstCalls = 0;
+      long first = 0;
+      do {
+        int priorRows = rows;
+        int priorCalls = calls;
+        long passStart = System.nanoTime();
+        if (bounded) {
+          assertThat(cleanup.resumeUnfinished()).isZero();
+        } else {
+          sweepAllPages();
+        }
+        last = System.nanoTime() - passStart;
+        max = Math.max(max, last);
+        passes++;
+        if (passes == 1) {
+          firstFinished.countDown();
+          firstRows = rows;
+          firstCalls = calls;
+          first = last;
+        }
+        int expected = bounded ? Math.min(64, 10_000 - priorRows) : 10_000;
+        assertThat(rows - priorRows).isEqualTo(expected);
+        assertThat(calls - priorCalls).isEqualTo(expected);
+      } while (rows < 10_000);
+      long drainNanos = System.nanoTime() - start;
+      // Back-to-back passes measure active drain time. The scheduled figure is a projection
+      // from the first tick on one server, provided each bounded pass fits the 15s interval.
+      System.out.printf(Locale.ROOT,
+          "REFUSED_DUE bounded=%s first_ms=%.3f first_rows=%d first_calls=%d max_ms=%.3f"
+              + " passes=%d total_rows=%d total_calls=%d drain_ms=%.3f projected_15s_ms=%.3f%n",
+          bounded, first / 1e6, firstRows, firstCalls, max / 1e6, passes, rows, calls,
+          drainNanos / 1e6, (passes - 1) * 15_000L + last / 1e6);
+      if (bounded) assertThat(max).isLessThan(TimeUnit.SECONDS.toNanos(15));
+    }
+
+    // The traversal from 5b61e5e479. Use the same current terminal receipt and per-row owner
+    // for both runs. A real pre-change Account could never drain a refusal.
+    private void sweepAllPages() {
+      UUID after = null;
+      while (true) {
+        var page = sql.fetch("SELECT * FROM " + TABLE
+            + " WHERE abandoned AND disposal_disposition IS DISTINCT FROM 'RETIRED'"
+            + " AND disposal_disposition IS DISTINCT FROM 'NO_TOKEN'"
+            + " AND (?::uuid IS NULL OR request_id > ?::uuid) ORDER BY request_id LIMIT ?",
+            after, after, 64);
+        for (var row : page) {
+          after = row.get("request_id", UUID.class);
+          var original = new InitialGameplayLoginAttemptCoordinates(
+              after, row.get("caller_context_id", UUID.class),
+              row.get("expected_attempt_fence", Long.class));
+          assertThat(cleanup.abandonAndRetire(original).status())
+              .isEqualTo(InitialGameplayLoginCleanupOwner.Status.ACCOUNT_EXPIRED);
+        }
+        if (page.size() < 64) return;
+      }
+    }
   }
 
   private void seedWaitingRefusals(int count) {
