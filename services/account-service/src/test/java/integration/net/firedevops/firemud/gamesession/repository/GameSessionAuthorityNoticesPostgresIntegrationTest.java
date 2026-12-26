@@ -192,7 +192,9 @@ final class GameSessionAuthorityNoticesPostgresIntegrationTest {
       assertThat(all.getCount()).isEqualTo(PLAYERS);
       long banCommit = ban.getAsLong();
       assertThat(banned.await(5, TimeUnit.SECONDS)).isTrue();
-      var elapsed = Duration.ofNanos(banClosed.get() - banCommit);
+      // NOTIFY follows the database commit, not this caller's afterCommit callback.
+      // A receiver can therefore finish before the acknowledgement is timestamped.
+      var elapsed = Duration.ofNanos(Math.max(0L, banClosed.get() - banCommit));
       assertThat(asked.get()).isEqualTo(PLAYERS + 1);
       assertThat(all.getCount()).isEqualTo(PLAYERS);
       // Replace the one ended session so the issuer measurement also starts at exactly 5,000.
@@ -200,11 +202,11 @@ final class GameSessionAuthorityNoticesPostgresIntegrationTest {
       Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> confirmed.get() == PLAYERS + 1);
       long issuerCommit = issuer.getAsLong();
       assertThat(all.await(30, TimeUnit.SECONDS)).isTrue();
-      var wide = Duration.ofNanos(last.get() - issuerCommit);
+      var wide = Duration.ofNanos(Math.max(0L, last.get() - issuerCommit));
       System.out.println(
           "Commit to close for " + PLAYERS + " sessions, ban " + elapsed + ", issuer " + wide);
-      assertThat(elapsed).isPositive().isLessThan(Duration.ofSeconds(1));
-      assertThat(wide).isPositive();
+      assertThat(elapsed).isGreaterThanOrEqualTo(Duration.ZERO).isLessThan(Duration.ofSeconds(1));
+      assertThat(wide).isGreaterThanOrEqualTo(Duration.ZERO);
       assertThat(asked.get()).isEqualTo(2 * PLAYERS + 2);
       assertThat(sessions.indexEmpty()).isTrue();
     }
