@@ -229,6 +229,8 @@ CREATE TABLE gs_tick_notice (
     region_epoch BIGINT NOT NULL CHECK (region_epoch > 0),
     tick_id BIGINT CHECK (tick_id >= 0),
     recipient_kind TEXT NOT NULL CHECK (recipient_kind IN ('CONNECTION', 'SERVICE')),
+    -- CONNECTION uses the original connection server. SERVICE uses the receiving
+    -- service's workload name as text, for example automation-scripting-service.
     recipient TEXT NOT NULL CHECK (recipient <> ''),
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     payload BYTEA NOT NULL CHECK (octet_length(payload) > 0)
