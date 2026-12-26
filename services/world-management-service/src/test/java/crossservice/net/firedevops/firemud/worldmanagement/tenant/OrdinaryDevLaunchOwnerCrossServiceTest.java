@@ -1,5 +1,7 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import static net.firedevops.firemud.worldmanagement.tenant.OrdinaryFirstWalkCluster.Ordered.ASSIGNED;
+import static net.firedevops.firemud.worldmanagement.tenant.OrdinaryFirstWalkCluster.Ordered.PLAYER_NOT_ELIGIBLE;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.completeBinding;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.controlledSource;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.database;
@@ -51,6 +53,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiOriginalOrderFixture;
+import net.firedevops.firemud.accountservice.service.session.AccountFirstWalkApplicationFixture.Player;
 import net.firedevops.firemud.accountservice.service.session.AccountOrdinaryDevLaunchProtectionRegistration;
 import net.firedevops.firemud.accountservice.service.session.AccountOriginalStartSessionAuthorizationProofFixture;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationAcquisitionClient;
@@ -160,20 +163,15 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
   @Container
   static final GenericContainer<?> REDIS =
-      new GenericContainer<>(TestContainerImages.redis())
-          .withNetwork(NETWORK)
-          .withNetworkAliases("ordinary-launch-primary")
-          .withExposedPorts(6379)
-          .withCommand(
-              "redis-server",
-              "--bind",
-              "0.0.0.0",
-              "--protected-mode",
-              "no",
-              "--appendonly",
-              "yes",
-              "--appendfsync",
-              "always");
+      OrdinaryFirstWalkCluster.tls(
+          new GenericContainer<>(TestContainerImages.redis())
+              .withNetwork(NETWORK)
+              .withNetworkAliases("ordinary-launch-primary")
+              .withExposedPorts(6379)
+              .withCommand(
+                  OrdinaryFirstWalkCluster.redisCommand(
+                      "--appendonly", "yes", "--appendfsync", "always")),
+          "redis-coord");
 
   @Container
   static final GenericContainer<?> REPLICA =
@@ -474,6 +472,163 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           "AcquireOriginalStartSessionActivationProtection",
           "SettleOriginalStartSessionActivationProtection");
 
+  /**
+   * The ordinary walk through the five services' real applications, after the launch above. Each
+   * application is composed by its own production settings and listens under its cluster name.
+   *
+   * <p>Stand-ins:
+   *
+   * <ul>
+   *   <li>Game Design's published answers;
+   *   <li>the Gateway and TCP proxy: the typing client uses their certificate and headers;
+   *   <li>Kubernetes: Account's signer files and rotation, the validator Pods, the Pod identities
+   *       and the mounted public JWKS;
+   *   <li>the install tool: World's registration of each Game Session Pod, the Redis users, the
+   *       fenced result for an empty legacy binding table, the call that opens the issuer, and the
+   *       process that signs the INITIAL observations;
+   *   <li>the creator, the legal inputs, the nonpaid entitlement and the retained rows of the
+   *       completed tenant creation and initial Draft, which are fixtures.
+   * </ul>
+   *
+   * <p>The character is ordered through Account's real operator listener: the creator signs in, and
+   * a separate account that has joined receives it.
+   */
+  @Test
+  void aCharacterWalksToTheNextRoomAndIsStillThereAfterARestart() throws Exception {
+    try (var launch = new Composition(temporary, new LossyChannels())) {
+      var launched = launch.owner().launch(launch.claim, launch.request);
+      launch.assertCommitted(launched);
+      launch.restartGameSession();
+      launch.issuer.settleFirstWalkLaunch(launched);
+      try (var cluster = launch.cluster()) {
+        cluster.answerForGameDesign(launch.gameDesignAnswers.services());
+        cluster.start();
+        cluster.openIssuer();
+        var first = cluster.accounts().player(PASSWORD);
+        var order = UUID.randomUUID();
+        // The creator can never play, and nobody else can before JOIN. Neither uses the order up.
+        for (var refused : List.of(cluster.accounts().creator(), first)) {
+          assertThat(cluster.assign(order, refused.accountId())).isEqualTo(PLAYER_NOT_ELIGIBLE);
+        }
+        String world;
+        try (var player = cluster.connect()) {
+          world = signIn(player, first);
+          assertThat(player.type("JOIN " + world)).startsWith("OK");
+          assertThat(cluster.assign(order, first.accountId())).isEqualTo(ASSIGNED);
+          assertThat(player.type("PLAY " + world)).startsWith("OK");
+          assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
+          assertThat(player.type("MOVE NORTH")).startsWith("ERROR").contains("MOVE_NOT_APPLIED");
+          assertThat(player.type("LOOK")).contains(FIRST_ROOM);
+          assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
+          assertThat(player.type("LOOK")).contains(SECOND_ROOM);
+          assertThat(cluster.numericTickInstances()).isZero();
+          cluster.restartGameSession();
+        }
+        // A clean restart releases the old grant. A retry loop would hide a leaked lease.
+        try (var returning = cluster.connect()) {
+          signIn(returning, first);
+          assertThat(returning.type("JOIN " + world)).startsWith("OK");
+          assertThat(returning.type("PLAY " + world)).startsWith("OK");
+          assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
+          var second = cluster.accounts().player(PASSWORD);
+          try (var other = playing(cluster, second, world, true)) {
+            assertThat(other.type("LOOK")).contains(FIRST_ROOM);
+            assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
+          }
+          assertThat(returning.type("LOGOUT")).startsWith("OK");
+        }
+        try (var returning = playing(cluster, first, world, false)) {
+          assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
+        }
+      }
+    }
+  }
+
+  /**
+   * The same launched world from a browser: Account's sign-in and discovery behind the real
+   * Gateway, one connect token for one WebSocket, and Game Session's plain text answers. The
+   * stand-ins are those of the walk above, except that here the Gateway is the real application.
+   */
+  @Test
+  void aBrowserPlayerWalksThroughTheGatewayAndGoesOnOverTelnet() throws Exception {
+    try (var launch = new Composition(temporary, new LossyChannels())) {
+      var launched = launch.owner().launch(launch.claim, launch.request);
+      launch.assertCommitted(launched);
+      launch.restartGameSession();
+      launch.issuer.settleFirstWalkLaunch(launched);
+      try (var cluster = launch.cluster()) {
+        cluster.answerForGameDesign(launch.gameDesignAnswers.services());
+        cluster.withBrowser().start();
+        cluster.openIssuer();
+        var account = cluster.accounts().player(PASSWORD);
+        String world;
+        try (var browser = cluster.browser(account, PASSWORD)) {
+          world = browser.world();
+          browser.join();
+          assertThat(cluster.assign(UUID.randomUUID(), account.accountId())).isEqualTo(ASSIGNED);
+          var cookie = browser.connectCookie();
+          try (var player = browser.open(cookie)) {
+            assertThat(player.type("LOGIN")).startsWith("OK");
+            assertThat(player.type("PLAY " + world)).startsWith("OK");
+            assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
+            assertThat(player.type("MOVE NORTH")).startsWith("ERROR").contains("MOVE_NOT_APPLIED");
+            assertThat(player.type("LOOK")).contains(FIRST_ROOM);
+            assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
+            assertThat(player.type("LOOK")).contains(SECOND_ROOM);
+            assertThat(browser.refusal(cookie)).isEqualTo("CONNECT_TOKEN_REPLAYED");
+            assertThat(player.type("LOGOUT")).startsWith("OK");
+          }
+        }
+        try (var telnet = playing(cluster, account, world, false)) {
+          assertThat(telnet.type("LOOK")).contains(SECOND_ROOM);
+        }
+      }
+    }
+  }
+
+  /**
+   * Signs in and plays again until the region has passed from the stopped process to the new one.
+   */
+  private static OrdinaryFirstWalkCluster.Connection playing(
+      OrdinaryFirstWalkCluster cluster, Player account, String world, boolean needsCharacter)
+      throws Exception {
+    long end = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
+    while (true) {
+      String answer;
+      var player = cluster.connect();
+      try {
+        signIn(player, account);
+        assertThat(player.type("JOIN " + world)).startsWith("OK");
+        if (needsCharacter) {
+          assertThat(cluster.assign(UUID.randomUUID(), account.accountId())).isEqualTo(ASSIGNED);
+          needsCharacter = false;
+        }
+        answer = player.type("PLAY " + world);
+        if (answer.startsWith("OK")) return player;
+      } catch (Throwable failure) {
+        player.close();
+        throw failure;
+      }
+      player.close();
+      if (System.nanoTime() > end) throw new AssertionError("PLAY stayed refused: " + answer);
+      TimeUnit.SECONDS.sleep(10);
+    }
+  }
+
+  private static final String FIRST_ROOM = "Room: Selected start";
+  private static final String SECOND_ROOM = "Room: Selected destination";
+  private static final String PASSWORD = "Correct-horse-7-battery";
+
+  private static String signIn(OrdinaryFirstWalkCluster.Connection player, Player account)
+      throws Exception {
+    assertThat(player.type("LOGIN " + account.email() + " " + PASSWORD)).startsWith("OK");
+    var worlds = player.type("WORLDS");
+    assertThat(worlds).startsWith("OK");
+    var world = worlds.lines().skip(1).findFirst().orElseThrow().strip();
+    assertThat(player.type("REALMS " + world)).startsWith("OK");
+    return world;
+  }
+
   /** The owners, their listeners and one published world with its redeemed StartSession. */
   private static final class Composition implements AutoCloseable {
     private final Deque<AutoCloseable> opened = new ArrayDeque<>();
@@ -487,6 +642,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     private final Duration attemptLifetime;
     private OrdinaryFirstWalkLaunchRequest request;
     private AttemptClaim claim;
+    private final PublishedWorld published;
+    private final ControlledGameDesign gameDesignAnswers;
     private final OrdinaryDevLaunchOwnerManualFactory.Endpoints endpoints;
     private final ServiceEndpointsProperties gameSessionReads = new ServiceEndpointsProperties();
     private AccountOrdinaryDevLaunchProtectionRegistration.OwnerClients accountClients;
@@ -532,7 +689,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         issuer =
             new AccountOriginalStartSessionAuthorizationProofFixture(
                 account, directory.resolve("issuer"), NAMESPACE, attemptLifetime);
-        var published = publishWorld(world, issuer.creatorAccountId(), source, "PRESEEDED_ONLY");
+        published = publishWorld(world, issuer.creatorAccountId(), source, "PRESEEDED_ONLY");
         var set = published.publishedSet();
         request =
             new OrdinaryFirstWalkLaunchRequest(
@@ -563,14 +720,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         int worldPort = freePort();
         worldRuntime.setWorldManagementService("localhost:" + worldPort);
 
+        gameDesignAnswers = new ControlledGameDesign(published, creation);
         gameDesign.setGameDesignService(
-            "localhost:"
-                + start(
-                        server(
-                            GAME_DESIGN,
-                            0,
-                            new ControlledGameDesign(published, creation).services()))
-                    .getPort());
+            "localhost:" + start(server(GAME_DESIGN, 0, gameDesignAnswers.services())).getPort());
         accountAuthority.setAccountService(
             "localhost:"
                 + start(server(ACCOUNT_SERVICE, 0, List.of(issuer.grpcService().bindService())))
@@ -636,6 +788,20 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         close();
         throw failure;
       }
+    }
+
+    /** The five applications on this launch's databases and Redis, not yet started. */
+    private OrdinaryFirstWalkCluster cluster() throws Exception {
+      return new OrdinaryFirstWalkCluster(
+          directory.resolve("c"),
+          world,
+          gameSession,
+          WORLD,
+          GS,
+          ACCOUNT,
+          REDIS,
+          published,
+          account);
     }
 
     private String sweepAccount() throws Exception {
