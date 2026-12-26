@@ -436,7 +436,9 @@ class ClusterCommandTest(unittest.TestCase):
     def test_a_new_pod_without_a_status_is_only_not_ready_yet(self):
         template = {"spec": {"containers": [{"image": "i@" + SHA}]}}
         pod = {"metadata": {"ownerReferences": [{"name": "rs"}]}, "spec": dict(template["spec"]), "status": {}}
-        found = {"deployment": {"metadata": {"uid": A}, "spec": {"template": template}},
+        settled = {"observedGeneration": 2, "updatedReplicas": 1}
+        deployment = {"metadata": {"uid": A, "generation": 2}, "spec": {"template": template}, "status": settled}
+        found = {"deployment": deployment,
                  "replicaset": {"metadata": {"ownerReferences": [{"uid": A}]}}}
         with patch.object(self.cluster, "get", lambda kind, _name: found[kind]), \
                 patch.object(self.cluster, "items", lambda *_: [pod]):
@@ -449,6 +451,10 @@ class ClusterCommandTest(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "not the ready one", self.cluster.pod_of, "tcp-proxy-service")
             pod["status"] = {"containerStatuses": [{"ready": True}]}
             self.assertIs(self.cluster.pod_of("tcp-proxy-service")[1], pod)
+            # A ready Pod of the template before the last change is not the one the Deployment describes.
+            for changed in ({"observedGeneration": 1, "updatedReplicas": 1}, {"observedGeneration": 2}):
+                deployment["status"] = changed
+                self.assertRaisesRegex(RuntimeError, "not the ready one", self.cluster.pod_of, "tcp-proxy-service")
 
     def test_secrets_travel_only_through_standard_input(self):
         keys = shared_keys()
@@ -2495,6 +2501,8 @@ class WalkingProofTest(unittest.TestCase):
         self.assertEqual(sessions[2]["rooms"], [layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
         self.assertEqual((world.together, world.playing, world.brackets), (2, set(), 5))
         self.assertEqual(sum(line.endswith("LOGIN") for line in world.lines), 5)
+        # Where the first player stands: four times itself, after each of the other's three moves, and twice at the end.
+        self.assertEqual(world.lines.count("player: LOOK"), 9)
         self.assertEqual(world.lines[restarts[0]:][:2], ["WAIT 60", "player: LOGIN"])
         self.assertEqual(world.lines[:9], [f"player: {line}" for line in (
             "LOGIN", "WORLDS", "REALMS first-walk/school-and-forest", "JOIN first-walk/school-and-forest", "PLAY first-walk/school-and-forest", "LOOK",
