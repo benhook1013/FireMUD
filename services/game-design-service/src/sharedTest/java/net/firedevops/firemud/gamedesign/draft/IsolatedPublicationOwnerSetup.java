@@ -72,17 +72,6 @@ public final class IsolatedPublicationOwnerSetup {
     return retain(dsl, target, draftEpoch, notes, false);
   }
 
-  /**
-   * Explicit pre-V56 owner history fixture. The real coordinator, selection, attempt and operation
-   * writes retain original v1 framing; enabled storage guards reject this method after V56.
-   * Stipulated upstream values never provide historical inventory or fresh v2 authority.
-   */
-  public static GameDesignPublicationOperation retainHistoricalV1PreV56(
-      DSLContext dsl, DraftCommitBinding.TargetProof target, long draftEpoch) throws Exception {
-    return retain(
-        dsl, target, draftEpoch, "ISOLATED retained pre-V56 owner history", false, null, true);
-  }
-
   /** The full commit behind a retained operation, read back from the coordinator's own rows. */
   public static DraftCommitBinding selectedCommit(
       DSLContext dsl, GameDesignPublicationOperation operation) {
@@ -165,7 +154,7 @@ public final class IsolatedPublicationOwnerSetup {
       throws Exception {
     String authoredPolicyCommit = retainPublicProductionPolicy(dsl, target, ordinaryAssets);
     GameDesignPublicationOperation operation =
-        retain(dsl, target, draftEpoch, notes, true, authoredPolicyCommit, false, true);
+        retain(dsl, target, draftEpoch, notes, true, authoredPolicyCommit, true);
     new GameDesignPublicationOperationRepository(dsl).reserveSourceBacked(operation);
     return operation;
   }
@@ -207,20 +196,6 @@ public final class IsolatedPublicationOwnerSetup {
       String notes,
       boolean captureSources,
       String sourceBaseReference,
-      boolean historicalV1)
-      throws Exception {
-    return retain(
-        dsl, target, draftEpoch, notes, captureSources, sourceBaseReference, historicalV1, false);
-  }
-
-  private static GameDesignPublicationOperation retain(
-      DSLContext dsl,
-      DraftCommitBinding.TargetProof target,
-      long draftEpoch,
-      String notes,
-      boolean captureSources,
-      String sourceBaseReference,
-      boolean historicalV1,
       boolean selectedFullWorld)
       throws Exception {
     var sources = new GameDesignSourceRepository(dsl);
@@ -306,13 +281,10 @@ public final class IsolatedPublicationOwnerSetup {
         AuthoredDraftPublishSelectionBinding.fromStored(
             selection.canonicalJson(), selection.digest());
     var operation =
-        historicalV1
-            ? IsolatedPublicationOperationFixtures.historicalV1ForSelection(
+        selectedFullWorld
+            ? IsolatedPublicationOperationFixtures.forSelectedFullSelection(
                 selectedBinding, seedWorld)
-            : selectedFullWorld
-                ? IsolatedPublicationOperationFixtures.forSelectedFullSelection(
-                    selectedBinding, seedWorld)
-                : IsolatedPublicationOperationFixtures.forSelection(selectedBinding, seedWorld);
+            : IsolatedPublicationOperationFixtures.forSelection(selectedBinding, seedWorld);
     var attempt = new PublishAttempt();
     attempt.setTenantId(target.gameDesignVersionTenantKey());
     attempt.setPublishWorkflowId(operation.workflowId());

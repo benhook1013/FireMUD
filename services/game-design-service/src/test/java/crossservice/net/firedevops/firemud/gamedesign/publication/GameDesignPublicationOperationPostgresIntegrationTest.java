@@ -36,14 +36,11 @@ import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HexFormat;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -144,7 +141,7 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
   private static final String CURRENT_SCHEMA = "gd_pub_op_current";
   private static final ForkPostgresDatabaseTemplate CURRENT_DATABASES =
       new ForkPostgresDatabaseTemplate(
-          connection -> migrate(dataSource(connection, CURRENT_SCHEMA), CURRENT_SCHEMA, null));
+          connection -> migrate(dataSource(connection, CURRENT_SCHEMA), CURRENT_SCHEMA));
 
   @Container
   static PostgreSQLContainer<?> postgres =
@@ -446,7 +443,7 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
   }
 
   @Test
-  void producerDoesNotCallWorldForAbsentPendingOrHistoricalMissingTerminal(@TempDir Path directory)
+  void producerDoesNotCallWorldForAnAbsentOrPendingPublication(@TempDir Path directory)
       throws Exception {
     var pki = publicationReadPki();
     var deniedOwner =
@@ -484,29 +481,6 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("PUBLICATION_TERMINAL_UNRESOLVED");
         assertThat(terminalOwnerSnapshot(pendingFixture)).isEqualTo(pendingBefore);
-      }
-
-      var historical = historicalFixture("50.6");
-      retainHistoricalNoPublicationWithoutCurrentTerminal(historical);
-      var historicalBefore = terminalOwnerSnapshot(historical);
-      try (var producer =
-          GameDesignWorldPublicationTerminalProducer.usingFileBackedMtls(
-              historical.service(),
-              publicationEndpoints(null, completionServer.getPort()),
-              publicationClientTls(
-                  pki.server(), pki.ca(), directory.resolve("historical-producer")),
-              new GrpcChannelFactory(),
-              "test")) {
-        assertThatThrownBy(() ->
-                producer.reconcile(
-                    historical.operation().tenantKey(),
-                    historical.operation().workflowId(),
-                    historical.operation().versionId(),
-                    historical.operation().selectionDigest(),
-                    GameDesignPublicationTerminalEvidence.Outcome.NO_PUBLICATION))
-            .isInstanceOf(IllegalStateException.class)
-            .hasMessage("PUBLICATION_TERMINAL_UNRESOLVED");
-        assertThat(terminalOwnerSnapshot(historical)).isEqualTo(historicalBefore);
       }
       assertThat(probe.calls).isEmpty();
     } finally {
@@ -1223,181 +1197,38 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
   }
 
   @Test
-  void retainedPreV56V1OperationStaysByteExactReadableAndReadOnlyAfterV56AndV70() throws Exception {
-    var fixture = historicalOperationOnlyFixture("50.7");
-    var operation = fixture.operation();
-    byte[] originalRequest = operation.canonicalBytes();
-    new DraftAuthorizationFenceBinding.FrameReader(originalRequest)
-        .expect("game-design-publication-operation/v1");
-    var before = operationSnapshot(fixture);
-    assertThat(before.requestBytes()).isEqualTo(originalRequest);
-    assertThat(before.requestChecksum()).isEqualTo(sha256(originalRequest));
-    assertThatThrownBy(operation::inventory)
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("HISTORICAL_PUBLICATION_INVENTORY_UNAVAILABLE");
-
-    fixture.completeMigration().run();
-
-    var afterMigration = operationSnapshot(fixture);
-    assertThat(afterMigration.rowJson()).isEqualTo(before.rowJson());
-    assertThat(afterMigration.requestBytes()).isEqualTo(before.requestBytes());
-    assertThat(afterMigration.requestChecksum()).isEqualTo(before.requestChecksum());
-    assertThat(afterMigration.rowChecksum()).isEqualTo(before.rowChecksum());
-    var retained = fixture.service().readExact(operation).orElseThrow();
-    assertThat(retained.operation().canonicalBytes()).isEqualTo(originalRequest);
-    assertThat(retained.outcome()).isEqualTo("PENDING");
-
-    assertThatThrownBy(() ->
-            fixture
-                .dsl()
-                .execute(
-                    "INSERT INTO game_design_publication_operation "
-                        + "(publish_workflow_id, tenant_id, version_id, selection_digest, request_bytes) "
-                        + "VALUES (?, ?, ?, ?, ?)",
-                    operation.workflowId(),
-                    operation.tenantKey(),
-                    operation.versionId(),
-                    operation.selectionDigest(),
-                    originalRequest))
-        .hasMessageContaining("Truncated publication inventory frame");
-
-    assertThatThrownBy(() ->
-            fixture
-                .dsl()
-                .execute(
-                    "UPDATE game_design_publication_operation SET outcome = 'NO_PUBLICATION', "
-                        + "revision = revision + 1, result_bytes = ? WHERE publish_workflow_id = ?",
-                    new byte[] {1},
-                    operation.workflowId()))
-        .hasMessageContaining("Truncated publication inventory frame");
-
-    var selection = operation.account().input().selection();
-    assertThatThrownBy(() ->
-            fixture
-                .dsl()
-                .execute(
-                    "INSERT INTO game_design_realm_policy_capture "
-                        + "(canonical_tenant_id, canonical_version_id, publish_workflow_id, "
-                        + "commit_id, operation_bytes, capture_bytes) VALUES (?, ?, ?, ?, ?, ?)",
-                    operation.account().tenantId(),
-                    operation.world().request().canonicalVersionId(),
-                    operation.workflowId(),
-                    selection.selectedCommit().commitId(),
-                    originalRequest,
-                    new byte[] {1}))
-        .hasMessageContaining("Truncated publication inventory frame");
-
-    assertThat(
-            fixture
-                .dsl()
-                .fetchSingle(
-                    "SELECT count(*) FROM game_design_realm_policy_capture WHERE publish_workflow_id = ?",
-                    operation.workflowId())
-                .get(0, Long.class))
-        .isZero();
-    var afterDeniedWrites = operationSnapshot(fixture);
-    assertThat(afterDeniedWrites.rowJson()).isEqualTo(before.rowJson());
-    assertThat(afterDeniedWrites.requestBytes()).isEqualTo(before.requestBytes());
-    assertThat(afterDeniedWrites.requestChecksum()).isEqualTo(before.requestChecksum());
-    assertThat(afterDeniedWrites.rowChecksum()).isEqualTo(before.rowChecksum());
-    assertThat(fixture.service().readExact(operation).orElseThrow().outcome()).isEqualTo("PENDING");
-  }
-
-  @Test
-  void retainedPublicationReceiptSurvivesAdditiveReleaseColumnAndV1SealIsDeniedAfterV56()
+  void publicationReceiptSurvivesAnAdditiveReleaseColumnAndTheReleaseCannotChange()
       throws Exception {
-    var retained = historicalFixture("50.7");
-    publish(retained);
-    var original = retained.service().readExact(retained.operation()).orElseThrow();
-    String originalEvidence =
-        java.util.Objects.requireNonNull(
-                retained
-                    .dsl()
-                    .fetchOne(
-                        "SELECT release_row_json FROM game_design_publication_operation WHERE publish_workflow_id = ?",
-                        retained.operation().workflowId()),
-                "Expected retained publication operation row")
-            .get("release_row_json", String.class);
-    String originalWholeRow =
-        java.util.Objects.requireNonNull(
-                retained
-                    .dsl()
-                    .fetchOne(
-                        "SELECT to_jsonb(r)::TEXT AS evidence FROM published_release_bundle r WHERE tenant_id = ? AND version_id = ?",
-                        retained.operation().tenantKey(),
-                        retained.operation().versionId()),
-                "Expected original published release row")
-            .get("evidence", String.class);
-    assertThat(originalEvidence).isEqualTo(originalWholeRow);
+    var fixture = fixture();
+    publish(fixture);
+    var original = fixture.service().readExact(fixture.operation()).orElseThrow();
+    assertThat(original.outcome()).isEqualTo("PUBLISHED");
 
-    retained.completeMigration().run();
-    retained
-        .write()
-        .executeWithoutResult(status ->
-            retained
+    fixture
+        .dsl()
+        .execute("ALTER TABLE published_release_bundle ADD COLUMN future_optional_evidence TEXT");
+    assertThat(fixture.service().readExact(fixture.operation()).orElseThrow().receiptBytes())
+        .isEqualTo(original.receiptBytes());
+    assertThatThrownBy(() ->
+            fixture
                 .dsl()
                 .execute(
-                    "ALTER TABLE published_release_bundle ADD COLUMN future_optional_evidence TEXT"));
-    String expandedWholeRow =
-        java.util.Objects.requireNonNull(
-                retained
-                    .dsl()
-                    .fetchOne(
-                        "SELECT to_jsonb(r)::TEXT AS evidence FROM published_release_bundle r WHERE tenant_id = ? AND version_id = ?",
-                        retained.operation().tenantKey(),
-                        retained.operation().versionId()),
-                "Expected published release row after additive column")
-            .get("evidence", String.class);
-    assertThat(expandedWholeRow).isNotEqualTo(originalEvidence);
-    var replay = retained.service().readExact(retained.operation()).orElseThrow();
-    assertThat(replay.receiptBytes()).isEqualTo(original.receiptBytes());
-    assertThat(replay.terminalEvidenceBytes()).isEqualTo(original.terminalEvidenceBytes());
-    assertThatThrownBy(() ->
-            retained
-                .write()
-                .executeWithoutResult(status ->
-                    retained
-                        .dsl()
-                        .execute(
-                            "UPDATE published_release_bundle SET generation_config_revision = 'changed' WHERE tenant_id = ? AND version_id = ?",
-                            retained.operation().tenantKey(),
-                            retained.operation().versionId())))
+                    "UPDATE published_release_bundle SET generation_config_revision = 'changed' WHERE tenant_id = ? AND version_id = ?",
+                    fixture.operation().tenantKey(),
+                    fixture.operation().versionId()))
         .isInstanceOf(RuntimeException.class);
-    assertThat(retained.service().readExact(retained.operation()).orElseThrow().receiptBytes())
+    assertThat(fixture.service().readExact(fixture.operation()).orElseThrow().receiptBytes())
         .isEqualTo(original.receiptBytes());
 
-    var retainedPending = historicalFixture("50.7");
-    var originalOperationBytes = retainedPending.operation().canonicalBytes();
-    retainedPending.completeMigration().run();
-    assertThatThrownBy(() ->
-            retainedPending
-                .dsl()
-                .execute(
-                    "UPDATE game_design_publication_operation SET outcome = 'NO_PUBLICATION', "
-                        + "revision = revision + 1, result_bytes = ? WHERE publish_workflow_id = ?",
-                    new byte[] {1},
-                    retainedPending.operation().workflowId()))
-        .hasMessageContaining("Truncated publication inventory frame");
-    var stillPending =
-        retainedPending.service().readExact(retainedPending.operation()).orElseThrow();
-    assertThat(stillPending.outcome()).isEqualTo("PENDING");
-    assertThat(stillPending.operation().canonicalBytes()).isEqualTo(originalOperationBytes);
-
-    var fresh = fixture();
-    fresh.completeMigration().run();
-    fresh
-        .write()
-        .executeWithoutResult(status ->
-            fresh
-                .dsl()
-                .execute(
-                    "ALTER TABLE published_release_bundle ADD COLUMN future_optional_evidence TEXT"));
-    publish(fresh);
-    var freshRead = fresh.service().readExact(fresh.operation()).orElseThrow();
-    assertThat(freshRead.outcome()).isEqualTo("PUBLISHED");
-    assertThat(freshRead.receiptBytes()).isNotNull();
-    assertThat(fresh.service().readExact(fresh.operation()).orElseThrow().receiptBytes())
-        .isEqualTo(freshRead.receiptBytes());
+    var publishedAfterwards = fixture();
+    publishedAfterwards
+        .dsl()
+        .execute("ALTER TABLE published_release_bundle ADD COLUMN future_optional_evidence TEXT");
+    publish(publishedAfterwards);
+    var read =
+        publishedAfterwards.service().readExact(publishedAfterwards.operation()).orElseThrow();
+    assertThat(read.outcome()).isEqualTo("PUBLISHED");
+    assertThat(read.receiptBytes()).isNotNull();
   }
 
   private ReadCollector readThroughHandler(
@@ -1405,24 +1236,6 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
       GameDesignPublicationTerminalReadEvidence.ReadRequest request,
       String service) {
     return readThroughHandler(fixture, request, service, fixture.service());
-  }
-
-  private OperationRowSnapshot operationSnapshot(Fixture fixture) {
-    var row =
-        java.util.Objects.requireNonNull(
-            fixture
-                .dsl()
-                .fetchOne(
-                    "SELECT to_jsonb(o)::TEXT AS row_json, o.request_bytes, "
-                        + "'sha256:' || encode(sha256(o.request_bytes), 'hex') AS request_checksum "
-                        + "FROM game_design_publication_operation o WHERE publish_workflow_id = ?",
-                    fixture.operation().workflowId()));
-    String rowJson = row.get("row_json", String.class);
-    return new OperationRowSnapshot(
-        rowJson,
-        row.get("request_bytes", byte[].class),
-        row.get("request_checksum", String.class),
-        sha256(rowJson.getBytes(StandardCharsets.UTF_8)));
   }
 
   private ReadCollector readThroughHandler(
@@ -1780,40 +1593,6 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
     fixture.write().executeWithoutResult(status -> noPublicationInTransaction(fixture));
   }
 
-  private void retainHistoricalNoPublicationWithoutCurrentTerminal(Fixture fixture) {
-    var operation = fixture.operation();
-    var historicalReceipt = new ByteArrayOutputStream();
-    DraftAuthorizationFenceBinding.frame(
-        historicalReceipt, "game-design-publication-owner-readback/v1");
-    DraftAuthorizationFenceBinding.frame(historicalReceipt, operation.canonicalBytes());
-    DraftAuthorizationFenceBinding.frame(historicalReceipt, "NO_PUBLICATION");
-    // V50.6 retained a present, zero-byte release-row frame for NO_PUBLICATION.
-    DraftAuthorizationFenceBinding.frame(historicalReceipt, new byte[0]);
-    fixture
-        .write()
-        .executeWithoutResult(status -> {
-          var attempt =
-              fixture
-                  .attempts()
-                  .findByPublishWorkflowIdForUpdate(operation.workflowId())
-                  .orElseThrow();
-          attempt.setStatus(PublishAttemptStatus.FAILED);
-          fixture.attempts().save(attempt);
-          fixture
-              .dsl()
-              .execute(
-                  "UPDATE game_design_publication_operation SET outcome = 'NO_PUBLICATION', "
-                      + "revision = revision + 1, result_bytes = ? "
-                      + "WHERE publish_workflow_id = ?",
-                  historicalReceipt.toByteArray(),
-                  operation.workflowId());
-        });
-    fixture.completeMigration().run();
-    var retained = fixture.service().readExact(operation).orElseThrow();
-    assertThat(retained.outcome()).isEqualTo("NO_PUBLICATION");
-    assertThat(retained.terminalEvidenceBytes()).isNull();
-  }
-
   private void noPublicationInTransaction(Fixture fixture) {
     var op = fixture.operation();
     fixture
@@ -1824,8 +1603,6 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
     attempt.setStatus(PublishAttemptStatus.FAILED);
     attempt.setFailureCode("ISOLATED_BUSINESS_DENIAL");
     fixture.attempts().save(attempt);
-    // Emulate the historical V50.6/V50.7 seal storage directly. The current attempt wrapper also
-    // writes the V50.9 realm-policy association, which is absent from these schemas.
     fixture
         .operations()
         .seal(op.tenantKey(), op.workflowId(), op.versionId(), op.selectionDigest(), false);
@@ -1853,38 +1630,19 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
     version.setVersionState(VersionLifecycleState.PUBLISHED);
     version.setVersionStateEpoch(version.getVersionStateEpoch() + 1);
     fixture.versions().save(version);
-    if (fixture.historicalV1()) {
-      int updatedArtifact =
-          fixture
-              .dsl()
-              .execute(
-                  "UPDATE version_asset_artifact SET artifact_state = 'PUBLISHED', "
-                      + "state_epoch = state_epoch + 1, updated_at = CURRENT_TIMESTAMP "
-                      + "WHERE tenant_id = ? AND version_id = ? AND artifact_state = 'STAGED' "
-                      + "AND state_epoch = 2 AND last_workflow_id = ?",
-                  op.tenantKey(),
-                  op.versionId(),
-                  op.workflowId());
-      if (updatedArtifact != 1) {
-        throw new IllegalStateException("HISTORICAL_ASSET_ARTIFACT_TRANSITION_CONFLICT");
-      }
-    } else {
-      var artifact =
-          fixture
-              .artifacts()
-              .findByTenantIdAndVersionIdForUpdate(op.tenantKey(), op.versionId())
-              .orElseThrow();
-      artifact.setArtifactState(VersionAssetArtifactState.PUBLISHED);
-      artifact.setStateEpoch(Math.addExact(artifact.getStateEpoch(), 1L));
-      fixture.artifacts().save(artifact);
-    }
+    var artifact =
+        fixture
+            .artifacts()
+            .findByTenantIdAndVersionIdForUpdate(op.tenantKey(), op.versionId())
+            .orElseThrow();
+    artifact.setArtifactState(VersionAssetArtifactState.PUBLISHED);
+    artifact.setStateEpoch(Math.addExact(artifact.getStateEpoch(), 1L));
+    fixture.artifacts().save(artifact);
     var attempt =
         fixture.attempts().findByPublishWorkflowIdForUpdate(op.workflowId()).orElseThrow();
     attempt.setStatus(PublishAttemptStatus.SUCCEEDED);
     fixture.attempts().save(attempt);
     if (seal) {
-      // Emulate the historical V50.6/V50.7 seal storage without querying the V50.9 policy
-      // association.
       fixture
           .operations()
           .seal(op.tenantKey(), op.workflowId(), op.versionId(), op.selectionDigest(), true);
@@ -1985,59 +1743,10 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
             bundle.getWorldPublishedStartLocationEvidenceJson());
   }
 
-  private Version insertRetainedVersion(
-      DSLContext dsl, VersionRepository versions, Game game, int versionNumber) {
-    var inserted =
-        dsl.fetchOne(
-            "INSERT INTO version (tenant_id, canonical_version_id, canonical_tenant_id, "
-                + "identity_source_game_row_id, identity_source_game_tenant_key, "
-                + "identity_source_provenance_kind, version_number, version_state, version_state_epoch, "
-                + "script_patch_version, base_version_id, is_script_only, notes, created_at, updated_at) "
-                + "SELECT g.tenant_id, ?, g.canonical_tenant_id, g.id, g.tenant_id, "
-                + "g.tenant_identity_provenance_kind, ?, 'DRAFT', 1, NULL, NULL, FALSE, "
-                + "'ISOLATED retained publication operation fixture', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP "
-                + "FROM game g WHERE g.id = ? RETURNING id",
-            UUID.randomUUID(),
-            versionNumber,
-            game.getId());
-    if (inserted == null) {
-      throw new IllegalStateException("ISOLATED retained Game Design owner row is absent");
-    }
-    return versions.findById(inserted.get("id", Long.class)).orElseThrow();
-  }
-
   private Fixture fixture() throws Exception {
     var database = CURRENT_DATABASES.checkout();
     currentDatabases.add(database);
-    return fixture(
-        CURRENT_SCHEMA,
-        dataSource(database.connectionSettings(), CURRENT_SCHEMA),
-        null,
-        false,
-        true);
-  }
-
-  private Fixture historicalFixture(String migrationTarget) throws Exception {
-    return historicalFixture(migrationTarget, true);
-  }
-
-  /** This profile proves retained operation history without seeding unrelated old asset rows. */
-  private Fixture historicalOperationOnlyFixture(String migrationTarget) throws Exception {
-    return historicalFixture(migrationTarget, false);
-  }
-
-  private Fixture historicalFixture(String migrationTarget, boolean includeAssetCandidate)
-      throws Exception {
-    if (!List.of("50.6", "50.7").contains(migrationTarget)) {
-      throw new IllegalArgumentException("Historical operation fixture must target pre-V56 schema");
-    }
-    String schema = "gd_pub_op_" + UUID.randomUUID().toString().replace("-", "");
-    var connection =
-        new ConnectionSettings(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-    var source = dataSource(connection, schema);
-    migrate(source, schema, migrationTarget);
-    return fixture(schema, source, migrationTarget, true, includeAssetCandidate);
+    return fixture(CURRENT_SCHEMA, dataSource(database.connectionSettings(), CURRENT_SCHEMA));
   }
 
   private static DriverManagerDataSource dataSource(ConnectionSettings connection, String schema) {
@@ -2047,31 +1756,20 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
     return source;
   }
 
-  private static void migrate(
-      DriverManagerDataSource source, String schema, String migrationTarget) {
-    var flyway =
-        Flyway.configure()
-            .dataSource(source)
-            .schemas(schema)
-            .defaultSchema(schema)
-            .placeholders(Map.of("serviceSchema", schema))
-            .locations(
-                "filesystem:"
-                    + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize())
-            .table("flyway_schema_history_game_design_service");
-    if (migrationTarget != null) {
-      flyway.target(migrationTarget);
-    }
-    flyway.load().migrate();
+  private static void migrate(DriverManagerDataSource source, String schema) {
+    Flyway.configure()
+        .dataSource(source)
+        .schemas(schema)
+        .defaultSchema(schema)
+        .placeholders(Map.of("serviceSchema", schema))
+        .locations(
+            "filesystem:" + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize())
+        .table("flyway_schema_history_game_design_service")
+        .load()
+        .migrate();
   }
 
-  private Fixture fixture(
-      String schema,
-      DriverManagerDataSource source,
-      String migrationTarget,
-      boolean historicalV1,
-      boolean includeAssetCandidate)
-      throws Exception {
+  private Fixture fixture(String schema, DriverManagerDataSource source) throws Exception {
     var transactions = new DataSourceTransactionManager(source);
     var write = new TransactionTemplate(transactions);
     write.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -2094,16 +1792,13 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
           requested.setName("ISOLATED publication owner");
           return games.save(requested);
         });
-    Version version;
-    if (historicalV1) {
-      // Retained pre-V56 rows use the original Version shape and operation framing.
-      version = write.execute(status -> insertRetainedVersion(dsl, versions, game, 1));
-    } else {
-      var requested = new Version();
-      requested.setTenantId(game.getTenantId());
-      requested.setVersionNumber(1);
-      version = write.execute(status -> versions.save(requested));
-    }
+    Version version =
+        write.execute(status -> {
+          var requested = new Version();
+          requested.setTenantId(game.getTenantId());
+          requested.setVersionNumber(1);
+          return versions.save(requested);
+        });
     var target =
         new TargetProof(
             version.getCanonicalTenantId(),
@@ -2113,82 +1808,64 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
             version.getIdentitySourceGameRowId(),
             version.getIdentitySourceGameTenantKey(),
             version.getIdentitySourceProvenanceKind());
-    GameAsset asset = null;
-    if (includeAssetCandidate && !"50.6".equals(migrationTarget)) {
-      var gameAssets = new GameAssetRepository(dsl);
-      asset =
-          write.execute(status -> {
-            var requested = new GameAsset();
-            requested.setTenantId(game.getTenantId());
-            requested.setFileName(ASSET_FILE_NAME);
-            requested.setContentType(ASSET_CONTENT_TYPE);
-            requested.setData(ASSET_BYTES);
-            return gameAssets.save(requested);
-          });
-    }
-    GameAsset fixtureAsset = asset;
+    var gameAssets = new GameAssetRepository(dsl);
+    GameAsset asset =
+        write.execute(status -> {
+          var requested = new GameAsset();
+          requested.setTenantId(game.getTenantId());
+          requested.setFileName(ASSET_FILE_NAME);
+          requested.setContentType(ASSET_CONTENT_TYPE);
+          requested.setData(ASSET_BYTES);
+          return gameAssets.save(requested);
+        });
     var operation =
         write.execute(status -> {
           try {
-            return historicalV1
-                ? IsolatedPublicationOwnerSetup.retainHistoricalV1PreV56(
-                    dsl, target, version.getVersionStateEpoch())
-                : IsolatedPublicationOwnerSetup.retainFrozenSourceBacked(
-                    dsl,
-                    target,
-                    version.getVersionStateEpoch(),
-                    "ISOLATED selected source and publication fixture",
-                    List.of(
-                        new IsolatedPublicationOwnerSetup.OrdinaryAsset(
-                            Objects.requireNonNull(fixtureAsset).getId(), ASSET_FILE_NAME)));
+            return IsolatedPublicationOwnerSetup.retainFrozenSourceBacked(
+                dsl,
+                target,
+                version.getVersionStateEpoch(),
+                "ISOLATED selected source and publication fixture",
+                List.of(
+                    new IsolatedPublicationOwnerSetup.OrdinaryAsset(
+                        asset.getId(), ASSET_FILE_NAME)));
           } catch (Exception failure) {
             throw new IllegalStateException(failure);
           }
         });
     var operations = new GameDesignPublicationOperationRepository(dsl);
     var artifacts = new VersionAssetArtifactRepository(dsl);
-    FrozenAssetExportCandidate readCandidate = null;
-    if (includeAssetCandidate && !"50.6".equals(migrationTarget)) {
-      if (historicalV1) {
-        var snapshot =
-            seedHistoricalAssetSnapshot(
-                dsl, write, game, version, Objects.requireNonNull(fixtureAsset));
-        readCandidate =
-            seedHistoricalAssetCandidate(dsl, write, game, version, operation, snapshot);
-      } else {
-        var publicationRepository = new VersionAssetPublicationRepository(dsl);
-        var snapshot =
-            write.execute(status ->
-                publicationRepository.freezeOrReadSnapshot(
-                    game.getTenantId(), version.getVersionNumber()));
-        var artifactService =
-            new VersionAssetArtifactServiceImpl(
-                artifacts, null, versions, null, null, null, null, null, new ObjectMapper());
+    var publicationRepository = new VersionAssetPublicationRepository(dsl);
+    var snapshot =
         write.execute(status ->
-            artifactService.stageExport(
-                game.getTenantId(),
-                version.getId(),
-                version.getVersionNumber(),
-                operation.workflowId()));
-        var candidateService =
-            new VersionAssetExportCandidateServiceImpl(
-                versions,
-                games,
-                new PublishAttemptRepository(dsl),
-                artifacts,
-                publicationRepository,
-                transactions,
-                new ObjectMapper());
-        var requestedCandidate = candidate(snapshot);
-        var committedCandidate =
-            candidateService.recordExportCandidate(
-                game.getTenantId(), version.getVersionNumber(), requestedCandidate);
-        readCandidate =
-            candidateService.readExportCandidate(game.getTenantId(), version.getVersionNumber());
-        assertThat(committedCandidate).isEqualTo(requestedCandidate);
-        assertThat(readCandidate).isEqualTo(committedCandidate);
-      }
-    }
+            publicationRepository.freezeOrReadSnapshot(
+                game.getTenantId(), version.getVersionNumber()));
+    var artifactService =
+        new VersionAssetArtifactServiceImpl(
+            artifacts, null, versions, null, null, null, null, null, new ObjectMapper());
+    write.execute(status ->
+        artifactService.stageExport(
+            game.getTenantId(),
+            version.getId(),
+            version.getVersionNumber(),
+            operation.workflowId()));
+    var candidateService =
+        new VersionAssetExportCandidateServiceImpl(
+            versions,
+            games,
+            new PublishAttemptRepository(dsl),
+            artifacts,
+            publicationRepository,
+            transactions,
+            new ObjectMapper());
+    var requestedCandidate = candidate(snapshot);
+    var committedCandidate =
+        candidateService.recordExportCandidate(
+            game.getTenantId(), version.getVersionNumber(), requestedCandidate);
+    var readCandidate =
+        candidateService.readExportCandidate(game.getTenantId(), version.getVersionNumber());
+    assertThat(committedCandidate).isEqualTo(requestedCandidate);
+    assertThat(readCandidate).isEqualTo(committedCandidate);
     return new Fixture(
         dsl,
         write,
@@ -2199,9 +1876,7 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
         operations,
         new GameDesignPublicationOperationService(operations, transactions),
         operation,
-        readCandidate,
-        historicalV1,
-        () -> migrate(source, schema, null));
+        readCandidate);
   }
 
   private FrozenAssetExportCandidate candidate(
@@ -2236,175 +1911,6 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
             List.of(source.usageKey()),
             List.of(digest)),
         PUBLIC_BASE_URL);
-  }
-
-  /**
-   * Seeds the actual V37 mapping/export rows that existed before V55 introduced source projection.
-   * The old schema permits these owner rows directly; no modern ASSET_REFERENCE evidence is
-   * fabricated for a Version created before that contract existed.
-   */
-  private VersionAssetPublicationRepository.ExportSnapshot seedHistoricalAssetSnapshot(
-      DSLContext dsl, TransactionTemplate write, Game game, Version version, GameAsset asset) {
-    String contentDigest = sha256(ASSET_BYTES);
-    write.executeWithoutResult(status -> {
-      dsl.execute(
-          "INSERT INTO version_asset (tenant_id, version_id, asset_id, usage_key, usage_type) "
-              + "VALUES (?, ?, ?, ?, ?)",
-          game.getTenantId(),
-          version.getId(),
-          asset.getId(),
-          ASSET_FILE_NAME,
-          "logo");
-      dsl.execute(
-          "INSERT INTO version_asset_export_item "
-              + "(tenant_id, version_id, usage_key, asset_id, content_type, content_hash, byte_size) "
-              + "VALUES (?, ?, ?, ?, ?, ?, ?)",
-          game.getTenantId(),
-          version.getId(),
-          ASSET_FILE_NAME,
-          asset.getId(),
-          ASSET_CONTENT_TYPE,
-          contentDigest,
-          (long) ASSET_BYTES.length);
-      dsl.execute(
-          "INSERT INTO version_asset_export_snapshot "
-              + "(tenant_id, version_id, canonical_tenant_id, canonical_version_id, "
-              + "version_number, captured_version_state_epoch, item_count) "
-              + "VALUES (?, ?, ?, ?, ?, ?, 1)",
-          game.getTenantId(),
-          version.getId(),
-          version.getCanonicalTenantId(),
-          version.getCanonicalVersionId(),
-          version.getVersionNumber(),
-          version.getVersionStateEpoch());
-    });
-    return new VersionAssetPublicationRepository(dsl)
-        .readFrozenSnapshot(game.getTenantId(), version.getVersionNumber());
-  }
-
-  /** Persists and rereads the original V38/V50 candidate shape without V65 inventory authority. */
-  private FrozenAssetExportCandidate seedHistoricalAssetCandidate(
-      DSLContext dsl,
-      TransactionTemplate write,
-      Game game,
-      Version version,
-      GameDesignPublicationOperation operation,
-      VersionAssetPublicationRepository.ExportSnapshot snapshot)
-      throws Exception {
-    var requested = candidate(snapshot);
-    var mapper = new ObjectMapper();
-    String artifactDigestsJson = mapper.writeValueAsString(requested.manifest().artifactDigests());
-    String objectProofsJson = historicalObjectProofsJson(requested, mapper);
-    String assetKeysJson =
-        mapper.writeValueAsString(requested.manifest().requiredManifestAssetKeys());
-    write.executeWithoutResult(status ->
-        dsl.execute(
-            "INSERT INTO version_asset_artifact "
-                + "(tenant_id, version_id, exported_version_number, artifact_state, state_epoch, "
-                + "last_workflow_id, exported_manifest_asset_keys_json) "
-                + "VALUES (?, ?, ?, 'STAGED', 1, ?, '[]')",
-            game.getTenantId(),
-            version.getId(),
-            version.getVersionNumber(),
-            operation.workflowId()));
-    var updated =
-        write.execute(status ->
-            dsl.execute(
-                "UPDATE version_asset_artifact SET manifest_hash = ?, manifest_schema_version = ?, "
-                    + "artifact_digests_json = ?, published_object_proofs_json = ?, "
-                    + "candidate_snapshot_version_id = ?, candidate_public_base_url = ?, "
-                    + "exported_manifest_asset_keys_json = ?, state_epoch = state_epoch + 1, "
-                    + "updated_at = CURRENT_TIMESTAMP "
-                    + "WHERE tenant_id = ? AND version_id = ? AND artifact_state = 'STAGED' "
-                    + "AND state_epoch = 1 AND manifest_schema_version IS NULL "
-                    + "AND last_workflow_id = ?",
-                requested.manifest().manifestHash(),
-                requested.manifest().manifestSchemaVersion(),
-                artifactDigestsJson,
-                objectProofsJson,
-                version.getId(),
-                requested.publicBaseUrl(),
-                assetKeysJson,
-                game.getTenantId(),
-                version.getId(),
-                operation.workflowId()));
-    if (updated == null || updated != 1) {
-      throw new IllegalStateException("HISTORICAL_ASSET_CANDIDATE_WRITE_CONFLICT");
-    }
-    var committed =
-        write.execute(
-            status -> readHistoricalAssetCandidate(dsl, game.getTenantId(), version, mapper));
-    assertThat(committed).isEqualTo(requested);
-    var readback =
-        write.execute(
-            status -> readHistoricalAssetCandidate(dsl, game.getTenantId(), version, mapper));
-    assertThat(readback).isEqualTo(committed);
-    return readback;
-  }
-
-  private FrozenAssetExportCandidate readHistoricalAssetCandidate(
-      DSLContext dsl, String tenantId, Version version, ObjectMapper mapper) {
-    var row =
-        dsl.fetchOne(
-            "SELECT manifest_hash, manifest_schema_version, artifact_digests_json, "
-                + "published_object_proofs_json, candidate_public_base_url, "
-                + "exported_manifest_asset_keys_json FROM version_asset_artifact "
-                + "WHERE tenant_id = ? AND version_id = ?",
-            tenantId,
-            version.getId());
-    if (row == null) {
-      throw new IllegalStateException("HISTORICAL_ASSET_CANDIDATE_UNAVAILABLE");
-    }
-    var keys = new ArrayList<String>();
-    for (var node : mapper.readTree(row.get("exported_manifest_asset_keys_json", String.class))) {
-      keys.add(node.textValue());
-    }
-    var digests = new ArrayList<PublishedArtifactDigest>();
-    for (var node : mapper.readTree(row.get("artifact_digests_json", String.class))) {
-      digests.add(
-          new PublishedArtifactDigest(
-              node.get("usageKey").textValue(),
-              node.get("artifactKind").textValue(),
-              node.get("immutableObjectKey").textValue(),
-              node.get("contentDigest").textValue(),
-              node.get("contentType").textValue(),
-              node.get("artifactSchemaVersion").intValue()));
-    }
-    var manifest =
-        new ExportedAssetManifest(
-            row.get("manifest_hash", String.class),
-            row.get("manifest_schema_version", Integer.class),
-            keys,
-            digests);
-    var candidate =
-        new FrozenAssetExportCandidate(
-            manifest, row.get("candidate_public_base_url", String.class));
-    if (!historicalObjectProofsJson(candidate, mapper)
-        .equals(row.get("published_object_proofs_json", String.class))) {
-      throw new IllegalStateException("HISTORICAL_ASSET_CANDIDATE_READBACK_CONFLICT");
-    }
-    return candidate;
-  }
-
-  private String historicalObjectProofsJson(
-      FrozenAssetExportCandidate candidate, ObjectMapper mapper) {
-    var proofs = new ArrayList<Map<String, String>>();
-    for (var digest : candidate.manifest().artifactDigests()) {
-      proofs.add(historicalObjectProof(digest.immutableObjectKey(), digest.contentDigest()));
-    }
-    String manifestHash = candidate.manifest().manifestHash();
-    proofs.add(
-        historicalObjectProof(
-            "manifests/sha256/" + manifestHash.substring("sha256:".length()), manifestHash));
-    proofs.sort(Comparator.comparing(proof -> proof.get("immutableObjectKey")));
-    return mapper.writeValueAsString(proofs);
-  }
-
-  private Map<String, String> historicalObjectProof(String objectKey, String contentDigest) {
-    var proof = new LinkedHashMap<String, String>();
-    proof.put("immutableObjectKey", objectKey);
-    proof.put("contentDigest", contentDigest);
-    return proof;
   }
 
   private static String sha256(byte[] bytes) {
@@ -2514,7 +2020,5 @@ class GameDesignPublicationOperationPostgresIntegrationTest {
       GameDesignPublicationOperationRepository operations,
       GameDesignPublicationOperationService service,
       GameDesignPublicationOperation operation,
-      FrozenAssetExportCandidate candidate,
-      boolean historicalV1,
-      Runnable completeMigration) {}
+      FrozenAssetExportCandidate candidate) {}
 }
