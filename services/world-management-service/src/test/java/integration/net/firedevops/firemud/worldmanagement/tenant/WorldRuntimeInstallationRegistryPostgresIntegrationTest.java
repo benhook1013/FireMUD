@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.grpc.Context;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -1136,6 +1137,32 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
               });
       assertThat(revoking.get(30, TimeUnit.SECONDS).revoked()).isTrue();
       assertThatThrownBy(() -> f.lockFirstWalk(registry, instance)).isInstanceOf(REFUSED);
+    }
+  }
+
+  @Test
+  void aFirstWalkRegistrationThatGetsItsLockAfterItsCallEndedIsNeverWritten() throws Exception {
+    try (Fixture f = fixture(null);
+        var worker = Executors.newSingleThreadExecutor();
+        var call = Context.current().withCancellation()) {
+      var registry = f.firstWalk(FIRST_WALK_WORLD);
+      byte[] artifact = firstWalkArtifact(root -> {});
+      var late =
+          new TransactionTemplate(f.manager)
+              .execute(status -> {
+                f.dsl.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(?,0))",
+                    "world-first-walk-registration/playable-dev");
+                var pending = worker.submit(call.wrap(() -> registry.register(artifact)));
+                f.awaitSessionBlockedByThisTransaction();
+                call.cancel(null);
+                return pending;
+              });
+      assertThatThrownBy(() -> late.get(30, TimeUnit.SECONDS))
+          .hasRootCauseInstanceOf(REFUSED)
+          .hasMessageContaining("no longer waits");
+      assertThat(registry.readLatest()).isEmpty();
+      assertThat(registry.register(artifact).revoked()).isFalse();
     }
   }
 

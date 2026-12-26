@@ -46,9 +46,17 @@ data:
 EOF
 
 helm lint "$chart_dir"
-if kubectl create namespace "$namespace" >/dev/null 2>&1; then
-  namespace_owned=true
-else
+# A server that has just started may still refuse its first requests. A namespace that exists is never adopted.
+for attempt in $(seq 1 15); do
+  if refusal="$(kubectl create namespace "$namespace" 2>&1 >/dev/null)"; then
+    namespace_owned=true
+    break
+  fi
+  echo "attempt $attempt to create disposable namespace $namespace was refused: $refusal" >&2
+  if [[ "$refusal" == *AlreadyExists* ]]; then break; fi
+  sleep 2
+done
+if [[ "$namespace_owned" != true ]]; then
   echo "unable to exclusively create disposable namespace $namespace" >&2
   exit 1
 fi

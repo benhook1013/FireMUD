@@ -6,6 +6,7 @@ restores it.
 
 import json
 import re
+import time
 from contextlib import contextmanager
 from hashlib import sha256
 
@@ -13,7 +14,7 @@ import first_walk_layout as layout
 from first_walk_cluster import wait_until
 from first_walk_keys import OBSERVER
 from first_walk_migration import disposition, storage_pins
-from first_walk_operators import NotApplied
+from first_walk_operators import REGISTER_SECONDS, NotApplied
 from first_walk_state import OutcomeUnknown
 from first_walk_wire import canonical, digest
 from kind_coordination_live_readback import expected_installed_configuration
@@ -234,8 +235,8 @@ def _families(cluster, owners, live_names):
 class Registration:
     """The journal's copy says what to undo; World's own answer decides."""
 
-    def __init__(self, cluster, operators, journal):
-        self.cluster, self.operators, self.journal = cluster, operators, journal
+    def __init__(self, cluster, operators, journal, *, sleep=time.sleep):
+        self.cluster, self.operators, self.journal, self._sleep = cluster, operators, journal, sleep
         self._revoking = False
 
     def _keep(self, found):
@@ -249,8 +250,9 @@ class Registration:
                 if deleted or not pod["metadata"].get("deletionTimestamp")]
 
     def _settle(self, sent_digest):
-        """A registration without a reply may still be on its way. World runs registrations and revocations one at a
-        time, so its answer to this revocation comes after that registration has ended."""
+        """A registration without a reply may still be on its way. World starts none after its call's deadline and runs
+        registrations and revocations one at a time, so after the wait its answer to this revocation is final."""
+        self._sleep(REGISTER_SECONDS + 10)
         try:
             self.operators.revoke(1, sent_digest)
         except NotApplied:

@@ -45,9 +45,14 @@ git checkout -q "$middle"
 digest="sha256:$(printf 'a%.0s' {1..64})"
 RUNTIME_DIGESTS="$(jq -nc --arg d "$digest" '["account-service","automation-scripting-service","entity-management-service","game-design-service","game-logic-service","game-session-service","logging-admin-service","social-groups-service","spring-cloud-gateway","tcp-proxy-service","world-management-service"] | map({(.): $d}) | add')"
 export RUNTIME_DIGESTS HEAD_SHA="$middle" FAKE_OUT="$work/out" FAKE_SERVICE_SOURCE="$middle"
-publish() { rm -rf "$FAKE_OUT"; mkdir "$FAKE_OUT"; GITHUB_OUTPUT="$FAKE_OUT/output" PATH="$work/bin:$PATH" bash "$PUBLISH" >"$work/log" 2>&1; }
+run() { GITHUB_OUTPUT="$FAKE_OUT/output" PATH="$work/bin:$PATH" bash "$PUBLISH" "$1" >>"$work/log" 2>&1; }
+images() { rm -rf "$FAKE_OUT"; mkdir "$FAKE_OUT"; : >"$work/log"; run images; }
+publish() { images && RELEASE_DIGEST="$(cut -d= -f2 "$FAKE_OUT/output")" run current; }
 die() { echo "$1" >&2; cat "$work/log" >&2; exit 1; }
 
+images || die "the images must publish"
+[[ ! -e "$FAKE_OUT/pointer" ]] || die "an unsigned release must not become current"
+if RELEASE_DIGEST='' run current; then die "a release without a digest must not become current"; fi
 publish || die "the first release must publish"
 [[ -f "$FAKE_OUT/pointer" ]] || die "the first release must become current"
 [[ "digest=$(cut -d@ -f2 "$FAKE_OUT/pointer")" == "$(cat "$FAKE_OUT/output")" ]] || die "the current release must be the one to sign"
@@ -62,7 +67,7 @@ grep -qE '^ghcr\.io/benhook1013/firemud-web-client@sha256:[0-9a-f]{64}$' "$FAKE_
 FAKE_POINTER="$older" publish || die "a newer release must publish"
 [[ -f "$FAKE_OUT/pointer" ]] || die "a newer release must become current"
 FAKE_POINTER="$newer" publish || die "an older run must end quietly"
-[[ ! -e "$FAKE_OUT/pointer" && ! -e "$FAKE_OUT/output" ]] || die "an older run must not replace a newer release"
+[[ ! -e "$FAKE_OUT/pointer" ]] || die "an older run must not replace a newer release"
 if FAKE_POINTER_ERROR='ERROR: 503' publish; then die "an unreadable pointer must stop the run"; fi
 [[ ! -e "$FAKE_OUT/pointer" ]] || die "an unreadable pointer must not be replaced"
 if FAKE_SERVICE_SOURCE="$older" publish; then die "an image from another commit must be refused"; fi

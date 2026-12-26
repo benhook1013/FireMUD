@@ -303,8 +303,10 @@ if empty_temp_id_guard not in script or f"{empty_temp_id_guard}\n{namespace_assi
         "Helm proof must reject an empty sanitized temp_id immediately before constructing its namespace "
         "and identify work_dir as the source"
     )
-if 'kubectl create namespace "$namespace" >/dev/null 2>&1' not in script:
-    raise SystemExit("Helm proof must claim its unique namespace with exclusive kubectl create")
+if 'refusal="$(kubectl create namespace "$namespace" 2>&1 >/dev/null)"' not in script:
+    raise SystemExit("Helm proof must claim its unique namespace with exclusive kubectl create and keep the refusal")
+if 'if [[ "$refusal" == *AlreadyExists* ]]; then break; fi' not in script:
+    raise SystemExit("Helm proof must stop at once when its namespace already exists")
 if 'kubectl create namespace "$namespace" --dry-run=client' in script or 'kubectl apply -f -' in script:
     raise SystemExit("Helm proof must not adopt an existing namespace through apply")
 print("Helm transaction proof contract passed")

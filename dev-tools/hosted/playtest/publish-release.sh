@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Publish the images only the playtest needs, then one small image that holds release.json: the
-# exact digest of everything a playtest server installs for one develop commit.
+# `images` publishes the images only the playtest needs, then one small image that holds release.json:
+# the exact digest of everything a playtest server installs for one develop commit.
+# `current` makes that image the release servers install. The workflow signs it in between, because the
+# server refuses an unsigned release and would otherwise wait for the next one.
 # Runs after the service images of that commit passed Smoke. Needs a full-history checkout of it.
 set -euo pipefail
 
+command="${1:-}"
 registry=ghcr.io/benhook1013
 label=net.firedevops.firemud.play.source
 playable=(
@@ -15,10 +18,32 @@ fail() { echo "publish-release: $*" >&2; exit 1; }
 
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "HEAD_SHA must be a full commit"
 [[ "$(git rev-parse HEAD)" == "$HEAD_SHA" ]] || fail "the checkout is not at HEAD_SHA"
-[[ -n "${RUNTIME_DIGESTS:-}" ]] || fail "RUNTIME_DIGESTS is missing"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+
+if [[ "$command" == current ]]; then
+  [[ "${RELEASE_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "RELEASE_DIGEST must be an exact digest"
+  # Runs can finish out of order, so the pointer only moves forward.
+  pointer="$registry/firemud-playable-release:develop"
+  if current="$(docker buildx imagetools inspect "$pointer" --format '{{json .Image}}' 2>"$work/error")"; then
+    current="$(jq -r --arg label "$label" '(.config // .["linux/amd64"].config).Labels[$label] // empty' <<<"$current")"
+    [[ "$current" =~ ^[0-9a-f]{40}$ ]] || fail "the current release does not say which commit it is"
+    git cat-file -e "$current^{commit}" || fail "the current release's commit is not in this history"
+    if ! git merge-base --is-ancestor "$current" "$HEAD_SHA"; then
+      echo "publish-release: $current is already newer than $HEAD_SHA; leaving it in place"
+      exit 0
+    fi
+  elif ! grep -qiE 'not found|manifest unknown' "$work/error"; then
+    cat "$work/error" >&2
+    fail "cannot read the current release"
+  fi
+  docker buildx imagetools create --prefer-index=false --tag "$pointer" "$registry/firemud-playable-release@$RELEASE_DIGEST"
+  echo "publish-release: $pointer is now $HEAD_SHA"
+  exit 0
+fi
+[[ "$command" == images ]] || fail "say images or current"
+[[ -n "${RUNTIME_DIGESTS:-}" ]] || fail "RUNTIME_DIGESTS is missing"
 images='{}'
 
 add() {
@@ -53,22 +78,4 @@ jq -n --arg commit "$HEAD_SHA" --argjson images "$installer_images" \
 printf 'FROM scratch\nCOPY release.json web-client /\n' >"$work/Dockerfile"
 build firemud-playable-release "$work/Dockerfile" "$work"
 published="$(jq -er '."firemud-playable-release"' <<<"$images")"
-
-# Runs can finish out of order, so the pointer only moves forward.
-pointer="$registry/firemud-playable-release:develop"
-if current="$(docker buildx imagetools inspect "$pointer" --format '{{json .Image}}' 2>"$work/error")"; then
-  current="$(jq -r --arg label "$label" '(.config // .["linux/amd64"].config).Labels[$label] // empty' <<<"$current")"
-  [[ "$current" =~ ^[0-9a-f]{40}$ ]] || fail "the current release does not say which commit it is"
-  git cat-file -e "$current^{commit}" || fail "the current release's commit is not in this history"
-  if ! git merge-base --is-ancestor "$current" "$HEAD_SHA"; then
-    echo "publish-release: $current is already newer than $HEAD_SHA; leaving it in place"
-    exit 0
-  fi
-elif ! grep -qiE 'not found|manifest unknown' "$work/error"; then
-  cat "$work/error" >&2
-  fail "cannot read the current release"
-fi
-docker buildx imagetools create --prefer-index=false --tag "$pointer" "$published"
-echo "publish-release: $pointer is now $HEAD_SHA"
-# The workflow signs this digest, and the server refuses a release without that signature.
 echo "digest=${published#*@}" >>"${GITHUB_OUTPUT:?}"

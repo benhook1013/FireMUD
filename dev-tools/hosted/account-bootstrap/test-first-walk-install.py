@@ -637,7 +637,11 @@ class RegistrationTest(unittest.TestCase):
         self.operators = FakeOperators(self.events)
         self.world = [{"metadata": {}}]
         self.registration = registrations.Registration(
-            SimpleNamespace(items=lambda *_: self.world), self.operators, self.journal)
+            SimpleNamespace(items=lambda *_: self.world), self.operators, self.journal, sleep=self.wait)
+
+    def wait(self, seconds):
+        self.assertGreater(seconds, owners.REGISTER_SECONDS)
+        self.events.append("wait")
 
     def register(self, raw):
         return self.registration.register(raw, wire.digest(raw))
@@ -678,12 +682,14 @@ class RegistrationTest(unittest.TestCase):
         self.journal.registration = {"revision": 0, "digest": wire.digest(b"two"), "state": "SENT"}
         self.operators.arriving = [b"two"]
         self.registration.revoke_before_change()
+        self.assertEqual(self.events[2:], ["wait", "revoke", "revoke"])
         self.assertEqual([row["revoked"] for row in self.operators.rows], [True, True])
         self.assertEqual((self.journal.registration["revision"], self.journal.registration["state"]), (2, "REVOKED"))
 
     def test_a_first_registration_that_never_arrived_leaves_nothing_to_revoke(self):
         self.journal.registration = {"revision": 0, "digest": wire.digest(b"one"), "state": "SENT"}
         self.registration.revoke_before_change()
+        self.assertEqual(self.events, ["wait", "revoke"])
         self.assertIsNone(self.journal.registration)
 
     def test_a_world_pod_that_is_ending_still_counts(self):
@@ -1417,7 +1423,8 @@ class InstallOrderTest(unittest.TestCase):
                 self.operators = FakeServiceOperators(self.events, self.cluster)
             tool.cluster, tool.operators = self.cluster, self.operators
             tool.operators.journal = tool.journal
-            tool.registration = registrations.Registration(self.cluster, self.operators, tool.journal)
+            tool.registration = registrations.Registration(
+                self.cluster, self.operators, tool.journal, sleep=self.sleeps.append)
         return tool.cluster
 
     def run_tool(self, **options):
@@ -2065,13 +2072,21 @@ class SignerTest(unittest.TestCase):
 class CoordinationTest(unittest.TestCase):
     def setUp(self):
         self.cluster = ObservedCluster(shared_keys())
-        self.written, self.locks, self.held, self.account = {}, [], False, True
+        self.written, self.locks, self.held, self.account, self.stale = {}, [], False, True, 0
         self.cluster.find = lambda _kind, _name: self.written.get("row")
         self.cluster.apply = lambda rows: self.written.update(row=rows[0], locked=self.held)
         self.cluster.running = lambda _name: self.account
         original = self.cluster.exec
-        self.cluster.exec = lambda name, *command, **kwargs: (
-            self.written["row"]["data"]["binding.json"] if command[0] == "cat" else original(name, *command, **kwargs))
+
+        def execute(name, *command, **kwargs):
+            if command[0] != "cat":
+                return original(name, *command, **kwargs)
+            if self.stale:
+                self.stale -= 1
+                return "the binding before"
+            return self.written["row"]["data"]["binding.json"]
+
+        self.cluster.exec = execute
 
         @contextmanager
         def locked(database, lock):
@@ -2095,6 +2110,14 @@ class CoordinationTest(unittest.TestCase):
         binding = json.loads(self.written["row"]["data"]["binding.json"])
         self.assertEqual(set(binding), {"schema", "bindingId", "fence", "primaryRunId"})
         self.assertEqual(self.locks, [])
+
+    def test_a_run_that_was_cut_off_still_waits_until_account_sees_the_binding(self):
+        first = self.refresh()
+        self.stale = 2
+        waited = []
+        self.assertEqual(coordination.refresh(
+            self.cluster, shared_keys(), lambda check, *_: waited.append([check(), check()])), first)
+        self.assertEqual((waited, len(self.locks)), ([[False, True]], 1))
 
     def test_a_new_redis_process_raises_the_fence_under_accounts_lock(self):
         first = self.refresh()
