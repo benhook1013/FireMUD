@@ -97,7 +97,7 @@ final class RegionMoveLocations {
 
   RegionMoveLocations(DSLContext dsl) {
     this.dsl = dsl;
-    MovePlanChecks.prepareCodecs(() -> JsonNodeFactory.instance.arrayNode().toString());
+    MovePlanChecks.prepareCodecs(JsonNodeFactory.instance.arrayNode()::toString);
   }
 
   static void validate(ReadMoveRoutesRequest request) {
