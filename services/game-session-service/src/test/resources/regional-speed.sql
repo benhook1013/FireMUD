@@ -23,20 +23,33 @@ SELECT key id,key room_instance_row_id,w.id tenant_id,w.id game_instance_id,w.id
        1 AS version,'Room '||key AS name,'Fixture '||key AS description,
        '{}'::text name_localized_variants_json,'{}'::text description_localized_variants_json
 FROM worlds w CROSS JOIN LATERAL generate_series(w.id*10000+1,w.id*10000+3000) AS key;
-ALTER TABLE room_instance ADD PRIMARY KEY (id);
+-- Match the World lookup keys from V12, V14, V22 and V1008. The source room joins on
+-- its tenant, game instance and runtime room number, independently of its private row ID.
+ALTER TABLE world_instance ADD PRIMARY KEY (id), ADD UNIQUE (tenant_id,game_instance_id),
+    ADD UNIQUE (canonical_game_instance_id);
+ALTER TABLE world_canonical_instance_association ADD PRIMARY KEY (canonical_game_instance_id),
+    ADD UNIQUE (world_instance_id);
+ALTER TABLE region_instance ADD PRIMARY KEY (id);
+CREATE INDEX speed_region_scope ON region_instance(tenant_id,game_instance_id);
+ALTER TABLE room_instance ADD PRIMARY KEY (id), ADD UNIQUE (tenant_id,game_instance_id,room_instance_row_id);
+CREATE INDEX speed_room_scope ON room_instance(tenant_id,game_instance_id);
 CREATE TABLE room_instance_exit AS
 SELECT id,tenant_id,game_instance_id,id from_room_instance_record_id,
        CASE WHEN id%2=1 THEN id+1 ELSE id-1 END to_room_instance_record_id,
        CASE WHEN id%2=1 THEN 'north' ELSE 'south' END direction, 1 cost FROM room_instance;
 INSERT INTO room_instance_exit SELECT id+10000000,tenant_id,game_instance_id,id,id-1,'east',1 FROM room_instance WHERE id%2=0;
+ALTER TABLE room_instance_exit ADD PRIMARY KEY (id);
 CREATE INDEX speed_exit ON room_instance_exit(from_room_instance_record_id);
 CREATE TABLE world_canonical_instance_topology_identity AS
 SELECT w.id world_instance_id,instance canonical_game_instance_id,'REGION'::text family,w.id runtime_row_id,
        topology runtime_identity,NULL::bigint runtime_room_instance_id,NULL::bigint template_private_row_key FROM worlds w
 UNION ALL SELECT w.id,w.instance,'ROOM',r.id,NULL,r.id,r.id FROM worlds w JOIN room_instance r ON r.game_instance_id=w.id
 UNION ALL SELECT w.id,w.instance,'ROOM_EXIT',e.id,NULL,NULL,NULL FROM worlds w JOIN room_instance_exit e ON e.game_instance_id=w.id;
-CREATE UNIQUE INDEX speed_edge ON world_canonical_instance_topology_identity(world_instance_id,family,runtime_row_id);
-CREATE INDEX speed_room ON world_canonical_instance_topology_identity(world_instance_id,family,runtime_room_instance_id);
+-- V1009 resolves the mapping by family and private row. There is no dedicated production
+-- index on the mapping's runtime room number.
+ALTER TABLE world_canonical_instance_topology_identity ADD COLUMN id BIGSERIAL PRIMARY KEY,
+    ADD UNIQUE (family,runtime_row_id);
+CREATE INDEX speed_topology_world ON world_canonical_instance_topology_identity(world_instance_id,family,id);
 
 CREATE TABLE character_location AS SELECT * FROM world_management_service.character_location WITH NO DATA;
 ALTER TABLE character_location ADD PRIMARY KEY(canonical_tenant_id,playable_state_namespace_id,canonical_game_instance_id,character_id);
