@@ -28,6 +28,7 @@ import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnv
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.GameplayConnectSource;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.GatewayContextMetadata;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.GatewaySigningKey;
+import net.firedevops.firemud.gamesession.client.DirectTextIssuedConnectScope;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandType;
@@ -288,6 +289,34 @@ class BrowserGameplaySocketTest {
     verify(player.lobbies).join(any(), any(), eq(player.connection), eq(selected));
   }
 
+  @Test
+  void pendingBrowserJoinWithAnExpiredScopeDirectsThePlayerToReconnect() throws Exception {
+    var player = new Player(ACCOUNT, 30_000L);
+    player.realmIs(INSTANCE);
+    var selected = player.scope.recordId();
+    when(player.lobbies.join(any(), any(), eq(player.connection), eq(selected)))
+        .thenThrow(new IllegalStateException("Lost JOIN answer"));
+    assertThat(player.type("PLAY world").errorCode()).isEqualTo("UNAVAILABLE");
+    var pending = player.connection.pendingBrowserJoin;
+    // The unchanged menu still resolves the exact target, but its issued scope has expired.
+    var target = player.scope.publicTarget();
+    when(player.selections.resolve(pending.menu(), "world")).thenReturn(Optional.of(target));
+    when(player.scope.issued().isLive(any())).thenReturn(false);
+
+    for (var command : List.of("JOIN world", "PLAY world")) {
+      var refusal = player.type(command);
+      assertThat(refusal.errorCode()).isEqualTo("CONNECT_SCOPE_MISMATCH");
+      assertThat(refusal.errorMessage()).contains("Reconnect");
+      assertThat(player.connection.pendingBrowserJoin).isSameAs(pending);
+      assertThat(player.connection.menu).isSameAs(pending.menu());
+      assertThat(player.connection.selectedScope).isSameAs(pending.scope());
+      assertThat(player.connection.joinedOrdinary).isNull();
+    }
+    verify(player.lobbies).join(any(), any(), eq(player.connection), eq(selected));
+    verify(player.lobbies).realms(any(), any(), eq(player.connection), any(), eq("world"));
+    verify(player.selections).browse();
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
   void logoutOrSocketReplacementClearsThePendingJoinButReloginCannot(boolean logout)
@@ -522,6 +551,9 @@ class BrowserGameplaySocketTest {
       when(target.catalogRevision()).thenReturn(2L);
       when(target.pointerVersion()).thenReturn(3L);
       var record = UUID.randomUUID();
+      var issuedScope = mock(DirectTextIssuedConnectScope.class);
+      when(issuedScope.isLive(any())).thenReturn(true);
+      when(scope.issued()).thenReturn(issuedScope);
       when(scope.publicTarget()).thenReturn(target);
       when(scope.recordId()).thenReturn(record);
       when(selections.browse())
