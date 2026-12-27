@@ -128,6 +128,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.ServerErrorMessage;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -555,8 +557,10 @@ class AccountGameplayDelegationIssuancePersistenceIntegrationTest {
     }
   }
 
-  @Test
-  void concurrentExactInitialLoginReplaysOneDurablePendingIntent() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void concurrentExactInitialLoginReplaysOneDurablePendingIntent(boolean holdUntilRefusal)
+      throws Exception {
     TestContext context = newTestContext();
     DSLContext dsl = context.dsl();
     AccountAuthoritySourceEvidenceRepository sources =
@@ -648,20 +652,48 @@ class AccountGameplayDelegationIssuancePersistenceIntegrationTest {
       assertThat(contenderReady.await(10, TimeUnit.SECONDS)).isTrue();
       assertThat(firstPid.get()).isPositive();
       assertThat(contenderPid.get()).isPositive().isNotEqualTo(firstPid.get());
-      assertThat(
-              waitUntilBlockedBy(
-                  dsl, contenderPid.get(), firstPid.get(), TimeUnit.SECONDS.toNanos(10)))
-          .as("exact LOGIN contender must wait on the first claimant's Account row")
-          .isTrue();
+      boolean observedWait =
+          waitUntilBlockedBy(dsl, contenderPid.get(), firstPid.get(), TimeUnit.SECONDS.toNanos(1));
+      if (holdUntilRefusal || !observedWait) {
+        // One variant deliberately holds until refusal; even the prompt-release variant can
+        // have expired before the observer is scheduled.
+        // Require the typed refusal while the first transaction is still held.
+        assertThatThrownBy(() -> contender.get(10, TimeUnit.SECONDS))
+            .isInstanceOfSatisfying(
+                ExecutionException.class,
+                failure ->
+                    assertThat(failure.getCause())
+                        .isInstanceOfSatisfying(
+                            AuthenticationException.class,
+                            refusal ->
+                                assertThat(refusal.getCode())
+                                    .isEqualTo(AuthenticationErrorCodes.RETRY_LATER)));
+      }
       verifyNoInteractions(commitOwner, responseOwner);
 
       releaseFirst.countDown();
       assertThatThrownBy(() -> first.get(10, TimeUnit.SECONDS))
           .isInstanceOf(ExecutionException.class)
           .hasRootCauseMessage(stopBeforeSigning);
-      assertThatThrownBy(() -> contender.get(10, TimeUnit.SECONDS))
-          .isInstanceOf(ExecutionException.class)
-          .hasRootCauseMessage(stopBeforeSigning);
+      try {
+        contender.get(10, TimeUnit.SECONDS);
+        throw new AssertionError("Contender must stop before signing");
+      } catch (ExecutionException failure) {
+        if (failure.getCause() instanceof AuthenticationException refusal) {
+          // The wait may also expire after being observed. Retry exactly the same request only
+          // after the first caller has durably committed; no credential verification is allowed.
+          assertThat(refusal.getCode()).isEqualTo(AuthenticationErrorCodes.RETRY_LATER);
+          assertThatThrownBy(
+                  () -> loginOwner.authenticate(request, CALLER_WORKLOAD, replayVerifier))
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessage(stopBeforeSigning);
+        } else {
+          assertThat(observedWait)
+              .as("unrefused contender waited on the first claimant's Account row")
+              .isTrue();
+          assertThat(failure).hasRootCauseMessage(stopBeforeSigning);
+        }
+      }
     } finally {
       releaseFirst.countDown();
       executor.shutdownNow();
