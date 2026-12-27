@@ -926,7 +926,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             walk.countTheCoins();
             walk.playFromAnotherConnection(ashAgain);
             ashAgain.type("LOGOUT");
-            ashAgain.reads("Logged out");
+            ashAgain.reads(
+                "Logged out of this connection. Character cleanup is pending; PLAY may be unavailable until it completes.");
             OrdinaryFirstWalkTelnet.returnThroughProxy(
                 temporary, accounts.get(0).email(), PASSWORD, world, bryn);
             OrdinaryFirstWalkThings.requireNothingLostOrMade(launch.entity.dsl());

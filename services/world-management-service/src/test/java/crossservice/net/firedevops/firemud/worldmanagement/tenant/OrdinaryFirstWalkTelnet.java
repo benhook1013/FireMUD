@@ -47,7 +47,7 @@ final class OrdinaryFirstWalkTelnet {
                   false,
                   "",
                   false,
-                  true,
+                  "true",
                   environment,
                   proxy.getBean(SimpleMeterRegistry.class)));
       proxy.register(GatewayGameplayReadinessProbe.class);
