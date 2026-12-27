@@ -605,6 +605,26 @@ class RegionPlayerCommandsTest {
   }
 
   @Test
+  void offReachesTheHolderAfterTheReplyToOnWasLost() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var committed = new AtomicBoolean();
+    when(look.away(any(), any(), org.mockito.ArgumentMatchers.anyBoolean()))
+        .thenAnswer(call -> {
+          boolean value = call.getArgument(2);
+          committed.set(value);
+          if (value) throw new IllegalStateException("lost reply");
+          return true;
+        });
+    player.receive(new TextCommand(TextCommandType.AFK, List.of("ON"), "afk on"), replies::add);
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS))).contains("You can't do that right now.");
+    assertThat(committed).isTrue();
+    player.receive(new TextCommand(TextCommandType.AFK, List.of("OFF"), "afk off"), replies::add);
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS)))
+        .contains("You are no longer marked as away.");
+    assertThat(committed).isFalse();
+  }
+
+  @Test
   void aFailedAwayMarkIsAnsweredAndNeverHoldsUpTheNextCommand() throws Exception {
     var player = open(FIRST_SOCKET, this::save);
     var afk = new TextCommand(TextCommandType.AFK, List.of(), "afk");
