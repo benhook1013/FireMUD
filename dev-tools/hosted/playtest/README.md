@@ -1,6 +1,6 @@
 # Playtest server
 
-One server that always runs current `develop`, for playing. It keeps its world, accounts and characters through updates ([ADR 0188](../../../design/architecture/decisions/adr-0188-one-kept-playtest-world-before-v1.md)). The game itself is installed and updated by the [first-walk install tool](../account-bootstrap/first-walk/README.md); this folder holds what surrounds it.
+One server follows `develop` for playtesting. It keeps its world, accounts and characters through updates ([ADR 0188](../../../design/architecture/decisions/adr-0188-one-kept-playtest-world-before-v1.md)). The game itself is installed and updated by the [first-walk install tool](../account-bootstrap/first-walk/README.md); this folder holds what surrounds it.
 
 **Not installed anywhere yet.** The tests use real Git, HAProxy, `age` and `tar`, but fake Docker, systemd, OneDrive and install tool. In a trial on a cloud machine this HAProxy configuration let players in to a real installation, over Telnet and in the browser. The updater itself hasn't run with the real install tool yet. The install tool's `update`, `public`, `backup` and `play --service` commands and TCP Proxy's PROXY listener come in their own pull requests, and this can't run before they are in.
 
@@ -22,6 +22,8 @@ One server that always runs current `develop`, for playing. It keeps its world, 
 | Anything else, or the server restarted in the middle | The game stays closed until a person has looked. |
 
 `https://dev.preview.firedevops.net:8443/server-status/status.json` shows the running commit, the last backup and `state`: `ok`, `starting`, `update-failed`, `needs-new-world`, `needs-restore` or `needs-a-person`. After dealing with the cause, run `playtest_server.py retry` as root. It also starts the game, which takes a few minutes.
+
+`needs-new-world` means the updater refused a release and kept the installed version running. It never resets the world. For a kept world, the usual fix is a release that preserves migration history and [converts the data once](../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md#decision) during the update. Run `playtest_server.py retry` when that release is available. [Start a new world](#start-a-new-world) only as a fallback with the owner's agreement.
 
 `needs-restore` means that Coordination Redis is empty or older than PostgreSQL, so nobody can play. The install tool also notices this when the game starts and before a backup. systemd then leaves the game stopped and the timer's service fails at each run. No new backup is made and no old one is deleted, here or in OneDrive. Restore the last good one.
 
@@ -111,7 +113,7 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
 6. Install the game:
    - Run `playtest_server.py prepare` with the variables from `firemud-playtest-tick.service`. It prints the release's folder.
    - **Check that this version holds** [PR 3662](https://github.com/benhook1013/FireMUD/pull/3662) (limits at the entrance), [PR 3664](https://github.com/benhook1013/FireMUD/pull/3664) and [PR 3665](https://github.com/benhook1013/FireMUD/pull/3665) (`update`, `play --service`, `public`, `backup`, `restore`), [PR 3666](https://github.com/benhook1013/FireMUD/pull/3666) and [PR 3667](https://github.com/benhook1013/FireMUD/pull/3667) (worlds from a content file). A world published before 3667 can't go on with it. 3666 raises the number of times a world can be entered in its life from 4,096 to 10,000, which is fixed when the world is created.
-   - **A world that is to be kept** also needs the change that lets a world grow beyond about 20 rooms, which has no pull request yet. A world made before that change is only a trial: `update` will refuse that version, the trial world stays open on its old one, and the status says `needs-new-world`. Then [start a new world](#start-a-new-world), once.
+   - **A world that is to be kept** also needs the change that lets a world grow beyond about 20 rooms, which has no pull request yet. A world made before that change is only a trial: `update` will refuse that version, the trial world stays open on its old one, and the status says `needs-new-world`. Only [start a new world](#start-a-new-world) with the owner’s agreement.
    - Give the server its own read-only deploy key for the private FireMUD-games repository and clone it as `firemud` into `/var/lib/firemud-playtest/home`. Its text must never get into this repository, an image or a package.
    - As `firemud`, run the install tool's `install` from the release's `checkout` with that `release.json`, the creator terms, `--world-content` with the content file, `--characters` with the names that the owner chose for the two characters, and the folder `/var/lib/firemud-playtest/world`. Ask for the names first: they stay for good, and other players see and type them. Then run its `public --origin https://dev.preview.firedevops.net:8443`, which also switches on the PROXY listener.
 7. Run `playtest_server.py adopt <commit>`, then `systemctl enable --now firemud-playtest firemud-playtest-web`.

@@ -17,7 +17,7 @@ FireMUD is a MUD game platform.
 - **Privacy:** no credentials, private messages, runtime state or provider captures in Git.
 - **Other projects:** leave their settings, workers and data alone.
 - **The user's decisions:** accepted [ADRs](design/architecture/decisions/README.md) list what the user has decided. Don't change any of it, or make another consequential decision, without their OK. Mark an ADR you write `Proposed - Pending Human Review`, and never record a human review that didn't happen.
-- **No compatibility code before v1:** replace old data formats and versions; don't support both. Security, protocol and recovery rules still apply, and so do the checks before a database reset ([ADR 0185](design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)).
+- **Data before v1** — Avoid code for old data by default. Until the kept playtest world is installed, all environments are disposable. After that, only that world gets a one-time conversion during an update when it needs one. Remove the step once the server has moved past it. The running game reads and writes only the new format. Never add a compatibility layer. Security, protocol and recovery rules still apply, and so do the checks before a database reset ([ADR 0185](design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)).
 
 ## Who can direct you
 
