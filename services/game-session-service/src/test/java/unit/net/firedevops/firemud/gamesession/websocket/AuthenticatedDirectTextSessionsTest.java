@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -869,8 +870,10 @@ class AuthenticatedDirectTextSessionsTest {
     ending.require(socket).ordinaryAttempt = attempt;
     var closing = new CountDownLatch(1);
     var release = new CountDownLatch(1);
+    var transportCloseOwner = new CompletableFuture<Thread>();
     org.mockito.Mockito.doAnswer(
             ignored -> {
+              transportCloseOwner.complete(Thread.currentThread());
               closing.countDown();
               await(release);
               return null;
@@ -914,10 +917,39 @@ class AuthenticatedDirectTextSessionsTest {
             .as("destruction must not renew the shutdown budget")
             .isLessThan(Duration.ofMillis(200).toNanos());
         verify(teardown, org.mockito.Mockito.times(1)).end(transition);
+        assertThatThrownBy(ending::start).isInstanceOf(IllegalStateException.class);
         release.countDown();
-        if (closer != null) closer.get(2, TimeUnit.SECONDS);
-        verify(teardown, org.mockito.Mockito.timeout(2_000).times(1)).end(transition);
-        verify(socket, org.mockito.Mockito.times(1)).close(any());
+        if (closer != null) {
+          closer.get(2, TimeUnit.SECONDS);
+        } else {
+          // The lifecycle owns this virtual thread, not the caller's executor.
+          // Wait for the complete close, not just the transport mock's return.
+          assertThat(transportCloseOwner.get(2, TimeUnit.SECONDS).join(Duration.ofSeconds(2)))
+              .as("shutdown-owned transport close has finished")
+              .isTrue();
+        }
+        // A closed transport may have scheduled another asynchronous teardown.
+        // The real lifecycle restart guard waits for all close owners and
+        // registered teardown threads to drain before admitting a new generation.
+        long drainedBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (true) {
+          try {
+            ending.start();
+            break;
+          } catch (IllegalStateException stillClosing) {
+            assertThat(System.nanoTime())
+                .as("all previous lifecycle close and teardown owners have drained")
+                .isLessThan(drainedBy);
+            Thread.sleep(5);
+          }
+        }
+        try {
+          verify(teardown, org.mockito.Mockito.times(1)).end(transition);
+          verify(socket, org.mockito.Mockito.times(1)).close(any());
+        } finally {
+          // No connections were opened in the empty restarted generation.
+          ending.stop();
+        }
       } finally {
         release.countDown();
       }
