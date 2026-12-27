@@ -2330,6 +2330,107 @@ class AccountApplicationIntegrationTest {
   }
 
   @Test
+  void webSignInLockContentionReleasesBothPasswordPermitsBeforeAccountUnlock() throws Exception {
+    String suffix = UUID.randomUUID().toString().substring(0, 8);
+    String blocked = "held-auth-" + suffix;
+    String unrelatedLogin = "free-login-" + suffix;
+    String unrelatedBootstrap = "free-boot-" + suffix;
+    for (String name : List.of(blocked, unrelatedLogin, unrelatedBootstrap)) {
+      accountService.createAccount(
+          new CreateAccountRequest(name, name + "@example.com", "password123"));
+    }
+    Long accountId =
+        dsl.fetchSingle("SELECT id FROM accounts WHERE username=?", blocked).get(0, Long.class);
+    assertThat(accountId).isNotNull();
+    try (var holder = dataSource.getConnection()) {
+      holder.setAutoCommit(false);
+      try {
+        int holderPid;
+        try (var query = holder.createStatement();
+            var pid = query.executeQuery("SELECT pg_backend_pid()")) {
+          assertThat(pid.next()).isTrue();
+          holderPid = pid.getInt(1);
+        }
+        try (var lock = holder.prepareStatement("SELECT pg_advisory_xact_lock(?)")) {
+          lock.setLong(1, accountId);
+          lock.execute();
+        }
+
+        var login =
+            HTTP_CLIENT.sendAsync(
+                webSignInRequest(blocked, false), HttpResponse.BodyHandlers.ofString());
+        var bootstrap =
+            HTTP_CLIENT.sendAsync(
+                webSignInRequest(blocked, true), HttpResponse.BodyHandlers.ofString());
+        // Prove a real wait on this holder, not merely a generic limiter refusal or fast HTTP
+        // error.
+        long observeUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        boolean observed = false;
+        while (System.nanoTime() < observeUntil && !(login.isDone() && bootstrap.isDone())) {
+          Long waiting =
+              dsl.fetchSingle(
+                      "SELECT count(*) FROM pg_locks waiting JOIN pg_locks held USING"
+                          + " (locktype,database,classid,objid,objsubid) WHERE held.pid=? AND"
+                          + " held.locktype='advisory' AND held.granted AND NOT waiting.granted",
+                      holderPid)
+                  .get(0, Long.class);
+          if (waiting != null && waiting > 0) {
+            observed = true;
+            break;
+          }
+          Thread.sleep(10);
+        }
+        assertThat(observed).as("web sign-in reaches the held Account advisory lock").isTrue();
+        for (var response :
+            List.of(login.get(4, TimeUnit.SECONDS), bootstrap.get(4, TimeUnit.SECONDS))) {
+          assertThat(response.statusCode()).isEqualTo(429);
+          assertThat(response.body()).contains("\"code\":\"AUTH_RETRY_LATER\"");
+        }
+        // The lock holder is still open. Both routes can use the shared permits on unrelated
+        // accounts.
+        var freeLogin =
+            HTTP_CLIENT.sendAsync(
+                webSignInRequest(unrelatedLogin, false), HttpResponse.BodyHandlers.ofString());
+        var freeBootstrap =
+            HTTP_CLIENT.sendAsync(
+                webSignInRequest(unrelatedBootstrap, true), HttpResponse.BodyHandlers.ofString());
+        assertThat(freeLogin.get(8, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+        assertThat(freeBootstrap.get(8, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+      } finally {
+        holder.rollback();
+      }
+    }
+    // The original account can also sign in after its holder releases the lock.
+    assertThat(
+            HTTP_CLIENT
+                .send(webSignInRequest(blocked, false), HttpResponse.BodyHandlers.ofString())
+                .statusCode())
+        .isEqualTo(200);
+    assertThat(
+            HTTP_CLIENT
+                .send(webSignInRequest(blocked, true), HttpResponse.BodyHandlers.ofString())
+                .statusCode())
+        .isEqualTo(200);
+  }
+
+  private HttpRequest webSignInRequest(String username, boolean bootstrap) {
+    return HttpRequest.newBuilder(
+            URI.create(
+                "http://localhost:"
+                    + port
+                    + (bootstrap ? "/auth/player-bootstrap" : "/auth/login")))
+        .timeout(Duration.ofSeconds(12))
+        .header(HttpHeaders.CONTENT_TYPE, "application/json")
+        .POST(
+            HttpRequest.BodyPublishers.ofString(
+                jsonMapper.writeValueAsString(
+                    bootstrap
+                        ? Map.of("accountIdentifier", username, "secret", "password123")
+                        : Map.of("username", username, "password", "password123"))))
+        .build();
+  }
+
+  @Test
   @org.springframework.test.annotation.DirtiesContext
   void ordinaryUuidPasswordOtpBootstrapAndScopeJourneysPreservePersistedIdentity()
       throws Exception {

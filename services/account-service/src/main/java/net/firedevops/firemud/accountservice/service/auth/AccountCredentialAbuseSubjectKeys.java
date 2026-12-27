@@ -59,14 +59,14 @@ public final class AccountCredentialAbuseSubjectKeys {
 
   /** Maps a presented candidate, without looking up whether an Account exists. */
   public Subject candidate(String candidate, long window) {
-    if (candidate == null || candidate.length() > 254) throw invalid();
+    if (candidate == null || candidate.length() > 254 || hasUnsupportedCandidateEncoding(candidate))
+      throw invalid();
     String canonical;
     try {
       canonical = EmailCanonicalization.normalize(candidate);
     } catch (IllegalArgumentException malformed) {
       throw invalid();
     }
-    if (hasUnsupportedCandidateControl(canonical)) throw invalid();
     byte[] encoded = utf8(canonical);
     try {
       return subject("candidate", encoded, window);
@@ -75,9 +75,13 @@ public final class AccountCredentialAbuseSubjectKeys {
     }
   }
 
-  /** Existing usernames can contain horizontal tabs; keep line breaks and other controls out. */
-  static boolean hasUnsupportedCandidateControl(String candidate) {
-    return candidate.chars().anyMatch(value -> value != '\t' && Character.isISOControl(value));
+  /**
+   * Account stores nonblank usernames as PostgreSQL text; only NUL and invalid UTF-16 cannot be
+   * represented.
+   */
+  static boolean hasUnsupportedCandidateEncoding(String candidate) {
+    return candidate.indexOf('\0') >= 0
+        || !StandardCharsets.UTF_8.newEncoder().canEncode(candidate);
   }
 
   /** Deliberately shared pressure/admission signal; never an individual subject's identity. */
