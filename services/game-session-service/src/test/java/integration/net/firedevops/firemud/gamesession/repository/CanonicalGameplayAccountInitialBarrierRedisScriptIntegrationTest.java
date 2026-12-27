@@ -142,8 +142,8 @@ class CanonicalGameplayAccountInitialBarrierRedisScriptIntegrationTest {
       assertThat(commands.hlen(ascii(key))).isEqualTo(9L);
       assertThat(readFields(commands, key)).isEqualTo(expectedOpen);
 
-      // A lost response cannot turn the key into a mutable replay; the SQL owner handles retries
-      // with exact readback and never executes this create script again after DISPATCH_POSSIBLE.
+      // The SQL owner may send the same create again until it has recorded the OPEN. Whichever
+      // write lands second changes nothing.
       Long repeatCreateReply =
           commands.evalsha(sha, ScriptOutputType.INTEGER, new byte[][] {ascii(key)}, arguments);
       assertThat(repeatCreateReply).isEqualTo(0L);

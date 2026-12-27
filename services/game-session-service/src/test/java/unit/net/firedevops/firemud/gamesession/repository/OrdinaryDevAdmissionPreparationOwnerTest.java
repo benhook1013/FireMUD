@@ -9,10 +9,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Deadline;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec.Identity;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
@@ -31,6 +33,8 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 /** Owner-boundary refusals with stand-in owners; it proves no real placement or admission. */
 class OrdinaryDevAdmissionPreparationOwnerTest {
+  private static final Deadline PREPARATION = Deadline.after(5, TimeUnit.MINUTES);
+
   private final CanonicalPlayableTarget target = target();
 
   @Test
@@ -99,14 +103,19 @@ class OrdinaryDevAdmissionPreparationOwnerTest {
   void onlyAnOpenBarrierOfThisLoginAndRealmLetsAPlayerIn() {
     var f = new AccountFixture();
     f.barrier(mock(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class));
-    f.owner.requireInitialOpen(f.join, f.login, f.registration);
+    var remaining = Deadline.after(3, TimeUnit.SECONDS);
+    f.owner.requireInitialOpen(f.join, f.login, f.registration, remaining);
     var order = inOrder(f.initial, f.barrier);
     order.verify(f.initial).loadTrust();
-    order.verify(f.initial).owner(eq(f.registration), any(), any(), any(), any());
+    order.verify(f.initial).owner(eq(f.registration), any(), any(), eq(remaining), any());
     order
         .verify(f.barrier)
         .verifyOrInitialize(
-            f.original, f.login, target.canonicalTenantId(), target.playableStateNamespaceId());
+            f.original,
+            f.login,
+            target.canonicalTenantId(),
+            target.playableStateNamespaceId(),
+            remaining);
     verifyNoInteractions(f.entitlements);
   }
 
@@ -115,7 +124,8 @@ class OrdinaryDevAdmissionPreparationOwnerTest {
   void everyRefusedBarrierRefusesThePlayer(CanonicalGameplayAccountInitialOpenProof.Reason reason) {
     var f = new AccountFixture();
     f.barrier(refused(reason));
-    assertThatThrownBy(() -> f.owner.requireInitialOpen(f.join, f.login, f.registration))
+    assertThatThrownBy(
+            () -> f.owner.requireInitialOpen(f.join, f.login, f.registration, PREPARATION))
         .isInstanceOf(IllegalStateException.class);
   }
 
@@ -183,7 +193,8 @@ class OrdinaryDevAdmissionPreparationOwnerTest {
     }
 
     void barrier(CanonicalGameplayAccountInitialOpenProof proof) {
-      when(barrier.verifyOrInitialize(any(), any(), any(), any())).thenReturn(proof);
+      when(barrier.verifyOrInitialize(any(), any(), any(), any(), any(Deadline.class)))
+          .thenReturn(proof);
     }
   }
 
