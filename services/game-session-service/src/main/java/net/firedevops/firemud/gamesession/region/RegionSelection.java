@@ -50,7 +50,7 @@ final class RegionSelection {
             join gs_command_region r using(tenant_id,game_instance_id,region_id,region_epoch)
             where c.state='WAITING' and (c.depends_on_place or c.first_tick<=d.tick)
           )
-          select h.*,a.deficit,a.last_served_tick from heads h
+          select h.*,a.deficit,a.last_served_tick,a.room_instance_id,a.location_version,a.lifecycle_epoch from heads h
             left join gs_command_actor a using(tenant_id,game_instance_id,region_id,region_epoch,namespace_id,actor_id)
           where h.position=1 and h.first_tick<=h.tick
           order by case when h.first_tick<=h.tick-8 then h.first_tick end nulls last,
@@ -128,8 +128,19 @@ final class RegionSelection {
     var eligible = new HashMap<CommandRegion, List<Record>>();
     // Intake can still be saving here. What it commits after this READ COMMITTED snapshot stays
     // waiting for the next tick.
-    for (var r : tx.fetch(ELIGIBLE, json(locked.values().stream().map(Due::new).toList())))
+    var dropped = new ArrayList<CommandCompletion.End>();
+    for (var r : tx.fetch(ELIGIBLE, json(locked.values().stream().map(Due::new).toList()))) {
+      if ("PLAYER".equals(text(r, "source_kind"))
+          && !r.get("is_step", Boolean.class)
+          && r.get("room_instance_id") == null) {
+        dropped.add(
+            CommandCompletion.End.drop(
+                r, CommandTransitions.State.NOT_APPLIED, "PLACE_UNCONFIRMED", 0));
+        continue;
+      }
       eligible.computeIfAbsent(region(r), k -> new ArrayList<>()).add(r);
+    }
+    if (!dropped.isEmpty()) refuseWaiting(tx, dropped);
     var idle = new ArrayList<Due>();
     var stalled = new ArrayList<Due>();
     for (var t : locked.values()) {
@@ -141,17 +152,19 @@ final class RegionSelection {
             .anyMatch(row ->
                 !"PLAYER".equals(text(row, "source_kind"))
                     || !"ACTION".equals(text(row, "lane"))
-                    || !row.get("is_step", Boolean.class)
                     || row.get("last_served_tick") == null
                     || number(row, "cost") > budget.actionCost())) {
           org.slf4j.LoggerFactory.getLogger(RegionSelection.class)
               .error(
-                  "Region {} stalled because the MOVE adapter cannot handle a due command",
+                  "Region {} stalled because the action planner cannot handle a due command",
                   t.getOwner().getRegion().getRegionId());
           stalled.add(new Due(t));
           continue;
         }
         for (var row : choose(rows, budget)) request.addMoves(move(row));
+        if (request.getMovesList().stream()
+            .anyMatch(net.firedevops.firemud.gamesession.v1.PickedMove::hasAction))
+          request.addAllActors(RegionAudience.forPlanning(tx, request.build()));
         if (request.getMovesCount() == 0)
           continue; // Due work that cannot fit never becomes an idle tick.
       }
@@ -181,10 +194,39 @@ final class RegionSelection {
     return Map.copyOf(result);
   }
 
+  /** Intake can be changing the queue we just read. Leave a busy actor for the next tick. */
+  private static void refuseWaiting(DSLContext tx, List<CommandCompletion.End> dropped) {
+    String waiting =
+        """
+        from jsonb_to_recordset(?::jsonb) as d(tenant_id uuid,game_instance_id uuid,command_id uuid,reason text)
+        join gs_region_command c using(tenant_id,game_instance_id,command_id)
+        """;
+    var locked =
+        tx.fetch(
+                "select d.* "
+                    + waiting
+                    + """
+                    join gs_command_session s using(tenant_id,game_instance_id,namespace_id,actor_id)
+                    join gs_command_actor a using(tenant_id,game_instance_id,namespace_id,actor_id)
+                    where c.state='WAITING'
+                    order by tenant_id,game_instance_id,namespace_id,actor_id for update of s,a skip locked
+                    """,
+                json(dropped))
+            .intoMaps();
+    if (locked.isEmpty()) return;
+    // Intake may have ended the command before we locked its session. Only now trust its state.
+    var ends =
+        tx.fetch("select d.* " + waiting + " where c.state='WAITING'", json(locked))
+            .map(r ->
+                CommandCompletion.End.drop(
+                    r, CommandTransitions.State.NOT_APPLIED, text(r, "reason"), 0));
+    CommandCompletion.archive(tx, ends, null, true);
+  }
+
   static List<Record> choose(List<Record> ordered, Budget budget) {
     var actions = new LinkedHashMap<String, Record>();
     for (var row : ordered) {
-      // Only MOVE has a planner so far. An unhandled effect can never be sent as an action.
+      // An unhandled effect can never be sent as an action.
       if (!"ACTION".equals(text(row, "lane"))) return List.of();
       actions.putIfAbsent(text(row, "actor_id"), row);
     }

@@ -30,6 +30,13 @@ public final class DirectTextHelp {
         "MOVE <direction>",
         "Walk north, south, east, west, up or down. The direction alone works too, such as NORTH or N.",
         Place.WORLD),
+    SAY("SAY <words>", "Speak to everyone here.", Place.WORLD),
+    WHISPER("WHISPER <name> <words>", "Speak to one person here.", Place.WORLD),
+    TELL("TELL <name> <words>", "Speak to one person anywhere in this world.", Place.WORLD),
+    AFK(
+        "AFK [ON|OFF]",
+        "Mark yourself as away. AFK OFF or your next action clears it.",
+        Place.WORLD),
     LOGOUT("LOGOUT", "Leave and close the connection.", Place.LOBBY, Place.WORLD),
     HELP("HELP [topic]", "Show this list, or read one topic.", Place.values());
 

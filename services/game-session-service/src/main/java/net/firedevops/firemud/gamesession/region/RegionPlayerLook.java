@@ -21,6 +21,7 @@ import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
 import net.firedevops.firemud.gamesession.client.RegionLookClient;
 import net.firedevops.firemud.gamesession.command.text.LookTextRenderer;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.LookFloor;
@@ -79,6 +80,25 @@ public final class RegionPlayerLook {
 
   public record View(long room, PlayerOutput output) implements Outcome {}
 
+  boolean away(PlayerExecutionContext player, Address address, boolean value) {
+    return dsl.execute(
+            """
+            update gs_command_session set away=?
+            where (tenant_id,game_instance_id,namespace_id,actor_id,session_id,binding_generation,front_end_generation,
+              connection_server)=(?::uuid,?::uuid,?::uuid,?::uuid,?::uuid,?::numeric,?,?) and end_reason is null
+            """,
+            value,
+            player.getTenantId(),
+            player.getGameInstanceId(),
+            player.getPlayableStateNamespaceId(),
+            player.getCharacterId(),
+            player.getSessionId(),
+            address.holder().getBindingGeneration(),
+            address.holder().getFrontEndGeneration(),
+            address.server())
+        == 1;
+  }
+
   public Outcome attempt(
       Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
     var world =
@@ -114,11 +134,12 @@ public final class RegionPlayerLook {
     var holder = target.holder();
     // Saved steps survive transfer, but the sequence restarts on the new binding. Only
     // steps from this binding can have been typed after this LOOK.
-    var row =
+    // The same statement names the other people here, so they belong to the tick we describe.
+    var rows =
         dsl.resultQuery(
                 """
                 SELECT r.state, r.last_tick, r.world_work_tick, r.entity_work_tick, a.last_settled_sequence,
-                       prior.sealed, prior.first_step
+                       prior.sealed, prior.first_step, a.room_instance_id AS own_room, here.*
                 FROM gs_command_region r
                 JOIN gs_command_actor a USING (tenant_id, game_instance_id, region_id, region_epoch)
                 JOIN gs_command_session s ON s.tenant_id = a.tenant_id AND s.game_instance_id = a.game_instance_id
@@ -131,17 +152,34 @@ public final class RegionPlayerLook {
                   WHERE c.tenant_id = a.tenant_id AND c.game_instance_id = a.game_instance_id
                     AND c.region_id = a.region_id AND c.region_epoch = a.region_epoch
                     AND c.namespace_id = a.namespace_id AND c.actor_id = a.actor_id
-                    AND c.source_kind = 'PLAYER' AND c.is_step AND c.depends_on_place
+                    AND c.source_kind = 'PLAYER'
                     AND (c.state = 'WAITING' OR c.batch_id = r.open_batch_id)
                     AND (c.session_id <> s.session_id OR c.binding_generation <> s.binding_generation
                       OR c.front_end_generation <> s.front_end_generation OR c.session_sequence <= ?)
                 ) prior
+                LEFT JOIN LATERAL (
+                  SELECT o.actor_id, o.display_name, o.room_instance_id, os.away, count(*) OVER () AS total
+                  FROM gs_command_actor o CROSS JOIN LATERAL (
+                    SELECT * FROM gs_command_session
+                    WHERE tenant_id = o.tenant_id AND game_instance_id = o.game_instance_id
+                      AND namespace_id = o.namespace_id AND actor_id = o.actor_id AND end_reason IS NULL
+                    LIMIT 1
+                  ) os
+                  WHERE o.tenant_id = a.tenant_id AND o.game_instance_id = a.game_instance_id
+                    AND o.region_id = a.region_id AND o.region_epoch = a.region_epoch
+                    AND o.room_instance_id = coalesce(a.room_instance_id, ?) AND o.actor_id <> a.actor_id
+                    AND o.display_name IS NOT NULL
+                    AND o.open_binding_generation IS NOT NULL
+                    AND o.open_binding_generation = os.binding_generation
+                  ORDER BY o.actor_id LIMIT 20
+                ) here ON true
                 WHERE r.tenant_id = ? AND r.game_instance_id = ? AND r.region_id = ? AND r.region_epoch = ?
                   AND a.namespace_id = ? AND a.actor_id = ?
                   AND s.subject_id = ? AND s.session_id = ? AND s.binding_generation = ?
                   AND s.connection_server = ? AND s.front_end_generation = ? AND s.end_reason IS NULL
                 """,
                 target.lastStepSequence(),
+                room,
                 UUID.fromString(player.getTenantId()),
                 UUID.fromString(player.getGameInstanceId()),
                 target.regionId(),
@@ -154,8 +192,9 @@ public final class RegionPlayerLook {
                 target.server(),
                 holder.getFrontEndGeneration())
             .queryTimeout(1)
-            .fetchOne();
-    if (row == null || !stillServed.getAsBoolean()) return Pending.STOPPED;
+            .fetch();
+    if (rows.isEmpty() || !stillServed.getAsBoolean()) return Pending.STOPPED;
+    var row = rows.getFirst();
     if (!"ACTIVE".equals(row.get("state", String.class)))
       throw Status.UNAVAILABLE.asRuntimeException();
     long tick = row.get("last_tick", Long.class);
@@ -174,6 +213,7 @@ public final class RegionPlayerLook {
     if (decision == LookDecision.STEP_UNDER_WAY) return Pending.STEP_UNDER_WAY;
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
 
+    if (row.get("own_room") != null) room = row.get("own_room", Long.class);
     var floor =
         LookFloor.newBuilder()
             .setRegion(
@@ -185,12 +225,17 @@ public final class RegionPlayerLook {
             .setCommittedTick(tick)
             .setRoomInstanceId(room)
             .build();
+    var work = span(row.get("entity_work_tick", Long.class), tick);
+    var others =
+        rows.stream().filter(r -> r.get("actor_id") != null).map(RegionAudience::actor).toList();
     var request =
         ResolveRegionLookRequest.newBuilder()
+            .addAllActors(others)
+            .setOthers(others.isEmpty() ? 0 : row.get("total", Integer.class) - others.size())
             .setPlayer(player)
             .setFloor(floor)
             .setWorld(span(row.get("world_work_tick", Long.class), tick))
-            .setEntity(span(row.get("entity_work_tick", Long.class), tick))
+            .setEntity(work)
             .setPreferredLocale(locale)
             .build();
     var response = logic.look(request, deadline);

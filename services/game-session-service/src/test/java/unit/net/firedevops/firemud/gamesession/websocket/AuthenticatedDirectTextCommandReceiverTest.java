@@ -649,6 +649,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     assertThat(help(receiver, socket))
         .startsWith("OK HELP\nCommands:\n")
         .contains("LOOK", "MOVE", "LOGOUT", "- HELP GARDEN: The test garden")
+        .contains("SAY", "WHISPER", "TELL", "AFK")
         .doesNotContain("LOGIN", "PLAY");
     for (var word : List.of("garden", "LAWN")) {
       assertThat(help(receiver, socket, word))

@@ -70,6 +70,7 @@ public final class RegionalPlay {
         admitted.realmId(),
         admitted.requestId(),
         admitted.observedRoom(),
+        admitted.place(),
         current);
   }
 
@@ -78,6 +79,16 @@ public final class RegionalPlay {
       UUID realm,
       UUID request,
       long room,
+      BooleanSupplier current) {
+    return open(binding, realm, request, room, null, current);
+  }
+
+  private RegionPlayerCommands open(
+      AdmittedSessions.Binding binding,
+      UUID realm,
+      UUID request,
+      long room,
+      PostgresRegionCommands.Placement place,
       BooleanSupplier current) {
     var identity = binding.identity();
     var player =
@@ -117,10 +128,16 @@ public final class RegionalPlay {
             player.getPlayableStateNamespaceId(),
             player.getCharacterId(),
             player.getAccountId(),
-            32);
+            32,
+            place);
     var context =
         new RegionPlayerCommands.Binding(
-            address, player, room, resumed.lastSettledSequence(), resumed.path(), stepDelayMs);
+            address,
+            player,
+            resumed.room() == null ? room : resumed.room(),
+            resumed.lastSettledSequence(),
+            resumed.path(),
+            stepDelayMs);
     var result =
         new RegionPlayerCommands(
             context,

@@ -451,9 +451,9 @@ public final class PostgresRegionCommands
             tx ->
                 tx.fetch(
                         """
-                        (select 0 as page,* from gs_tick_notice where notice_id>?::uuid order by notice_id limit ?)
+                        (select 0 as page,created_at>=statement_timestamp()-interval '10 seconds' as fresh,* from gs_tick_notice where notice_id>?::uuid order by notice_id limit ?)
                         union all
-                        (select 1 as page,* from gs_tick_notice where notice_id<=?::uuid order by notice_id limit ?)
+                        (select 1 as page,created_at>=statement_timestamp()-interval '10 seconds' as fresh,* from gs_tick_notice where notice_id<=?::uuid order by notice_id limit ?)
                         order by page,notice_id limit ?
                         """,
                         after,
@@ -478,7 +478,18 @@ public final class PostgresRegionCommands
   }
 
   /** The actor survives a session; only the binding's sequence is reset on replacement. */
-  public record Resume(long path, long lastSettledSequence) {}
+  public record Resume(long path, long lastSettledSequence, Long room) {
+    public Resume(long path, long lastSettledSequence) {
+      this(path, lastSettledSequence, null);
+    }
+  }
+
+  public record Placement(String name, long room, long version, long epoch) {
+    public Placement {
+      if (name.isBlank() || room <= 0 || version < 0 || epoch <= 0)
+        throw new IllegalArgumentException("Incomplete World placement");
+    }
+  }
 
   public Resume open(
       RegionOwner owner,
@@ -487,6 +498,17 @@ public final class PostgresRegionCommands
       String actor,
       String subject,
       int capacity) {
+    return open(owner, address, namespace, actor, subject, capacity, null);
+  }
+
+  public Resume open(
+      RegionOwner owner,
+      Address address,
+      String namespace,
+      String actor,
+      String subject,
+      int capacity,
+      Placement place) {
     require(
         owner.getRegion().equals(address.region())
             && uuid(namespace)
@@ -570,7 +592,7 @@ public final class PostgresRegionCommands
             tx.execute(
                 """
                 update gs_command_session set session_id=?::uuid,binding_generation=?::numeric,connection_server=?,
-                  front_end_generation=?,capacity=? where (tenant_id,game_instance_id,namespace_id,actor_id)
+                  front_end_generation=?,capacity=?,away=false where (tenant_id,game_instance_id,namespace_id,actor_id)
                   =(?::uuid,?::uuid,?::uuid,?::uuid)
                 """,
                 h.getSessionId(),
@@ -594,9 +616,41 @@ public final class PostgresRegionCommands
               r.getGameInstanceId(),
               namespace,
               actor);
+          Long room = a.get("room_instance_id", Long.class);
+          if (place != null) {
+            boolean newer =
+                room == null
+                    || place.epoch() > number(a, "lifecycle_epoch")
+                    || (place.epoch() == number(a, "lifecycle_epoch")
+                        && place.version() > number(a, "location_version"));
+            boolean confirmed =
+                newer
+                    || (place.epoch() == number(a, "lifecycle_epoch")
+                        && place.version() == number(a, "location_version")
+                        && place.room() == room);
+            if (newer) room = place.room();
+            require(
+                tx.execute(
+                        """
+                        update gs_command_actor set display_name=?,room_instance_id=?,location_version=?,
+                            lifecycle_epoch=?,place_stale=place_stale and not ?
+                        where (tenant_id,game_instance_id,namespace_id,actor_id)=(?::uuid,?::uuid,?::uuid,?::uuid)
+                        """,
+                        place.name(),
+                        room,
+                        newer ? place.version() : number(a, "location_version"),
+                        newer ? place.epoch() : number(a, "lifecycle_epoch"),
+                        confirmed,
+                        r.getTenantId(),
+                        r.getGameInstanceId(),
+                        namespace,
+                        actor)
+                    == 1);
+          }
           return new Resume(
               CommandTransitions.resumedPath(number(a, "last_path"), number(a, "broken_path")),
-              same ? number(a, "last_settled_sequence") : 0);
+              same ? number(a, "last_settled_sequence") : 0,
+              room);
         });
   }
 

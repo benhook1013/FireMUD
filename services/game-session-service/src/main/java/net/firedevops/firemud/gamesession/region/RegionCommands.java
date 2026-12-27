@@ -15,6 +15,7 @@ import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.gamesession.v1.RegionalLine;
 import net.firedevops.firemud.worldmanagement.v1.MoveBatchAnswers;
 
 /**
@@ -57,10 +58,42 @@ public interface RegionCommands {
     SERVICE
   }
 
-  record Notice(String id, RecipientKind recipientKind, String recipient, List<Result> results) {
+  @SuppressFBWarnings(value = "EI_EXPOSE_REP", justification = "Immutable typed presentation.")
+  record Observation(long tick, int ordinal, RegionalLine line, List<Address> recipients) {
+    public Observation {
+      recipients = List.copyOf(recipients);
+    }
+  }
+
+  /** Ticks can only be compared within one region and epoch. */
+  record Source(String region, long epoch, long tick) {
+    boolean after(Source earlier) {
+      return earlier == null
+          || epoch > earlier.epoch
+          || (epoch == earlier.epoch && tick > earlier.tick);
+    }
+  }
+
+  record Notice(
+      String id,
+      RecipientKind recipientKind,
+      String recipient,
+      List<Result> results,
+      List<Observation> observers,
+      Source source) {
+    public Notice(String id, RecipientKind recipientKind, String recipient, List<Result> results) {
+      this(id, recipientKind, recipient, results, List.of(), null);
+    }
+
     public Notice {
       results = List.copyOf(results);
-      if (recipientKind == null || recipient.isBlank() || results.isEmpty()) {
+      observers = List.copyOf(observers);
+      for (var line : observers) {
+        if (recipientKind != RecipientKind.CONNECTION
+            || line.recipients().stream().anyMatch(a -> !recipient.equals(a.server())))
+          throw new IllegalArgumentException("Observer belongs to a different server");
+      }
+      if (recipientKind == null || recipient.isBlank()) {
         throw new IllegalArgumentException("Missing notice recipient or results");
       }
       for (var result : results) {
@@ -81,7 +114,19 @@ public interface RegionCommands {
       Optional<Long> brokenPath,
       String reason,
       Optional<Long> appliedVersion,
-      Optional<Long> room) {}
+      Optional<Long> room,
+      Optional<RegionalLine> line) {
+    public Result(
+        Optional<Address> address,
+        String commandId,
+        State state,
+        Optional<Long> brokenPath,
+        String reason,
+        Optional<Long> appliedVersion,
+        Optional<Long> room) {
+      this(address, commandId, state, brokenPath, reason, appliedVersion, room, Optional.empty());
+    }
+  }
 
   /**
    * Discovery is independent of command arrival. Prior is empty only on first use. Closing means a

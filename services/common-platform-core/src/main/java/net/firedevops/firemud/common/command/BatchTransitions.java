@@ -1,7 +1,6 @@
 package net.firedevops.firemud.common.command;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -39,27 +38,14 @@ public final class BatchTransitions {
         || current.getTickId() < 0
         || openBatch
         || !current.equals(picked.getTurn())
-        || !current.equals(planned.getTurn())
-        || picked.getMovesCount() != planned.getPlansCount()) {
+        || !MovePlanChecks.matches(picked, planned)
+        || (!picked.getMovesList().isEmpty() && !MovePlanChecks.valid(picked))) {
       return Seal.REJECT;
     }
-    var commands = new HashSet<String>();
-    var actors = new HashSet<String>();
     int retained = 0;
     for (int i = 0; i < picked.getMovesCount(); i++) {
       var move = picked.getMoves(i);
       var plan = planned.getPlans(i);
-      if (!MoveBatchContract.validPick(current.getOwner(), move)
-          || !move.equals(plan.getMove())
-          || !commands.add(move.getCommandId())
-          || !actors.add(move.getPlayer().getCharacterId())
-          || plan.getCost() <= 0
-          || !plan.hasStepDelayMs()
-          || plan.getStepDelayMs() < 0
-          || !(MoveBatchContract.validRoute(plan.getRoute())
-              || !plan.getRefusalReason().isBlank())) {
-        return Seal.REJECT;
-      }
       if (move.equals(waiting.get(move.getCommandId()))) {
         if (retained >= proposed.size() || !plan.equals(proposed.get(retained++))) {
           return Seal.REJECT;
@@ -156,7 +142,8 @@ public final class BatchTransitions {
       return false;
     }
     if (sealed.world().isEmpty()) {
-      return sealed.plans().stream().allMatch(plan -> !plan.getRefusalReason().isBlank());
+      return sealed.plans().stream()
+          .allMatch(plan -> MovePlanChecks.validPlan(plan) && !plan.hasRoute());
     }
     var batch = sealed.world().get();
     if (!sealed.id().equals(batch.getBatchId())
@@ -167,7 +154,8 @@ public final class BatchTransitions {
     int member = 0;
     for (int ordinal = 0; ordinal < sealed.plans().size(); ordinal++) {
       var plan = sealed.plans().get(ordinal);
-      if (!plan.getRefusalReason().isBlank()) {
+      if (!MovePlanChecks.validPlan(plan)) return false;
+      if (!plan.hasRoute()) {
         continue;
       }
       if (member >= batch.getMembersCount()) {

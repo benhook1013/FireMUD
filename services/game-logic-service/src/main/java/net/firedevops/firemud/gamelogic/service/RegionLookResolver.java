@@ -3,6 +3,8 @@ package net.firedevops.firemud.gamelogic.service;
 import io.grpc.Context;
 import io.grpc.Deadline;
 import io.grpc.Status;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
@@ -11,6 +13,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiFunction;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
+import net.firedevops.firemud.common.command.RegionalWords;
 import net.firedevops.firemud.entitymanagement.v1.ListRoomEntitiesResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesResponse;
@@ -39,7 +42,8 @@ public final class RegionLookResolver {
   }
 
   public ResolveRegionLookResponse resolve(ResolveRegionLookRequest request) {
-    if (!request.getUnknownFields().asMap().isEmpty()
+    if (request.getOthers() < 0
+        || !request.getUnknownFields().asMap().isEmpty()
         || request.getPreferredLocale().length() > 128) {
       throw Status.INVALID_ARGUMENT.asRuntimeException();
     }
@@ -86,7 +90,7 @@ public final class RegionLookResolver {
             floor = floor.toBuilder().setRoomInstanceId(corrected).build();
             continue;
           }
-          return compose(roomRead, entityRead, response.getRoom(), contents, deadline);
+          return compose(request, roomRead, entityRead, response.getRoom(), contents, deadline);
         } finally {
           contents.cancel(true);
         }
@@ -98,6 +102,7 @@ public final class RegionLookResolver {
   }
 
   private ResolveRegionLookResponse compose(
+      ResolveRegionLookRequest request,
       LookRead roomRead,
       LookRead entityRead,
       LookRoomSnapshot view,
@@ -144,10 +149,39 @@ public final class RegionLookResolver {
             viewId);
     checkTime(deadline);
     return ResolveRegionLookResponse.newBuilder()
-        .setLook(result)
+        .setLook(
+            result.toBuilder()
+                .setLongDescription(
+                    describe(request, floor.getRoomInstanceId(), result.getLongDescription())))
         .setWorld(view.getProof())
         .setEntity(entities.getProof())
         .build();
+  }
+
+  private static String describe(ResolveRegionLookRequest request, long room, String description) {
+    var lines = new ArrayList<String>();
+    if (!description.isEmpty()) lines.add(description);
+    // The original connection snapshot must never follow a World correction into a different room.
+    if (room == request.getFloor().getRoomInstanceId()) {
+      var seen = new HashSet<String>();
+      var names = new ArrayList<String>();
+      long extra = request.getOthers();
+      seen.add(request.getPlayer().getCharacterId());
+      for (var actor : request.getActorsList()) {
+        if (actor.getRoomInstanceId() != room
+            || actor.getCharacterId().isEmpty()
+            || !seen.add(actor.getCharacterId())) continue;
+        if (names.size() < 20)
+          names.add(RegionalWords.playerName(actor.getName()) + (actor.getAway() ? " (away)" : ""));
+        else extra++;
+      }
+      if (extra > 0) names.add(extra + (extra == 1 ? " other" : " others"));
+      if (!names.isEmpty())
+        lines.add(
+            RegionalWords.join(names, "and")
+                + (names.size() == 1 && extra <= 1 ? " is here." : " are here."));
+    }
+    return String.join("\n", lines);
   }
 
   private static void checkTime(Deadline deadline) {

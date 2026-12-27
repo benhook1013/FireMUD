@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.region;
 import static net.firedevops.firemud.gamesession.region.CommandSql.*;
 
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
@@ -37,13 +38,15 @@ final class RegionBatch {
       long revision,
       int ordinal,
       int cost,
-      long delay,
+      Long delay,
+      boolean speech,
+      String action,
       String effect,
       String refusal) {}
 
   static void prepareMemberJson() {
     // Exercise the same record serializer used by the seal, without opening a transaction.
-    json(List.of(new Member("", 0, 0, 0, 0, null, null)));
+    json(List.of(new Member("", 0, 0, 0, 0L, false, null, null, null)));
   }
 
   static Optional<Sealed> seal(DSLContext tx, PlanMovesRequest pick, PlanMovesResponse plans) {
@@ -63,10 +66,21 @@ final class RegionBatch {
     for (var r :
         tx.fetch(
             """
-            select c.*,uuidv7() as allocation from gs_region_command c
+            select c.*,a.room_instance_id,a.location_version,a.lifecycle_epoch,a.place_stale,
+                uuidv7() as allocation from gs_region_command c
             join jsonb_array_elements_text(?::jsonb) i(id) on c.command_id=i.id::uuid
+            -- Probe the locked actor by its full key. Flattening this join can scan a crowded
+            -- world once per picked command when PostgreSQL expects only a few actors.
+            cross join lateral (
+              select room_instance_id,location_version,lifecycle_epoch,place_stale
+              from gs_command_actor t
+              where (t.tenant_id,t.game_instance_id,t.namespace_id,t.actor_id)
+                  =(c.tenant_id,c.game_instance_id,c.namespace_id,c.actor_id)
+                and (t.region_id,t.region_epoch)=(c.region_id,c.region_epoch)
+              offset 0
+            ) a
             where (tenant_id,game_instance_id,region_id,region_epoch)=(?::uuid,?::uuid,?::uuid,?)
-              and state='WAITING' and first_tick<=? and lane='ACTION' and source_kind='PLAYER' and is_step
+              and state='WAITING' and first_tick<=? and lane='ACTION' and source_kind='PLAYER'
             """,
             json(ids),
             scope.getTenantId(),
@@ -89,22 +103,32 @@ final class RegionBatch {
       int ordinal = included.size();
       included.add(plan);
       String effect = plan.hasRoute() ? effects.get(key) : null;
-      if (effect != null)
+      if (plan.hasRoute())
         world.addMembers(
             SealedMove.newBuilder()
                 .setOrdinal(ordinal)
                 .setMove(move)
                 .setRoute(plan.getRoute())
                 .setEffectId(effect));
+      // Reconstitute the input from normalized_request. Keep the sealed place,
+      // the typed decision and the listener IDs without a second copy of speech.
+      String action = null;
+      if (move.hasAction()) {
+        var saved =
+            plan.toBuilder().setMove(PickedMove.newBuilder().setPlace(move.getPlace())).build();
+        action = Base64.getEncoder().encodeToString(saved.toByteArray());
+      }
       members.add(
           new Member(
               key,
               move.getCommandRevision(),
               ordinal,
               plan.getCost(),
-              plan.getStepDelayMs(),
+              plan.hasStepDelayMs() ? plan.getStepDelayMs() : null,
+              plan.hasSpeech(),
+              action,
               effect,
-              plan.hasRoute() ? null : plan.getRefusalReason()));
+              plan.hasRefusalReason() ? plan.getRefusalReason() : null));
     }
     Optional<MoveBatch> subset =
         world.getMembersCount() == 0
@@ -155,10 +179,11 @@ final class RegionBatch {
                 """
                 with sealed as (
                   update gs_region_command c set state='IN_BATCH',batch_id=?::uuid,ordinal=m.ordinal,
-                    plan_cost=m.cost,step_delay_ms=m.delay,effect_id=m.effect,
+                    plan_cost=m.cost,step_delay_ms=m.delay,effect_id=m.effect,speech=m.speech,
+                    action_plan=decode(m.action,'base64'),
                     plan_ordinal=case when m.effect is not null then 0 end,plan_refusal=m.refusal
                   from jsonb_to_recordset(?::jsonb) as m(command_id uuid,revision bigint,ordinal int,cost int,
-                      delay bigint,effect uuid,refusal text)
+                      delay bigint,effect uuid,refusal text,speech boolean,action text)
                   where (c.tenant_id,c.game_instance_id,c.region_id,c.region_epoch)=(?::uuid,?::uuid,?::uuid,?)
                     and c.command_id=m.command_id and c.command_revision=m.revision and c.state='WAITING'
                   returning c.*
@@ -224,6 +249,24 @@ final class RegionBatch {
     for (var row : rows) {
       int ordinal = plans.size();
       require(number(row, "ordinal") == ordinal);
+      if (row.get("action_plan") != null) {
+        MovePlan stored;
+        try {
+          stored = MovePlan.parseFrom(row.get("action_plan", byte[].class));
+        } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
+          throw new IllegalStateException("Invalid sealed action");
+        }
+        var picked = move(row, stored.getMove().getPlace());
+        var action = stored.toBuilder().setMove(picked).build();
+        require(
+            action.getCost() == number(row, "plan_cost")
+                && action.hasSpeech() == row.get("speech", Boolean.class)
+                && java.util.Objects.equals(
+                    action.hasRefusalReason() ? action.getRefusalReason() : null,
+                    text(row, "plan_refusal")));
+        plans.add(action);
+        continue;
+      }
       var move = move(row);
       var plan =
           MovePlan.newBuilder()
@@ -307,6 +350,7 @@ final class RegionBatch {
         } else if (answer.hasNever()) state = State.NEVER;
         else reason = answer.getRefusedReason();
       }
+      if (plan.hasSpeech()) state = State.APPLIED;
       long broken = 0;
       if (row.get("is_step", Boolean.class)) {
         require(state != State.APPLIED || version != null);
@@ -319,7 +363,16 @@ final class RegionBatch {
                     plan.getStepDelayMs(),
                     region.get("tick_interval_ms", Integer.class))
                 : 0;
-        steps.add(new Step(text(row, "namespace_id"), text(row, "actor_id"), broken, next));
+        steps.add(
+            new Step(
+                text(row, "namespace_id"),
+                text(row, "actor_id"),
+                broken,
+                next,
+                room,
+                version,
+                version == null ? null : plan.getRoute().getLifecycleEpoch(),
+                "STALE_ROUTE".equals(reason)));
       }
       var command = plan.getMove().getCommandId();
       ends.add(
@@ -335,8 +388,9 @@ final class RegionBatch {
               broken));
       outcomes.add(new Outcome(command, state, reason, Optional.ofNullable(version)));
     }
+    var lines = RegionAudience.lines(tx, batch, outcomes);
     if (!steps.isEmpty()) adjustSteps(tx, writer, tick, steps, ends);
-    CommandCompletion.archive(tx, ends, tick, true);
+    CommandCompletion.archive(tx, ends, tick, true, List.of(), lines);
     require(
         tx.execute(
                 "update gs_command_batch set finished_at=statement_timestamp(),world_manifest=null"
@@ -359,7 +413,15 @@ final class RegionBatch {
     return List.copyOf(outcomes);
   }
 
-  private record Step(String namespace_id, String actor_id, long broken, long next_tick) {}
+  private record Step(
+      String namespace_id,
+      String actor_id,
+      long broken,
+      long next_tick,
+      Long room,
+      Long version,
+      Long epoch,
+      boolean stale) {}
 
   private static void adjustSteps(
       DSLContext tx, RegionOwner writer, long tick, List<Step> steps, List<End> ends) {
@@ -370,9 +432,15 @@ final class RegionBatch {
             -- Join on the world's columns. As constants they invite a scan of the whole world.
             with steps as materialized (select ?::uuid as tenant_id,?::uuid as game_instance_id,s.*
               from jsonb_to_recordset(?::jsonb) as s(namespace_id uuid,actor_id uuid,
-                broken bigint,next_tick bigint)), changed as (
+                broken bigint,next_tick bigint,room bigint,version bigint,epoch bigint,stale boolean)), changed as (
               update gs_command_actor a set broken_path=greatest(a.broken_path,s.broken),
-                last_step_tick=case when s.broken=0 then ? else a.last_step_tick end
+                last_step_tick=case when s.broken=0 then ? else a.last_step_tick end,
+                place_stale=case when s.stale then true when s.room is not null then false else a.place_stale end,
+                (room_instance_id,location_version,lifecycle_epoch)=(
+                  select s.room,s.version,s.epoch where s.room is not null and
+                    (a.room_instance_id is null or (s.epoch,s.version)>(a.lifecycle_epoch,a.location_version))
+                  union all select a.room_instance_id,a.location_version,a.lifecycle_epoch
+                    where s.room is null or (s.epoch,s.version)<=(a.lifecycle_epoch,a.location_version))
               from steps s where (a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id)
                  =(s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id)
               returning a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id,s.broken,s.next_tick

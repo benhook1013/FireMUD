@@ -10,7 +10,7 @@
 CREATE SCHEMA measure_session;
 SET search_path = measure_session;
 -- Load the tables, indexes and retry guards. The fixture sets its own cutoff.
-\set session_ddl `awk '/^INSERT INTO gs_command_cutoff/ {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1094__region_commands.sql`
+\set session_ddl `awk '/^INSERT INTO gs_command_cutoff/ {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1094__region_commands.sql; awk '/^DO / && ++n==2 {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1095__region_actions.sql`
 SELECT replace(:'session_ddl', '${serviceSchema}', current_schema()) \gexec
 SELECT version();
 SELECT name, setting, unit FROM pg_settings

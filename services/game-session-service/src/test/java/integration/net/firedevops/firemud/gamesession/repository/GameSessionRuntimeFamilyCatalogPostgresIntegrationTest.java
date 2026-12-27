@@ -150,7 +150,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(32);
+      assertThat(catalog.catalogEpoch()).isEqualTo(33);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -285,7 +285,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1091",
               "catalog-installation:1092",
               "catalog-installation:1093",
-              "catalog-installation:1094")
+              "catalog-installation:1094",
+              "catalog-installation:1095")
           .noneMatch(identity ->
               identity.contains(":1057:")
                   || identity.contains(":1058:")
@@ -318,7 +319,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1091:")
                   || identity.contains(":1092:")
                   || identity.contains(":1093:")
-                  || identity.contains(":1094:"));
+                  || identity.contains(":1094:")
+                  || identity.contains(":1095:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -438,7 +440,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                 + " game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(32);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(33);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -599,7 +601,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1091",
               "1092",
               "1093",
-              "1094")) {
+              "1094",
+              "1095")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =
@@ -644,7 +647,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(32);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(33);
     }
   }
 
@@ -1416,7 +1419,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                 assertThat(failure.sqlState()).isEqualTo("23514");
                 assertThat(failure)
                     .hasMessageContaining(
-                        "An origin observation fence must bind its counted permit to current custody");
+                        "An origin observation fence must bind its counted permit to current"
+                            + " custody");
               });
       assertThat(
               f.dsl

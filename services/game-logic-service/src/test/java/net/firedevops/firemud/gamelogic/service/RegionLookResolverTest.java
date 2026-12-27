@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
+import net.firedevops.firemud.gamesession.v1.ConnectedActor;
 import net.firedevops.firemud.gamesession.v1.LookRead;
 import net.firedevops.firemud.worldmanagement.v1.LookRoomSnapshot;
 import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomResponse;
@@ -222,6 +223,70 @@ class RegionLookResolverTest {
               assertThat(failure.getStatus().getCode()).isEqualTo(code);
               assertThat(failure.getStatus().getDescription()).isNull();
             });
+  }
+
+  @Test
+  void showsConnectedPlayersAndLimitsNames() {
+    var resolver =
+        new RegionLookResolver(
+            (query, limit) -> completedFuture(room(query.getRead())),
+            (query, limit) -> completedFuture(entities(query.getRead())),
+            projection);
+    String start = "Still water.\n";
+    var bryn =
+        ConnectedActor.newBuilder()
+            .setName("Bryn")
+            .setRoomInstanceId(101)
+            .setCharacterId(java.util.UUID.randomUUID().toString())
+            .build();
+    var request =
+        LOOK.toBuilder()
+            .addActors(
+                bryn.toBuilder().setName("Ash").setCharacterId(LOOK.getPlayer().getCharacterId()))
+            .addActors(
+                bryn.toBuilder()
+                    .setRoomInstanceId(102)
+                    .setCharacterId(java.util.UUID.randomUUID().toString()))
+            .addActors(bryn);
+    assertThat(resolver.resolve(request.build()).getLook().getLongDescription())
+        .isEqualTo(start + "Bryn is here.");
+    request.setActors(2, bryn.toBuilder().setAway(true));
+    assertThat(resolver.resolve(request.build()).getLook().getLongDescription())
+        .isEqualTo(start + "Bryn (away) is here.");
+    request
+        .clearActors()
+        .addActors(
+            bryn.toBuilder().setName("Ash").setCharacterId(java.util.UUID.randomUUID().toString()))
+        .addActors(bryn);
+    assertThat(resolver.resolve(request.build()).getLook().getLongDescription())
+        .isEqualTo(start + "Ash and Bryn are here.");
+    for (int i = 0; i < 19; i++)
+      request.addActors(bryn.toBuilder().setCharacterId(java.util.UUID.randomUUID().toString()));
+    assertThat(resolver.resolve(request.setOthers(11).build()).getLook().getLongDescription())
+        .isEqualTo(start + "Ash" + ", Bryn".repeat(19) + " and 12 others are here.");
+  }
+
+  @Test
+  void correctedRoomDoesNotInheritNames() {
+    var resolver =
+        new RegionLookResolver(
+            (query, limit) ->
+                completedFuture(
+                    query.getRead().getFloor().getRoomInstanceId() == 101
+                        ? correction(102)
+                        : room(query.getRead())),
+            (query, limit) -> completedFuture(entities(query.getRead())),
+            projection);
+    var request =
+        LOOK.toBuilder()
+            .addActors(
+                ConnectedActor.newBuilder()
+                    .setName("Bryn")
+                    .setRoomInstanceId(101)
+                    .setCharacterId(java.util.UUID.randomUUID().toString()))
+            .setOthers(2)
+            .build();
+    assertThat(resolver.resolve(request).getLook().getLongDescription()).isEqualTo("Still water.");
   }
 
   private static LookRead read(ResolveRegionLookRequest request) {

@@ -234,8 +234,15 @@ public class TextCommandParser {
     return new ParsedCommandData(args, new TextCommandPayload.Tokens(args));
   }
 
+  private static int firstWhitespace(String value) {
+    for (int i = 0; i < value.length(); i++) {
+      if (Character.isWhitespace(value.charAt(i))) return i;
+    }
+    return -1;
+  }
+
   private List<String> extractSayMessage(String trimmed) {
-    int firstSpace = trimmed.indexOf(' ');
+    int firstSpace = firstWhitespace(trimmed);
     if (firstSpace < 0 || firstSpace == trimmed.length() - 1) {
       return List.of();
     }
@@ -256,7 +263,7 @@ public class TextCommandParser {
   }
 
   private List<String> extractTargetedCommunicationArguments(String trimmed) {
-    int firstSpace = trimmed.indexOf(' ');
+    int firstSpace = firstWhitespace(trimmed);
     if (firstSpace < 0 || firstSpace == trimmed.length() - 1) {
       return List.of();
     }
@@ -264,7 +271,7 @@ public class TextCommandParser {
     if (remainder.isEmpty()) {
       return List.of();
     }
-    int secondSpace = remainder.indexOf(' ');
+    int secondSpace = firstWhitespace(remainder);
     if (secondSpace < 0 || secondSpace == remainder.length() - 1) {
       return List.of(remainder);
     }

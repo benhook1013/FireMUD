@@ -7,7 +7,7 @@ CREATE SCHEMA contract_session;
 SET LOCAL search_path = contract_session;
 CREATE TABLE existing_data AS SELECT 42 AS value;
 -- Load the tables, indexes and retry guards. The fixture sets its own cutoff.
-\set session_ddl `awk '/^INSERT INTO gs_command_cutoff/ {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1094__region_commands.sql`
+\set session_ddl `awk '/^INSERT INTO gs_command_cutoff/ {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1094__region_commands.sql; awk '/^DO / && ++n==2 {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1095__region_actions.sql`
 SELECT replace(:'session_ddl', '${serviceSchema}', current_schema()) \gexec
 
 -- Adjacent 15-minute pieces using the high 48 bits of UUIDv7.

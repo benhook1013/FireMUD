@@ -11,7 +11,7 @@ option java_package = "net.firedevops.firemud.gamelogic.v1";
 option java_multiple_files = true;
 option java_outer_classname = "RegionPlanningProto";
 
-// Game Logic owns these messages. Both reads are for Game Session only.
+// Game Logic owns these messages. These calls are for Game Session only.
 service RegionPlanningService {
   rpc PlanMoves(PlanMovesRequest) returns (PlanMovesResponse);
   rpc ResolveRegionLook(ResolveRegionLookRequest) returns (ResolveRegionLookResponse);
@@ -20,6 +20,11 @@ service RegionPlanningService {
 message PlanMovesRequest {
   game_session.v1.CommandTurn turn = 1;
   repeated game_session.v1.PickedMove moves = 2;
+  repeated game_session.v1.ConnectedActor actors = 3;
+}
+
+message SpeechPlan {
+  repeated string listeners = 1;
 }
 
 message MovePlan {
@@ -27,9 +32,11 @@ message MovePlan {
   oneof decision {
     world_management.v1.MoveRoute route = 2;
     string refusal_reason = 3;
+    SpeechPlan speech = 7;
   }
   int32 cost = 4;
   optional int64 step_delay_ms = 5;
+  game_session.v1.RegionalLine presentation = 8;
 }
 
 message PlanMovesResponse {
@@ -43,6 +50,8 @@ message ResolveRegionLookRequest {
   game_session.v1.LookWorkSpan world = 3;
   game_session.v1.LookWorkSpan entity = 4;
   string preferred_locale = 5;
+  repeated game_session.v1.ConnectedActor actors = 6;
+  int32 others = 7;
 }
 
 message ResolveRegionLookResponse {
