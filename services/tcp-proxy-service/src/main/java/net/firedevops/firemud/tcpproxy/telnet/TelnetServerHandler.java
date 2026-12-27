@@ -1049,10 +1049,11 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
         ctx.close();
         return;
       }
-      written.addListener(ChannelFutureListener.CLOSE);
       if (written.isDone()) {
+        ctx.close();
         return;
       }
+      written.addListener(ChannelFutureListener.CLOSE);
       ScheduledFuture<?> deadline =
           ctx.executor()
               .schedule(

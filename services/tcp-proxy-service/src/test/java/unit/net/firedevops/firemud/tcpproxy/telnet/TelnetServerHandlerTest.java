@@ -2651,11 +2651,17 @@ class TelnetServerHandlerTest {
         new EmbeddedChannel(hold, undirectedHandler(new CompletableFuture<>()));
     channel.freezeTime();
     channel.outboundMessages().clear();
+    // Stall a local write just before the first-command cutoff. Otherwise its own
+    // unread-output deadline wins long before the final DISCONNECT is attempted.
+    long beforeCutoff = TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis() - 1;
+    channel.advanceTimeBy(
+        TelnetServerHandler.FIRST_COMMAND_TIMEOUT.toMillis() - beforeCutoff, MILLISECONDS);
+    channel.runScheduledPendingTasks();
     stallLocal.set(true);
     channel.writeInbound("HELP\r\n");
     assertThat(local.get()).isNotNull();
     assertTrue(channel.isWritable());
-    channel.advanceTimeBy(TelnetServerHandler.FIRST_COMMAND_TIMEOUT.toMillis(), MILLISECONDS);
+    channel.advanceTimeBy(beforeCutoff, MILLISECONDS);
     channel.runScheduledPendingTasks();
     assertThat(disconnect.get()).isNotNull();
     assertTrue(channel.isOpen());
