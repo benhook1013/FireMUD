@@ -152,13 +152,31 @@ public final class AuthenticatedDirectTextCommandReceiver {
   }
 
   public TextCommandInterpretationResult receive(WebSocketSession socket, TextCommand command) {
+    return receive(socket, command, () -> false).orElseThrow();
+  }
+
+  /** Count the command once. A region that takes it will deliver its own answer. */
+  Optional<TextCommandInterpretationResult> receive(
+      WebSocketSession socket, TextCommand command, BooleanSupplier receiveRegional) {
     final AuthenticatedDirectTextSessions.Connection connection;
-    final OrdinaryGameplayAdmissionOwner ordinary;
     try {
       connection = sessions.require(socket);
-      if (!connection.touch()) {
-        return failure("RATE_LIMIT", "Too many commands at once; wait a moment");
-      }
+    } catch (RuntimeException unavailable) {
+      return Optional.of(failure("UNAVAILABLE", "Authenticated gameplay authority unavailable"));
+    }
+    if (!connection.touch()) {
+      return Optional.of(failure("RATE_LIMIT", "Too many commands at once; wait a moment"));
+    }
+    if (receiveRegional.getAsBoolean()) return Optional.empty();
+    return Optional.of(receiveLocal(socket, command, connection));
+  }
+
+  private TextCommandInterpretationResult receiveLocal(
+      WebSocketSession socket,
+      TextCommand command,
+      AuthenticatedDirectTextSessions.Connection connection) {
+    final OrdinaryGameplayAdmissionOwner ordinary;
+    try {
       ordinary = ordinaryOwner();
     } catch (RuntimeException unavailable) {
       return failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
