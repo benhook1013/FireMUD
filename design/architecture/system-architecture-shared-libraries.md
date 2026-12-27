@@ -103,7 +103,7 @@ Structured logging is available via `LoggingUtil`:
 private static final Logger logger = LoggingUtil.getLogger(MyClass.class);
 ```
 
-The checked-in `JwtUtil` is a current HMAC signing/verifying helper and must not be described as live JWKS verification. Target shared verification consumes Account-published JWKS, while Account owns issuance and delegates private-key operations to approved non-exportable signer custody rather than exporting signing material or making shared utilities token issuers.
+`JwtUtil` signs and verifies tokens with an HMAC key. It and `AccountAsymmetricJwtVerifier` accept only uncompressed tokens. Target shared verification consumes Account-published JWKS, while Account owns issuance and delegates private-key operations to approved non-exportable signer custody rather than exporting signing material or making shared utilities token issuers.
 
 ## Short Synchronous Saga Orchestration
 

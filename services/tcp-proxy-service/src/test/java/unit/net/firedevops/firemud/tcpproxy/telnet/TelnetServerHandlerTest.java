@@ -194,6 +194,18 @@ class TelnetServerHandlerTest {
     };
   }
 
+  private static ChannelHandlerContext contextWithCompletedWrites() {
+    ChannelFuture completed = mock(ChannelFuture.class);
+    when(completed.isDone()).thenReturn(true);
+    when(completed.isSuccess()).thenReturn(true);
+    return mock(
+        ChannelHandlerContext.class,
+        invocation -> {
+          if ("writeAndFlush".equals(invocation.getMethod().getName())) return completed;
+          return Mockito.RETURNS_DEFAULTS.answer(invocation);
+        });
+  }
+
   @Test
   void bufferedInputFlushedOnWebSocketConnect() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
@@ -209,7 +221,7 @@ class TelnetServerHandlerTest {
                 realmSlug,
                 pointerVersion,
                 listener) -> new CompletableFuture<>());
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     when(ctx.channel()).thenReturn(channel);
     when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
@@ -236,7 +248,7 @@ class TelnetServerHandlerTest {
     CompletableFuture<WebSocket> pendingConnection = new CompletableFuture<>();
     TelnetServerHandler handler =
         newHandler(registry, false, capturingConnector(listenerRef, pendingConnection));
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     EventExecutor executor = mock(EventExecutor.class);
     when(ctx.channel()).thenReturn(channel);
@@ -266,7 +278,7 @@ class TelnetServerHandlerTest {
     CompletableFuture<WebSocket> pendingConnection = new CompletableFuture<>();
     TelnetServerHandler handler =
         newHandler(registry, false, capturingConnector(listenerRef, pendingConnection));
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture closeFuture = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
@@ -274,7 +286,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(closeFuture);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(closeFuture);
       when(closeFuture.addListener(any(ChannelFutureListener.class))).thenReturn(closeFuture);
 
       handler.channelActive(ctx);
@@ -298,7 +310,7 @@ class TelnetServerHandlerTest {
   @Test
   void failedGatewayConnectionDoesNotRetainCommandWhenClosingInline() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture closeFuture = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
@@ -306,7 +318,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(closeFuture);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(closeFuture);
       when(closeFuture.addListener(any(ChannelFutureListener.class))).thenReturn(closeFuture);
       TelnetServerHandler handler =
           new TelnetServerHandler(
@@ -344,7 +356,7 @@ class TelnetServerHandlerTest {
   @Test
   void unknownCaGatewayHandshakeIsReportedAsPolicyViolation() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture closeFuture = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
@@ -352,7 +364,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(closeFuture);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(closeFuture);
       when(closeFuture.addListener(any(ChannelFutureListener.class))).thenReturn(closeFuture);
       TelnetServerHandler handler =
           newHandler(
@@ -398,7 +410,7 @@ class TelnetServerHandlerTest {
                 pointerVersion,
                 listener) ->
                 CompletableFuture.failedFuture(new IllegalStateException("should not connect")));
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture future = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
@@ -406,7 +418,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(future);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(future);
       when(future.addListener(any(ChannelFutureListener.class))).thenReturn(future);
 
       handler.channelActive(ctx);
@@ -424,13 +436,13 @@ class TelnetServerHandlerTest {
   void connectionWritesInitialGuidanceWhenGameplayPathIsReady() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     TelnetServerHandler handler = newHandler(registry, false);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
-      when(ctx.writeAndFlush(any())).thenReturn(null);
+
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
 
       handler.channelActive(ctx);
@@ -451,14 +463,14 @@ class TelnetServerHandlerTest {
   void helpCommandReprintsInitialGuidance() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     TelnetServerHandler handler = newHandler(registry, false);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     EventExecutor executor = mock(EventExecutor.class);
     when(executor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class)))
         .thenReturn(mockScheduledFutureTyped());
     when(ctx.channel()).thenReturn(channel);
     when(ctx.executor()).thenReturn(executor);
-    when(ctx.writeAndFlush(any())).thenReturn(null);
+
     when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
 
     handler.channelActive(ctx);
@@ -491,7 +503,7 @@ class TelnetServerHandlerTest {
                 realmSlug,
                 pointerVersion,
                 listener) -> new CompletableFuture<>());
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     when(ctx.channel()).thenReturn(channel);
     when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
@@ -508,7 +520,7 @@ class TelnetServerHandlerTest {
   void disconnectWaitsForLockProtectedSendInitiation() throws Exception {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     TelnetServerHandler handler = newHandler(registry, false);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     when(ctx.channel()).thenReturn(channel);
     when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
@@ -577,13 +589,13 @@ class TelnetServerHandlerTest {
         };
     TelnetServerHandler handler =
         newHandler(registry, false, capturingConnector(listenerRef, pendingConnection));
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
-      when(ctx.writeAndFlush(any())).thenReturn(null);
+
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
 
       handler.channelActive(ctx);
@@ -637,13 +649,13 @@ class TelnetServerHandlerTest {
               }
               return pendingConnection;
             });
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
-      when(ctx.writeAndFlush(any())).thenReturn(null);
+
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
 
       CompletableFuture<Void> activation =
@@ -664,7 +676,7 @@ class TelnetServerHandlerTest {
   void socketAttachedAfterCloseStartedIsDetachedAndAborted() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     TelnetServerHandler handler = newHandler(registry, false);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
@@ -703,14 +715,13 @@ class TelnetServerHandlerTest {
               listenerRef.set(listener);
               return new CompletableFuture<>();
             });
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(null);
 
       handler.channelActive(ctx);
       handler.channelInactive(ctx);
@@ -741,14 +752,14 @@ class TelnetServerHandlerTest {
         };
     TelnetServerHandler handler =
         newHandler(registry, false, capturingConnector(listenerRef, pendingConnection));
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture closeFuture = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
-      when(ctx.writeAndFlush(any())).thenReturn(closeFuture);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(closeFuture);
       when(closeFuture.addListener(any(ChannelFutureListener.class))).thenReturn(closeFuture);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
 
@@ -774,7 +785,7 @@ class TelnetServerHandlerTest {
     CompletableFuture<WebSocket> pendingConnection = new CompletableFuture<>();
     TelnetServerHandler handler =
         newHandler(registry, false, capturingConnector(listenerRef, pendingConnection));
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture closeFuture = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
@@ -782,7 +793,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(closeFuture);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(closeFuture);
       when(closeFuture.addListener(any(ChannelFutureListener.class))).thenReturn(closeFuture);
 
       handler.channelActive(ctx);
@@ -808,7 +819,7 @@ class TelnetServerHandlerTest {
   @SuppressWarnings("unchecked")
   void unacknowledgedGatewayCloseAbortsAfterGracePeriod() throws Exception {
     TelnetServerHandler handler = newHandler(new SimpleMeterRegistry(), false);
-    ChannelHandlerContext context = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext context = contextWithCompletedWrites();
     EventExecutor executor = mock(EventExecutor.class);
     ScheduledFuture<?> task = mock(ScheduledFuture.class);
     WebSocket socket = mock(WebSocket.class);
@@ -834,7 +845,7 @@ class TelnetServerHandlerTest {
   void acknowledgedGatewayCloseCancelsFallbackAndLateFallbackCannotAbortReplacement()
       throws Exception {
     TelnetServerHandler handler = newHandler(new SimpleMeterRegistry(), false);
-    ChannelHandlerContext context = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext context = contextWithCompletedWrites();
     EventExecutor executor = mock(EventExecutor.class);
     ScheduledFuture<?> task = mock(ScheduledFuture.class);
     WebSocket socket = mock(WebSocket.class);
@@ -865,7 +876,7 @@ class TelnetServerHandlerTest {
   @SuppressWarnings("unchecked")
   void replacingGatewayCloseAbortsPreviousPendingFallback() throws Exception {
     TelnetServerHandler handler = newHandler(new SimpleMeterRegistry(), false);
-    ChannelHandlerContext context = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext context = contextWithCompletedWrites();
     EventExecutor executor = mock(EventExecutor.class);
     ScheduledFuture<?> task = mock(ScheduledFuture.class);
     ScheduledFuture<?> replacementTask = mock(ScheduledFuture.class);
@@ -908,7 +919,7 @@ class TelnetServerHandlerTest {
   @SuppressWarnings("unchecked")
   void gatewayCloseAbortsImmediatelyWhenFallbackSchedulingIsRejected() throws Exception {
     TelnetServerHandler handler = newHandler(new SimpleMeterRegistry(), false);
-    ChannelHandlerContext context = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext context = contextWithCompletedWrites();
     EventExecutor executor = mock(EventExecutor.class);
     WebSocket socket = mock(WebSocket.class);
     when(context.executor()).thenReturn(executor);
@@ -942,7 +953,7 @@ class TelnetServerHandlerTest {
                 listener) -> {
               throw new IllegalStateException("connector failed before returning a future");
             });
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture closeFuture = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
@@ -950,7 +961,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(closeFuture);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(closeFuture);
       when(closeFuture.addListener(any(ChannelFutureListener.class))).thenReturn(closeFuture);
 
       handler.channelActive(ctx);
@@ -979,7 +990,7 @@ class TelnetServerHandlerTest {
                 realmSlug,
                 pointerVersion,
                 listener) -> new CompletableFuture<>());
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     AtomicBoolean closeWhileHoldingBufferLifecycleLock = new AtomicBoolean();
@@ -1055,7 +1066,7 @@ class TelnetServerHandlerTest {
                 pointerVersion,
                 listener) -> new CompletableFuture<>(),
             1);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
@@ -1096,7 +1107,7 @@ class TelnetServerHandlerTest {
                 pointerVersion,
                 listener) -> new CompletableFuture<>(),
             1);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
@@ -1137,7 +1148,7 @@ class TelnetServerHandlerTest {
                 pointerVersion,
                 listener) -> new CompletableFuture<>(),
             1);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture closeFuture = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     WebSocket gateway = mock(WebSocket.class);
@@ -1147,7 +1158,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(closeFuture);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(closeFuture);
       when(closeFuture.addListener(any(ChannelFutureListener.class))).thenReturn(closeFuture);
       when(gateway.sendText(anyString(), eq(true))).thenReturn(sendFuture);
 
@@ -1187,7 +1198,7 @@ class TelnetServerHandlerTest {
                 pointerVersion,
                 listener) -> new CompletableFuture<>(),
             1);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture closeFuture = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
@@ -1195,7 +1206,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(closeFuture);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(closeFuture);
       when(closeFuture.addListener(any(ChannelFutureListener.class))).thenReturn(closeFuture);
 
       handler.channelActive(ctx);
@@ -1217,7 +1228,7 @@ class TelnetServerHandlerTest {
   void unsupportedTelnetCommandsAreDropped() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     TelnetServerHandler handler = newHandler(registry, false);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     when(ctx.channel()).thenReturn(channel);
     when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
@@ -1238,7 +1249,7 @@ class TelnetServerHandlerTest {
   void applicationInputUsesHiddenBootstrapDefaults() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     TelnetServerHandler handler = newHandler(registry, false);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     when(ctx.channel()).thenReturn(channel);
     when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
@@ -1256,7 +1267,7 @@ class TelnetServerHandlerTest {
   void controlCharactersAreRemoved() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     TelnetServerHandler handler = newHandler(registry, false);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     when(ctx.channel()).thenReturn(channel);
     when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
@@ -1294,7 +1305,7 @@ class TelnetServerHandlerTest {
               WebSocket ws = mock(WebSocket.class);
               return CompletableFuture.completedFuture(ws);
             });
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     when(ctx.channel()).thenReturn(channel);
     DefaultEventExecutor executor = new DefaultEventExecutor();
@@ -1314,7 +1325,7 @@ class TelnetServerHandlerTest {
   void emptyAfterSanitizeIsIgnored() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     TelnetServerHandler handler = newHandler(registry, false);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     when(ctx.channel()).thenReturn(channel);
     when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
@@ -1334,8 +1345,7 @@ class TelnetServerHandlerTest {
   void repliesToSupportedDoWithWill() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     TelnetServerHandler handler = newHandler(registry, false);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
-    Mockito.when(ctx.writeAndFlush(any())).thenReturn(null);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
 
     handler.setWebSocket(stubWebSocket());
 
@@ -1368,8 +1378,8 @@ class TelnetServerHandlerTest {
                 realmSlug,
                 pointerVersion,
                 listener) -> CompletableFuture.completedFuture(mock(WebSocket.class)));
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
-    Mockito.when(ctx.writeAndFlush(any())).thenReturn(null);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
+
     WebSocket ws = mock(WebSocket.class);
     CompletableFuture<WebSocket> future = CompletableFuture.completedFuture(ws);
     org.mockito.Mockito.when(ws.sendText(anyString(), eq(true))).thenReturn(future);
@@ -1390,8 +1400,7 @@ class TelnetServerHandlerTest {
   void mcpNegotiationAdvertisedWhenEnabled() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     TelnetServerHandler handler = newHandler(registry, true);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
-    Mockito.when(ctx.writeAndFlush(any())).thenReturn(null);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
 
     handler.setWebSocket(stubWebSocket());
 
@@ -1405,8 +1414,8 @@ class TelnetServerHandlerTest {
   void unsupportedDoNegotiationRespondsWithWontAndCounts() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     TelnetServerHandler handler = newHandler(registry, false);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
-    Mockito.when(ctx.writeAndFlush(any())).thenReturn(null);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
+
     WebSocket ws = mock(WebSocket.class);
     CompletableFuture<WebSocket> future = CompletableFuture.completedFuture(ws);
     org.mockito.Mockito.when(ws.sendText(anyString(), eq(true))).thenReturn(future);
@@ -1432,8 +1441,8 @@ class TelnetServerHandlerTest {
   void unsupportedWillNegotiationRespondsWithDontAndCounts() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     TelnetServerHandler handler = newHandler(registry, false);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
-    Mockito.when(ctx.writeAndFlush(any())).thenReturn(null);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
+
     WebSocket ws = mock(WebSocket.class);
     CompletableFuture<WebSocket> future = CompletableFuture.completedFuture(ws);
     org.mockito.Mockito.when(ws.sendText(anyString(), eq(true))).thenReturn(future);
@@ -1469,7 +1478,7 @@ class TelnetServerHandlerTest {
             "demo",
             "production",
             "1");
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
@@ -1503,7 +1512,7 @@ class TelnetServerHandlerTest {
             null,
             null,
             null);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
@@ -1536,7 +1545,7 @@ class TelnetServerHandlerTest {
             "demo",
             "production",
             "");
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
@@ -1570,7 +1579,7 @@ class TelnetServerHandlerTest {
             "demo",
             "production",
             "0");
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
@@ -1622,7 +1631,7 @@ class TelnetServerHandlerTest {
             "demo",
             "production",
             "1");
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
@@ -1675,7 +1684,7 @@ class TelnetServerHandlerTest {
             "demo",
             "production",
             "1");
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     EventExecutor executor = mock(EventExecutor.class);
     when(ctx.channel()).thenReturn(channel);
@@ -1763,14 +1772,14 @@ class TelnetServerHandlerTest {
             "production",
             "1");
 
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture future = mock(ChannelFuture.class);
     when(future.addListener(any(ChannelFutureListener.class))).thenReturn(future);
     Channel channel = writableChannel();
     when(ctx.channel()).thenReturn(channel);
     when(ctx.executor()).thenReturn(executor);
     when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-    when(ctx.writeAndFlush(any())).thenReturn(future);
+    when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(future);
 
     handler.channelActive(ctx);
     handler.channelRead0(ctx, "look");
@@ -1818,7 +1827,7 @@ class TelnetServerHandlerTest {
             "production",
             "1");
 
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture future = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
@@ -1826,7 +1835,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(future);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(future);
       when(future.addListener(any(ChannelFutureListener.class))).thenReturn(future);
 
       handler.channelActive(ctx);
@@ -1880,7 +1889,7 @@ class TelnetServerHandlerTest {
             "production",
             "1");
 
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture future = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
@@ -1888,7 +1897,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(future);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(future);
       when(future.addListener(any(ChannelFutureListener.class))).thenReturn(future);
 
       handler.channelActive(ctx);
@@ -1944,7 +1953,7 @@ class TelnetServerHandlerTest {
               listener.onOpen(ws);
               return CompletableFuture.completedFuture(ws);
             });
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture future = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
@@ -1952,7 +1961,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(future);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(future);
       when(future.addListener(any(ChannelFutureListener.class))).thenReturn(future);
 
       handler.channelActive(ctx);
@@ -2002,7 +2011,7 @@ class TelnetServerHandlerTest {
             "production",
             "1");
 
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture future = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
@@ -2010,7 +2019,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(future);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(future);
       when(future.addListener(any(ChannelFutureListener.class))).thenReturn(future);
 
       handler.channelActive(ctx);
@@ -2064,7 +2073,7 @@ class TelnetServerHandlerTest {
             "production",
             "1");
 
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture future = mock(ChannelFuture.class);
     when(future.addListener(any(ChannelFutureListener.class))).thenReturn(future);
     Channel channel = writableChannel();
@@ -2073,7 +2082,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(future);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(future);
 
       handler.channelActive(ctx);
       listenerRef.get().onClose(stubWebSocket(), 1011, "internal_error");
@@ -2115,14 +2124,13 @@ class TelnetServerHandlerTest {
               return CompletableFuture.completedFuture(gateway);
             },
             64);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(null);
 
       handler.channelActive(ctx);
       Mockito.clearInvocations(ctx);
@@ -2169,7 +2177,7 @@ class TelnetServerHandlerTest {
               return CompletableFuture.completedFuture(gateway);
             },
             64);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture closeFuture = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
@@ -2177,7 +2185,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(closeFuture);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(closeFuture);
       when(closeFuture.addListener(any(ChannelFutureListener.class))).thenReturn(closeFuture);
 
       handler.channelActive(ctx);
@@ -2219,14 +2227,13 @@ class TelnetServerHandlerTest {
               return CompletableFuture.completedFuture(gateway);
             },
             64);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(null);
 
       String prefix = "a".repeat(TelnetServerHandler.MAX_GATEWAY_TEXT_BYTES - 4);
       handler.channelActive(ctx);
@@ -2263,7 +2270,7 @@ class TelnetServerHandlerTest {
               return CompletableFuture.completedFuture(gateway);
             },
             64);
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture closeFuture = mock(ChannelFuture.class);
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
@@ -2271,7 +2278,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(closeFuture);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(closeFuture);
       when(closeFuture.addListener(any(ChannelFutureListener.class))).thenReturn(closeFuture);
 
       String prefix = "a".repeat(TelnetServerHandler.MAX_GATEWAY_TEXT_BYTES - 3);
@@ -2325,7 +2332,7 @@ class TelnetServerHandlerTest {
             "production",
             "1");
 
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     ChannelFuture future = mock(ChannelFuture.class);
     when(future.addListener(any(ChannelFutureListener.class))).thenReturn(future);
     Channel channel = writableChannel();
@@ -2334,7 +2341,7 @@ class TelnetServerHandlerTest {
       when(ctx.channel()).thenReturn(channel);
       when(ctx.executor()).thenReturn(executor);
       when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
-      when(ctx.writeAndFlush(any())).thenReturn(future);
+      when(ctx.writeAndFlush(startsWith("DISCONNECT "))).thenReturn(future);
 
       handler.channelActive(ctx);
       listenerRef.get().onClose(stubWebSocket(), 1006, "");
@@ -2374,7 +2381,7 @@ class TelnetServerHandlerTest {
             "demo",
             "production",
             "1");
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    ChannelHandlerContext ctx = contextWithCompletedWrites();
     Channel channel = writableChannel();
     DefaultEventExecutor executor = new DefaultEventExecutor();
     try {
@@ -2613,7 +2620,7 @@ class TelnetServerHandlerTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"stalled", "success", "failure"})
+  @ValueSource(strings = {"stalled", "both stalled", "success", "failure"})
   void aFinalDisconnectBelowTheWatermarkCannotRetainAConnection(String completion) {
     var stallLocal = new AtomicBoolean();
     var local = new AtomicReference<ChannelPromise>();
@@ -2644,25 +2651,35 @@ class TelnetServerHandlerTest {
         new EmbeddedChannel(hold, undirectedHandler(new CompletableFuture<>()));
     channel.freezeTime();
     channel.outboundMessages().clear();
+    // Half the HELP write budget remains when the final DISCONNECT is queued.
+    long beforeCutoff = TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis() / 2;
+    channel.advanceTimeBy(
+        TelnetServerHandler.FIRST_COMMAND_TIMEOUT.toMillis() - beforeCutoff, MILLISECONDS);
+    channel.runScheduledPendingTasks();
     stallLocal.set(true);
     channel.writeInbound("HELP\r\n");
     assertThat(local.get()).isNotNull();
     assertTrue(channel.isWritable());
-    channel.advanceTimeBy(TelnetServerHandler.FIRST_COMMAND_TIMEOUT.toMillis(), MILLISECONDS);
+    channel.advanceTimeBy(beforeCutoff, MILLISECONDS);
     channel.runScheduledPendingTasks();
     assertThat(disconnect.get()).isNotNull();
     assertTrue(channel.isOpen());
     assertTrue(channel.isWritable());
 
-    if ("stalled".equals(completion)) {
-      channel.advanceTimeBy(
-          TelnetServerHandler.DISCONNECT_WRITE_TIMEOUT.toMillis() - 1, MILLISECONDS);
+    boolean bothStalled = "both stalled".equals(completion);
+    if (!bothStalled) local.get().setSuccess();
+    if (bothStalled || "stalled".equals(completion)) {
+      // Queuing DISCONNECT cannot extend the deadline of an earlier pending answer.
+      long remaining =
+          bothStalled
+              ? TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis() - beforeCutoff
+              : TelnetServerHandler.DISCONNECT_WRITE_TIMEOUT.toMillis();
+      channel.advanceTimeBy(remaining - 1, MILLISECONDS);
       channel.runScheduledPendingTasks();
       assertTrue(channel.isOpen());
       channel.advanceTimeBy(1, MILLISECONDS);
       channel.runScheduledPendingTasks();
     } else {
-      local.get().setSuccess();
       if ("success".equals(completion)) {
         disconnect.get().setSuccess();
       } else {
@@ -2845,6 +2862,10 @@ class TelnetServerHandlerTest {
       AtomicInteger credits) {}
 
   private StalledGateway stalledGateway() {
+    return stalledPlayerWrite("a room\n");
+  }
+
+  private StalledGateway stalledPlayerWrite(String textPrefix) {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     var listener = new AtomicReference<WebSocket.Listener>();
     WebSocket socket = mock(WebSocket.class);
@@ -2857,11 +2878,12 @@ class TelnetServerHandlerTest {
         .when(socket)
         .request(anyLong());
     var unfinished = new AtomicReference<ChannelPromise>();
+    var armed = new AtomicBoolean();
     var hold =
         new ChannelOutboundHandlerAdapter() {
           @Override
           public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
-            if ("a room\n".equals(msg)) {
+            if (armed.get() && msg instanceof String text && text.startsWith(textPrefix)) {
               assertThat(unfinished.compareAndSet(null, promise)).isTrue();
               return;
             }
@@ -2879,6 +2901,7 @@ class TelnetServerHandlerTest {
     EmbeddedChannel channel = new EmbeddedChannel(hold, handler);
     channel.freezeTime();
     channel.outboundMessages().clear();
+    armed.set(true);
     listener.get().onOpen(socket);
     assertEquals(1, credits.get());
     return new StalledGateway(channel, registry, socket, listener.get(), unfinished, credits);
@@ -2955,6 +2978,64 @@ class TelnetServerHandlerTest {
     assertEquals(
         0.0,
         fixture.registry().counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
+    fixture.channel().finishAndReleaseAll();
+  }
+
+  @Test
+  void aPendingHelpWriteBelowTheWatermarkHasItsOwnDeadline() {
+    StalledGateway fixture = stalledPlayerWrite("OK CONNECTED\n");
+    fixture.channel().writeInbound("HELP\r\n");
+    assertThat(fixture.unfinished().get()).isNotNull();
+    assertTrue(fixture.channel().isWritable());
+    fixture
+        .channel()
+        .advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis() - 1, MILLISECONDS);
+    fixture.channel().runScheduledPendingTasks();
+    assertTrue(fixture.channel().isOpen());
+    assertEquals(1, fixture.credits().get());
+    fixture.channel().advanceTimeBy(1, MILLISECONDS);
+    fixture.channel().runScheduledPendingTasks();
+    assertFalse(fixture.channel().isOpen());
+    fixture.unfinished().get().trySuccess();
+    fixture.channel().runPendingTasks();
+    assertEquals(1, fixture.credits().get());
+    assertEquals(
+        1.0,
+        fixture.registry().counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
+    fixture.channel().finishAndReleaseAll();
+  }
+
+  @Test
+  void aFailedHelpWriteClosesWithoutReplenishingGatewayDemand() {
+    StalledGateway fixture = stalledPlayerWrite("OK CONNECTED\n");
+    fixture.channel().writeInbound("HELP\r\n");
+    fixture.unfinished().get().setFailure(new java.io.IOException("write failed"));
+    fixture.channel().runPendingTasks();
+    assertFalse(fixture.channel().isOpen());
+    assertEquals(1, fixture.credits().get());
+    assertEquals(1.0, fixture.registry().counter("discarded").count());
+    fixture
+        .channel()
+        .advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis(), MILLISECONDS);
+    fixture.channel().runScheduledPendingTasks();
+    assertEquals(
+        0.0,
+        fixture.registry().counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
+    fixture.channel().finishAndReleaseAll();
+  }
+
+  @Test
+  void aCompletedHelpWriteCancelsItsDeadlineWithoutReplenishingGatewayDemand() {
+    StalledGateway fixture = stalledPlayerWrite("OK CONNECTED\n");
+    fixture.channel().writeInbound("HELP\r\n");
+    fixture.unfinished().get().setSuccess();
+    fixture.channel().runPendingTasks();
+    fixture
+        .channel()
+        .advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis(), MILLISECONDS);
+    fixture.channel().runScheduledPendingTasks();
+    assertTrue(fixture.channel().isOpen());
+    assertEquals(1, fixture.credits().get());
     fixture.channel().finishAndReleaseAll();
   }
 
