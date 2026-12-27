@@ -1538,6 +1538,52 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
+  void exactFinalCapturedAtRedisDispatchIsRefusedAfterSettlement() throws Exception {
+    try (Session session = playableDevSession()) {
+      UUID attempt = session.gs.decisionId();
+      var captured =
+          new java.util.concurrent.atomic.AtomicReference<
+              CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture.DelayedFinal>();
+      assertThatThrownBy(() ->
+              session.gs.completeCapturingFinal(
+                  delayed -> {
+                    if (!captured.compareAndSet(null, delayed)) {
+                      delayed.close();
+                      throw new AssertionError("FINAL dispatch was captured twice");
+                    }
+                  },
+                  session.client,
+                  session.jwks,
+                  session.jwt,
+                  System.currentTimeMillis() + 10_000L,
+                  session.capacityClient,
+                  session.capacityRequest))
+          .isInstanceOf(RuntimeException.class);
+      try (var delayed = captured.get()) {
+        assertThat(delayed).as("FINAL reached the actual EVALSHA dispatch boundary").isNotNull();
+        assertThat(session.capacityUnits()).containsExactly(1L, 0L);
+        session.awaitLeaseExpiry(session.lease);
+        session.awaitReservationExpiry();
+        session.gs.expiredSettlement(session.client).settle(attempt);
+        assertThat(session.transitionStatus()).isEqualTo("ABORTED");
+        assertThat(session.gs.servingIndexImage()).isEmpty();
+        assertThat(session.capacityUnits()).containsExactly(0L, 0L);
+
+        // Release the exact already-authorized request without repeating any local check.
+        assertThat(delayed.dispatch()).isIn(-1L, 7L);
+        assertThat(session.transitionStatus()).isEqualTo("ABORTED");
+        assertThat(session.gs.servingIndexImage()).isEmpty();
+        assertThat(session.capacityUnits()).containsExactly(0L, 0L);
+
+        var second = session.gs.prepareReturningAdmission("returning");
+        var returned = completeSecond(session, second, session.prepareSecondCapacityRequest(second));
+        assertPhysicalSession(second.physicalSession(), returned);
+        assertThat(session.capacityUnits()).containsExactly(1L, 0L);
+      }
+    }
+  }
+
+  @Test
   void aFinalThatAppliedFirstIsNeverSettled() throws Exception {
     try (Session session = playableDevSession();
         var caller = Executors.newVirtualThreadPerTaskExecutor()) {
