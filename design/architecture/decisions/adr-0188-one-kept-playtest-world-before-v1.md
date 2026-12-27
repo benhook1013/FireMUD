@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed - Pending Human Review
+Accepted
 
 ## Implementation Status
 
@@ -16,16 +16,16 @@ Not implemented. The server tooling is in [`dev-tools/hosted/playtest`](../../..
 
 ## Decision Record
 
-- Human review status: Pending
-- Human review date: Not yet reviewed
-- Human review disposition: Pending
-- Review source: `AI-AUTHORED-PENDING`
+- Human review status: Completed
+- Human review date: 2026-12-27
+- Human review disposition: Accepted
+- Review source: `PLAYTEST-WORLD-01`
 - Decision date: 2026-12-26
 - Decision key: `PLAYTEST-WORLD-01`
 - Primary capability: `PO-4.4` smoke, canary, incident evidence, and architecture conformance proof
 - Affected capabilities: `SF-2.3`, `AR-1.5`
 - Decision owner: FireMUD human product and architecture owner
-- Consultation: the owner requested an ongoing playtest on 2026-12-26 and agreed on the direction for keeping its data on 2026-12-27. The wording awaits human review.
+- Consultation: the owner requested an ongoing playtest on 2026-12-26 and approved this update and recovery policy for the playtest server only on 2026-12-27.
 
 ## Context
 

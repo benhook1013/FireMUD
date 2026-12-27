@@ -697,7 +697,7 @@ ADR_ALLOCATION_EXPECTATIONS = {
         "SF-1", "Accepted", "PO-2", "PO-3", "PO-4"
     ),
     "design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md": adr_allocation(
-        "SF-2", "Proposed - Pending Human Review", "AR-1", "PO-4"
+        "SF-2", "Accepted", "AR-1", "PO-4"
     ),
     "design/architecture/decisions/adr-0186-volatile-combat-bookkeeping-and-per-tick-hp.md": adr_allocation(
         "GR-4", "Accepted", "GR-1", "GR-3", "SF-2"
@@ -706,7 +706,7 @@ ADR_ALLOCATION_EXPECTATIONS = {
         "SF-2", "Accepted", "GR-1", "PO-4"
     ),
     "design/architecture/decisions/adr-0188-one-kept-playtest-world-before-v1.md": adr_allocation(
-        "PO-4", "Proposed - Pending Human Review", "SF-2", "AR-1"
+        "PO-4", "Accepted", "SF-2", "AR-1"
     ),
 }
 MICROSERVICE_STANDARD_CLASSIFICATIONS = {

@@ -2,11 +2,11 @@
 
 ## Status
 
-Proposed - Pending Human Review
+Accepted
 
 ## Implementation Status
 
-The kept world has not been installed. The owner agreed on the direction of this amendment on 2026-12-27. Its wording awaits human review. The original decision, accepted on 2026-11-28, still governs until then.
+The kept world has not been installed.
 
 ## Canonical Design
 
@@ -15,10 +15,10 @@ The kept world has not been installed. The owner agreed on the direction of this
 
 ## Decision Record
 
-- Human review status: Pending
-- Human review date: Not yet reviewed
-- Human review disposition: Pending
-- Review source: `AI-AUTHORED-PENDING`
+- Human review status: Completed
+- Human review date: 2026-12-27
+- Human review disposition: Accepted
+- Review source: `DATA-CARRY-01`
 - Decision date: 2026-11-18
 - Decision key: `DATA-CARRY-01`
 - Primary capability: `SF-2.3` durable cross-service coordination and idempotency
