@@ -25,15 +25,26 @@ import net.firedevops.firemud.common.command.CommandTransitions.State;
 import net.firedevops.firemud.common.command.CommandTransitions.Step;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
-import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionRequest;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamesession.v1.CommandNoticeEntry;
 import net.firedevops.firemud.gamesession.v1.LookProof;
+import net.firedevops.firemud.gamesession.v1.PlayerAction;
 import net.firedevops.firemud.gamesession.v1.TickNoticePayload;
 import org.junit.jupiter.api.Test;
 
 class RegionCommandContractTest {
+  @Test
+  void itemManifestsKeepHolderNumbersAndTheInternalAwardVerb() {
+    assertEquals(0, ItemFact.Holder.HOLDER_UNSPECIFIED.getNumber());
+    assertEquals(1, ItemFact.Holder.HOLDER_CARRIED.getNumber());
+    assertEquals(2, ItemFact.Holder.HOLDER_GROUND.getNumber());
+    assertEquals(3, ItemFact.Holder.HOLDER_CONTAINER.getNumber());
+    assertEquals(10, PlayerAction.Kind.KIND_CREATE.getNumber());
+    assertEquals("CREATE", RegionalWords.commandName(PlayerAction.Kind.KIND_CREATE));
+  }
+
   @Test
   void itemNamesSearchBothRootsAndChooseTheOldestAccessibleMatchInEitherOrder() {
     var brass =
@@ -54,30 +65,32 @@ class RegionCommandContractTest {
         ItemFact.newBuilder()
             .setItemId("019d22d0-7001-789a-8152-bb3a0aa51645")
             .setKind(brass)
-            .setHolder(ItemFact.Holder.GROUND)
+            .setHolder(ItemFact.Holder.HOLDER_GROUND)
             .setQuantity(1)
             .build();
     var carried =
         ground.toBuilder()
             .setItemId("019d22d0-7002-789a-8152-bb3a0aa51645")
-            .setHolder(ItemFact.Holder.CARRIED)
+            .setHolder(ItemFact.Holder.HOLDER_CARRIED)
             .build();
     var other =
         carried.toBuilder().setItemId("019d22d0-7003-789a-8152-bb3a0aa51645").setKind(tin).build();
     var child =
         ground.toBuilder()
             .setItemId("019d22d0-7000-789a-8152-bb3a0aa51645")
-            .setHolder(ItemFact.Holder.CONTAINER)
+            .setHolder(ItemFact.Holder.HOLDER_CONTAINER)
             .setContainerId("019d22d0-7004-789a-8152-bb3a0aa51645")
             .build();
     var facts = List.of(child, carried, other, ground);
     var names = new RegionalWords.ItemNames();
-    java.util.function.Predicate<ItemFact> root = f -> f.getHolder() != ItemFact.Holder.CONTAINER;
+    java.util.function.Predicate<ItemFact> root =
+        f -> f.getHolder() != ItemFact.Holder.HOLDER_CONTAINER;
     for (var order : List.of(facts, facts.reversed())) {
       assertEquals(Map.of(brass.getKindId(), ground), names.matches(order, "my LANTERN", root));
       assertEquals(
           Map.of(brass.getKindId(), carried),
-          names.matches(order, "a BRASS lamp", f -> f.getHolder() == ItemFact.Holder.CARRIED));
+          names.matches(
+              order, "a BRASS lamp", f -> f.getHolder() == ItemFact.Holder.HOLDER_CARRIED));
       assertEquals(
           Map.of(brass.getKindId(), ground, tin.getKindId(), other),
           names.matches(order, "the lamps", root));
@@ -994,7 +1007,10 @@ class RegionCommandContractTest {
             Optional.of(
                 new Sealed(both.id(), TURN, both.plans(), both.world(), Optional.of(other)))));
     var settle =
-        SettleItemRegionRequest.newBuilder().setInstalling(EIGHT).setOpenBatch(ITEMS).build();
+        RegionItemsServiceSettleRegionRequest.newBuilder()
+            .setInstalling(EIGHT)
+            .setOpenBatch(ITEMS)
+            .build();
     assertEquals(
         Settle.RECORD_NEVER, BatchTransitions.settle(Optional.empty(), settle, Optional.empty()));
     assertEquals(Settle.KEEP_ANSWERS, BatchTransitions.settle(Optional.empty(), settle, entity));

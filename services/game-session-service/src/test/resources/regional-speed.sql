@@ -40,7 +40,7 @@ ALTER TABLE world_canonical_instance_association ADD PRIMARY KEY (canonical_game
 ALTER TABLE region_instance ADD PRIMARY KEY (id);
 CREATE INDEX speed_region_scope ON region_instance(tenant_id,game_instance_id);
 ALTER TABLE room_instance ADD PRIMARY KEY (id), ADD UNIQUE (tenant_id,game_instance_id,room_instance_row_id);
-CREATE INDEX speed_room_scope ON room_instance(tenant_id,game_instance_id);
+CREATE INDEX idx_room_instance_tenant_game ON room_instance(tenant_id,game_instance_id);
 CREATE TABLE room_instance_exit AS
 SELECT id,tenant_id,game_instance_id,id from_room_instance_record_id,
        CASE WHEN id%2=1 THEN id+1 ELSE id-1 END to_room_instance_record_id,
@@ -61,6 +61,8 @@ CREATE INDEX speed_topology_world ON world_canonical_instance_topology_identity(
 
 CREATE TABLE character_location AS SELECT * FROM world_management_service.character_location WITH NO DATA;
 ALTER TABLE character_location ADD PRIMARY KEY(canonical_tenant_id,playable_state_namespace_id,canonical_game_instance_id,character_id);
+-- Give V1081 the V1019 index to replace in this schema before it searches World.
+CREATE INDEX idx_world_character_location_occupants ON character_location(canonical_tenant_id,playable_state_namespace_id,canonical_game_instance_id,runtime_room_instance_id);
 INSERT INTO character_location (canonical_tenant_id,realm_id,playable_state_namespace_id,playable_state_scope,
     canonical_game_instance_id,world_instance_id,canonical_account_id,character_id,canonical_version_id,
     active_lifecycle_epoch,runtime_room_instance_id,row_version,initial_lifecycle_evidence_bytes)

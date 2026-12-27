@@ -2,9 +2,9 @@ package net.firedevops.firemud.gamelogic.region;
 
 import static net.firedevops.firemud.common.command.RegionalWords.singleLine;
 import static net.firedevops.firemud.common.command.RegionalWords.words;
-import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.CARRIED;
-import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.CONTAINER;
-import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.GROUND;
+import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.HOLDER_CARRIED;
+import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.HOLDER_CONTAINER;
+import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.HOLDER_GROUND;
 
 import io.grpc.Status;
 import java.util.HashSet;
@@ -35,11 +35,11 @@ final class ItemPlanner {
           || kind.getKindId().isEmpty()
           || kind.getName().isBlank()
           || kind.getPlural().isBlank()
-          || (item.getHolder() != GROUND
-              && item.getHolder() != CARRIED
-              && item.getHolder() != CONTAINER)
-          || (item.getHolder() == CONTAINER) != !item.getContainerId().isEmpty()
-          || (!item.getWornWhere().isEmpty() && item.getHolder() != CARRIED))
+          || (item.getHolder() != HOLDER_GROUND
+              && item.getHolder() != HOLDER_CARRIED
+              && item.getHolder() != HOLDER_CONTAINER)
+          || (item.getHolder() == HOLDER_CONTAINER) != !item.getContainerId().isEmpty()
+          || (!item.getWornWhere().isEmpty() && item.getHolder() != HOLDER_CARRIED))
         throw Status.DATA_LOSS.asRuntimeException();
     }
   }
@@ -48,14 +48,14 @@ final class ItemPlanner {
     var action = plan.getMove().getAction();
     var kind = action.getKind();
     var change = ItemMutation.newBuilder();
-    if (kind == Kind.PUT || kind == Kind.TAKE) {
+    if (kind == Kind.KIND_PUT || kind == Kind.KIND_TAKE) {
       var bag =
           select(
               plan,
               facts,
               action.getContainer(),
               "MISSING_HERE",
-              item -> item.getHolder() == CARRIED || item.getHolder() == GROUND);
+              item -> item.getHolder() == HOLDER_CARRIED || item.getHolder() == HOLDER_GROUND);
       if (bag == null) return;
       if (bag.getUnusable()) {
         plan.setRefusalReason("OUT_OF_USE");
@@ -73,9 +73,9 @@ final class ItemPlanner {
     }
     var missing =
         switch (kind) {
-          case GET -> "MISSING_HERE";
-          case TAKE -> "NOT_INSIDE";
-          case REMOVE -> "NOT_WORN";
+          case KIND_GET -> "MISSING_HERE";
+          case KIND_TAKE -> "NOT_INSIDE";
+          case KIND_REMOVE -> "NOT_WORN";
           default -> "NOT_CARRIED";
         };
     var item =
@@ -86,12 +86,13 @@ final class ItemPlanner {
             missing,
             fact ->
                 switch (kind) {
-                  case GET -> fact.getHolder() == GROUND;
-                  case TAKE ->
-                      fact.getHolder() == CONTAINER
+                  case KIND_GET -> fact.getHolder() == HOLDER_GROUND;
+                  case KIND_TAKE ->
+                      fact.getHolder() == HOLDER_CONTAINER
                           && fact.getContainerId().equals(change.getContainerId());
-                  case REMOVE -> fact.getHolder() == CARRIED && !fact.getWornWhere().isEmpty();
-                  default -> fact.getHolder() == CARRIED;
+                  case KIND_REMOVE ->
+                      fact.getHolder() == HOLDER_CARRIED && !fact.getWornWhere().isEmpty();
+                  default -> fact.getHolder() == HOLDER_CARRIED;
                 });
     if (item == null) return;
     var type = item.getKind();
@@ -118,14 +119,15 @@ final class ItemPlanner {
   }
 
   private static String refusal(Kind kind, ItemFact item, List<ItemFact> facts, int amount) {
-    if (kind == Kind.REMOVE) return "";
+    if (kind == Kind.KIND_REMOVE) return "";
     if (item.getUnusable()) return "OUT_OF_USE";
     var type = item.getKind();
     if (!type.getCanCarry()) return "NOT_PORTABLE";
     if (amount > item.getQuantity()) return "NOT_ENOUGH";
-    if ((kind == Kind.DROP || kind == Kind.PUT) && !item.getWornWhere().isEmpty()) return "WORN";
-    if (kind == Kind.PUT && type.getHolds() > 0) return "NOT_CONTAINER";
-    if (kind == Kind.WEAR) {
+    if ((kind == Kind.KIND_DROP || kind == Kind.KIND_PUT) && !item.getWornWhere().isEmpty())
+      return "WORN";
+    if (kind == Kind.KIND_PUT && type.getHolds() > 0) return "NOT_CONTAINER";
+    if (kind == Kind.KIND_WEAR) {
       var slot = type.getWornWhere();
       if (slot.isEmpty() || type.getStacks()) return "NOT_WEARABLE";
       if (facts.stream().anyMatch(other -> slot.equals(other.getWornWhere()))) return "SLOT_TAKEN";

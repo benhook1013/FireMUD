@@ -92,15 +92,20 @@ public final class RegionMovePostgresProof {
     return List.of(RegionMoveLocations.routeQuery(false), RegionMoveLocations.routeQuery(true));
   }
 
+  public static String lockQuery() {
+    return RegionMoveLocations.LOCK_ACTORS;
+  }
+
   // The planner can flatten ordinary CTEs. Bound the search between materialization points
   // instead of asserting a time that varies with database load and connection history.
   private static void checkRouteJoinBudget() {
     for (String route : routeQueries()) {
       String query = route.toUpperCase(java.util.Locale.ROOT);
       assertThat(query.split("\\bAS\\s+MATERIALIZED\\s*\\(").length - 1).isEqualTo(4);
-      // Each CTE body and the outer SELECT has its own join search.
+      // Each CTE body, both parts of the character lookup and the outer SELECT have their own
+      // join search.
       String[] selects = query.split("\\bSELECT\\b");
-      assertThat(selects).hasSize(6); // WITH prefix, picks, world, actors, sources and exits.
+      assertThat(selects).hasSize(8); // WITH prefix, picks, world, actors (3), sources and exits.
       for (int i = 1; i < selects.length; i++) {
         String group = selects[i];
         assertThat(group.split("\\bJOIN\\b").length - 1).as(group).isLessThanOrEqualTo(2);
@@ -525,6 +530,9 @@ public final class RegionMovePostgresProof {
     int reads = statements.getAndSet(0);
     assertThat(moves.apply(single).getStored().getAnswers(0).getAppliedVersion()).isOne();
     int writes = statements.getAndSet(0);
+    // Equal counts alone would let both batch sizes acquire the same expensive extra work.
+    assertThat(reads).as("World route statements").isBetween(1, 4);
+    assertThat(writes).as("World apply statements").isBetween(1, 12);
     var group = batch(owner, 3, 55, 200, "NORTH");
     assertThat(statements.getAndSet(0)).isEqualTo(reads);
     long start = System.nanoTime();

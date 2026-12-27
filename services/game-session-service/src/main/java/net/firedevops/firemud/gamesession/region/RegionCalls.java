@@ -3,8 +3,8 @@ package net.firedevops.firemud.gamesession.region;
 import io.grpc.Deadline;
 import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchRequest;
 import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchResponse;
-import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionRequest;
-import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionResponse;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionResponse;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchRequest;
@@ -23,5 +23,6 @@ public interface RegionCalls {
   ApplyItemBatchResponse applyItems(
       ApplyItemBatchRequest request, Deadline deadline, boolean recovering);
 
-  SettleItemRegionResponse settleItems(SettleItemRegionRequest request, Deadline deadline);
+  RegionItemsServiceSettleRegionResponse settleItems(
+      RegionItemsServiceSettleRegionRequest request, Deadline deadline);
 }

@@ -85,6 +85,15 @@ public final class FirstWalkWorkload {
     }
   }
 
+  /** Accept only the boolean literals understood by the first-walk configuration gate. */
+  public static boolean enabled(String value) {
+    return switch (value) {
+      case "true" -> true;
+      case "false" -> false;
+      default -> throw refused(ENABLED + " must be true or false");
+    };
+  }
+
   /** Validates everything common to every service; the caller asks for its own files afterwards. */
   public static FirstWalkWorkload require(
       Environment environment,
@@ -93,7 +102,7 @@ public final class FirstWalkWorkload {
       LoggingInterceptor logging,
       MetricsInterceptor metrics,
       TracingInterceptor tracing) {
-    if (!environment.getProperty(ENABLED, Boolean.class, false)) throw refused("it is not enabled");
+    if (!enabled(environment.getProperty(ENABLED, "false"))) throw refused("it is not enabled");
     if (!NAMESPACE.equals(environment.getProperty("firemud.grpc.workload-namespace"))) {
       throw refused("the workload namespace is not " + NAMESPACE);
     }

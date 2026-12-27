@@ -32,7 +32,7 @@ public final class ItemBatchContract {
 
   static boolean isItem(Kind kind) {
     return switch (kind) {
-      case GET, DROP, PUT, TAKE, WEAR, REMOVE, CREATE -> true;
+      case KIND_GET, KIND_DROP, KIND_PUT, KIND_TAKE, KIND_WEAR, KIND_REMOVE, KIND_CREATE -> true;
       default -> false;
     };
   }
@@ -45,24 +45,24 @@ public final class ItemBatchContract {
         || (action.hasQuantity() && change.getQuantity() != action.getQuantity())) {
       return false;
     }
-    if (kind == Kind.PUT || kind == Kind.TAKE) {
+    if (kind == Kind.KIND_PUT || kind == Kind.KIND_TAKE) {
       if (!uuid(change.getContainerId())
           || change.getContainerId().equals(change.getItemId())
           || !change.hasContainerVersion()
           || change.getContainerVersion() < 0
-          || (change.getContainerHolder() != Holder.GROUND
-              && change.getContainerHolder() != Holder.CARRIED)) {
+          || (change.getContainerHolder() != Holder.HOLDER_GROUND
+              && change.getContainerHolder() != Holder.HOLDER_CARRIED)) {
         return false;
       }
     } else if (!change.getContainerId().isEmpty()
         || change.hasContainerVersion()
-        || change.getContainerHolder() != Holder.UNSPECIFIED) {
+        || change.getContainerHolder() != Holder.HOLDER_UNSPECIFIED) {
       return false;
     }
-    if (kind == Kind.CREATE) {
+    if (kind == Kind.KIND_CREATE) {
       return change.getItemId().isEmpty()
           && !change.hasExpectedVersion()
-          && change.getExpectedHolder() == Holder.UNSPECIFIED;
+          && change.getExpectedHolder() == Holder.HOLDER_UNSPECIFIED;
     }
     if (!CommandIntake.isV7(change.getItemId())
         || !change.hasExpectedVersion()
@@ -70,11 +70,11 @@ public final class ItemBatchContract {
       return false;
     }
     return switch (kind) {
-      case GET -> change.getExpectedHolder() == Holder.GROUND;
-      case TAKE -> change.getExpectedHolder() == Holder.CONTAINER;
-      case DROP, PUT -> change.getExpectedHolder() == Holder.CARRIED;
-      case REMOVE, WEAR ->
-          change.getExpectedHolder() == Holder.CARRIED && change.getQuantity() == 1;
+      case KIND_GET -> change.getExpectedHolder() == Holder.HOLDER_GROUND;
+      case KIND_TAKE -> change.getExpectedHolder() == Holder.HOLDER_CONTAINER;
+      case KIND_DROP, KIND_PUT -> change.getExpectedHolder() == Holder.HOLDER_CARRIED;
+      case KIND_REMOVE, KIND_WEAR ->
+          change.getExpectedHolder() == Holder.HOLDER_CARRIED && change.getQuantity() == 1;
       default -> false;
     };
   }

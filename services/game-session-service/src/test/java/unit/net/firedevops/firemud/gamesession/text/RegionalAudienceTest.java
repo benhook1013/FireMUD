@@ -4,6 +4,7 @@ import static net.firedevops.firemud.common.command.RegionCommandExamples.GET_LA
 import static net.firedevops.firemud.common.command.RegionCommandExamples.NORTH;
 import static net.firedevops.firemud.common.command.RegionCommandExamples.PICKUP;
 import static net.firedevops.firemud.common.command.RegionCommandExamples.ROUTE;
+import static net.firedevops.firemud.common.command.RegionalWords.commandName;
 import static net.firedevops.firemud.gamesession.text.RegionalAudience.observers;
 import static net.firedevops.firemud.gamesession.text.RegionalText.render;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -90,10 +91,10 @@ class RegionalAudienceTest {
 
   private static MovePlan speech(Kind kind, String... listeners) {
     var action = PlayerAction.newBuilder().setKind(kind).setText("hello");
-    if (kind != Kind.SAY) action.setTarget("aSh");
+    if (kind != Kind.KIND_SAY) action.setTarget("aSh");
     return MovePlan.newBuilder()
         .setMove(GET_LAMP.toBuilder().setAction(action))
-        .setPresentation(RegionalLine.newBuilder().setKind(kind.name()).setText("hello"))
+        .setPresentation(RegionalLine.newBuilder().setKind(commandName(kind)).setText("hello"))
         .setSpeech(SpeechPlan.newBuilder().addAllListeners(List.of(listeners)))
         .build();
   }
@@ -103,9 +104,9 @@ class RegionalAudienceTest {
     var gone = actor(UUID.randomUUID().toString(), "Ash", 101);
     var newcomer = actor(UUID.randomUUID().toString(), "Ash", 101);
     var listeners = List.of(ASH, BRYN, newcomer);
-    var say = speech(Kind.SAY, ASH.getCharacterId(), gone.getCharacterId());
+    var say = speech(Kind.KIND_SAY, ASH.getCharacterId(), gone.getCharacterId());
     assertThat(observers(listeners, listeners, say)).containsOnlyKeys(ASH.getCharacterId());
-    var privateLine = speech(Kind.TELL, gone.getCharacterId());
+    var privateLine = speech(Kind.KIND_TELL, gone.getCharacterId());
     assertThat(observers(listeners, listeners, privateLine)).isEmpty();
   }
 
@@ -114,22 +115,25 @@ class RegionalAudienceTest {
     var witness = actor(UUID.randomUUID().toString(), "Bryn", 101);
     var here = List.of(ASH, BRYN, witness);
     var there = List.of(at(ASH, 102), BRYN, witness);
-    var whisper = speech(Kind.WHISPER, ASH.getCharacterId());
-    var tell = speech(Kind.TELL, ASH.getCharacterId());
+    var whisper = speech(Kind.KIND_WHISPER, ASH.getCharacterId());
+    var tell = speech(Kind.KIND_TELL, ASH.getCharacterId());
     assertThat(observers(here, here, whisper)).containsOnlyKeys(ASH.getCharacterId());
     assertThat(observers(there, there, whisper)).isEmpty();
     assertThat(observers(there, there, tell)).containsOnlyKeys(ASH.getCharacterId());
     assertThat(observers(List.of(BRYN, witness), here, tell)).isEmpty();
-    assertThat(observers(here, here, speech(Kind.TELL, witness.getCharacterId()))).isEmpty();
+    assertThat(observers(here, here, speech(Kind.KIND_TELL, witness.getCharacterId()))).isEmpty();
     assertThat(
             observers(
-                here, here, speech(Kind.WHISPER, ASH.getCharacterId(), witness.getCharacterId())))
+                here,
+                here,
+                speech(Kind.KIND_WHISPER, ASH.getCharacterId(), witness.getCharacterId())))
         .isEmpty();
     assertThat(
             observers(here, here, whisper.toBuilder().setRefusalReason("NO_LOCAL_PERSON").build()))
         .isEmpty();
     var say =
-        observers(here, there, speech(Kind.SAY, ASH.getCharacterId(), witness.getCharacterId()));
+        observers(
+            here, there, speech(Kind.KIND_SAY, ASH.getCharacterId(), witness.getCharacterId()));
     assertThat(say).hasSize(2);
     assertThat(say.get(ASH.getCharacterId())).isSameAs(say.get(witness.getCharacterId()));
   }

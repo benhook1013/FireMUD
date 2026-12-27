@@ -16,8 +16,8 @@ import net.firedevops.firemud.entitymanagement.v1.ItemBatch;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsResponse;
-import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionRequest;
-import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionResponse;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionResponse;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import org.jooq.DSLContext;
@@ -98,7 +98,7 @@ public final class RegionItemRepository {
         });
   }
 
-  SettleItemRegionResponse settle(SettleItemRegionRequest request) {
+  RegionItemsServiceSettleRegionResponse settle(RegionItemsServiceSettleRegionRequest request) {
     var next = request.getInstalling();
     if (!MoveBatchContract.validOwner(next)
         || next.getExecutorFence().indexOf(0) >= 0
@@ -137,8 +137,8 @@ public final class RegionItemRepository {
         });
   }
 
-  private SettleItemRegionResponse install(
-      Optional<Region> prior, SettleItemRegionRequest request) {
+  private RegionItemsServiceSettleRegionResponse install(
+      Optional<Region> prior, RegionItemsServiceSettleRegionRequest request) {
     var next = request.getInstalling();
     var batch = request.getOpenBatch();
     var stored = prior.flatMap(r -> r.answers(batch.getBatchId()));
@@ -152,7 +152,7 @@ public final class RegionItemRepository {
         return conflict();
       }
       case STALE -> {
-        return SettleItemRegionResponse.newBuilder().setStaleOwner(EMPTY).build();
+        return RegionItemsServiceSettleRegionResponse.newBuilder().setStaleOwner(EMPTY).build();
       }
       case REPLAY -> {
         return result(stored);
@@ -204,12 +204,12 @@ public final class RegionItemRepository {
     }
   }
 
-  private static SettleItemRegionResponse conflict() {
-    return SettleItemRegionResponse.newBuilder().setConflictingRequest(EMPTY).build();
+  private static RegionItemsServiceSettleRegionResponse conflict() {
+    return RegionItemsServiceSettleRegionResponse.newBuilder().setConflictingRequest(EMPTY).build();
   }
 
-  private static SettleItemRegionResponse result(Optional<ItemBatchAnswers> answers) {
-    var response = SettleItemRegionResponse.newBuilder();
+  private static RegionItemsServiceSettleRegionResponse result(Optional<ItemBatchAnswers> answers) {
+    var response = RegionItemsServiceSettleRegionResponse.newBuilder();
     return answers.isPresent()
         ? response.setSettled(answers.get()).build()
         : response.setInstalledWithoutItems(EMPTY).build();
@@ -267,8 +267,8 @@ public final class RegionItemRepository {
       return slots.find(id);
     }
 
-    SettleItemRegionRequest installation() {
-      var request = SettleItemRegionRequest.newBuilder().setInstalling(owner);
+    RegionItemsServiceSettleRegionRequest installation() {
+      var request = RegionItemsServiceSettleRegionRequest.newBuilder().setInstalling(owner);
       slots
           .settled()
           .ifPresentOrElse(

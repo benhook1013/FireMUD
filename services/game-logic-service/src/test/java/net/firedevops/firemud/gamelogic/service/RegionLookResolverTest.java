@@ -232,7 +232,7 @@ class RegionLookResolverTest {
     var lamp =
         ItemFact.newBuilder()
             .setKind(ItemKind.newBuilder().setName("a brass lamp").setPlural("brass lamps"))
-            .setHolder(ItemFact.Holder.GROUND)
+            .setHolder(ItemFact.Holder.HOLDER_GROUND)
             .setQuantity(1)
             .build();
     var coins =
@@ -310,7 +310,7 @@ class RegionLookResolverTest {
                     entities(query.getRead()).toBuilder()
                         .addItems(
                             ItemFact.newBuilder()
-                                .setHolder(ItemFact.Holder.CARRIED)
+                                .setHolder(ItemFact.Holder.HOLDER_CARRIED)
                                 .setQuantity(1)
                                 .setKind(
                                     ItemKind.newBuilder()

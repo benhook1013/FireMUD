@@ -13,6 +13,7 @@ import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
+import net.firedevops.firemud.gamesession.v1.PlayerAction;
 
 /** Shared vocabulary for regional room descriptions, item matching and player notices. */
 public final class RegionalWords {
@@ -28,6 +29,24 @@ public final class RegionalWords {
   private static final Set<String> ARTICLES = Set.of("a", "an", "the", "my");
 
   private RegionalWords() {}
+
+  /** Player text, plan presentations and the action history share these command names. */
+  public static String commandName(PlayerAction.Kind kind) {
+    return switch (kind) {
+      case KIND_SAY -> "SAY";
+      case KIND_WHISPER -> "WHISPER";
+      case KIND_TELL -> "TELL";
+      case KIND_GET -> "GET";
+      case KIND_DROP -> "DROP";
+      case KIND_PUT -> "PUT";
+      case KIND_TAKE -> "TAKE";
+      case KIND_WEAR -> "WEAR";
+      case KIND_REMOVE -> "REMOVE";
+      case KIND_CREATE -> "CREATE";
+      case KIND_UNSPECIFIED -> "UNSPECIFIED";
+      case UNRECOGNIZED -> "UNRECOGNIZED";
+    };
+  }
 
   public static String singleLine(String value) {
     return UNSAFE.matcher(value).replaceAll(" ").strip();

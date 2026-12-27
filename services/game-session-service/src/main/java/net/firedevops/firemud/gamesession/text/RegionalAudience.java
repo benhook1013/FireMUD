@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.text;
 
+import static net.firedevops.firemud.common.command.RegionalWords.commandName;
 import static net.firedevops.firemud.common.command.RegionalWords.playerName;
 
 import java.util.HashMap;
@@ -35,9 +36,9 @@ public final class RegionalAudience {
             .setObserver(true);
     if (plan.hasRoute()) return movement(before, after, plan, line);
     var action = move.getAction();
-    if (!action.getKind().name().equals(line.getKind())) return Map.of();
+    if (!commandName(action.getKind()).equals(line.getKind())) return Map.of();
     if (plan.hasSpeech()) return speech(before, plan, line.build());
-    if (!plan.hasItem() || action.getKind() == Kind.CREATE) return Map.of();
+    if (!plan.hasItem() || action.getKind() == Kind.KIND_CREATE) return Map.of();
     var occupants = room(before, room);
     occupants.remove(self);
     var result = new HashMap<String, RegionalLine>();
@@ -51,21 +52,23 @@ public final class RegionalAudience {
     var move = plan.getMove();
     var action = move.getAction();
     var kind = action.getKind();
-    if (kind != Kind.SAY && kind != Kind.WHISPER && kind != Kind.TELL) return Map.of();
+    if (kind != Kind.KIND_SAY && kind != Kind.KIND_WHISPER && kind != Kind.KIND_TELL)
+      return Map.of();
     var sealed = new HashSet<>(plan.getSpeech().getListenersList());
     if (sealed.size() != plan.getSpeech().getListenersCount()
         || sealed.size() > 99
-        || (kind != Kind.SAY && sealed.size() != 1)) return Map.of();
+        || (kind != Kind.KIND_SAY && sealed.size() != 1)) return Map.of();
     var result = new HashMap<String, RegionalLine>();
     for (var listener : before) {
       if (listener.getCharacterId().equals(move.getPlayer().getCharacterId())) continue;
-      if (kind != Kind.TELL && listener.getRoomInstanceId() != move.getPlace().getRoomInstanceId())
+      if (kind != Kind.KIND_TELL
+          && listener.getRoomInstanceId() != move.getPlace().getRoomInstanceId()) continue;
+      if (kind != Kind.KIND_SAY && !listener.getName().equalsIgnoreCase(action.getTarget()))
         continue;
-      if (kind != Kind.SAY && !listener.getName().equalsIgnoreCase(action.getTarget())) continue;
       // A person joining or disconnecting after seal cannot add a recipient or silence the
       // remaining room. A private name must still resolve to the one sealed character.
       if (sealed.contains(listener.getCharacterId())) result.put(listener.getCharacterId(), line);
-      else if (kind != Kind.SAY) return Map.of();
+      else if (kind != Kind.KIND_SAY) return Map.of();
     }
     return result;
   }

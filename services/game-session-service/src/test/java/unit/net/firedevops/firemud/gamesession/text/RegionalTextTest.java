@@ -99,7 +99,7 @@ class RegionalTextTest {
         .isEqualTo("You missed some of what happened.");
     var inventory = ResolveInventoryResponse.newBuilder();
     assertThat(RegionalText.inventory(inventory.build())).isEqualTo("You are carrying nothing.");
-    var item = ItemFact.newBuilder().setHolder(ItemFact.Holder.CARRIED).setQuantity(1);
+    var item = ItemFact.newBuilder().setHolder(ItemFact.Holder.HOLDER_CARRIED).setQuantity(1);
     inventory.addItems(item.setKind(ItemKind.newBuilder().setName("a brass lamp")));
     inventory.addItems(
         item.setQuantity(12).setKind(ItemKind.newBuilder().setPlural("copper coins")));

@@ -29,25 +29,25 @@ final class SpeechPlanner {
     var listeners = SpeechPlan.newBuilder();
     ConnectedActor target = null;
     for (var actor : actors) {
-      if (kind != Kind.TELL && actor.getRoomInstanceId() != move.getPlace().getRoomInstanceId())
-        continue;
-      if (kind != Kind.SAY && !actor.getName().equalsIgnoreCase(action.getTarget())) continue;
+      if (kind != Kind.KIND_TELL
+          && actor.getRoomInstanceId() != move.getPlace().getRoomInstanceId()) continue;
+      if (kind != Kind.KIND_SAY && !actor.getName().equalsIgnoreCase(action.getTarget())) continue;
       if (actor.getCharacterId().equals(move.getPlayer().getCharacterId())) {
-        if (kind == Kind.SAY) continue;
+        if (kind == Kind.KIND_SAY) continue;
         plan.setRefusalReason("MUTTER");
         return;
       }
       listeners.addListeners(actor.getCharacterId());
       target = actor;
     }
-    if (kind == Kind.SAY) {
+    if (kind == Kind.KIND_SAY) {
       if (listeners.getListenersCount() > 99) {
         plan.setRefusalReason("TOO_MANY_LISTENERS");
         return;
       }
     } else {
       if (target == null || listeners.getListenersCount() != 1) {
-        plan.setRefusalReason(kind == Kind.TELL ? "NO_WORLD_PERSON" : "NO_LOCAL_PERSON");
+        plan.setRefusalReason(kind == Kind.KIND_TELL ? "NO_WORLD_PERSON" : "NO_LOCAL_PERSON");
         return;
       }
       plan.getPresentationBuilder()

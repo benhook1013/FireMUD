@@ -21,8 +21,8 @@ import net.firedevops.firemud.entitymanagement.v1.ReadCarriedRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsResponse;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceGrpc;
-import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionRequest;
-import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionResponse;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionResponse;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import org.jooq.DSLContext;
@@ -45,10 +45,11 @@ class RegionItemsRpcTest {
     var facts = ReadItemFactsRequest.getDefaultInstance();
     var carried = ReadCarriedRequest.getDefaultInstance();
     var apply = ApplyItemBatchRequest.getDefaultInstance();
-    var settle = SettleItemRegionRequest.getDefaultInstance();
+    var settle = RegionItemsServiceSettleRegionRequest.getDefaultInstance();
     when(repository.apply(apply.getBatch()))
         .thenReturn(ApplyItemBatchResponse.getDefaultInstance());
-    when(repository.settle(settle)).thenReturn(SettleItemRegionResponse.getDefaultInstance());
+    when(repository.settle(settle))
+        .thenReturn(RegionItemsServiceSettleRegionResponse.getDefaultInstance());
     when(repository.facts(facts)).thenReturn(ReadItemFactsResponse.getDefaultInstance());
     var entity = pki.identity("entity");
     var builder =

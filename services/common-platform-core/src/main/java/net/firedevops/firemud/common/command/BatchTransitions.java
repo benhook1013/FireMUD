@@ -7,7 +7,7 @@ import java.util.Map;
 import java.util.Optional;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatch;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
-import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionRequest;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
 import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
@@ -336,8 +336,8 @@ public final class BatchTransitions {
   }
 
   public static Settle settle(
-      Optional<SettleItemRegionRequest> installed,
-      SettleItemRegionRequest request,
+      Optional<RegionItemsServiceSettleRegionRequest> installed,
+      RegionItemsServiceSettleRegionRequest request,
       Optional<ItemBatchAnswers> stored) {
     var batch = request.getOpenBatch();
     return settle(

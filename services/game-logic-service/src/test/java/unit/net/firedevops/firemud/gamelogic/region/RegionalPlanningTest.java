@@ -7,6 +7,7 @@ import static net.firedevops.firemud.common.command.RegionCommandExamples.NORTH;
 import static net.firedevops.firemud.common.command.RegionCommandExamples.PICKUP;
 import static net.firedevops.firemud.common.command.RegionCommandExamples.ROUTE;
 import static net.firedevops.firemud.common.command.RegionCommandExamples.TURN;
+import static net.firedevops.firemud.common.command.RegionalWords.commandName;
 import static net.firedevops.firemud.gamelogic.region.ItemPlannerTest.LAMP;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -78,7 +79,7 @@ class RegionalPlanningTest {
             .build();
     var plan = planner.plan(request).getPlans(0);
     assertThat(plan.getPresentation().getText()).isEmpty();
-    assertThat(plan.getPresentation().getKind()).isEqualTo(kind.name());
+    assertThat(plan.getPresentation().getKind()).isEqualTo(commandName(kind));
     assertThat(plan.hasStepDelayMs()).isFalse();
     return plan;
   }
@@ -88,19 +89,20 @@ class RegionalPlanningTest {
     var remote = BRYN.toBuilder().setRoomInstanceId(102).build();
     var here = List.of(ASH, BRYN);
     var there = List.of(ASH, remote);
-    var whisper = speak(Kind.WHISPER, "bRYn", here);
+    var whisper = speak(Kind.KIND_WHISPER, "bRYn", here);
     assertThat(whisper.getSpeech().getListenersList()).containsExactly(BRYN.getCharacterId());
     assertThat(whisper.getPresentation().getTarget()).isEqualTo("Bryn");
     assertThat(whisper.getPresentation().getAway()).isTrue();
-    assertThat(speak(Kind.TELL, "Bryn", there).getSpeech()).isEqualTo(whisper.getSpeech());
-    assertThat(speak(Kind.WHISPER, "Bryn", there).getRefusalReason()).isEqualTo("NO_LOCAL_PERSON");
-    assertThat(speak(Kind.SAY, "", there).getSpeech().getListenersCount()).isZero();
-    var hidden = speak(Kind.TELL, "Bryn", List.of(ASH));
+    assertThat(speak(Kind.KIND_TELL, "Bryn", there).getSpeech()).isEqualTo(whisper.getSpeech());
+    assertThat(speak(Kind.KIND_WHISPER, "Bryn", there).getRefusalReason())
+        .isEqualTo("NO_LOCAL_PERSON");
+    assertThat(speak(Kind.KIND_SAY, "", there).getSpeech().getListenersCount()).isZero();
+    var hidden = speak(Kind.KIND_TELL, "Bryn", List.of(ASH));
     assertThat(hidden.getRefusalReason()).isEqualTo("NO_WORLD_PERSON");
     assertThat(hidden.hasSpeech()).isFalse();
     assertThat(hidden.getPresentation().getTarget()).isEmpty();
     assertThat(hidden.getPresentation().getAway()).isFalse();
-    for (var kind : List.of(Kind.TELL, Kind.WHISPER)) {
+    for (var kind : List.of(Kind.KIND_TELL, Kind.KIND_WHISPER)) {
       assertThat(speak(kind, "ASH", here).getRefusalReason()).isEqualTo("MUTTER");
       var duplicate = BRYN.toBuilder().setCharacterId(UUID.randomUUID().toString()).build();
       assertThat(speak(kind, "Bryn", List.of(ASH, BRYN, duplicate)).hasSpeech()).isFalse();
@@ -112,18 +114,18 @@ class RegionalPlanningTest {
     var actors = new ArrayList<>(List.of(ASH));
     for (int i = 0; i < 99; i++)
       actors.add(BRYN.toBuilder().setCharacterId(UUID.randomUUID().toString()).build());
-    var plan = speak(Kind.SAY, "", actors);
+    var plan = speak(Kind.KIND_SAY, "", actors);
     assertThat(plan.getSpeech().getListenersList())
         .hasSize(99)
         .doesNotContain(ASH.getCharacterId());
     actors.add(BRYN);
-    assertThat(speak(Kind.SAY, "", actors).getRefusalReason()).isEqualTo("TOO_MANY_LISTENERS");
+    assertThat(speak(Kind.KIND_SAY, "", actors).getRefusalReason()).isEqualTo("TOO_MANY_LISTENERS");
   }
 
   private static PlanMovesRequest mixed() {
     var actor = ASH.toBuilder().setCharacterId(UUID.randomUUID().toString()).build();
     var say =
-        speech(Kind.SAY, "").toBuilder()
+        speech(Kind.KIND_SAY, "").toBuilder()
             .setCommandId("019d22d0-8000-789a-8152-bb3a0aa51645")
             .setPlayer(NORTH.getPlayer().toBuilder().setCharacterId(actor.getCharacterId()));
     return PlanMovesRequest.newBuilder()
@@ -168,7 +170,7 @@ class RegionalPlanningTest {
             (query, limit) -> {
               throw new AssertionError();
             });
-    return new MovePlanner(reads, 2000, region -> 1000);
+    return new MovePlanner(reads, region -> 1000);
   }
 
   @Test
@@ -235,7 +237,7 @@ class RegionalPlanningTest {
         PlanMovesRequest.newBuilder()
             .setTurn(TURN)
             .addMoves(
-                GET_LAMP.toBuilder().setAction(PlayerAction.newBuilder().setKind(Kind.CREATE)))
+                GET_LAMP.toBuilder().setAction(PlayerAction.newBuilder().setKind(Kind.KIND_CREATE)))
             .build();
     var planner =
         new MovePlanner(
@@ -258,7 +260,7 @@ class RegionalPlanningTest {
     var result =
         ReadCarriedResponse.newBuilder()
             .setProof(RegionLookEvidence.proof(read, 3, "items"))
-            .addItems(LAMP.toBuilder().setHolder(ItemFact.Holder.CARRIED));
+            .addItems(LAMP.toBuilder().setHolder(ItemFact.Holder.HOLDER_CARRIED));
     var reads =
         new PlanningReads(
             (query, limit) -> {
@@ -271,7 +273,7 @@ class RegionalPlanningTest {
               assertThat(query.getRead()).isEqualTo(read);
               return completedFuture(result.build());
             });
-    var planner = new MovePlanner(reads, 2000, region -> 1000);
+    var planner = new MovePlanner(reads, region -> 1000);
     assertThat(planner.inventory(request).getItemsList()).isEqualTo(result.getItemsList());
     result.addItems(LAMP);
     assertThatThrownBy(() -> planner.inventory(request))

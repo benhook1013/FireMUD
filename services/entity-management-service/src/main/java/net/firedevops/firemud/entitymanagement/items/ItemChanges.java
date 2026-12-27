@@ -1,5 +1,6 @@
 package net.firedevops.firemud.entitymanagement.items;
 
+import static net.firedevops.firemud.common.command.RegionalWords.commandName;
 import static net.firedevops.firemud.entitymanagement.items.ItemHolder.carried;
 import static net.firedevops.firemud.entitymanagement.items.ItemHolder.ground;
 import static net.firedevops.firemud.entitymanagement.items.ItemHolder.inside;
@@ -63,7 +64,7 @@ final class ItemChanges {
                 .addObject()
                 .put("effect", member.getEffectId())
                 .put("actor", move.getPlayer().getCharacterId())
-                .put("action", move.getAction().getKind().name())
+                .put("action", commandName(move.getAction().getKind()))
                 .put("kind", mutation.getKindId())
                 .put("quantity", mutation.getQuantity())
                 .put("room", move.getPlace().getRoomInstanceId());
@@ -88,7 +89,7 @@ final class ItemChanges {
     var room = ground(move);
     var bag = inside(plan.getContainerId());
     int amount = plan.getQuantity();
-    if (action == Kind.CREATE) {
+    if (action == Kind.KIND_CREATE) {
       var kind = kinds.get(plan.getKindId());
       if (kind == null) return "ITEM_CHANGED";
       if (!kind.getCanCarry()) return "NOT_PORTABLE";
@@ -96,9 +97,9 @@ final class ItemChanges {
     }
     var from =
         switch (action) {
-          case GET -> room;
-          case TAKE -> bag;
-          case DROP, PUT, WEAR, REMOVE -> actor;
+          case KIND_GET -> room;
+          case KIND_TAKE -> bag;
+          case KIND_DROP, KIND_PUT, KIND_WEAR, KIND_REMOVE -> actor;
           default -> throw new IllegalArgumentException("Invalid item action");
         };
     var item = items(from).get(plan.getItemId());
@@ -107,7 +108,7 @@ final class ItemChanges {
         || !item.getKind().getKindId().equals(plan.getKindId())
         || (!item.getKind().getStacks() && item.getVersion() != plan.getExpectedVersion()))
       return "ITEM_CHANGED";
-    if (action == Kind.REMOVE) {
+    if (action == Kind.KIND_REMOVE) {
       if (item.getWornWhere().isEmpty()) return "ITEM_CHANGED";
       set(actor, item.toBuilder().clearWornWhere().setVersion(item.getVersion() + 1).build());
       return null;
@@ -116,7 +117,7 @@ final class ItemChanges {
     var kind = item.getKind();
     if (!kind.getCanCarry()) return "NOT_PORTABLE";
     if (amount > item.getQuantity()) return "NOT_ENOUGH";
-    if (action == Kind.WEAR) {
+    if (action == Kind.KIND_WEAR) {
       String slot = kind.getWornWhere();
       if (slot.isEmpty() || kind.getStacks()) return "NOT_WEARABLE";
       if (items(actor).values().stream().anyMatch(i -> slot.equals(i.getWornWhere())))
@@ -125,9 +126,9 @@ final class ItemChanges {
       return null;
     }
     if (!item.getWornWhere().isEmpty()) return "WORN";
-    int limit = action == Kind.DROP ? groundLimit : carryLimit;
-    if (action == Kind.PUT || action == Kind.TAKE) {
-      var parent = plan.getContainerHolder() == Holder.GROUND ? room : actor;
+    int limit = action == Kind.KIND_DROP ? groundLimit : carryLimit;
+    if (action == Kind.KIND_PUT || action == Kind.KIND_TAKE) {
+      var parent = plan.getContainerHolder() == Holder.HOLDER_GROUND ? room : actor;
       var container = items(parent).get(bag.id());
       if (container == null
           || container.getVersion() != plan.getContainerVersion()
@@ -135,12 +136,12 @@ final class ItemChanges {
       if (container.getUnusable()) return "OUT_OF_USE";
       int capacity = container.getKind().getHolds();
       if (capacity <= 0 || kind.getHolds() > 0) return "NOT_CONTAINER";
-      if (action == Kind.PUT) limit = capacity;
+      if (action == Kind.KIND_PUT) limit = capacity;
     }
     var to =
         switch (action) {
-          case PUT -> bag;
-          case DROP -> room;
+          case KIND_PUT -> bag;
+          case KIND_DROP -> room;
           default -> actor;
         };
     return transfer(from, item, to, kind, amount, limit);
@@ -160,8 +161,8 @@ final class ItemChanges {
     int needed = kind.getStacks() ? (stack == null ? 1 : 0) : amount;
     if (needed > limit - target.size())
       return switch (to.type()) {
-        case CARRIED -> "CARRY_FULL";
-        case GROUND -> "GROUND_FULL";
+        case HOLDER_CARRIED -> "CARRY_FULL";
+        case HOLDER_GROUND -> "GROUND_FULL";
         default -> "CONTAINER_FULL";
       };
     if (stack != null && amount > Integer.MAX_VALUE - stack.getQuantity()) return "NOT_ENOUGH";
@@ -194,7 +195,7 @@ final class ItemChanges {
                 .setQuantity(kind.getStacks() ? amount : 1)
                 .setVersion(whole ? item.getVersion() + 1 : 1)
                 .setHolder(to.type())
-                .setContainerId(to.type() == Holder.CONTAINER ? to.id() : "")
+                .setContainerId(to.type() == Holder.HOLDER_CONTAINER ? to.id() : "")
                 .build());
       }
     }

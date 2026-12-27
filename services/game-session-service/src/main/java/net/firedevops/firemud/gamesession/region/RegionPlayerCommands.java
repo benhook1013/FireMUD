@@ -1,5 +1,7 @@
 package net.firedevops.firemud.gamesession.region;
 
+import static net.firedevops.firemud.common.command.RegionalWords.commandName;
+
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Deadline;
 import java.math.BigDecimal;
@@ -581,7 +583,9 @@ public final class RegionPlayerCommands {
             .line()
             .orElseGet(() -> {
               var action = RegionIntake.decode(step.command().getNormalizedRequest());
-              return refused(result.reason()).toBuilder().setKind(action.getKind().name()).build();
+              return refused(result.reason()).toBuilder()
+                  .setKind(commandName(action.getKind()))
+                  .build();
             });
     var text = RegionalText.render(line);
     return result.state() == State.APPLIED

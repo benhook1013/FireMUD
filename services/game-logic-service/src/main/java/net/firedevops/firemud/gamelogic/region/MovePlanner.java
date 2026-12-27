@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamelogic.region;
 
 import static java.util.concurrent.CompletableFuture.completedFuture;
+import static net.firedevops.firemud.common.command.RegionalWords.commandName;
 import static net.firedevops.firemud.gamelogic.region.PlanningReads.await;
 
 import io.grpc.Channel;
@@ -33,16 +34,11 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 /** Resolve every action against pre-tick state. At most one concurrent read per participant. */
 public final class MovePlanner {
   private final PlanningReads reads;
-  private final long timeoutMs;
   private final ToLongFunction<CommandRegion> stepDelayMs;
 
   public MovePlanner(
-      Channel world,
-      Channel entity,
-      String namespace,
-      long timeoutMs,
-      ToLongFunction<CommandRegion> stepDelayMs) {
-    this(PlanningReads.connect(world, entity, namespace), timeoutMs, stepDelayMs);
+      Channel world, Channel entity, String namespace, ToLongFunction<CommandRegion> stepDelayMs) {
+    this(PlanningReads.connect(world, entity, namespace), stepDelayMs);
   }
 
   MovePlanner(
@@ -57,22 +53,19 @@ public final class MovePlanner {
             (query, limit) -> {
               throw new UnsupportedOperationException();
             }),
-        2000,
         stepDelayMs);
   }
 
-  MovePlanner(PlanningReads reads, long timeoutMs, ToLongFunction<CommandRegion> stepDelayMs) {
-    if (timeoutMs <= 0) throw new IllegalArgumentException("Read deadline required");
+  MovePlanner(PlanningReads reads, ToLongFunction<CommandRegion> stepDelayMs) {
     this.reads = Objects.requireNonNull(reads);
-    this.timeoutMs = timeoutMs;
     this.stepDelayMs = Objects.requireNonNull(stepDelayMs);
+    MovePlanChecks.prepareCodecs();
   }
 
-  // Game Session owns the end-to-end deadline, including the longer repeated PLAN.
-  static Deadline readDeadline(Deadline caller, long fallbackMs) {
-    return caller == null
-        ? Deadline.after(fallbackMs, TimeUnit.MILLISECONDS)
-        : caller.minimum(Deadline.after(2, TimeUnit.SECONDS));
+  // Game Session owns the end-to-end deadline. This is the same limit when a caller sends none.
+  static Deadline readDeadline(Deadline caller) {
+    var limit = Deadline.after(2, TimeUnit.SECONDS);
+    return caller == null ? limit : caller.minimum(limit);
   }
 
   private static void requireNoTransaction() {
@@ -88,7 +81,7 @@ public final class MovePlanner {
       throw Status.INVALID_ARGUMENT.asRuntimeException();
     RegionLookEvidence.requireRead(read);
     requireNoTransaction();
-    var deadline = readDeadline(Context.current().getDeadline(), 2000);
+    var deadline = readDeadline(Context.current().getDeadline());
     var carried =
         await(
             reads.carried().apply(ReadCarriedRequest.newBuilder().setRead(read).build(), deadline),
@@ -96,7 +89,7 @@ public final class MovePlanner {
     RegionLookEvidence.requireProof(read, carried.getProof());
     if (!carried.getUnknownFields().asMap().isEmpty()
         || carried.getItemsList().stream()
-            .anyMatch(item -> item.getHolder() != ItemFact.Holder.CARRIED))
+            .anyMatch(item -> item.getHolder() != ItemFact.Holder.HOLDER_CARRIED))
       throw Status.FAILED_PRECONDITION.asRuntimeException();
     ItemPlanner.checkFacts(carried.getItemsList());
     return ResolveInventoryResponse.newBuilder()
@@ -115,15 +108,15 @@ public final class MovePlanner {
       if (!move.hasAction()) routes.addMoves(move);
       else
         switch (move.getAction().getKind()) {
-          case CREATE -> throw Status.INVALID_ARGUMENT.asRuntimeException();
-          case SAY, WHISPER, TELL -> {}
+          case KIND_CREATE -> throw Status.INVALID_ARGUMENT.asRuntimeException();
+          case KIND_SAY, KIND_WHISPER, KIND_TELL -> {}
           default -> items.addMoves(move);
         }
     }
     long delay =
         routes.getMovesCount() == 0 ? 0 : stepDelayMs.applyAsLong(turn.getOwner().getRegion());
     if (delay < 0) throw Status.FAILED_PRECONDITION.asRuntimeException();
-    var deadline = readDeadline(Context.current().getDeadline(), timeoutMs);
+    var deadline = readDeadline(Context.current().getDeadline());
     var world = routes.getMovesCount() == 0 ? null : reads.routes().apply(routes.build(), deadline);
     try {
       // Reserve time to return the other plans if Entity is silent.
@@ -198,10 +191,10 @@ public final class MovePlanner {
         continue;
       }
       var kind = move.getAction().getKind();
-      plan.getPresentationBuilder().setKind(kind.name());
+      plan.getPresentationBuilder().setKind(commandName(kind));
       SpeechPlanner.describeActor(plan, picked.getActorsList());
       switch (kind) {
-        case SAY, WHISPER, TELL -> SpeechPlanner.plan(plan, picked.getActorsList());
+        case KIND_SAY, KIND_WHISPER, KIND_TELL -> SpeechPlanner.plan(plan, picked.getActorsList());
         default -> {
           var known = facts.hasNext() ? facts.next() : null;
           // Without any answer the region asks again. One unreadable actor holds up nobody else.

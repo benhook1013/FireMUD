@@ -97,7 +97,7 @@ final class RegionSelection {
             DUE
                 + """
                 select r.* from gs_command_region r join due using(tenant_id,game_instance_id,region_id)
-                order by tenant_id,game_instance_id,region_id for update of r skip locked
+                order by tenant_id,game_instance_id,region_id for no key update of r skip locked
                 """,
             json(turns.stream().map(Due::new).toList()))) {
       var t = requested.get(region(row));
@@ -127,7 +127,8 @@ final class RegionSelection {
     }
     if (locked.isEmpty()) return Map.copyOf(result);
     var eligible = new HashMap<CommandRegion, List<Record>>();
-    // A fresh READ COMMITTED snapshot after all locks sees intake that won the boundary.
+    // Intake can still be saving here. What it commits after this READ COMMITTED snapshot stays
+    // waiting for the next tick.
     var dropped = new ArrayList<CommandCompletion.End>();
     for (var r : tx.fetch(ELIGIBLE, json(locked.values().stream().map(Due::new).toList()))) {
       boolean item = r.get("is_item", Boolean.class);
@@ -151,7 +152,7 @@ final class RegionSelection {
       }
       eligible.computeIfAbsent(region(r), k -> new ArrayList<>()).add(r);
     }
-    if (!dropped.isEmpty()) CommandCompletion.archive(tx, dropped, null, true);
+    if (!dropped.isEmpty()) refuseWaiting(tx, dropped);
     var idle = new ArrayList<Due>();
     var stalled = new ArrayList<Due>();
     for (var t : locked.values()) {
@@ -203,6 +204,35 @@ final class RegionSelection {
                   json(idle))
               == idle.size());
     return Map.copyOf(result);
+  }
+
+  /** Intake can be changing the queue we just read. Leave a busy actor for the next tick. */
+  private static void refuseWaiting(DSLContext tx, List<CommandCompletion.End> dropped) {
+    String waiting =
+        """
+        from jsonb_to_recordset(?::jsonb) as d(tenant_id uuid,game_instance_id uuid,command_id uuid,reason text)
+        join gs_region_command c using(tenant_id,game_instance_id,command_id)
+        """;
+    var locked =
+        tx.fetch(
+                "select d.* "
+                    + waiting
+                    + """
+                    join gs_command_session s using(tenant_id,game_instance_id,namespace_id,actor_id)
+                    join gs_command_actor a using(tenant_id,game_instance_id,namespace_id,actor_id)
+                    where c.state='WAITING'
+                    order by tenant_id,game_instance_id,namespace_id,actor_id for update of s,a skip locked
+                    """,
+                json(dropped))
+            .intoMaps();
+    if (locked.isEmpty()) return;
+    // Intake may have ended the command before we locked its session. Only now trust its state.
+    var ends =
+        tx.fetch("select d.* " + waiting + " where c.state='WAITING'", json(locked))
+            .map(r ->
+                CommandCompletion.End.drop(
+                    r, CommandTransitions.State.NOT_APPLIED, text(r, "reason"), 0));
+    CommandCompletion.archive(tx, ends, null, true);
   }
 
   static List<Record> choose(List<Record> ordered, Budget budget) {

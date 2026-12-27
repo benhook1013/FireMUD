@@ -176,6 +176,10 @@ jobs:
               fixedChecks.push(["Flyway migration sanity checks", "Flyway Migration Sanity Checks"],
                 ["gRPC transport configuration sanity checks", "gRPC Transport Configuration Sanity Checks"]);
             }
+            // Stacked PR quick checks add one compile job; older attempts have none.
+            const quickCompileJobs = jobs.filter(job => job.name === "Quick Compile (stacked PR)");
+            if (quickCompileJobs.length > 1) throw new Error("Duplicate Quick Compile (stacked PR) job");
+            if (quickCompileJobs.length === 1) fixedChecks.push(["Quick compile (stacked PR)", "Quick Compile (stacked PR)"]);
             const modules = new Set([
               "common-data-runtime", "common-platform-core", "common-saga", "common-temporal", "common-security",
               "common-test-support", "common-web-support", "account-service", "automation-scripting-service",
@@ -324,10 +328,23 @@ jobs:
               ["pending", "in_progress", "queued"].includes(result)
             );
 
+            // In the source workflow Quick Compile runs only with verified stacked
+            // quick_checks=true. Full or no-module validation skips that job.
+            // Require successful compilation and the skipped test/coverage lanes,
+            // not just the presence of a quick-compile job in the inventory.
+            const quickChecksPassed = quickCompileJobs.length === 1 &&
+              quickCompileJobs[0].conclusion === "success" &&
+              detector === "success" && gateJob.conclusion === "success" &&
+              !["main", "develop"].includes(expectedBaseRef) &&
+              matrix.every(entry => entry.job.conclusion === "skipped") &&
+              [...aggregates.values()].every(job => job.conclusion === "skipped");
+
             const headline = failedChecks.length > 0
               ? "❌ One or more validation checks failed"
               : pendingChecks.length > 0
               ? "⏳ Validation checks are still running"
+              : quickChecksPassed
+              ? "✅ Quick checks passed (module tests not run; full CI still required)"
               : "✅ All validation checks passed";
 
             const publication = {

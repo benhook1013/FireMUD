@@ -222,7 +222,7 @@ public final class RegionCommandExamples {
   public static final PickedMove GET_LAMP =
       OTHER.toBuilder()
           .clearDirection()
-          .setAction(PlayerAction.newBuilder().setKind(PlayerAction.Kind.GET).setItem("lamp"))
+          .setAction(PlayerAction.newBuilder().setKind(PlayerAction.Kind.KIND_GET).setItem("lamp"))
           .setPlace(
               ActorPlace.newBuilder()
                   .setRoomInstanceId(101)
@@ -240,7 +240,7 @@ public final class RegionCommandExamples {
                   .setItemId("019d22d0-7000-789a-8152-bb3a0aa51645")
                   .setQuantity(1)
                   .setExpectedVersion(0)
-                  .setExpectedHolder(ItemFact.Holder.GROUND))
+                  .setExpectedHolder(ItemFact.Holder.HOLDER_GROUND))
           .setPresentation(
               RegionalLine.newBuilder()
                   .setKind("GET")

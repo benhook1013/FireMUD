@@ -142,7 +142,7 @@ public final class ItemReads {
   }
 
   public static ReadLookEntitiesResponse ground(DSLContext dsl, LookRead read) {
-    var snapshot = snapshot(dsl, read, Holder.GROUND);
+    var snapshot = snapshot(dsl, read, Holder.HOLDER_GROUND);
     return ReadLookEntitiesResponse.newBuilder()
         .setProof(snapshot.getProof())
         .addAllItems(snapshot.getItemsList())
@@ -152,7 +152,7 @@ public final class ItemReads {
   static ReadCarriedResponse carried(DSLContext dsl, ReadCarriedRequest request) {
     if (!request.getUnknownFields().asMap().isEmpty())
       throw Status.INVALID_ARGUMENT.asRuntimeException();
-    return snapshot(dsl, request.getRead(), Holder.CARRIED);
+    return snapshot(dsl, request.getRead(), Holder.HOLDER_CARRIED);
   }
 
   private static ReadCarriedResponse snapshot(DSLContext dsl, LookRead read, Holder holder) {
@@ -162,7 +162,7 @@ public final class ItemReads {
     player(players.addObject(), read.getPlayer());
     var rows =
         dsl.resultQuery(
-                SNAPSHOT + (holder == Holder.GROUND ? GROUND : CARRIED) + END,
+                SNAPSHOT + (holder == Holder.HOLDER_GROUND ? GROUND : CARRIED) + END,
                 floor.getRoomInstanceId(),
                 players.toString(),
                 UUID.fromString(floor.getRegion().getRegionId()),

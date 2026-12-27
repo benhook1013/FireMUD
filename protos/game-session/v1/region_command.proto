@@ -136,18 +136,18 @@ message ConnectedActor {
 
 message PlayerAction {
   enum Kind {
-    UNSPECIFIED = 0;
-    SAY = 1;
-    WHISPER = 2;
-    TELL = 3;
-    GET = 4;
-    DROP = 5;
-    PUT = 6;
-    TAKE = 7;
-    WEAR = 8;
-    REMOVE = 9;
+    KIND_UNSPECIFIED = 0;
+    KIND_SAY = 1;
+    KIND_WHISPER = 2;
+    KIND_TELL = 3;
+    KIND_GET = 4;
+    KIND_DROP = 5;
+    KIND_PUT = 6;
+    KIND_TAKE = 7;
+    KIND_WEAR = 8;
+    KIND_REMOVE = 9;
     // Internal awards only. Never accept this action from a connection.
-    CREATE = 10;
+    KIND_CREATE = 10;
   }
   Kind kind = 1;
   string text = 2;

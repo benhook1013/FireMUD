@@ -375,6 +375,37 @@ final class AdmittedSessionsTest {
   }
 
   @Test
+  void delayedHandoffRetainsTheOriginalConfirmationStart() throws Exception {
+    var account = UUID.randomUUID();
+    var tenant = UUID.randomUUID();
+    var session = UUID.randomUUID();
+    var identity = mock(CanonicalGameplayBindingIdentity.class);
+    when(identity.accountId()).thenReturn(account);
+    when(identity.tenantId()).thenReturn(tenant);
+    when(identity.issuerId()).thenReturn(GameSessionAccountDelegationProfile.ISSUER);
+    when(identity.sessionId()).thenReturn(session.toString());
+    var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    when(admitted.binding()).thenReturn(new AdmittedSessions.Binding(identity, BigInteger.ONE));
+    when(admitted.lineage())
+        .thenReturn(
+            new OriginalNewLineage(
+                UUID.randomUUID(), UUID.randomUUID(), 1, "a".repeat(64), "b".repeat(64), 1, 1));
+    when(admitted.continuityExpiresAtMillis()).thenReturn(CONTINUITY);
+    when(admitted.confirmedAtNanos()).thenReturn(nanos.get());
+    pass(Duration.ofSeconds(49));
+    var ended = new CountDownLatch(1);
+    sessions.serve(admitted, why -> ended.countDown());
+    assertThat(sessions.current(session))
+        .isInstanceOfSatisfying(
+            Served.class, now -> assertThat(now.until()).isEqualTo(NOW.plusSeconds(1)));
+    pass(Duration.ofSeconds(1));
+    assertThat(sessions.current(session)).isEqualTo(new Ended(EndReason.UNCONFIRMED));
+    sessions.recheck();
+    assertThat(asked).isEmpty();
+    assertThat(ended.await(5, TimeUnit.SECONDS)).isTrue();
+  }
+
+  @Test
   void aSessionWhoseTimeIsOverEndsWithoutAskingAccount() throws Exception {
     var player = new Player(NOW.toEpochMilli());
     assertThat(sessions.current(player.session)).isEqualTo(new Ended(EndReason.CONTINUITY_OVER));

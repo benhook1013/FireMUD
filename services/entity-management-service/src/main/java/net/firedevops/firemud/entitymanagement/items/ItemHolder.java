@@ -9,25 +9,25 @@ record ItemHolder(Holder type, String scope, String id) {
   static ItemHolder carried(PickedMove move) {
     var player = move.getPlayer();
     return new ItemHolder(
-        Holder.CARRIED, player.getPlayableStateNamespaceId(), player.getCharacterId());
+        Holder.HOLDER_CARRIED, player.getPlayableStateNamespaceId(), player.getCharacterId());
   }
 
   static ItemHolder ground(PickedMove move) {
     return new ItemHolder(
-        Holder.GROUND,
+        Holder.HOLDER_GROUND,
         move.getPlayer().getGameInstanceId(),
         Long.toString(move.getPlace().getRoomInstanceId()));
   }
 
   static ItemHolder inside(String id) {
-    return new ItemHolder(Holder.CONTAINER, "", id);
+    return new ItemHolder(Holder.HOLDER_CONTAINER, "", id);
   }
 
   void put(ObjectNode row) {
     switch (type) {
-      case CARRIED -> row.put("ns", scope).put("actor", id);
-      case GROUND -> row.put("world", scope).put("room", Long.parseLong(id));
-      case CONTAINER -> row.put("container", id);
+      case HOLDER_CARRIED -> row.put("ns", scope).put("actor", id);
+      case HOLDER_GROUND -> row.put("world", scope).put("room", Long.parseLong(id));
+      case HOLDER_CONTAINER -> row.put("container", id);
       default -> throw new IllegalArgumentException("Missing item holder");
     }
   }

@@ -5,6 +5,7 @@ import io.grpc.ManagedChannel;
 import java.util.ArrayList;
 import java.util.List;
 import javax.net.ssl.SSLException;
+import net.firedevops.firemud.common.command.MovePlanChecks;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
@@ -13,8 +14,8 @@ import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientIntercepto
 import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchRequest;
 import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchResponse;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceGrpc;
-import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionRequest;
-import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionResponse;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionResponse;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamelogic.v1.RegionPlanningServiceGrpc;
@@ -56,6 +57,7 @@ final class RegionGrpcCalls implements RegionCalls, AutoCloseable {
       itemRecovery = items(open(factory, tls, endpoints.getEntityManagementService()), prefix);
       world = moves(open(factory, tls, endpoints.getWorldManagementService()), prefix);
       recovery = moves(open(factory, tls, endpoints.getWorldManagementService()), prefix);
+      MovePlanChecks.prepareCodecs(RegionBatch::prepareMemberJson);
     } catch (SSLException | RuntimeException failure) {
       close();
       throw failure;
@@ -95,7 +97,8 @@ final class RegionGrpcCalls implements RegionCalls, AutoCloseable {
   }
 
   @Override
-  public SettleItemRegionResponse settleItems(SettleItemRegionRequest request, Deadline deadline) {
+  public RegionItemsServiceSettleRegionResponse settleItems(
+      RegionItemsServiceSettleRegionRequest request, Deadline deadline) {
     check();
     return itemRecovery.withDeadline(deadline).settleRegion(request);
   }

@@ -20,9 +20,9 @@ import net.firedevops.firemud.entitymanagement.v1.ReadCarriedResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsResponse;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionResponse;
 import net.firedevops.firemud.entitymanagement.v1.RegionLookServiceGrpc;
-import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionRequest;
-import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionResponse;
 import org.jooq.DSLContext;
 
 /** Bound only on the private regional listener. The caller grant covers the exact handler. */
@@ -84,7 +84,8 @@ public final class RegionItemsRpc extends RegionItemsServiceGrpc.RegionItemsServ
 
   @Override
   public void settleRegion(
-      SettleItemRegionRequest request, StreamObserver<SettleItemRegionResponse> reply) {
+      RegionItemsServiceSettleRegionRequest request,
+      StreamObserver<RegionItemsServiceSettleRegionResponse> reply) {
     handle(RegionItemsServiceGrpc.getSettleRegionMethod(), reply, () -> items.settle(request));
   }
 

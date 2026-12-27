@@ -26,17 +26,13 @@ Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root:
    export FIREMUD_PLAY_BASE_SOURCE=<commit that built that base image>
    head=$(git rev-parse HEAD)
    bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build ~/.local/state/firemud-play-build
-   bash dev-tools/validation/run-locked-gradle.sh :account-jwt-materializer:installDist
+   bash dev-tools/validation/run-locked-gradle.sh --no-daemon :account-jwt-materializer:installDist
    docker buildx build --load --provenance=false --sbom=false --build-arg "BASE_IMAGE=$FIREMUD_PLAY_BASE_IMAGE" \
        --label "net.firedevops.firemud.play.source=$head" --file k8s/account-jwt-materializer/Dockerfile \
        --tag "firemud-account-jwt-materializer:$head" .
    ```
 
-4. **Stop Gradle, and don't start it again while the cluster runs.** Thirteen Pods and a Gradle build don't fit in 10 GB together.
-
-   ```bash
-   ./gradlew --stop
-   ```
+4. **Let the builds finish before you start the cluster.** Both builds use `--no-daemon`. Thirteen Pods and a Gradle build don't fit in 10 GB together. On a shared PC use the [heavy-job queue](../../../../design/developer-workflows/validation-and-runtime-proof.md) for the build and the walk.
 
 5. **Write your creator terms.** Creating a world records that you, as its creator, accepted the operator's terms. The tool never supplies wording. Put the exact text to show in one file and the facts about it in another:
 
@@ -130,7 +126,7 @@ Data that was put back is marked before Game Session starts, so that it keeps ev
 | 20 | The new version failed. The old version is back on its old data. |
 | 30 | Putting the old version back failed too. Run `update` again; if that doesn't help, look at the logs. The copy of the old data stays in the node until the old version is back. |
 
-**Exit 10** has one of these causes: the installation was made before characters had names, which also means before the services kept coordination records and caches in separate Redis servers, a migration that was already applied has changed or disappeared, a new migration would run before one that was applied, Game Session's Redis scripts changed, Coordination Redis has other settings, Coordination Redis or PostgreSQL has another version, the version needs a key that is only made at installation, or Kubernetes refuses to change an installed object that way. Before v1 those changes are allowed and need a new world ([ADR 0185](../../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)). A version that only adds migrations keeps the world; [ADR 0188](../../../../design/architecture/decisions/adr-0188-one-kept-playtest-world-before-v1.md) proposes that for the playtest server.
+**Exit 10** has one of these causes: the installation was made before characters had names, which also means before the services kept coordination records and caches in separate Redis servers, a migration that was already applied has changed or disappeared, a new migration would run before one that was applied, Game Session's Redis scripts changed, Coordination Redis has other settings, Coordination Redis or PostgreSQL has another version, the version needs a key that is only made at installation, or Kubernetes refuses to change an installed object that way. Before v1 those changes are allowed and need a new world ([ADR 0185](../../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)).
 
 **Which checkout.** `play`, `walk`, `restart-services`, `reregister` and `install` run only from the installed version's checkout, because they describe that version to Account and World. `status` shows which one that is. After exit 0 it is the new checkout, otherwise still the old one. After exit 20, the old checkout's next `play`, `walk` or `reregister` registers the old version again; until then nobody can log in.
 
@@ -185,6 +181,8 @@ All services restart once, and later versions keep the name. From then on Gatewa
 If `backup` is cut off, delete its target folder. It can hold keys although it isn't a complete backup.
 
 Restore only a backup that you know is yours. The digests in `backup.json` show damage, but not whether somebody replaced the files. `restore` refuses data with anything but plain files and folders of the four stores.
+
+**Lost Redis data.** Coordination Redis and PostgreSQL only work together from the same moment. If Redis's folder is emptied or damaged, or one of the two is put back by hand, every PLAY is refused for good. So the tool compares a value that every PLAY and every leaving changes in both, before it registers the installation, before an update and before a backup. If they don't fit, it closes the world, stops with exit code 40 and makes no backup, so the older ones stay the newest. Starting it again doesn't help: `restore` the last good backup. With `--to DIR` the damaged world is saved first, and can't be played if it is restored later. A service manager must not restart `play --service` after exit code 40 (`RestartPreventExitStatus=40` in systemd).
 
 A backup returns only to the installation it came from. World's launch is tied to this exact cluster and namespace, and `restore` can't move it to another one yet. Each backup already holds what such a move would need and what can't be made again: `installation.tar.gz` and `cluster.tar.gz`. `restore` checks that all files of the backup are whole, and changes nothing if one is not.
 
@@ -242,7 +240,7 @@ On a cloud machine, an installation went through every step without help in abou
 
 `play --service` was tried on the same installation. It let both players in through its ports and closed within seconds when it was stopped. After World's Pod was killed it ended by itself, and the next start had the game open again in less than two minutes. `backup` took two and a half minutes. After it a player walked to the other room, and `restore` brought the player back to where the backup had them.
 
-A second installation was then run the way the playtest server runs it: as another user than the owner of the checkout, with [the server's HAProxy configuration](../../playtest/README.md) in front and a public name set. `update` brought it from an earlier commit to a newer one with three new migrations in six minutes. One player walked over Telnet through HAProxy, TCP Proxy and Gateway, and another signed in and played on `/play` in Chromium through the same HAProxy. TCP Proxy refused a connection without a client certificate, with another service's certificate and without a PROXY header, took IPv4 and IPv6 addresses from the header, and closed the sixth connection of one address while another address could still connect. A `backup` and a `restore` that were killed while they copied data were both repaired by the next start of `play --service`, and a backup without Redis's data was refused before anything changed. The cluster used at most 6.2 GB of memory and the whole machine 6.7 GB, both during the update.
+A second installation was then run the way the playtest server runs it: as another user than the owner of the checkout, with the server's HAProxy configuration in front and a public name set. `update` brought it from an earlier commit to a newer one with three new migrations in six minutes. One player walked over Telnet through HAProxy, TCP Proxy and Gateway, and another signed in and played on `/play` in Chromium through the same HAProxy. TCP Proxy refused a connection without a client certificate, with another service's certificate and without a PROXY header, took IPv4 and IPv6 addresses from the header, and closed the sixth connection of one address while another address could still connect. A `backup` and a `restore` that were killed while they copied data were both repaired by the next start of `play --service`, and a backup without Redis's data was refused before anything changed. The cluster used at most 6.2 GB of memory and the whole machine 6.7 GB, both during the update.
 
 CI repeats an installation and a walk on both connections with `first_walk_smoke.py`; see [PR Smoke](../../../../design/developer-workflows/validation-and-runtime-proof.md#pr-smoke).
 

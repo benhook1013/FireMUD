@@ -15,7 +15,13 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.prometheusmetrics.PrometheusConfig;
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.haproxy.HAProxyMessageDecoder;
 import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.timeout.ReadTimeoutException;
 import io.netty.util.ReferenceCountUtil;
 import java.io.IOException;
 import java.io.InputStream;
@@ -44,6 +50,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLContext;
@@ -468,6 +475,58 @@ class TelnetServerTest {
     } finally {
       server.stop();
       registry.close();
+    }
+  }
+
+  @Test
+  void aTrickledEdgeHeaderCannotExtendTheOpeningDeadline() {
+    var channel = new EmbeddedChannel();
+    channel.freezeTime();
+    var timedOut = new AtomicInteger();
+    var released = new AtomicInteger();
+    channel.closeFuture().addListener(ignored -> released.incrementAndGet());
+    channel
+        .pipeline()
+        .addLast(new TelnetServer.EdgeOpeningDeadline())
+        .addLast(new HAProxyMessageDecoder())
+        .addLast(
+            new ChannelInboundHandlerAdapter() {
+              @Override
+              public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+                if (cause == ReadTimeoutException.INSTANCE) timedOut.incrementAndGet();
+              }
+            });
+    try {
+      // Keep delivering an incomplete header, once a second. No idle interval reaches 5s.
+      for (byte next : "PROXY".getBytes(StandardCharsets.US_ASCII)) {
+        channel.writeInbound(Unpooled.wrappedBuffer(new byte[] {next}));
+        assertTrue(channel.isActive());
+        channel.advanceTimeBy(1, TimeUnit.SECONDS);
+        channel.runScheduledPendingTasks();
+      }
+      assertFalse(channel.isActive());
+      assertEquals(1, timedOut.get());
+      assertEquals(1, released.get());
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  @Test
+  void anAuthenticatedEdgeOpeningCancelsItsDeadline() {
+    var channel = new EmbeddedChannel();
+    channel.freezeTime();
+    channel.pipeline().addLast(new TelnetServer.EdgeOpeningDeadline());
+    try {
+      channel.advanceTimeBy(4, TimeUnit.SECONDS);
+      channel.runScheduledPendingTasks();
+      // EdgeOpening removes the timer only after its certificate and TLS address agree.
+      channel.pipeline().remove(TelnetServer.EdgeOpeningDeadline.class);
+      channel.advanceTimeBy(6, TimeUnit.SECONDS);
+      channel.runScheduledPendingTasks();
+      assertTrue(channel.isActive());
+    } finally {
+      channel.finishAndReleaseAll();
     }
   }
 

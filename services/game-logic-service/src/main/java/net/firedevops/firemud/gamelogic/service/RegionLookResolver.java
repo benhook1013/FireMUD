@@ -170,7 +170,7 @@ public final class RegionLookResolver {
     var ground = new ArrayList<String>();
     for (var item : entities.getItemsList()) {
       var kind = item.getKind();
-      if (item.getHolder() != ItemFact.Holder.GROUND
+      if (item.getHolder() != ItemFact.Holder.HOLDER_GROUND
           || item.getQuantity() <= 0
           || !item.getWornWhere().isEmpty()
           || !item.getContainerId().isEmpty()

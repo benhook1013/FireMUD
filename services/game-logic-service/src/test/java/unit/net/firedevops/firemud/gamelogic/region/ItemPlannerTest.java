@@ -2,9 +2,9 @@ package net.firedevops.firemud.gamelogic.region;
 
 import static net.firedevops.firemud.common.command.RegionCommandExamples.GET_LAMP;
 import static net.firedevops.firemud.common.command.RegionCommandExamples.PICKUP;
-import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.CARRIED;
-import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.CONTAINER;
-import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.GROUND;
+import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.HOLDER_CARRIED;
+import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.HOLDER_CONTAINER;
+import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.HOLDER_GROUND;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.List;
@@ -19,7 +19,7 @@ import org.junit.jupiter.api.Test;
 class ItemPlannerTest {
   static final ItemFact LAMP =
       ItemFact.newBuilder()
-          .setHolder(GROUND)
+          .setHolder(HOLDER_GROUND)
           .setItemId(PICKUP.getItem().getItemId())
           .setQuantity(1)
           .setKind(
@@ -54,7 +54,7 @@ class ItemPlannerTest {
           .build();
   private static final ItemFact CLOAK =
       item(4, "a wool cloak", "wool cloaks")
-          .setHolder(CARRIED)
+          .setHolder(HOLDER_CARRIED)
           .setKind(
               ItemKind.newBuilder()
                   .setKindId(id(4))
@@ -96,17 +96,19 @@ class ItemPlannerTest {
   void matchingUsesWordsAndOldestIdenticalItemButNeverGuessesBetweenKinds() {
     var later = LAMP.toBuilder().setItemId(id(7)).build();
     var tin = item(8, "a tin lamp", "tin lamps").build();
-    assertThat(plan(action(Kind.GET, "the LAMP"), later, LAMP).getItem())
+    assertThat(plan(action(Kind.KIND_GET, "the LAMP"), later, LAMP).getItem())
         .isEqualTo(PICKUP.getItem());
-    assertThat(plan(action(Kind.GET, "LIGHT"), LAMP, tin).getItem()).isEqualTo(PICKUP.getItem());
-    assertThat(plan(action(Kind.GET, "lamp1"), LAMP).getRefusalReason()).isEqualTo("MISSING_HERE");
-    var both = plan(action(Kind.GET, "lamp"), tin, later, LAMP);
+    assertThat(plan(action(Kind.KIND_GET, "LIGHT"), LAMP, tin).getItem())
+        .isEqualTo(PICKUP.getItem());
+    assertThat(plan(action(Kind.KIND_GET, "lamp1"), LAMP).getRefusalReason())
+        .isEqualTo("MISSING_HERE");
+    var both = plan(action(Kind.KIND_GET, "lamp"), tin, later, LAMP);
     assertThat(both.getRefusalReason()).isEqualTo("AMBIGUOUS");
     assertThat(both.getPresentation().getChoicesList())
         .containsExactly("a brass lamp", "a tin lamp");
     assertThat(
             plan(
-                    action(Kind.GET, "brass"),
+                    action(Kind.KIND_GET, "brass"),
                     LAMP.toBuilder().setKind(LAMP.getKind().toBuilder().setCanCarry(false)).build())
                 .getRefusalReason())
         .isEqualTo("NOT_PORTABLE");
@@ -114,27 +116,30 @@ class ItemPlannerTest {
 
   @Test
   void singularPluralAndExplicitStackCountsFollowTheSourceHolder() {
-    var held = COINS.toBuilder().setHolder(CARRIED).build();
-    assertThat(plan(action(Kind.GET, "coin"), COINS).getItem().getQuantity()).isOne();
-    assertThat(plan(action(Kind.GET, "coins").setQuantity(5), COINS).getItem().getQuantity())
+    var held = COINS.toBuilder().setHolder(HOLDER_CARRIED).build();
+    assertThat(plan(action(Kind.KIND_GET, "coin"), COINS).getItem().getQuantity()).isOne();
+    assertThat(plan(action(Kind.KIND_GET, "coins").setQuantity(5), COINS).getItem().getQuantity())
         .isEqualTo(5);
-    assertThat(plan(action(Kind.GET, "coins"), COINS).getItem().getQuantity()).isEqualTo(12);
-    assertThat(plan(action(Kind.GET, "coins").setQuantity(13), COINS).getRefusalReason())
+    assertThat(plan(action(Kind.KIND_GET, "coins"), COINS).getItem().getQuantity()).isEqualTo(12);
+    assertThat(plan(action(Kind.KIND_GET, "coins").setQuantity(13), COINS).getRefusalReason())
         .isEqualTo("NOT_ENOUGH");
-    assertThat(plan(action(Kind.DROP, "coins"), COINS).getRefusalReason()).isEqualTo("NOT_CARRIED");
-    assertThat(plan(action(Kind.DROP, "my coins"), held).getItem().getQuantity()).isEqualTo(12);
-    var drop = plan(action(Kind.DROP, "copper coins").setQuantity(3), held);
+    assertThat(plan(action(Kind.KIND_DROP, "coins"), COINS).getRefusalReason())
+        .isEqualTo("NOT_CARRIED");
+    assertThat(plan(action(Kind.KIND_DROP, "my coins"), held).getItem().getQuantity())
+        .isEqualTo(12);
+    var drop = plan(action(Kind.KIND_DROP, "copper coins").setQuantity(3), held);
     assertThat(drop.getPresentation().getQuantity()).isEqualTo(3);
     assertThat(drop.getPresentation().getPlural()).isEqualTo("copper coins");
   }
 
   @Test
   void transfersBindExactlyTheAccessibleContainerAndContents() {
-    var held = LAMP.toBuilder().setHolder(CARRIED).build();
-    var inside = COINS.toBuilder().setHolder(CONTAINER).setContainerId(BAG.getItemId()).build();
-    var take = action(Kind.TAKE, "coins").setContainer("bag");
-    var put = action(Kind.PUT, "lamp").setContainer("the bag");
-    for (var holder : List.of(CARRIED, GROUND)) {
+    var held = LAMP.toBuilder().setHolder(HOLDER_CARRIED).build();
+    var inside =
+        COINS.toBuilder().setHolder(HOLDER_CONTAINER).setContainerId(BAG.getItemId()).build();
+    var take = action(Kind.KIND_TAKE, "coins").setContainer("bag");
+    var put = action(Kind.KIND_PUT, "lamp").setContainer("the bag");
+    for (var holder : List.of(HOLDER_CARRIED, HOLDER_GROUND)) {
       var bag = BAG.toBuilder().setHolder(holder).build();
       var stored = plan(put, held, bag);
       assertThat(stored.getItem().getContainerHolder()).isEqualTo(holder);
@@ -142,7 +147,7 @@ class ItemPlannerTest {
       assertThat(stored.getPresentation().getContainer()).isEqualTo("a canvas bag");
       var taken = plan(take, bag, inside, COINS);
       assertThat(taken.getItem().getContainerId()).isEqualTo(BAG.getItemId());
-      assertThat(taken.getItem().getExpectedHolder()).isEqualTo(CONTAINER);
+      assertThat(taken.getItem().getExpectedHolder()).isEqualTo(HOLDER_CONTAINER);
       assertThat(taken.getItem().getQuantity()).isEqualTo(12);
     }
     assertThat(plan(take, BAG, inside.toBuilder().setContainerId(id(8)).build()).getRefusalReason())
@@ -151,8 +156,8 @@ class ItemPlannerTest {
     assertThat(plan(put.setContainer("lamp"), held).getRefusalReason()).isEqualTo("NOT_CONTAINER");
     assertThat(
             plan(
-                    action(Kind.PUT, "bag").setContainer("bag"),
-                    BAG.toBuilder().setHolder(CARRIED).build())
+                    action(Kind.KIND_PUT, "bag").setContainer("bag"),
+                    BAG.toBuilder().setHolder(HOLDER_CARRIED).build())
                 .getRefusalReason())
         .isEqualTo("NOT_CONTAINER");
   }
@@ -160,26 +165,27 @@ class ItemPlannerTest {
   @Test
   void wornItemsMustBeRemovedAndEachSlotIsExclusive() {
     var worn = CLOAK.toBuilder().setWornWhere("body").build();
-    var wear = action(Kind.WEAR, "cloak");
-    var remove = action(Kind.REMOVE, "cloak");
+    var wear = action(Kind.KIND_WEAR, "cloak");
+    var remove = action(Kind.KIND_REMOVE, "cloak");
     assertThat(plan(wear, CLOAK).getItem().getItemId()).isEqualTo(CLOAK.getItemId());
     assertThat(plan(remove, worn).getItem().getItemId()).isEqualTo(CLOAK.getItemId());
     assertThat(plan(remove, CLOAK).getRefusalReason()).isEqualTo("NOT_WORN");
     assertThat(plan(wear, worn, CLOAK.toBuilder().setItemId(id(5)).build()).getRefusalReason())
         .isEqualTo("SLOT_TAKEN");
     assertThat(
-            plan(action(Kind.WEAR, "lamp"), LAMP.toBuilder().setHolder(CARRIED).build())
+            plan(action(Kind.KIND_WEAR, "lamp"), LAMP.toBuilder().setHolder(HOLDER_CARRIED).build())
                 .getRefusalReason())
         .isEqualTo("NOT_WEARABLE");
-    assertThat(plan(action(Kind.DROP, "cloak"), worn).getRefusalReason()).isEqualTo("WORN");
-    assertThat(plan(action(Kind.PUT, "cloak").setContainer("bag"), worn, BAG).getRefusalReason())
+    assertThat(plan(action(Kind.KIND_DROP, "cloak"), worn).getRefusalReason()).isEqualTo("WORN");
+    assertThat(
+            plan(action(Kind.KIND_PUT, "cloak").setContainer("bag"), worn, BAG).getRefusalReason())
         .isEqualTo("WORN");
   }
 
   @Test
   void theWholeNameChoosesBetweenABrassLampAndABrassLampStand() {
     var stand = item(9, "a brass lamp stand", "brass lamp stands").build();
-    assertThat(plan(action(Kind.GET, "brass lamp"), LAMP, stand).getItem())
+    assertThat(plan(action(Kind.KIND_GET, "brass lamp"), LAMP, stand).getItem())
         .isEqualTo(PICKUP.getItem());
   }
 
@@ -187,7 +193,7 @@ class ItemPlannerTest {
   void aSpareCloakCanBeDroppedWhileTheOlderOneIsWorn() {
     var worn = CLOAK.toBuilder().setWornWhere("body").build();
     var spare = CLOAK.toBuilder().setItemId(id(5)).build();
-    assertThat(plan(action(Kind.DROP, "cloak"), worn, spare).getItem().getItemId())
+    assertThat(plan(action(Kind.KIND_DROP, "cloak"), worn, spare).getItem().getItemId())
         .isEqualTo(id(5));
   }
 
@@ -195,9 +201,10 @@ class ItemPlannerTest {
   void anItemThisVersionNoLongerHasCanOnlyBeTakenOff() {
     var worn = CLOAK.toBuilder().setWornWhere("back").setUnusable(true).build();
     var bag = BAG.toBuilder().setUnusable(true).build();
-    assertThat(plan(action(Kind.REMOVE, "cloak"), worn).hasItem()).isTrue();
-    assertThat(plan(action(Kind.DROP, "cloak"), worn).getRefusalReason()).isEqualTo("OUT_OF_USE");
-    assertThat(plan(action(Kind.TAKE, "coin").setContainer("bag"), bag).getRefusalReason())
+    assertThat(plan(action(Kind.KIND_REMOVE, "cloak"), worn).hasItem()).isTrue();
+    assertThat(plan(action(Kind.KIND_DROP, "cloak"), worn).getRefusalReason())
+        .isEqualTo("OUT_OF_USE");
+    assertThat(plan(action(Kind.KIND_TAKE, "coin").setContainer("bag"), bag).getRefusalReason())
         .isEqualTo("OUT_OF_USE");
   }
 }

@@ -73,8 +73,8 @@ final class RegionAudience {
     for (var move : moves) {
       if (move.hasPlace()) rooms.add(move.getPlace().getRoomInstanceId());
       var action = move.getAction();
-      if (action.getKind() == PlayerAction.Kind.TELL
-          || action.getKind() == PlayerAction.Kind.WHISPER) names.add(action.getTarget());
+      if (action.getKind() == PlayerAction.Kind.KIND_TELL
+          || action.getKind() == PlayerAction.Kind.KIND_WHISPER) names.add(action.getTarget());
     }
     var members = new LinkedHashMap<String, Member>();
     // Limit each room independently. Include speakers and exact targets even

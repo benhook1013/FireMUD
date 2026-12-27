@@ -268,6 +268,9 @@ class FakeTool:
     def open_browser(self):
         pass
 
+    def require_whole_coordination(self):
+        pass
+
     def ensure_registered(self):
         self.maybe_fail("registration")
         self.journal.registration = {"revision": 2, "digest": "x", "state": "ACTIVE"}

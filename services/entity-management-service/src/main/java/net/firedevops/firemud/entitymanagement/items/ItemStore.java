@@ -110,7 +110,7 @@ final class ItemStore {
       }
       facts.addAllItems(roots.items().get(carried(move)).values());
       facts.addAllItems(roots.items().get(ground(move)).values());
-      if (move.getAction().getKind() != Kind.TAKE) continue;
+      if (move.getAction().getKind() != Kind.KIND_TAKE) continue;
 
       // Preserve every candidate for Game Logic, including ambiguous names and non-containers.
       var matches =
@@ -231,7 +231,7 @@ final class ItemStore {
     for (var member : batch.getMembersList()) {
       var plan = member.getMutation();
       if (!plan.getContainerId().isEmpty()) keys.add(inside(plan.getContainerId()));
-      if (member.getMove().getAction().getKind() == Kind.CREATE) awards.add(plan.getKindId());
+      if (member.getMove().getAction().getKind() == Kind.KIND_CREATE) awards.add(plan.getKindId());
     }
     lock(tenant, keys);
     var world = world(moves, true);

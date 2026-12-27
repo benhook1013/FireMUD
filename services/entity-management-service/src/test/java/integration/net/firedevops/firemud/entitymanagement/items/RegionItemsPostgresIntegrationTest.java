@@ -1,12 +1,12 @@
 package net.firedevops.firemud.entitymanagement.items;
 
-import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.CREATE;
-import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.DROP;
-import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.GET;
-import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.PUT;
-import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.REMOVE;
-import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.TAKE;
-import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.WEAR;
+import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.KIND_CREATE;
+import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.KIND_DROP;
+import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.KIND_GET;
+import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.KIND_PUT;
+import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.KIND_REMOVE;
+import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.KIND_TAKE;
+import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.KIND_WEAR;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -29,6 +29,7 @@ import net.firedevops.firemud.entitymanagement.EntityManagementServiceApplicatio
 import net.firedevops.firemud.entitymanagement.items.WorldItemSetup.Placement;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
 import net.firedevops.firemud.entitymanagement.service.impl.RegionLookEntities;
+import net.firedevops.firemud.entitymanagement.testing.WalkItems;
 import net.firedevops.firemud.entitymanagement.v1.ItemAnswer;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatch;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
@@ -38,8 +39,8 @@ import net.firedevops.firemud.entitymanagement.v1.ItemMutation;
 import net.firedevops.firemud.entitymanagement.v1.ReadCarriedRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesRequest;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
 import net.firedevops.firemud.entitymanagement.v1.SealedItem;
-import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionRequest;
 import net.firedevops.firemud.gamesession.v1.ActorPlace;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
 import net.firedevops.firemud.gamesession.v1.LookRead;
@@ -157,7 +158,7 @@ class RegionItemsPostgresIntegrationTest {
 
   private void install(RegionOwner next) {
     var request =
-        SettleItemRegionRequest.newBuilder()
+        RegionItemsServiceSettleRegionRequest.newBuilder()
             .setInstalling(next)
             .setNothingForEntity(Empty.getDefaultInstance())
             .build();
@@ -217,7 +218,7 @@ class RegionItemsPostgresIntegrationTest {
   }
 
   private static SealedItem create(PlayerExecutionContext player, ItemKind kind, int amount) {
-    return action(player, CREATE, kind, amount, null, null);
+    return action(player, KIND_CREATE, kind, amount, null, null);
   }
 
   private static SealedItem move(
@@ -234,7 +235,7 @@ class RegionItemsPostgresIntegrationTest {
       ItemFact container) {
     var mutation = ItemMutation.newBuilder().setKindId(definition.getKindId()).setQuantity(amount);
     var action = PlayerAction.newBuilder().setKind(kind).setItem(definition.getWords(0));
-    if (kind != WEAR && kind != REMOVE) action.setQuantity(amount);
+    if (kind != KIND_WEAR && kind != KIND_REMOVE) action.setQuantity(amount);
     if (item != null)
       mutation
           .setItemId(item.getItemId())
@@ -311,7 +312,7 @@ class RegionItemsPostgresIntegrationTest {
   void groundAndCarriedUseOneSnapshotAndSetupNeverReplacesMovedItems() {
     var first = find(ground(), lamp);
     assertThat(UUID.fromString(first.getItemId()).version()).isEqualTo(7);
-    var get = move(ash, GET, first, 1);
+    var get = move(ash, KIND_GET, first, 1);
     var query =
         ReadItemFactsRequest.newBuilder()
             .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(0))
@@ -353,29 +354,69 @@ class RegionItemsPostgresIntegrationTest {
   }
 
   @Test
+  void theLaunchedWalkPlacesItsThingsOnce() {
+    var other = UUID.randomUUID();
+    var published = UUID.randomUUID();
+    WalkItems.install(dsl, transactions, tenant, other, published, 9);
+    var walker =
+        ItemPlayers.assign(characters, tenant, other, published, realm, UUID.randomUUID(), 3);
+    var region = nextRegion().toBuilder();
+    region.getRegionBuilder().setGameInstanceId(other.toString());
+    install(region.build());
+    var look = new RegionLookEntities(dsl);
+    var first =
+        look.read(ReadLookEntitiesRequest.newBuilder().setRead(read(walker, -1)).build())
+            .getItemsList();
+    assertThat(first)
+        .extracting(i -> i.getQuantity() + " " + i.getKind().getName())
+        .containsExactlyInAnyOrder(
+            "1 a brass lamp", "1 a canvas bag", "10 a copper coin", "1 a wool cloak");
+
+    var light =
+        first.stream()
+            .filter(i -> i.getKind().getWordsList().contains("lamp"))
+            .findFirst()
+            .orElseThrow();
+    ok(move(walker, KIND_GET, light, 1));
+    assertThat(
+            dsl.fetchSingle(
+                    "SELECT action FROM entity_item_change WHERE tenant_id=? AND game_instance_id=?",
+                    tenant,
+                    other)
+                .get(0, String.class))
+        .isEqualTo("GET");
+    WalkItems.install(dsl, transactions, tenant, other, published, 9);
+    assertThat(carried(walker)).extracting(ItemFact::getItemId).containsExactly(light.getItemId());
+    assertThat(
+            look.read(ReadLookEntitiesRequest.newBuilder().setRead(read(walker, 0)).build())
+                .getItemsList())
+        .containsExactlyInAnyOrderElementsOf(first.stream().filter(i -> !i.equals(light)).toList());
+  }
+
+  @Test
   void sealOrderChoosesOneLampAndChargesOnlyTheCoinsLeft() {
     var brass = find(ground(), lamp);
     var money = find(ground(), coins);
-    var race = apply(move(ash, GET, brass, 1), move(bryn, GET, brass, 1));
+    var race = apply(move(ash, KIND_GET, brass, 1), move(bryn, KIND_GET, brass, 1));
     assertThat(race.getFirst().hasApplied()).isTrue();
     assertThat(race.getLast().getRefusedReason()).isEqualTo("ITEM_CHANGED");
     assertThat(total(lamp)).isOne();
-    ok(move(ash, GET, money, 3), move(bryn, GET, money, 3));
+    ok(move(ash, KIND_GET, money, 3), move(bryn, KIND_GET, money, 3));
     assertThat(find(carried(ash), coins).getQuantity()).isEqualTo(3);
     assertThat(find(carried(bryn), coins).getQuantity()).isEqualTo(3);
     assertThat(find(ground(), coins).getQuantity()).isEqualTo(4);
-    var shortage = apply(move(ash, GET, money, 3), move(bryn, GET, money, 3));
+    var shortage = apply(move(ash, KIND_GET, money, 3), move(bryn, KIND_GET, money, 3));
     assertThat(shortage.getFirst().hasApplied()).isTrue();
     assertThat(shortage.getLast().getRefusedReason()).isEqualTo("NOT_ENOUGH");
     assertThat(total(coins)).isEqualTo(10);
     ok(
-        move(ash, DROP, find(carried(ash), coins), 6),
-        move(bryn, DROP, find(carried(bryn), coins), 3));
+        move(ash, KIND_DROP, find(carried(ash), coins), 6),
+        move(bryn, KIND_DROP, find(carried(bryn), coins), 3));
     assertThat(find(ground(), coins).getQuantity()).isEqualTo(10);
     assertThat(total(coins)).isEqualTo(10);
-    ok(move(ash, DROP, find(carried(ash), lamp), 1));
-    refused(move(bryn, GET, brass, 1), "ITEM_CHANGED");
-    ok(move(bryn, GET, find(ground(), lamp), 1));
+    ok(move(ash, KIND_DROP, find(carried(ash), lamp), 1));
+    refused(move(bryn, KIND_GET, brass, 1), "ITEM_CHANGED");
+    ok(move(bryn, KIND_GET, find(ground(), lamp), 1));
     assertThat(total(lamp)).isOne();
     ok(create(bryn, coins, 2));
     assertThat(total(coins)).isEqualTo(12);
@@ -384,43 +425,43 @@ class RegionItemsPostgresIntegrationTest {
   @Test
   void bagFollowsItsHolderAndContentsAreOnlyReadForTake() {
     var canvas = find(ground(), bag);
-    ok(move(ash, GET, find(ground(), lamp), 1));
+    ok(move(ash, KIND_GET, find(ground(), lamp), 1));
     var brass = find(carried(ash), lamp);
-    ok(action(ash, PUT, lamp, 1, brass, canvas));
+    ok(action(ash, KIND_PUT, lamp, 1, brass, canvas));
     assertThat(ground()).contains(canvas).noneMatch(item -> item.getKind().equals(lamp));
-    ok(move(ash, GET, find(ground(), coins), 3));
-    refused(action(ash, PUT, coins, 1, find(carried(ash), coins), canvas), "CONTAINER_FULL");
-    ok(move(bryn, GET, canvas, 1));
+    ok(move(ash, KIND_GET, find(ground(), coins), 3));
+    refused(action(ash, KIND_PUT, coins, 1, find(carried(ash), coins), canvas), "CONTAINER_FULL");
+    ok(move(bryn, KIND_GET, canvas, 1));
     var owned = find(carried(bryn), bag);
     var take =
         action(
             bryn,
-            TAKE,
+            KIND_TAKE,
             lamp,
             1,
-            brass.toBuilder().setHolder(ItemFact.Holder.CONTAINER).build(),
+            brass.toBuilder().setHolder(ItemFact.Holder.HOLDER_CONTAINER).build(),
             owned);
     var request =
         ReadItemFactsRequest.newBuilder()
             .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick.get()))
             .addMoves(take.getMove())
-            .addMoves(move(ash, DROP, find(carried(ash), coins), 1).getMove())
+            .addMoves(move(ash, KIND_DROP, find(carried(ash), coins), 1).getMove())
             .build();
     var facts = items.facts(request);
     var inside = find(facts.getFacts(0).getItemsList(), lamp);
     assertThat(inside.getContainerId()).isEqualTo(owned.getItemId());
     assertThat(facts.getFacts(1).getItemsList()).noneMatch(i -> i.getKind().equals(lamp));
-    refused(action(ash, TAKE, lamp, 1, inside, canvas), "ITEM_CHANGED");
-    ok(action(bryn, TAKE, lamp, 1, inside, owned));
+    refused(action(ash, KIND_TAKE, lamp, 1, inside, canvas), "ITEM_CHANGED");
+    ok(action(bryn, KIND_TAKE, lamp, 1, inside, owned));
     var lampAgain = find(carried(bryn), lamp);
-    refused(action(bryn, PUT, bag, 1, owned, lampAgain), "NOT_CONTAINER");
+    refused(action(bryn, KIND_PUT, bag, 1, owned, lampAgain), "NOT_CONTAINER");
     ok(create(bryn, bag, 1));
     var second =
         carried(bryn).stream()
             .filter(i -> i.getKind().equals(bag) && !i.getItemId().equals(owned.getItemId()))
             .findFirst()
             .orElseThrow();
-    refused(action(bryn, PUT, bag, 1, owned, second), "NOT_CONTAINER");
+    refused(action(bryn, KIND_PUT, bag, 1, owned, second), "NOT_CONTAINER");
     assertThat(total(lamp)).isOne();
     assertThat(total(coins)).isEqualTo(10);
   }
@@ -453,7 +494,7 @@ class RegionItemsPostgresIntegrationTest {
   private static PickedMove takeFrom(PlayerExecutionContext player, String container) {
     var pick = RegionCommandExamples.GET_LAMP.toBuilder().setCommandId(id()).setPlayer(player);
     pick.getPlaceBuilder().setRoomInstanceId(10);
-    pick.getActionBuilder().setKind(TAKE).setContainer(container);
+    pick.getActionBuilder().setKind(KIND_TAKE).setContainer(container);
     return pick.build();
   }
 
@@ -522,18 +563,18 @@ class RegionItemsPostgresIntegrationTest {
     var mixed = items.facts(request.build());
     assertThat(mixed.getFacts(0).getItemsList())
         .hasSize(101)
-        .noneMatch(item -> item.getHolder() == ItemFact.Holder.CONTAINER);
+        .noneMatch(item -> item.getHolder() == ItemFact.Holder.HOLDER_CONTAINER);
     assertThat(mixed.getFacts(1).getItemsList()).isEqualTo(first.getItemsList());
   }
 
   @Test
   void fixedItemsWornItemsAndOccupiedSlotsDoNotMove() {
-    refused(move(ash, GET, find(ground(), fixed), 1), "NOT_PORTABLE");
-    ok(move(ash, GET, find(ground(), lamp), 1));
-    refused(move(ash, WEAR, find(carried(ash), lamp), 1), "NOT_WEARABLE");
+    refused(move(ash, KIND_GET, find(ground(), fixed), 1), "NOT_PORTABLE");
+    ok(move(ash, KIND_GET, find(ground(), lamp), 1));
+    refused(move(ash, KIND_WEAR, find(carried(ash), lamp), 1), "NOT_WEARABLE");
     ok(create(ash, cloak, 2));
     var first = find(carried(ash), cloak);
-    ok(move(ash, WEAR, first, 1));
+    ok(move(ash, KIND_WEAR, first, 1));
     var worn = find(carried(ash), cloak);
     assertThat(worn.getWornWhere()).isEqualTo("back");
     var second =
@@ -541,29 +582,32 @@ class RegionItemsPostgresIntegrationTest {
             .filter(i -> i.getKind().equals(cloak) && i.getWornWhere().isEmpty())
             .findFirst()
             .orElseThrow();
-    refused(move(ash, WEAR, second, 1), "SLOT_TAKEN");
-    refused(move(ash, DROP, worn, 1), "WORN");
-    refused(action(ash, PUT, cloak, 1, worn, find(ground(), bag)), "WORN");
-    ok(move(ash, REMOVE, worn, 1));
-    ok(move(ash, DROP, find(carried(ash), cloak), 1));
+    refused(move(ash, KIND_WEAR, second, 1), "SLOT_TAKEN");
+    refused(move(ash, KIND_DROP, worn, 1), "WORN");
+    refused(action(ash, KIND_PUT, cloak, 1, worn, find(ground(), bag)), "WORN");
+    ok(move(ash, KIND_REMOVE, worn, 1));
+    ok(move(ash, KIND_DROP, find(carried(ash), cloak), 1));
     assertThat(total(cloak)).isEqualTo(2);
   }
 
   @Test
   void fullHoldersStillAllowAMergeAndNeverLoseAnItem() {
     items = new RegionItemRepository(dsl, transactions, 1, 4);
-    ok(move(ash, GET, find(ground(), coins), 1));
-    refused(move(ash, GET, find(ground(), lamp), 1), "CARRY_FULL");
-    ok(move(ash, GET, find(ground(), coins), 1));
+    ok(move(ash, KIND_GET, find(ground(), coins), 1));
+    refused(move(ash, KIND_GET, find(ground(), lamp), 1), "CARRY_FULL");
+    ok(move(ash, KIND_GET, find(ground(), coins), 1));
     ok(create(bryn, lamp, 1));
-    refused(move(bryn, DROP, find(carried(bryn), lamp), 1), "GROUND_FULL");
-    ok(move(ash, DROP, find(carried(ash), coins), 2));
+    refused(move(bryn, KIND_DROP, find(carried(bryn), lamp), 1), "GROUND_FULL");
+    ok(move(ash, KIND_DROP, find(carried(ash), coins), 2));
     assertThat(total(coins)).isEqualTo(10);
     assertThat(total(lamp)).isEqualTo(2);
   }
 
-  private static SettleItemRegionRequest settle(RegionOwner next, ItemBatch batch) {
-    return SettleItemRegionRequest.newBuilder().setInstalling(next).setOpenBatch(batch).build();
+  private static RegionItemsServiceSettleRegionRequest settle(RegionOwner next, ItemBatch batch) {
+    return RegionItemsServiceSettleRegionRequest.newBuilder()
+        .setInstalling(next)
+        .setOpenBatch(batch)
+        .build();
   }
 
   @Test
@@ -607,7 +651,7 @@ class RegionItemsPostgresIntegrationTest {
   void delayedEmptySettlementIsIndependentAndCannotUndoALaterApply() {
     var delayed = successor(successor(nextRegion()));
     var empty =
-        SettleItemRegionRequest.newBuilder()
+        RegionItemsServiceSettleRegionRequest.newBuilder()
             .setInstalling(delayed)
             .setNothingForEntity(Empty.getDefaultInstance())
             .build();
@@ -806,8 +850,8 @@ class RegionItemsPostgresIntegrationTest {
     var request =
         ReadItemFactsRequest.newBuilder()
             .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick.get()))
-            .addMoves(move(ash, GET, find(ground(), lamp), 1).getMove())
-            .addMoves(move(bryn, GET, find(ground(), coins), 1).getMove())
+            .addMoves(move(ash, KIND_GET, find(ground(), lamp), 1).getMove())
+            .addMoves(move(bryn, KIND_GET, find(ground(), coins), 1).getMove())
             .build();
     assertThat(items.facts(request).getFactsCount()).isEqualTo(2);
   }
@@ -830,7 +874,7 @@ class RegionItemsPostgresIntegrationTest {
   void carriedThingsFollowTheirKindIntoTheNextVersionAndTheRestIsKeptUnused() {
     ok(create(ash, lamp, 1), create(bryn, bag, 1));
     ok(create(ash, cloak, 1));
-    ok(action(ash, WEAR, cloak, 1, find(carried(ash), cloak), null));
+    ok(action(ash, KIND_WEAR, cloak, 1, find(carried(ash), cloak), null));
     var next = UUID.randomUUID();
     var world = UUID.randomUUID();
     var renamed =
@@ -856,9 +900,9 @@ class RegionItemsPostgresIntegrationTest {
     assertThat(old.getUnusable()).isFalse();
     var kept = find(before, cloak);
     assertThat(kept.getUnusable()).isTrue();
-    refused(move(ash, DROP, kept, 1), "OUT_OF_USE");
-    ok(move(ash, REMOVE, kept, 1));
-    ok(move(ash, DROP, old, 1));
+    refused(move(ash, KIND_DROP, kept, 1), "OUT_OF_USE");
+    ok(move(ash, KIND_REMOVE, kept, 1));
+    ok(move(ash, KIND_DROP, old, 1));
     assertThat(find(ground(), renamed).getItemId()).isEqualTo(old.getItemId());
     assertThat(carried(ash)).singleElement().matches(ItemFact::getUnusable);
   }
@@ -869,8 +913,8 @@ class RegionItemsPostgresIntegrationTest {
     var request =
         ReadItemFactsRequest.newBuilder()
             .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick.get()))
-            .addMoves(move(stranger, GET, find(ground(), lamp), 1).getMove())
-            .addMoves(move(ash, GET, find(ground(), lamp), 1).getMove())
+            .addMoves(move(stranger, KIND_GET, find(ground(), lamp), 1).getMove())
+            .addMoves(move(ash, KIND_GET, find(ground(), lamp), 1).getMove())
             .build();
     var facts = items.facts(request).getFactsList();
     assertThat(facts.getFirst().getUnreadable()).isTrue();
@@ -905,8 +949,8 @@ class RegionItemsPostgresIntegrationTest {
           items.facts(
               ReadItemFactsRequest.newBuilder()
                   .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick.get()))
-                  .addMoves(move(bad, GET, find(ground(), lamp), 1).getMove())
-                  .addMoves(move(ash, GET, find(ground(), lamp), 1).getMove())
+                  .addMoves(move(bad, KIND_GET, find(ground(), lamp), 1).getMove())
+                  .addMoves(move(ash, KIND_GET, find(ground(), lamp), 1).getMove())
                   .build());
       assertThat(facts.getFacts(0).getUnreadable()).isTrue();
       assertThat(facts.getFacts(1).getUnreadable()).isFalse();
@@ -931,8 +975,8 @@ class RegionItemsPostgresIntegrationTest {
         items.facts(
             ReadItemFactsRequest.newBuilder()
                 .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick.get()))
-                .addMoves(move(bryn, GET, find(ground(), lamp), 1).getMove())
-                .addMoves(move(ash, GET, find(ground(), lamp), 1).getMove())
+                .addMoves(move(bryn, KIND_GET, find(ground(), lamp), 1).getMove())
+                .addMoves(move(ash, KIND_GET, find(ground(), lamp), 1).getMove())
                 .build());
     assertThat(facts.getFacts(0).getUnreadable()).isTrue();
     assertThat(facts.getFacts(0).getItemsList()).isEmpty();

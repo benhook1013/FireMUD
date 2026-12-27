@@ -1363,24 +1363,44 @@ public class AccountServiceImpl implements AccountService {
       throw new AuthenticationException(
           "AUTH_UNAVAILABLE", "Canonical gameplay connect-token authority is unavailable");
     }
+    issuer.replayJoinRequired(scope, request.requestId(), bootstrapToken);
     PublishedRealmEvidence published = readCanonicalScopePublishedTarget(consumers, scope);
     if (published.isRunOwnedFixture()) {
       throw new AuthenticationException(
           "REALM_UNAVAILABLE", "Browser connections do not support this realm");
     }
     BootstrapCharacterAuthority prepared = prepareBootstrapCharacterAuthority(consumers, scope);
-    requireBootstrapCharacterAuthority(
-        consumers, scope, prepared, observeBootstrapCharacterSource(consumers, prepared));
-    requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
-    ConnectTokenResult issued = issuer.issue(scope, request.requestId(), bootstrapToken);
-    // A token whose realm, scope or sign-in ended while it was made is never handed over.
-    if (!published
-        .currentTarget()
-        .equals(readCanonicalScopePublishedTarget(consumers, scope).currentTarget())) {
-      throw new AuthenticationException("CONNECT_SCOPE_MISMATCH", STALE_CONNECT_SCOPE_MESSAGE);
+    try {
+      requireBootstrapCharacterAuthority(
+          consumers, scope, prepared, observeBootstrapCharacterSource(consumers, prepared));
+    } catch (AuthenticationException refusal) {
+      if (!"JOIN_REQUIRED".equals(refusal.getCode())) throw refusal;
+      // The membership-authority transaction has rolled back; persist the exact negative outcome
+      // in the issuer's separate transaction before returning it to the authenticated caller.
+      requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
+      throw issuer.recordJoinRequired(scope, request.requestId(), bootstrapToken);
     }
-    requireCanonicalScopeFresh(consumers, scope);
     requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
+    ConnectTokenResult issued =
+        issuer.issue(
+            scope,
+            request.requestId(),
+            bootstrapToken,
+            () -> {
+              // A token whose realm, scope or sign-in ended while it was made is never handed over.
+              if (!published
+                  .currentTarget()
+                  .equals(readCanonicalScopePublishedTarget(consumers, scope).currentTarget())) {
+                throw new AuthenticationException(
+                    "CONNECT_SCOPE_MISMATCH", STALE_CONNECT_SCOPE_MESSAGE);
+              }
+              requireCanonicalScopeFresh(consumers, scope);
+              requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
+            });
+    if (!consumers.clock().instant().isBefore(Instant.parse(issued.expiresAt()))) {
+      throw new AuthenticationException(
+          "RESPONSE_RECOVERY_EXPIRED", "This connect request has ended; send a new request ID");
+    }
     return issued;
   }
 

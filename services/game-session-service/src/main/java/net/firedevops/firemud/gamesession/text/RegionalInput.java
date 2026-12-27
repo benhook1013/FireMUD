@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.text;
 
+import static net.firedevops.firemud.common.command.RegionalWords.commandName;
 import static net.firedevops.firemud.common.command.RegionalWords.singleLine;
 import static net.firedevops.firemud.common.command.RegionalWords.words;
 
@@ -16,36 +17,44 @@ final class RegionalInput {
   static PlayerAction parse(TextCommand command) {
     var args = command.args();
     return switch (command.type()) {
-      case SAY, WHISPER, TELL -> speech(Kind.valueOf(command.type().name()), args);
-      case GET, DROP, PUT, TAKE, WEAR, REMOVE ->
-          item(Kind.valueOf(command.type().name()), words(String.join(" ", args)));
+      case SAY -> speech(Kind.KIND_SAY, args);
+      case WHISPER -> speech(Kind.KIND_WHISPER, args);
+      case TELL -> speech(Kind.KIND_TELL, args);
+      case GET -> item(Kind.KIND_GET, args);
+      case DROP -> item(Kind.KIND_DROP, args);
+      case PUT -> item(Kind.KIND_PUT, args);
+      case TAKE -> item(Kind.KIND_TAKE, args);
+      case WEAR -> item(Kind.KIND_WEAR, args);
+      case REMOVE -> item(Kind.KIND_REMOVE, args);
       default -> throw invalid("ITEM_UNAVAILABLE");
     };
   }
 
   private static PlayerAction speech(Kind kind, List<String> args) {
     var action = PlayerAction.newBuilder().setKind(kind);
-    int start = kind == Kind.SAY ? 0 : 1;
-    if (args.size() <= start) throw invalid(kind.name() + "_WHAT");
+    int start = kind == Kind.KIND_SAY ? 0 : 1;
+    if (args.size() <= start) throw invalid(commandName(kind) + "_WHAT");
     if (start == 1) {
       String target = singleLine(args.getFirst());
-      if (target.isEmpty() || !target.equals(args.getFirst())) throw invalid(kind.name() + "_WHAT");
+      if (target.isEmpty() || !target.equals(args.getFirst()))
+        throw invalid(commandName(kind) + "_WHAT");
       action.setTarget(target);
     }
     String text = RegionalWords.speech(String.join(" ", args.subList(start, args.size())));
-    if (text.isBlank()) throw invalid(kind.name() + "_WHAT");
+    if (text.isBlank()) throw invalid(commandName(kind) + "_WHAT");
     if (text.codePointCount(0, text.length()) > 512) throw invalid("TOO_LONG");
     return action.setText(text).build();
   }
 
-  private static PlayerAction item(Kind kind, List<String> tokens) {
+  private static PlayerAction item(Kind kind, List<String> args) {
+    var tokens = words(String.join(" ", args));
     var action = PlayerAction.newBuilder();
     int end = tokens.size();
-    if (kind == Kind.TAKE || kind == Kind.PUT) {
-      int index = tokens.indexOf(kind == Kind.TAKE ? "from" : "in");
-      if (index < 0 && kind == Kind.PUT) index = tokens.indexOf("into");
-      if (index < 0 && kind == Kind.TAKE) {
-        kind = Kind.GET;
+    if (kind == Kind.KIND_TAKE || kind == Kind.KIND_PUT) {
+      int index = tokens.indexOf(kind == Kind.KIND_TAKE ? "from" : "in");
+      if (index < 0 && kind == Kind.KIND_PUT) index = tokens.indexOf("into");
+      if (index < 0 && kind == Kind.KIND_TAKE) {
+        kind = Kind.KIND_GET;
       } else {
         if (index < 0 || index + 1 == end) throw invalid("MISSING_HERE");
         action.setContainer(String.join(" ", tokens.subList(index + 1, end)));
@@ -56,7 +65,7 @@ final class RegionalInput {
     if (end > 0 && tokens.getFirst().matches("[+-]?\\d+")) {
       try {
         int quantity = Integer.parseInt(tokens.getFirst());
-        if (quantity < 1 || ((kind == Kind.WEAR || kind == Kind.REMOVE) && quantity != 1))
+        if (quantity < 1 || ((kind == Kind.KIND_WEAR || kind == Kind.KIND_REMOVE) && quantity != 1))
           throw invalid("NOT_ENOUGH");
         action.setQuantity(quantity);
         start++;
@@ -67,9 +76,9 @@ final class RegionalInput {
     if (start >= end)
       throw invalid(
           switch (kind) {
-            case GET -> "MISSING_HERE";
-            case REMOVE -> "NOT_WORN";
-            case TAKE -> "NOT_INSIDE";
+            case KIND_GET -> "MISSING_HERE";
+            case KIND_REMOVE -> "NOT_WORN";
+            case KIND_TAKE -> "NOT_INSIDE";
             default -> "NOT_CARRIED";
           });
     return action.setKind(kind).setItem(String.join(" ", tokens.subList(start, end))).build();

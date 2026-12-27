@@ -31,7 +31,7 @@ public final class RegionalText {
     var carried = new ArrayList<String>();
     var worn = new ArrayList<String>();
     for (var fact : response.getItemsList()) {
-      if (fact.getHolder() != ItemFact.Holder.CARRIED) continue;
+      if (fact.getHolder() != ItemFact.Holder.HOLDER_CARRIED) continue;
       var kind = fact.getKind();
       var list = fact.getWornWhere().isEmpty() ? carried : worn;
       list.add(item(kind.getName(), kind.getPlural(), fact.getQuantity()));

@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.command.text;
 
+import static net.firedevops.firemud.common.command.RegionalWords.commandName;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -21,10 +22,28 @@ class RegionalInputTest {
     return action;
   }
 
+  @ParameterizedTest
+  @CsvSource({
+    "SAY hello, 1, SAY",
+    "WHISPER Bryn hello, 2, WHISPER",
+    "TELL Bryn hello, 3, TELL",
+    "GET lamp, 4, GET",
+    "DROP lamp, 5, DROP",
+    "PUT lamp IN bag, 6, PUT",
+    "TAKE lamp FROM bag, 7, TAKE",
+    "WEAR cloak, 8, WEAR",
+    "REMOVE cloak, 9, REMOVE"
+  })
+  void commandsKeepTheirWireNumbersAndPlainVerbs(String input, int number, String verb) {
+    var action = parse(input);
+    assertThat(action.getKindValue()).isEqualTo(number);
+    assertThat(commandName(action.getKind())).isEqualTo(verb);
+  }
+
   @Test
   void countsArticlesPrepositionsAndInventoryAliases() {
     var lamp = parse("GET a BrAss LaMp");
-    assertThat(lamp.getKind()).isEqualTo(Kind.GET);
+    assertThat(lamp.getKind()).isEqualTo(Kind.KIND_GET);
     assertThat(lamp.getItem()).isEqualTo("brass lamp");
     assertThat(lamp.hasQuantity()).isFalse();
     assertThat(parse("TAKE the brass lamp")).isEqualTo(lamp);
@@ -33,13 +52,13 @@ class RegionalInputTest {
     assertThat(transfer.getContainer()).isEqualTo("canvas bag");
     assertThat(transfer.getItem()).isEqualTo("lamp");
     var take = parse("take 3 copper coins from my bag");
-    assertThat(take.getKind()).isEqualTo(Kind.TAKE);
+    assertThat(take.getKind()).isEqualTo(Kind.KIND_TAKE);
     assertThat(take.getQuantity()).isEqualTo(3);
     assertThat(take.getItem()).isEqualTo("copper coins");
     assertThat(parse("DROP coins").hasQuantity()).isFalse();
     assertThat(parse("DROP 1 coins").getQuantity()).isOne();
-    assertThat(parse("wear the cloak").getKind()).isEqualTo(Kind.WEAR);
-    assertThat(parse("REMOVE cloak").getKind()).isEqualTo(Kind.REMOVE);
+    assertThat(parse("wear the cloak").getKind()).isEqualTo(Kind.KIND_WEAR);
+    assertThat(parse("REMOVE cloak").getKind()).isEqualTo(Kind.KIND_REMOVE);
     for (String alias : List.of("inventory", "INV", "i"))
       assertThat(parser.parse(alias).type()).isEqualTo(TextCommandType.INVENTORY);
     for (String command : List.of("CREATE lamp", "AFK", "LOOK", "INV"))
