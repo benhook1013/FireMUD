@@ -27,6 +27,15 @@ The class-specific loss matrix is accepted target state; durable-intent reconstr
 - Human review disposition: Revised
 - Review source: `REDIS-01`
 
+## Revision of 26 December 2026
+
+The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies.
+
+- The gameplay command queue is no longer a Redis projection. The durable command record is the queue, so losing Redis cannot lose, reorder or duplicate a waiting command, and nothing has to be rebuilt or queued again.
+- The staged tick is likewise only the sealed PostgreSQL batch. Recovery reads that batch and the owners' answers.
+- Losing Redis stops a region until it holds its lease again. Players wait; their saved commands stay.
+- The outcome for every class in the table is unchanged. Rebuilding applies only to data that still has a Redis copy.
+
 ## Context
 
 PostgreSQL is the durable authority and Redis is a disposable coordination substrate. The existing `max(2000ms, 2 * tick_interval_ms)` formula is not a defensible product RPO: it is not derived from AOF fsync, replica acknowledgement, or measured failover, and it maps poorly to player effects. A future timer written inside a recent loss window can disappear much later, while a 50 ms tick turns the two-second floor into forty ticks.

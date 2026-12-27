@@ -27,6 +27,15 @@ The live scheduler remains narrower and game-instance scoped; region-wide rotati
 - Human review disposition: Revised
 - Review source: `TICK-09`
 
+## Revision of 26 December 2026
+
+The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies.
+
+- Selection reads eligible work from PostgreSQL. No source work is copied to a Redis queue first.
+- The sealed batch in PostgreSQL is the selected manifest. The manifest, the scheduler's advance and the exclusive claim on its commands are saved in one transaction.
+- A tick is over when its batch is finished in PostgreSQL. That transaction replaces the final coordination cleanup as the gate, because a tick leaves no pending state or locks in Redis. Tick `N+1` still cannot start before tick `N` is finished, and one region still has one tick in flight.
+- Fairness, ordering, lanes, ageing and cost rules are unchanged.
+
 ## Context
 
 A deterministic global sort is replayable but not necessarily fair. If a region budget can serve fewer entities than remain backlogged, old work from the same early entities can repeatedly fill the budget before later entities are reached. One global sequence allocator also serializes admission from commands, timers, retries, and remote follow-ups.

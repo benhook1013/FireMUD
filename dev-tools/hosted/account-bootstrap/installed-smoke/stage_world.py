@@ -44,7 +44,7 @@ def stage_world(repo, root, head):
     require(
         migrations["fresh"]
         and migrations["postgresPodUid"] == installed_db["podUid"]
-        and migrations["ownerMigrations"].get(name) == "1080",
+        and migrations["ownerMigrations"].get(name) == "1081",
         "World owner migration receipt differs from the installed Postgres pod",
     )
     runtime_ref_value = runtime_ref(root, ctr, "world", head)

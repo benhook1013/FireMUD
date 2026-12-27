@@ -2,26 +2,28 @@ package net.firedevops.firemud.accountservice.service.impl;
 
 import com.google.protobuf.Any;
 import io.grpc.Server;
-import io.grpc.ServerInterceptors;
+import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.TlsServerCredentials;
 import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.StreamObserver;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.account.v1.AccountTenantOperationEntitlementReadServiceGrpc;
 import net.firedevops.firemud.account.v1.ReadTenantOperationEntitlementRequest;
 import net.firedevops.firemud.account.v1.ReadTenantOperationEntitlementResponse;
-import net.firedevops.firemud.accountservice.security.AccountTenantOperationEntitlementWorkloadGuard;
 import net.firedevops.firemud.accountservice.service.AccountHostingSubscriptionLifecycleService;
 import net.firedevops.firemud.accountservice.service.AccountTenantOperationEntitlementOwner;
 import net.firedevops.firemud.accountservice.service.DemoTenantEntitlementException;
 import net.firedevops.firemud.common.account.authority.RuntimeTenantOperationEntitlementGrpcCodec;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
+import net.firedevops.firemud.common.security.PrivateMethodAccess;
 import net.firedevops.firemud.shared.v1.ErrorDetail;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -31,14 +33,21 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public final class AccountTenantOperationEntitlementGrpcService
     extends AccountTenantOperationEntitlementReadServiceGrpc
         .AccountTenantOperationEntitlementReadServiceImplBase {
+  private static final String READ =
+      AccountTenantOperationEntitlementReadServiceGrpc.getReadTenantOperationEntitlementMethod()
+          .getFullMethodName();
+
   private final AccountTenantOperationEntitlementOwner owner;
   private final String namespace;
-  private final AccountTenantOperationEntitlementWorkloadGuard guard;
+  private final PrivateMethodAccess access;
 
   public AccountTenantOperationEntitlementGrpcService(
       AccountTenantOperationEntitlementOwner owner, String namespace) {
     this.owner = Objects.requireNonNull(owner);
-    this.guard = new AccountTenantOperationEntitlementWorkloadGuard(namespace);
+    this.access =
+        new PrivateMethodAccess(
+            Map.of(
+                PrivateMethodAccess.workload(namespace, "world-management-service"), Set.of(READ)));
     this.namespace = namespace;
   }
 
@@ -56,8 +65,12 @@ public final class AccountTenantOperationEntitlementGrpcService
             TlsServerCredentials.ClientAuth.REQUIRE,
             GrpcRequestBytePolicy.ordinary(),
             RuntimeTenantOperationEntitlementGrpcCodec.MAX_REQUEST_WIRE_BYTES);
-    factory.addService(ServerInterceptors.interceptForward(this, guard));
+    factory.addService(bindPrivate());
     return factory.createServer();
+  }
+
+  public ServerServiceDefinition bindPrivate() {
+    return access.bind(bindService());
   }
 
   @Override
@@ -67,9 +80,9 @@ public final class AccountTenantOperationEntitlementGrpcService
     Objects.requireNonNull(observer);
     final String authenticatedCaller;
     try {
-      authenticatedCaller = guard.requireAuthenticatedWorldCaller();
+      authenticatedCaller = access.requireCaller(READ).uri();
     } catch (StatusRuntimeException denied) {
-      fail(observer, denied.getStatus());
+      observer.onError(denied);
       return;
     }
     if (TransactionSynchronizationManager.isActualTransactionActive()
