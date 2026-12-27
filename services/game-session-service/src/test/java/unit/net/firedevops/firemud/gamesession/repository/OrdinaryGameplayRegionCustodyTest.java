@@ -213,7 +213,7 @@ class OrdinaryGameplayRegionCustodyTest {
     when(owner.installForTransition(null, first, request, transfers, deadline))
         .thenReturn(installed);
     when(owner.installForTransition(installed, second, request, null, deadline)).thenThrow(refused);
-    when(owner.isRegionGrantLive(installed)).thenReturn(true);
+    when(owner.isRegionGrantLive(eq(installed), anyLong())).thenReturn(true);
     held.install(identity, first, request, deadline);
     assertThatThrownBy(() -> held.install(identity, second, request, deadline)).isSameAs(refused);
     assertThat(held.serving(Region.of(identity))).containsSame(installed);

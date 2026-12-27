@@ -7,6 +7,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
@@ -26,7 +27,8 @@ import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.SslHandshakeCompletionEvent;
-import io.netty.handler.timeout.ReadTimeoutHandler;
+import io.netty.handler.timeout.ReadTimeoutException;
+import io.netty.util.concurrent.ScheduledFuture;
 import java.io.File;
 import java.io.IOException;
 import java.net.InetAddress;
@@ -41,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
@@ -604,9 +607,45 @@ public final class TelnetServer {
       return;
     }
     ch.pipeline()
-        .addLast(new ReadTimeoutHandler(EDGE_OPENING_TIMEOUT_SECONDS))
+        .addLast(new EdgeOpeningDeadline())
         .addLast(new HAProxyMessageDecoder())
         .addLast(new EdgeOpening(ch, slot));
+  }
+
+  /** The entire unauthenticated opening has one budget, not a fresh timeout on each byte. */
+  static final class EdgeOpeningDeadline extends ChannelInboundHandlerAdapter {
+    private ScheduledFuture<?> timeout;
+
+    @Override
+    public void handlerAdded(ChannelHandlerContext ctx) {
+      timeout =
+          ctx.executor()
+              .schedule(
+                  () -> {
+                    ctx.fireExceptionCaught(ReadTimeoutException.INSTANCE);
+                    ctx.close();
+                  },
+                  EDGE_OPENING_TIMEOUT_SECONDS,
+                  TimeUnit.SECONDS);
+    }
+
+    @Override
+    public void handlerRemoved(ChannelHandlerContext ctx) {
+      cancelTimeout();
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+      cancelTimeout();
+      super.channelInactive(ctx);
+    }
+
+    private void cancelTimeout() {
+      if (timeout != null) {
+        timeout.cancel(false);
+        timeout = null;
+      }
+    }
   }
 
   private final class EdgeOpening extends SimpleChannelInboundHandler<HAProxyMessage> {
@@ -665,7 +704,7 @@ public final class TelnetServer {
       // Capacity rejection is not a PROXY protocol failure once the edge is authenticated.
       settle();
       if (!claimClientOrClose(channel, slot, clientIp)) return;
-      ctx.pipeline().remove(ReadTimeoutHandler.class);
+      ctx.pipeline().remove(EdgeOpeningDeadline.class);
       openTelnet(channel, clientIp);
       ctx.fireChannelActive();
       ctx.pipeline().remove(this);

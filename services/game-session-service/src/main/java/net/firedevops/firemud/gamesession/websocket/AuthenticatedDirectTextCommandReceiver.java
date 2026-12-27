@@ -385,6 +385,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
         default -> failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
       };
     } catch (RuntimeException unavailable) {
+      if (unavailable instanceof DirectTextAuthenticatedLobbyOwner.SelectedScopeMismatchException
+          && connection.pendingBrowserJoin != null) return reconnectForBrowserJoin();
       boolean fixtureWebSocket =
           socket.getAttributes().get(AuthenticatedDirectTextIngress.ATTRIBUTE)
                   instanceof AuthenticatedDirectTextIngress ingress

@@ -131,7 +131,7 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
         return installed;
       } catch (RuntimeException refused) {
         // Only an actual negative read is loss. A live grant keeps its original refusal.
-        if (!provedLost(slot, held, refused)) throw refused;
+        if (!provedLost(slot, held, refused, absoluteDeadlineMillis)) throw refused;
         if (transfers == null) {
           throw new IllegalStateException(
               CanonicalGameplayRegionLeaseOwner.TRANSFER_REQUIRED, refused);
@@ -230,16 +230,17 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
       slot.interrupted = null;
     } catch (TransferCompletionUnconfirmed stillUnconfirmed) {
       slot.interrupted = stillUnconfirmed;
-      if (owner.isRegionGrantLive(stillUnconfirmed)) throw stillUnconfirmed;
+      if (owner.isRegionGrantLive(stillUnconfirmed, absoluteDeadlineMillis)) throw stillUnconfirmed;
       // Its grant lapsed, so only a new explicit transfer can continue from the durable record.
       slot.interrupted = null;
       slot.installation = null;
     }
   }
 
-  private boolean provedLost(Slot slot, Installation held, RuntimeException refused) {
+  private boolean provedLost(
+      Slot slot, Installation held, RuntimeException refused, long absoluteDeadlineMillis) {
     try {
-      if (owner.isRegionGrantLive(held)) return false;
+      if (owner.isRegionGrantLive(held, absoluteDeadlineMillis)) return false;
     } catch (RuntimeException unknown) {
       if (unknown != refused) refused.addSuppressed(unknown);
       return false;

@@ -112,6 +112,7 @@ final class ExpiredGameplayAdmissionSettlementRepository {
     noAmbientTransaction();
     return dsl.transactionResult(configuration -> {
       var tx = DSL.using(configuration);
+      CanonicalGameplayAdmittedTeardownRepository.boundLockWait(tx);
       BigInteger clock = CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
       Record row =
           tx.fetchOne(
@@ -179,6 +180,7 @@ final class ExpiredGameplayAdmissionSettlementRepository {
     noAmbientTransaction();
     dsl.transaction(configuration -> {
       var tx = DSL.using(configuration);
+      CanonicalGameplayAdmittedTeardownRepository.boundLockWait(tx);
       BigInteger clock = CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
       tx.execute(
           "SELECT 1 FROM " + TRANSITION + " WHERE transition_id = ? FOR UPDATE",

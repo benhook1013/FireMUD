@@ -139,7 +139,9 @@ validation_cancelled_before_checks() {
     | ($historical_names + ["Dev Tool Validation Contracts"]) as $split_names
     | ($split_names - ["Helm Chart Lint", "Helm Render Validation"] + ["Helm Chart and Render Validation"]) as $combined_helm_names
     | ($combined_helm_names - ["Flyway Migration Sanity Checks", "gRPC Transport Configuration Sanity Checks"] + ["Flyway and gRPC Sanity Checks"]) as $combined_sanity_names
-    | (if ($sanity_markers | length) == 1 then [$combined_sanity_names]
+    # Stacked PR quick checks add one compile job, run or skipped, to the newest inventory.
+    | ($combined_sanity_names + ["Quick Compile (stacked PR)"]) as $quick_compile_names
+    | (if ($sanity_markers | length) == 1 then [$combined_sanity_names, $quick_compile_names]
        elif ($helm_markers | length) == 1 then [$combined_helm_names, $combined_sanity_names]
        elif ($split_markers | length) == 1 then [$split_names, $combined_helm_names, $combined_sanity_names]
        else [$historical_names, $split_names, $combined_helm_names, $combined_sanity_names] end) as $inventories
@@ -164,7 +166,8 @@ validation_cancelled_before_checks() {
           all(.steps[]; .status == "completed" and
             (if .name == "Enforce validation success" then .conclusion == "failure"
              else (.conclusion == "success" or .conclusion == "skipped") end))
-        elif (.name == "Account Coverage Aggregate" or .name == "Game Session Coverage Aggregate" or .name == "World Coverage Aggregate") then
+        elif (.name == "Account Coverage Aggregate" or .name == "Game Session Coverage Aggregate" or .name == "World Coverage Aggregate" or
+              .name == "Quick Compile (stacked PR)") then
           (.conclusion == "cancelled" or .conclusion == "skipped") and .steps == []
         else .conclusion == "cancelled" and .steps == [] end)
   ' <<<"${jobs_snapshot}" >/dev/null || return 1
