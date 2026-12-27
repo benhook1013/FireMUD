@@ -1055,14 +1055,40 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     try (Session session = session()) {
       assertConfirmed(session.complete(), session.genesis());
       OriginalNewLineage lineage = session.gs.lastLineage();
+      // Warm the same receiver/client before starting the bounded lock-wait observation.
+      session.client.requireActiveOriginalNewLineage(lineage);
       try (var inspector = session.account.dataSource.getConnection();
-          var holder = session.account.dataSource.getConnection()) {
+          var holder = session.account.dataSource.getConnection();
+          var caller = Executors.newVirtualThreadPerTaskExecutor()) {
         holder.setAutoCommit(false);
         var locked = DSL.using(holder, SQLDialect.POSTGRES);
         locked.fetch("SELECT account_uuid FROM accounts FOR UPDATE");
         int blocker = locked.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
-        assertThatThrownBy(() -> session.client.requireActiveOriginalNewLineage(lineage))
-            .isInstanceOf(IllegalStateException.class);
+        var read =
+            caller.submit(() ->
+                catchThrowable(() -> session.client.requireActiveOriginalNewLineage(lineage)));
+        org.awaitility.Awaitility.await()
+            .pollDelay(Duration.ZERO)
+            .pollInterval(Duration.ofMillis(10))
+            .atMost(Duration.ofSeconds(2))
+            .untilAsserted(() -> {
+              assertThat(
+                      DSL.using(inspector, SQLDialect.POSTGRES)
+                          .fetchSingle(
+                              "SELECT count(*) FROM pg_stat_activity"
+                                  + " WHERE ? = ANY(pg_blocking_pids(pid))"
+                                  + " AND query LIKE 'SELECT account_uuid FROM accounts"
+                                  + " WHERE account_uuid = % FOR UPDATE'",
+                              blocker)
+                          .get(0, Long.class))
+                  .isEqualTo(1L);
+              assertThat(read.isDone()).isFalse();
+            });
+        assertThat(read.get(3, TimeUnit.SECONDS))
+            .isInstanceOf(IllegalStateException.class)
+            .satisfies(failure ->
+                assertThat(Status.fromThrowable(failure).getCode())
+                    .isIn(Status.Code.UNAVAILABLE, Status.Code.DEADLINE_EXCEEDED));
         // The lock is still held, so only the read's own limit can have ended its wait.
         org.awaitility.Awaitility.await()
             .atMost(Duration.ofSeconds(2))
