@@ -125,7 +125,12 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
     return readExactAdmission(selector, requestedNamespace, true);
   }
 
-  record OrdinaryAdmissionRead(FinalResult result, CanonicalGameplayBindingIdentity identity) {}
+  /**
+   * The issuer operation only names the retained original. Its acknowledgement is history, so the
+   * serving owner must separately prove that the issuer is still OPEN for it.
+   */
+  record OrdinaryAdmissionRead(
+      FinalResult result, CanonicalGameplayBindingIdentity identity, UUID issuerOperationId) {}
 
   private OrdinaryAdmissionRead readExactAdmission(
       Selector selector, String requestedNamespace, boolean ordinaryOnly) {
@@ -143,7 +148,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
         (source, physical) ->
             new OrdinaryAdmissionRead(
                 parseAndMatchFinalSession(selector, source, physical),
-                source.candidate().bindingIdentity()));
+                source.candidate().bindingIdentity(),
+                source.issuerOperationId()));
   }
 
   /** Reads the exact original admission that Game Session retained with the durable command. */
@@ -367,7 +373,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
         fingerprint,
         rows.ordinaryWorldSource(),
         rows.movementPlacementRequest(),
-        rows.finalReceipt());
+        rows.finalReceipt(),
+        rows.issuerAckOperationId());
   }
 
   private static AccountGameplayAdmissionLeaseEvidence requireOriginalSources(
@@ -1355,7 +1362,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
       String fingerprint,
       boolean ordinaryWorldSource,
       ByteString movementPlacementRequest,
-      FinalReceipt finalReceipt) {}
+      FinalReceipt finalReceipt,
+      UUID issuerOperationId) {}
 
   static final class MovementBinding {
     private static final String PLACEMENT_UNAVAILABLE =

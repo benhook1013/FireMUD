@@ -173,6 +173,36 @@ class CanonicalMovementRootRepositoryPostgresIntegrationTest {
   }
 
   @Test
+  void firstWalkIncarnationRefusesARegionWithAnUnfinishedMove() {
+    migrateCurrentSchema();
+    var plan = plan("first-walk-open-move", 101, 4, 102);
+    var root = repository.reserve(plan).orElseThrow();
+    var source =
+        new OrdinaryDevRegionIncarnationSource(
+            deadline -> {
+              throw new UnsupportedOperationException("World was asked");
+            },
+            dsl);
+    var region =
+        new CanonicalGameplayRegionIncarnationSource.RegionScope(
+            TENANT_ID,
+            GAME_INSTANCE_ID,
+            REGION_ID,
+            CanonicalGameplayRegionRedisKeys.tenantRegionTag(
+                TENANT_ID, GAME_INSTANCE_ID, REGION_ID));
+    assertThatThrownBy(() -> source.readCurrent(region))
+        .hasRootCauseMessage("Region has unfinished work from an earlier process");
+
+    assertThat(
+            repository.complete(
+                plan,
+                new CanonicalMovementRootRepository.WorldReceipt(
+                    root.effectId(), root.requestDigest(), 102, 5)))
+        .isTrue();
+    assertThatThrownBy(() -> source.readCurrent(region)).hasRootCauseMessage("World was asked");
+  }
+
+  @Test
   void staleFenceAndPausedRegionDoNotAllocateMovementRoots() {
     migrateCurrentSchema();
     CanonicalMovementPlan staleFence =

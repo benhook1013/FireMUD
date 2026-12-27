@@ -18,12 +18,19 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
-/** Default-off composition for exact canonical route reads. */
+/**
+ * Default-off composition for exact canonical route reads. An ordinary first walk composes its own
+ * from its private listeners instead.
+ */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(
     prefix = "firemud.canonical-gameplay-roster-owner-read",
     name = "enabled",
     havingValue = "true")
+@ConditionalOnProperty(
+    name = "firemud.first-walk.enabled",
+    havingValue = "false",
+    matchIfMissing = true)
 public class CanonicalPlayerRouteReadConfiguration {
   @Bean(initMethod = "init", destroyMethod = "close")
   GameDesignPublishedRealmPolicyClient canonicalPlayerRoutePolicyClient(

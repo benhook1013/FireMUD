@@ -189,8 +189,8 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
         readPreparedPartitionWork(
             expected.targetSource(), false, expected.requiresCurrentTargetAccountControl());
     if (!Arrays.equals(expected.sqlCurrentnessDigest(), current.sqlCurrentnessDigest())) {
-      throw unavailable(
-          "The registered issuer member set or current SQL phase changed during projection");
+      throw new CanonicalGameplayIssuerPartitionBusyException(
+          "Issuer binding-local projection is unavailable: The registered issuer member set or current SQL phase changed during projection");
     }
   }
 
@@ -406,7 +406,8 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
       }
       if (physicalMutation.status() == CanonicalGameplayIssuerPartitionMutation.Status.COMMITTED
           && mutationHead.pendingMutationId() != null) {
-        throw unavailable("A later same-partition mutation is unresolved during ADD replay");
+        throw new CanonicalGameplayIssuerPartitionBusyException(
+            "Issuer binding-local projection is unavailable: A later same-partition mutation is unresolved during ADD replay");
       }
     }
     Map<String, byte[]> allowedFields = new HashMap<>(targetBaselineFields);

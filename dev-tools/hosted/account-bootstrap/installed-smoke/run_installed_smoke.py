@@ -377,7 +377,7 @@ def report_installed_fixture_command(scope, gs, deadline_seconds):
         r" step_ms=[0-9]{1,8} elapsed_ms=[0-9]{1,8}"
         r"|Installed fixture original NEW final attempt=[12] outcome=(?:complete|failed)"
         r" since_last_step_ms=[0-9]{1,8} elapsed_ms=[0-9]{1,8} cpu_throttled_ms=[0-9]{1,8}"
-        r" load_average=-?[0-9]{1,4}\.[0-9]{1,17} causes=[A-Za-z0-9_$@:,]{1,2048})$"
+        r" load_average=-?[0-9]{1,4}\.[0-9]{1,17} causes=[A-Za-z0-9_$@:,<\[\]]{1,2048})$"
     )
     create_failure = re.compile(
         r"Initial Account OPEN create attempt did not complete originalRequestId=[0-9a-f-]{36}"

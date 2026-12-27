@@ -473,10 +473,10 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
       throw unavailable();
     } catch (java.util.concurrent.ExecutionException failure) {
       if (failure.getCause() instanceof RuntimeException runtime) throw runtime;
-      throw unavailable();
+      throw unavailable(failure);
     } catch (java.util.concurrent.TimeoutException | RuntimeException failure) {
       budget.cancel();
-      throw unavailable();
+      throw unavailable(failure);
     } finally {
       if (resultClaimed != null) resultClaimed.complete(false);
       budget.caller.removeListener(listener);

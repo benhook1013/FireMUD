@@ -13,7 +13,16 @@ import java.util.function.ToLongFunction;
 /** Immutable monotonic cutoff for one Game Session admission or handoff operation. */
 public final class OperationDeadline {
   public static final long MAX_MILLIS = 5_000L;
-  private static final Duration MAX_DURATION = Duration.ofMillis(MAX_MILLIS);
+
+  /**
+   * Cap for the one operation that completes a player's admission. It chains several owners, and
+   * freshly started services need more than {@link #MAX_MILLIS} for it. Account's lease still ends
+   * it earlier.
+   */
+  public static final long FINAL_ADMISSION_MAX_MILLIS = 8_000L;
+
+  // No operation is longer, so a longer limit can never narrow one.
+  private static final Duration LONGEST_DURATION = Duration.ofMillis(FINAL_ADMISSION_MAX_MILLIS);
 
   private final Deadline cutoff;
   private final Instant wallCutoff;
@@ -38,13 +47,26 @@ public final class OperationDeadline {
   }
 
   public static OperationDeadline start(Clock wallClock, long expiresAtMillis) {
-    return new OperationDeadline(Deadline.after(MAX_MILLIS, TimeUnit.MILLISECONDS), null)
+    return start(MAX_MILLIS, wallClock, expiresAtMillis);
+  }
+
+  /** Only for completing one original admission; its nested operations keep their own caps. */
+  public static OperationDeadline startFinalAdmission(Clock wallClock, long expiresAtMillis) {
+    return start(FINAL_ADMISSION_MAX_MILLIS, wallClock, expiresAtMillis);
+  }
+
+  private static OperationDeadline start(long maxMillis, Clock wallClock, long expiresAtMillis) {
+    return new OperationDeadline(Deadline.after(maxMillis, TimeUnit.MILLISECONDS), null)
         .withLimit(Context.current().getDeadline())
         .withWallLimit(wallClock, expiresAtMillis);
   }
 
   static OperationDeadline testing(Deadline.Ticker ticker) {
-    return new OperationDeadline(Deadline.after(MAX_MILLIS, TimeUnit.MILLISECONDS, ticker), null);
+    return testing(ticker, MAX_MILLIS);
+  }
+
+  static OperationDeadline testing(Deadline.Ticker ticker, long maxMillis) {
+    return new OperationDeadline(Deadline.after(maxMillis, TimeUnit.MILLISECONDS, ticker), null);
   }
 
   public OperationDeadline withLimit(OperationDeadline other) {
@@ -123,7 +145,7 @@ public final class OperationDeadline {
 
   private OperationDeadline withElapsedLimit(Deadline sampledAt, Duration duration) {
     if (duration.isNegative() || duration.isZero()) return earlier(sampledAt);
-    if (duration.compareTo(MAX_DURATION) >= 0) return this;
+    if (duration.compareTo(LONGEST_DURATION) >= 0) return this;
     return earlier(sampledAt.offset(duration.toNanos(), TimeUnit.NANOSECONDS));
   }
 

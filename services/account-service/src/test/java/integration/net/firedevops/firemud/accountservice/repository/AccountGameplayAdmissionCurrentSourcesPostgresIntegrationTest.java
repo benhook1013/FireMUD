@@ -63,6 +63,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -279,6 +280,15 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     assertThat(fixture.sourceAndIssuanceImage()).isEqualTo(ownerImageBeforeOriginalCommit);
     assertThat(fixture.readCurrent(fixture.readCommittedCandidate()).leaseSourceFields())
         .isEqualTo(current.leaseSourceFields());
+  }
+
+  /** Advances the Account authority generation through its closed security-state source. */
+  static void advanceAccountAuthority(Fixture caller) {
+    caller.transaction.executeWithoutResult(status ->
+        advanceControlledClosedAccountSource(
+            caller,
+            caller.sourceEvidence.readCurrentIssuerAccountSources(
+                "firemud-account-service", caller.account.getAccountUuid())));
   }
 
   @Test
@@ -2887,9 +2897,10 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   Fixture newCapacityPlayerEntitlementFixture(
       AccountGameplayDelegationRedisClient redisClient,
       DriverManagerDataSource migratedDataSource,
-      String schema)
+      String schema,
+      boolean canonicalRoleBirth)
       throws Exception {
-    return seedFixture(migratedDataSource, schema, redisClient, true, true, false);
+    return seedFixture(migratedDataSource, schema, redisClient, true, true, canonicalRoleBirth);
   }
 
   private Fixture newFixture(
@@ -4549,7 +4560,20 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       ClassLoader classLoader = PhysicalRedisFixture.class.getClassLoader();
       accountClient =
           new AccountGameplayDelegationRedisClient(
-              () -> accountOwnerClient.connect(ByteArrayCodec.INSTANCE),
+              new AccountCoordinationPinnedConnectionProvider() {
+                @Override
+                public StatefulRedisConnection<byte[], byte[]> openPinnedConnection() {
+                  return accountOwnerClient.connect(ByteArrayCodec.INSTANCE);
+                }
+
+                @Override
+                public CompletionStage<StatefulRedisConnection<byte[], byte[]>>
+                    openPinnedConnectionAsync(Duration remaining) {
+                  return accountOwnerClient.connectAsync(
+                      ByteArrayCodec.INSTANCE,
+                      RedisURI.builder(accountUri).withTimeout(remaining).build());
+                }
+              },
               RedisScriptCatalog.loadInstalled(classLoader),
               new AcknowledgementRequirements(1, 1, 5_000),
               Clock.systemUTC(),
@@ -4559,6 +4583,19 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
     AccountGameplayDelegationRedisClient client() {
       return Objects.requireNonNull(accountClient, "Owned Account Redis client is unavailable");
+    }
+
+    /** Controlled registry loss: Account can no longer prove this token ACTIVE. */
+    void dropRegistryRecord(String tokenHash) {
+      try (var connection = bootstrapClient.connect(ByteArrayCodec.INSTANCE)) {
+        assertThat(
+                connection
+                    .sync()
+                    .del(
+                        (AccountGameplayDelegationRedisClient.TOKEN_KEY_PREFIX + tokenHash)
+                            .getBytes(StandardCharsets.US_ASCII)))
+            .isOne();
+      }
     }
 
     RedisClient issuerOwnerClient() {

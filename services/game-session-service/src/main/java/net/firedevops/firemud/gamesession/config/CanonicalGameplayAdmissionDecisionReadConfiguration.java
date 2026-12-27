@@ -17,6 +17,7 @@ import net.firedevops.firemud.gamesession.v1.CanonicalGameplayAdmissionDecisionR
 import org.jooq.DSLContext;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -29,6 +30,10 @@ import org.springframework.context.annotation.Configuration;
 @ConditionalOnExpression(
     "${firemud.canonical-gameplay-roster-owner-read.enabled:false}"
         + " and ${firemud.canonical-game-instance-launch-association-owner-read.enabled:false}")
+@ConditionalOnProperty(
+    name = "firemud.first-walk.enabled",
+    havingValue = "false",
+    matchIfMissing = true)
 public class CanonicalGameplayAdmissionDecisionReadConfiguration {
 
   @Bean(destroyMethod = "close")

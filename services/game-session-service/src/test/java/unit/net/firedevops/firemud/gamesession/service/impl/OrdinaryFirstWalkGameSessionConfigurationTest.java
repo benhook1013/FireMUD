@@ -67,6 +67,7 @@ class OrdinaryFirstWalkGameSessionConfigurationTest {
     install.write("game-session-coordination/password", "test-only-password");
     install.write(
         "game-session-coordination/ca.crt", Files.readString(Path.of(install.tls().getCaCert())));
+    Files.createDirectories(install.root().resolve("issuer-observer"));
   }
 
   @Test

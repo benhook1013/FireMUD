@@ -6,13 +6,10 @@ import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.Arrays;
-import java.util.Objects;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -30,7 +27,6 @@ import org.slf4j.LoggerFactory;
 final class InstalledFixtureFinalAttempt {
   private static final Logger LOG = LoggerFactory.getLogger(InstalledFixtureFinalAttempt.class);
   private static final Path CPU_ACCOUNTING = Path.of("/sys/fs/cgroup/cpu.stat");
-  private static final int MAX_CAUSES = 8;
 
   private InstalledFixtureFinalAttempt() {}
 
@@ -57,27 +53,9 @@ final class InstalledFixtureFinalAttempt {
       timer.finish("complete", "none");
       return result;
     } catch (RuntimeException | Error failure) {
-      timer.finish("failed", causes(failure));
+      timer.finish("failed", FailureCauses.of(failure));
       throw failure;
     }
-  }
-
-  static String causes(Throwable failure) {
-    return Stream.iterate(failure, Objects::nonNull, Throwable::getCause)
-        .limit(MAX_CAUSES)
-        .map(cause -> cause.getClass().getSimpleName() + "@" + origin(cause))
-        .collect(Collectors.joining(","));
-  }
-
-  private static String origin(Throwable failure) {
-    return Arrays.stream(failure.getStackTrace())
-        .filter(frame -> frame.getClassName().startsWith("net.firedevops.firemud."))
-        .findFirst()
-        .map(frame ->
-            frame.getClassName().substring(frame.getClassName().lastIndexOf('.') + 1)
-                + ":"
-                + frame.getLineNumber())
-        .orElse("unavailable");
   }
 
   /** Separates a CPU-starved container from slow code; zero means the figure is unavailable. */

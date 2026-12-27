@@ -247,8 +247,10 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
               owner.installForTransition(
                   null, original.transitionId, original.worldRequest, transfer, handoffDeadline))
           .isInstanceOf(CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class)
-          .hasRootCauseInstanceOf(
-              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+          // At the cutoff, either the caller's wait or the SQL thread sees the expiry first.
+          .hasStackTraceContaining(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class
+                  .getName());
       assertThat(finalLockReached).isTrue();
       assertThat(renewalObserved.get()).isPositive();
       assertThat(cutoffAtRenewal.get())

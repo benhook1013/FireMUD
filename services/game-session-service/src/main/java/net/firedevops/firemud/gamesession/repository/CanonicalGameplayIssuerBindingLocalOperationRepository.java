@@ -353,7 +353,7 @@ final class CanonicalGameplayIssuerBindingLocalOperationRepository {
         CanonicalGameplayIssuerPartitionMutationRepository.readHeadInTransaction(
             transaction, actualAnchor.bootstrapOperationId(), reservation.partitionId());
     if (mutationHead.pendingMutationId() != null) {
-      throw conflict(
+      throw new CanonicalGameplayIssuerPartitionBusyException(
           "A same-partition physical mutation is unresolved; new issuer admission remains excluded");
     }
     var proof =

@@ -1326,7 +1326,18 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       var bridgeOwner =
           new CanonicalGameplayRegionBindingBridgeOwner(
               leaseOwner, bridgeEntityReferenceClient, createdReferenceClient);
-      var installation = bridgeOwner.installForTransition(transitionId, worldRequest);
+      // Two players use the process custody that ordinary admission uses. It has no transfer owner.
+      var custody =
+          secondBinding == null
+              ? null
+              : redis.closeWithClients(
+                  // The proofs below compare exact state, so renewal runs only when they ask.
+                  new OrdinaryGameplayRegionCustody(
+                      leaseOwner, null, Clock.systemUTC(), Duration.ofDays(1)));
+      var installation =
+          custody == null
+              ? bridgeOwner.installForTransition(transitionId, worldRequest)
+              : custody.install(identity, transitionId, worldRequest, Long.MAX_VALUE);
       var firstAcknowledgement =
           phaseRunner == null
               ? bridgeOwner.bridge(installation)
@@ -1352,6 +1363,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       }
       if (secondBinding != null) {
         requireWorldMovementGrant(identity, installation, status.executorFence().longValueExact());
+        requireOrdinaryMovementLedger(dsl, installation);
       }
       String initialMetaKey =
           CanonicalGameplayRegionRedisKeys.meta(
@@ -1585,8 +1597,8 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         }
       }
       var secondInstallation =
-          bridgeOwner.installForTransition(
-              installation, secondTransitionId, secondBinding.worldRequest());
+          custody.install(
+              secondIdentity, secondTransitionId, secondBinding.worldRequest(), Long.MAX_VALUE);
       if (secondBinding.expireBeforeBridge()) {
         if (!redis.admin().pexpire(redisKey, 0L)) {
           throw new IllegalStateException("Fixture requires a live reused region grant to expire");
@@ -1645,6 +1657,16 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
               .equals(secondLostReplyRetry.inventoryRevision())) {
         throw new IllegalStateException("Second binding did not retain its independent exact ACK");
       }
+      requireCustodyServesReturningPlayer(
+          dsl,
+          redis,
+          redisKey,
+          leaseOwner,
+          custody,
+          secondIdentity,
+          secondInstallation,
+          () -> bridgeOwner.bridge(custodyInstallation(custody, secondIdentity)).obligation(),
+          secondAcknowledgement);
       var secondOrigin =
           net.firedevops.firemud.gamesession.binding.CanonicalGameplayActorOrigins.fromWorldRequest(
               secondBinding.worldRequest());
@@ -1786,6 +1808,17 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
                 && "Canonical Game Session region lease is unavailable"
                     .equals(expected.getMessage());
       }
+      requireLapsedCustodyRefusal(
+          leaseOwner,
+          custody,
+          secondIdentity,
+          secondInstallation,
+          () ->
+              custody.install(
+                  secondIdentity,
+                  secondTransitionId,
+                  secondBinding.worldRequest(),
+                  Long.MAX_VALUE));
       boolean expiredGrantRejectedWithoutStateChange =
           expiredGrantInstallationRejected
               && sqlBeforeExpiredGrant.equals(
@@ -1832,6 +1865,78 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
           foreignOwnerCapabilityRejectedWithoutStateChange,
           expiredGrantRejectedWithoutStateChange);
     }
+  }
+
+  /** An ordinary installation keeps its provisional evidence and still owns region movement. */
+  private static void requireOrdinaryMovementLedger(
+      DSLContext dsl, CanonicalGameplayRegionLeaseOwner.Installation installation) {
+    if (installation.evidence == null) {
+      throw new IllegalStateException("Fixture requires an ordinary provisional installation");
+    }
+    installation
+        .observeMovementLedger(
+            new CanonicalMovementBatchRepository(dsl),
+            CanonicalGameplayRegionExecutionCurrentness.Phase.READ,
+            installation.movementDeadline())
+        .requireClear();
+  }
+
+  private static CanonicalGameplayRegionLeaseOwner.Installation custodyInstallation(
+      OrdinaryGameplayRegionCustody custody, CanonicalGameplayBindingIdentity identity) {
+    return custody.serving(OrdinaryGameplayRegionCustody.Region.of(identity)).orElseThrow();
+  }
+
+  private static void requireCustodyServesReturningPlayer(
+      DSLContext dsl,
+      RegionRedis redis,
+      byte[] redisKey,
+      CanonicalGameplayRegionLeaseOwner leaseOwner,
+      OrdinaryGameplayRegionCustody custody,
+      CanonicalGameplayBindingIdentity identity,
+      CanonicalGameplayRegionLeaseOwner.Installation current,
+      Supplier<CanonicalGameplayBindingRegionBridgeObligation> bridgeCurrent,
+      CanonicalGameplayBindingRegionBridgeObligation acknowledged) {
+    if (custodyInstallation(custody, identity) != current) {
+      throw new IllegalStateException("Custody does not serve the latest region installation");
+    }
+    requireOrdinaryMovementLedger(dsl, current);
+    // Nearly lapsed, then renewed as custody does between two players. Its own timer is covered by
+    // OrdinaryGameplayRegionCustodyTest.
+    if (!redis.admin().pexpire(redisKey, 5_000L)) {
+      throw new IllegalStateException("Fixture requires a live region grant to shorten");
+    }
+    leaseOwner.renewRegionGrant(current);
+    if (redis.admin().pttl(redisKey) <= 20_000L) {
+      throw new IllegalStateException("Region grant renewal did not extend the exact live grant");
+    }
+    var returned =
+        custody.install(identity, current.transitionId, current.worldRequest, Long.MAX_VALUE);
+    if (returned.grant != current.grant
+        || !returned.status.executorFence().equals(current.status.executorFence())
+        || custodyInstallation(custody, identity) != returned
+        || !bridgeCurrent.get().equals(acknowledged)) {
+      throw new IllegalStateException("A returning transition did not reuse the current grant");
+    }
+    requireOrdinaryMovementLedger(dsl, returned);
+  }
+
+  private static void requireLapsedCustodyRefusal(
+      CanonicalGameplayRegionLeaseOwner leaseOwner,
+      OrdinaryGameplayRegionCustody custody,
+      CanonicalGameplayBindingIdentity identity,
+      CanonicalGameplayRegionLeaseOwner.Installation lapsed,
+      Supplier<CanonicalGameplayRegionLeaseOwner.Installation> install) {
+    requireExpiredGrantRefusal(() -> leaseOwner.renewRegionGrant(lapsed), "renew");
+    try {
+      install.get();
+    } catch (IllegalStateException refused) {
+      if (CanonicalGameplayRegionLeaseOwner.TRANSFER_REQUIRED.equals(refused.getMessage())
+          && custody.serving(OrdinaryGameplayRegionCustody.Region.of(identity)).isEmpty()) {
+        return;
+      }
+      throw new IllegalStateException("Lapsed custody was not refused as lost", refused);
+    }
+    throw new IllegalStateException("Lapsed custody recreated a region grant");
   }
 
   private static CanonicalGameplayRegionBindingBridgeOwner.SqlPhaseRunner
@@ -3035,6 +3140,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     private final RedisURI ownerUri;
     private final StatefulRedisConnection<byte[], byte[]> adminConnection;
     private final RedisCommands<byte[], byte[]> admin;
+    private OrdinaryGameplayRegionCustody custody;
 
     private RegionRedis(
         RedisClient administrator,
@@ -3089,8 +3195,14 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       return admin;
     }
 
+    OrdinaryGameplayRegionCustody closeWithClients(OrdinaryGameplayRegionCustody opened) {
+      custody = opened;
+      return opened;
+    }
+
     @Override
     public void close() {
+      if (custody != null) custody.close();
       adminConnection.close();
       ownerClient.shutdown(Duration.ZERO, Duration.ofSeconds(2));
       administrator.shutdown(Duration.ZERO, Duration.ofSeconds(2));

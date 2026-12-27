@@ -27,6 +27,18 @@ final class CanonicalGameplayCapacityEvidenceBudget {
 
   private CanonicalGameplayCapacityEvidenceBudget() {}
 
+  /** Gives the first-walk tenant its one budget, once its gameplay tag has been allocated. */
+  static void establishFirstWalk(DSLContext sql, UUID tenantId) {
+    sql.execute(
+        "INSERT INTO game_session_capacity_evidence_budget"
+            + " (tenant_id, maximum_records, maximum_binding_bytes, maximum_retained_records)"
+            + " VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id) DO NOTHING",
+        tenantId,
+        FIRST_WALK_ADMISSIONS,
+        FIRST_WALK_ADMISSIONS * 1024L * 1024L,
+        FIRST_WALK_ADMISSIONS);
+  }
+
   /**
    * Retires only exact-admission charges whose Account send permission is still provably unclaimed
    * and whose PostgreSQL send window has closed. The abort caller holds the exact transition lock

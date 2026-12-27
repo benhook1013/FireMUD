@@ -65,13 +65,20 @@ final class InstalledInitialAccountBarrierObservationSource implements Protected
 
   private final Path socket;
   private final Clock clock;
+  private final String schemaPrefix;
 
   private InstalledInitialAccountBarrierObservationSource(Path socket, Clock clock) {
+    this(socket, clock, SCHEMA_PREFIX);
+  }
+
+  /** The same private transport with another installation's closed wire schema. */
+  InstalledInitialAccountBarrierObservationSource(Path socket, Clock clock, String schemaPrefix) {
     if (socket == null || !socket.isAbsolute() || !socket.equals(socket.normalize())) {
       throw unavailable();
     }
     this.socket = socket;
     this.clock = Objects.requireNonNull(clock);
+    this.schemaPrefix = Objects.requireNonNull(schemaPrefix);
   }
 
   static CanonicalGameplayProtectedIncarnationReceiver compose(
@@ -219,7 +226,7 @@ final class InstalledInitialAccountBarrierObservationSource implements Protected
         throw unavailable();
       }
       failure = TransportFailure.REQUEST_ENCODING;
-      var outgoing = ByteBuffer.wrap(encodeRequest(request));
+      var outgoing = ByteBuffer.wrap(encodeRequest(request, schemaPrefix));
       failure = TransportFailure.REQUEST_WRITE;
       while (outgoing.hasRemaining()) {
         requireRemaining(deadline);
@@ -229,7 +236,7 @@ final class InstalledInitialAccountBarrierObservationSource implements Protected
       byte[] response = readLine(channel, selector, deadline);
       requireRemaining(deadline);
       failure = TransportFailure.RESPONSE_ENVELOPE;
-      return decodeResponse(response);
+      return decodeResponse(response, schemaPrefix);
     } catch (IOException | IllegalArgumentException | SecurityException invalid) {
       logTransportFailure(
           invalid instanceof EOFException ? TransportFailure.RESPONSE_EOF : failure, deadline);
@@ -240,11 +247,12 @@ final class InstalledInitialAccountBarrierObservationSource implements Protected
     }
   }
 
-  private static byte[] encodeRequest(ObservationRequest request) throws IOException {
+  private static byte[] encodeRequest(ObservationRequest request, String schemaPrefix)
+      throws IOException {
     var context = request.context();
     if (context.ownerKind() != OwnerKind.INITIAL_ACCOUNT_BARRIER) throw unavailable();
     var wire = JSON.createObjectNode();
-    wire.put("schema", SCHEMA_PREFIX + "request/v1");
+    wire.put("schema", schemaPrefix + "request/v1");
     wire.put("attestorBinding", request.attestorBinding());
     wire.put("acceptedAttestationDigest", request.acceptedAttestationDigest());
     wire.put("observationNonce", request.nonce());
@@ -282,13 +290,17 @@ final class InstalledInitialAccountBarrierObservationSource implements Protected
   }
 
   static SignedObservation decodeResponse(byte[] response) {
+    return decodeResponse(response, SCHEMA_PREFIX);
+  }
+
+  static SignedObservation decodeResponse(byte[] response, String schemaPrefix) {
     if (response == null || response.length == 0 || response.length >= MAX_WIRE_BYTES) {
       throw unavailable();
     }
     try {
       JsonNode envelope = JSON.readTree(response);
       requireFields(envelope, Set.of("schema", "keyId", "payloadBase64", "signatureBase64"));
-      if (!(SCHEMA_PREFIX + "response/v1").equals(text(envelope, "schema"))) throw unavailable();
+      if (!(schemaPrefix + "response/v1").equals(text(envelope, "schema"))) throw unavailable();
       String keyId = text(envelope, "keyId");
       byte[] payload = base64(envelope, "payloadBase64");
       byte[] signature = base64(envelope, "signatureBase64");

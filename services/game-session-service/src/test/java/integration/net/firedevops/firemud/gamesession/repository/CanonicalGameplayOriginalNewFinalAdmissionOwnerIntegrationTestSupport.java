@@ -29,6 +29,7 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecis
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayCapacityOriginCustodyRedisScriptContribution;
 import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
 import org.junit.jupiter.api.AfterEach;
@@ -584,6 +585,26 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
     admin.srem(
         ascii(CanonicalGameplaySessionRedisKeys.tenantIndex(assignment, binding.bindingRef())),
         ascii(binding.sessionId()));
+  }
+
+  CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
+      commitOriginalForRegionProof() throws Exception {
+    repairAccountMember();
+    bridge();
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var accountOpen = controlledAccountOpen();
+    var issuerOpen = issuerOpen();
+    try (var credential =
+            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
+        var template = credential.template();
+        var readback =
+            finalOwner()
+                .finalizeOriginalNewOnce(
+                    source, template, accountOpen, issuerOpen, controlledCapacity, deadline())) {
+      assertThat(inventory.commitOriginalNewFinalAdmission(readback).status())
+          .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED);
+    }
+    return inventory.readOriginalNewFinalAdmissionSource(decision);
   }
 
   ControlledCapacityFinalOwner finalOwner() {
