@@ -449,6 +449,23 @@ public final class RegionPlayerCommands {
       }
     }
 
+    // An inherited step's success is sent only to its original holder. Spread the remaining
+    // snapshots across this LOOK's deadline, leaving time for the room read itself.
+    private void recheckInherited() {
+      if (remainingChecks == 0 || deadline.isExpired()) return;
+      int budget = remainingChecks;
+      long delay = deadline.timeRemaining(TimeUnit.NANOSECONDS) / (budget + 1);
+      workers.schedule(
+          () -> {
+            synchronized (inputLock) {
+              // A save or notice may already have woken this read.
+              if (!running && remainingChecks == budget && reads.contains(this)) wake();
+            }
+          },
+          delay,
+          TimeUnit.NANOSECONDS);
+    }
+
     void wake() {
       if (running) {
         dirty = true;
@@ -482,10 +499,12 @@ public final class RegionPlayerCommands {
                 ? RegionPlayerLook.Pending.STEP_UNDER_WAY
                 : look.attempt(target, hint, locale, deadline, RegionPlayerCommands.this::served);
         synchronized (inputLock) {
-          if (result == RegionPlayerLook.Pending.WAIT) {
+          if (result == RegionPlayerLook.Pending.WAIT
+              || result == RegionPlayerLook.Pending.WAIT_INHERITED) {
             remainingChecks--;
             running = false;
             if (dirty) wake();
+            else if (result == RegionPlayerLook.Pending.WAIT_INHERITED) recheckInherited();
             return;
           }
           if (result == RegionPlayerLook.Pending.STOPPED) {

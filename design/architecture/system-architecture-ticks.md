@@ -102,6 +102,10 @@ The region lock no longer keeps intake away from a tick, so the session and acto
 
 ### Sessions and path numbers
 
+The same server can keep a PLAY connection across a verified local regrant in the same region epoch. After it verifies installation and the fence in a higher epoch, it retires the old PLAY connection and its unsent input. The player stays signed in and must use PLAY again. Settle old commands and complete admission teardown under the existing recovery rules, including when the first installation reply was lost.
+
+When output stops for a transfer, release the exact socket registration so an abort can reopen it. Its absence alone cannot confirm a notice. Check the committed binding for replacement or teardown.
+
 Create the session row when the binding opens and refuse intake if it is missing. Keep the actor row across empty queues, owner crashes and connection changes. Transfer closes its old binding generation before the final transfer step, then opens the new generation on success or restores the old one on abort. The sequence belongs to the binding. The actor order, pace, saved commands, original output addresses and path survive. Suppress output to superseded bindings. A successor sees the character's movement and resumes at the greater of the last path and broken path plus one.
 
 On ENDED_BY_ACCOUNT, UNCONFIRMED, CONTINUITY_OVER, LOGOUT or DISCONNECTED, mark the session ended. Under the region lock drop its waiting work as NOT_APPLIED with the reason. Finish sealed work, suppress its output and notify teardown for that generation only when the last sealed batch finishes. A local NOT_SERVED from `AdmittedSessions.current` means only a lookup miss. Refuse new input there and consult the actual holder. Never send NOT_SERVED as an end reason.
@@ -185,6 +189,8 @@ Game Session configures two windows, initially two hours each. Admission uses th
 4. Drop the whole eligible piece using a short lock timeout. Retry busy pieces later.
 
 ### LOOK and contract checks
+
+Only the original holder receives a successful move's notice. While an inherited step blocks LOOK, the successor rechecks within the original two seconds even if the player types nothing else. Save and finish notifications and timed checks share a limit of six Game Session snapshots, leaving four reads for World and Entity including a room correction.
 
 The connection holder tracks preceding unanswered steps, including unsaved input. LOOK rechecks after each save and finish. Wait only for unsaved, sealed or next-tick-due steps. At timeout report a step under way without showing an old room. In one read obtain the common scope, epoch, room and finished tick, each service's last work tick and coverage of the intervening idle span. Game Logic reads World and Entity in parallel. Each proves its own work through that span and the common floor with an independent component version. A room correction permits one retry of both reads without lowering the floor.
 

@@ -2,6 +2,10 @@ package net.firedevops.firemud.gamesession.region;
 
 import static net.firedevops.firemud.common.command.RegionCommandExamples.*;
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.zaxxer.hikari.HikariDataSource;
 import io.grpc.Status;
@@ -18,6 +22,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -36,6 +41,11 @@ import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
+import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
+import net.firedevops.firemud.gamesession.client.RegionLookClient;
+import net.firedevops.firemud.gamesession.command.text.TextCommand;
+import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
+import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Budget;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Target;
@@ -991,6 +1001,69 @@ class RegionCommandPostgresIntegrationTest {
       db.execute("drop table gs_history_900000");
     }
     assertThat(db.fetchSingle(sealed).get(0, Boolean.class)).isTrue();
+  }
+
+  @Test
+  void successorLookObservesAnInheritedMoveWithoutAnotherCommandOrNotice() throws Exception {
+    var old = player(OWNER, 2);
+    save(old);
+    var batch = seal(pick(OWNER, 0), false);
+    store.closeForTransfer(OWNER, address(old));
+    var successor =
+        next(old, 1).toBuilder()
+            .setBindingGeneration("2")
+            .setFrontEndGeneration(2)
+            .setPlayer(old.getPlayer().toBuilder().setSessionId(uuid()))
+            .build();
+    open(successor, 2);
+
+    var snapshot = new CountDownLatch(1);
+    var checks = new AtomicInteger();
+    var reads =
+        DSL.using(
+            db.configuration()
+                .deriveAppending(
+                    ExecuteListener.onExecuteEnd(ctx -> {
+                      checks.incrementAndGet();
+                      snapshot.countDown();
+                    })));
+    var client = mock(RegionLookClient.class);
+    when(client.look(any(), any()))
+        .thenAnswer(call -> {
+          ResolveRegionLookRequest request = call.getArgument(0);
+          assertThat(request.getFloor().getCommittedTick()).isZero();
+          assertThat(request.getWorld().getLastWorkTick()).isZero();
+          return RegionPlayerLookIntegrationTest.answer(request);
+        });
+    try (var workers = Executors.newSingleThreadScheduledExecutor()) {
+      var socket =
+          new RegionPlayerCommands(
+              new RegionPlayerCommands.Binding(
+                  address(successor), successor.getPlayer(), 101, 0, 1, 1000),
+              OWNER,
+              () -> true,
+              () -> false,
+              mock(RegionIntake.class),
+              new RegionPlayerLook(reads, client),
+              workers,
+              () -> OWNER);
+      var reply = new CompletableFuture<TextCommandInterpretationResult>();
+      var look = new TextCommand(TextCommandType.LOOK, List.of(), "look");
+      assertThat(socket.receive(look, reply::complete)).isTrue();
+      assertThat(snapshot.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(reply).isNotDone();
+      store.finish(OWNER, batch, answers(batch));
+      var results = store.pending(1).iterator().next().results();
+      assertThat(results)
+          .singleElement()
+          .satisfies(result -> {
+            assertThat(result.address()).contains(address(old));
+            assertThat(result.state()).isEqualTo(State.APPLIED);
+          });
+      assertThat(reply.get(3, TimeUnit.SECONDS).commandResult().accepted()).isTrue();
+      assertThat(checks.get()).isBetween(2, 6);
+      verify(client).look(any(), any());
+    }
   }
 
   @Test
