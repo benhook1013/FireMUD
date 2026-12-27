@@ -285,6 +285,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         login(
             owner,
             ordinary,
+            true,
             () ->
                 InitialGameplayLoginCredentialPresentation.fromAuthenticatedIngress(
                     ingress, email, ownedSecret));
@@ -299,12 +300,14 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       login(
           owner,
           ordinary,
+          false,
           () -> InitialGameplayLoginCredentialPresentation.fromConnectToken(ingress));
     }
 
     private void login(
         InitialGameplayLoginOwner owner,
         OrdinaryGameplayAdmissionOwner ordinary,
+        boolean mayReplaceInstalledLogin,
         Supplier<InitialGameplayLoginCredentialPresentation> presentation) {
       if (!lifetime.writeLock().tryLock()) throw unavailable();
       try {
@@ -313,6 +316,11 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         if (pendingBrowserJoin != null || admittedFixture != null)
           throw new GameplayReloginUnavailableException();
         requireNoUnresolvedFixtureAttempt();
+        // A connect token is exchanged once. A repeated bare browser LOGIN cannot replace
+        // a valid installed result, so refuse before destroying custody or selection.
+        if (!mayReplaceInstalledLogin && outcome != null) {
+          throw new GameplayReloginUnavailableException("Already logged in on this connection");
+        }
         if (ordinaryAttempt != null || admittedOrdinary != null) {
           if (!command.isHeldByCurrentThread()
               || ordinary == null
@@ -542,22 +550,22 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     }
 
     /**
-     * Ends the durable admission before LOGOUT releases this connection's local state. Returns
-     * false when no owner can prove that the admission was closed, and then changes nothing.
+     * Transfers logout custody to the durable admission owner before releasing local state. An
+     * unknown or absent admission retains local custody; CLOSING is not proof of character release.
      */
-    boolean endOrdinaryAdmission() {
+    AdmittedGameplayTeardown.Outcome endOrdinaryAdmission() {
       if (!command.isHeldByCurrentThread()) throw unavailable();
       var owner = teardown();
       var transition = possiblyAdmittedTransition();
-      if (owner == null
-          || transition.isEmpty()
-          || owner.end(transition.orElseThrow()) == AdmittedGameplayTeardown.Outcome.NOT_ADMITTED)
-        return false;
+      if (owner == null || transition.isEmpty())
+        return AdmittedGameplayTeardown.Outcome.NOT_ADMITTED;
+      var result = Objects.requireNonNull(owner.end(transition.orElseThrow()));
+      if (result == AdmittedGameplayTeardown.Outcome.NOT_ADMITTED) return result;
       stopServing();
       ordinaryAttempt = null;
       admittedOrdinary = null;
       ordinaryPlaySelector = null;
-      return true;
+      return result;
     }
 
     private Optional<UUID> possiblyAdmittedTransition() {
@@ -761,7 +769,11 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     private static final long serialVersionUID = 1L;
 
     private GameplayReloginUnavailableException() {
-      super("Canonical gameplay reauthentication requires its actual termination owner");
+      this("Canonical gameplay reauthentication requires its actual termination owner");
+    }
+
+    private GameplayReloginUnavailableException(String message) {
+      super(message);
     }
   }
 
