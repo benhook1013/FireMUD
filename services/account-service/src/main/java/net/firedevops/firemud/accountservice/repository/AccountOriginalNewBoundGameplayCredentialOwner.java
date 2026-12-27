@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.repository;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.grpc.Context;
 import io.grpc.Deadline;
 import io.grpc.Status;
@@ -8,6 +9,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -69,6 +72,7 @@ import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.springframework.jdbc.datasource.ConnectionHolder;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -652,7 +656,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
                 lineageCallerRemainingMillis(deadline);
                 // One authority check can issue several queries. Stop before each dispatch
                 // if cancellation arrived during the preceding query.
-                return inWritableSerializableTransaction(dsl ->
+                return inBoundedLineageTransaction(deadline, dsl ->
                     read.apply(
                         dsl.configuration()
                             .deriveAppending(
@@ -681,6 +685,63 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
         work.removeListener(cancel);
         // Interrupt a blocked pool borrow, including when only the local two-second cap expired.
         task.cancel(true);
+      }
+    }
+  }
+
+  private <T> T inBoundedLineageTransaction(
+      Deadline deadline, Function<DSLContext, T> read) throws SQLException {
+    // Borrow before Spring configures the transaction, so even the first SQL response and
+    // transaction setup are protected. The worker owns this exact loan through cleanup.
+    DataSource managed =
+        Objects.requireNonNull(new DataSourceTransactionManager(dataSource).getDataSource());
+    try (Connection connection = managed.getConnection()) {
+      int budgetMillis = Math.toIntExact(lineageCallerRemainingMillis(deadline));
+      int priorMillis = connection.getNetworkTimeout();
+      boolean shortened = priorMillis == 0 || priorMillis > budgetMillis;
+      if (shortened) {
+        try {
+          connection.setNetworkTimeout(Runnable::run, budgetMillis);
+        } catch (SQLException | RuntimeException failure) {
+          discardLineageConnection(managed, connection, failure);
+          throw failure;
+        }
+      }
+      try {
+        lineageCallerRemainingMillis(deadline);
+        return inWritableSerializableTransaction(
+            new SingleConnectionDataSource(connection, true), read);
+      } finally {
+        // Spring has committed/rolled back and reset its connection before returning here.
+        // Restore a healthy loan only; an unresponsive PostgreSQL connection must not reenter
+        // the pool, and failure to restore the original timeout is itself unavailable.
+        if (shortened) {
+          try {
+            if (!connection.isClosed()) connection.setNetworkTimeout(Runnable::run, priorMillis);
+          } catch (SQLException | RuntimeException failure) {
+            discardLineageConnection(managed, connection, failure);
+            throw failure;
+          }
+        }
+      }
+    }
+  }
+
+  private static void discardLineageConnection(
+      DataSource dataSource, Connection connection, Throwable failure) {
+    try {
+      connection.abort(Runnable::run);
+    } catch (SQLException | RuntimeException abortFailure) {
+      failure.addSuppressed(abortFailure);
+    } finally {
+      // The registered Account DataSource is Hikari. Explicit eviction also prevents a return
+      // to that pool if abort fails. Nonpooled JDBC connections are closed by the enclosing loan.
+      if (dataSource instanceof HikariDataSource pool) {
+        try {
+          pool.evictConnection(connection);
+        } catch (RuntimeException evictionFailure) {
+          failure.addSuppressed(evictionFailure);
+        }
       }
     }
   }
@@ -1352,7 +1413,12 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
 
   private <T> T inWritableSerializableTransaction(
       java.util.function.Function<DSLContext, T> operation) {
-    DataSourceTransactionManager manager = new DataSourceTransactionManager(dataSource);
+    return inWritableSerializableTransaction(dataSource, operation);
+  }
+
+  private static <T> T inWritableSerializableTransaction(
+      DataSource transactionDataSource, java.util.function.Function<DSLContext, T> operation) {
+    DataSourceTransactionManager manager = new DataSourceTransactionManager(transactionDataSource);
     TransactionTemplate transaction = new TransactionTemplate(manager);
     transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);
