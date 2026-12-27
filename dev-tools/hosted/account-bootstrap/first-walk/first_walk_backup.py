@@ -11,7 +11,7 @@ from pathlib import PurePosixPath
 import first_walk_layout as layout
 import first_walk_update as updates
 from first_walk_keys import lifecycle_objects
-from first_walk_release import applied_migrations, conflicts, image_migrations
+from first_walk_release import applied_migrations, image_migrations
 from kind_native_backing import require, write_private
 
 _SCHEMA = "firemud-playable-backup/v1"
@@ -19,7 +19,7 @@ _DATA, _FACTS = "data.tar.gz", "backup.json"
 # The rest of an installation: its keys, passwords, terms and record, and the two objects that only the cluster has,
 # Account's signing key and its public half. ``restore`` needs none of it, because it stays
 # where that is still there. Without it the data of a lost machine could never be used again.
-_INSTALLATION, _FILES = "installation.tar.gz", ("keys", "terms", "journal.json", "public.json", "telnet-edge")
+_INSTALLATION, _FILES = "installation.tar.gz", ("keys", "terms", "journal.json", "public.json", "telnet-edge", "world-content.json")
 # Kubernetes' store and keys. Many records name this cluster's IDs, and no other cluster can be given them by hand.
 _IDENTITY = "cluster.tar.gz"
 _DIGESTS = {_DATA: "sha256", _INSTALLATION: "installationSha256", _IDENTITY: "clusterSha256"}
@@ -88,9 +88,12 @@ def restore(tool, source, *, keep=None):
     if facts["version"] != images["head"]:
         require("local" in images, "This backup is from another version than the installed one")
         for service in layout.DATABASES:
-            require(not conflicts(_read(facts["migrations"][service]),
-                                  image_migrations(images["local"][service], tool.runner)),
-                    f"The installed version can't run on this backup, because {service}'s migrations differ")
+            applied = _read(facts["migrations"][service])
+            packaged = image_migrations(images["local"][service], tool.runner)
+            reasons = updates.world_conflicts(service, applied, packaged)
+            if reasons:
+                raise RuntimeError(f"The installed version can't run on this backup, because {service}'s migrations differ. "
+                                   + ", ".join(reasons))
     require(_only_data(source / _DATA), "The backup's data holds something that a backup never has")
     require(tool.cluster.data_can_be_copied(facts["bytes"]), "The node has too little free disk space for the backup")
     if keep is not None:

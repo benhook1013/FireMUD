@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
 import java.io.ByteArrayOutputStream;
-import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
@@ -26,7 +25,6 @@ import net.firedevops.firemud.common.automation.sourceintake.AutomationEmptySele
 import net.firedevops.firemud.common.automation.sourceintake.AutomationSelectedSourceIntakeTerminalReadEvidence;
 import net.firedevops.firemud.common.automation.sourceintake.AutomationSelectedSourceIntakeTerminalReadGrpcCodec;
 import net.firedevops.firemud.common.entity.EntityAuthoredSourceInventoryDeclaration;
-import net.firedevops.firemud.common.gamedesign.DraftSynchronizedVisibilityEvidence.AppliedEpoch;
 import net.firedevops.firemud.common.gamedesign.SelectedOwnerIntakeSourceContent;
 import net.firedevops.firemud.common.gamedesign.SelectedOwnerIntakeSourceTestFixtures;
 import net.firedevops.firemud.common.gamedesign.TemplateConfigOwnerSourceInventoryDeclaration;
@@ -686,16 +684,7 @@ class SelectedOwnerEmptySourceInputsTest {
             spawnInputs,
             0,
             spawnBindings,
-            selected.affectedUnits(Owner.WORLD_MANAGEMENT).stream()
-                .map(unit ->
-                    new AppliedEpoch(
-                        unit.aggregateType(),
-                        unit.aggregateId(),
-                        unit.scopeType(),
-                        unit.scopeId(),
-                        unit.expectedEpoch(),
-                        new BigInteger(unit.expectedEpoch()).add(BigInteger.ONE).toString()))
-                .toList(),
+            selection.worldAffectedTuplesDigest(),
             closure);
     var ownerScope =
         new PublicOwnerScope(

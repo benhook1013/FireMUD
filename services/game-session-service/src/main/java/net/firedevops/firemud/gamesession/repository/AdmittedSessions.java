@@ -124,12 +124,20 @@ public final class AdmittedSessions implements AutoCloseable {
    */
   public Session serve(
       OrdinaryGameplayAdmissionOwner.Admitted admitted, Consumer<EndReason> onEnded) {
-    return serve(admitted.binding(), admitted.lineage(), onEnded);
+    return serve(admitted.binding(), admitted.lineage(), admitted.confirmedAtNanos(), onEnded);
   }
 
   synchronized Session serve(
       Binding binding, OriginalNewLineage lineage, Consumer<EndReason> onEnded) {
-    var session = new Session(binding, lineage, onEnded);
+    return serve(binding, lineage, nanos.getAsLong(), onEnded);
+  }
+
+  private synchronized Session serve(
+      Binding binding,
+      OriginalNewLineage lineage,
+      long confirmedAtNanos,
+      Consumer<EndReason> onEnded) {
+    var session = new Session(binding, lineage, confirmedAtNanos, onEnded);
     if (sessions.putIfAbsent(session.id, session) != null) {
       throw new IllegalStateException("This admission is already served");
     }
@@ -351,9 +359,14 @@ public final class AdmittedSessions implements AutoCloseable {
     private final AtomicReference<EndReason> over = new AtomicReference<>();
     private long doubt;
     private boolean retry;
-    private volatile long confirmedAt = nanos.getAsLong();
+    private volatile long confirmedAt;
 
-    private Session(Binding binding, OriginalNewLineage lineage, Consumer<EndReason> onEnded) {
+    private Session(
+        Binding binding,
+        OriginalNewLineage lineage,
+        long confirmedAtNanos,
+        Consumer<EndReason> onEnded) {
+      this.confirmedAt = confirmedAtNanos;
       this.id = UUID.fromString(binding.identity().sessionId());
       this.binding = binding;
       this.lineage = Objects.requireNonNull(lineage);

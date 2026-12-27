@@ -31,11 +31,14 @@ import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Observation;
 import net.firedevops.firemud.gamesession.region.RegionCommands.RecipientKind;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Result;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Source;
 import net.firedevops.firemud.gamesession.region.RegionIntake.Input;
 import net.firedevops.firemud.gamesession.region.RegionIntake.Reply;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.gamesession.v1.RegionalLine;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -465,10 +468,184 @@ class RegionPlayerCommandsTest {
     assertThat(replies.poll(3, TimeUnit.SECONDS)).isNotNull();
     assertThat(replies.poll(3, TimeUnit.SECONDS)).isNotNull();
     assertThat(observed).isNotEmpty().containsOnly(2L);
-    for (var kind :
-        List.of(TextCommandType.HELP, TextCommandType.STATUS, TextCommandType.INVENTORY)) {
+    for (var kind : List.of(TextCommandType.HELP, TextCommandType.STATUS)) {
       assertThat(commands.receive(new TextCommand(kind, List.of(), kind.name()), replies::add))
           .isFalse();
     }
+  }
+
+  @Test
+  void aLaterRefusalInTheSameNoticeLeavesTheFirstAnswerItsOwnStatus() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    for (var way : List.of("north", "east")) player.receive(step(way), replies::add);
+    var first = applied(take(), 102);
+    var refused =
+        new Result(
+            Optional.of(FIRST_SOCKET),
+            take().command().getCommandId(),
+            State.REFUSED,
+            Optional.empty(),
+            "NO_EXIT",
+            Optional.empty(),
+            Optional.empty());
+
+    var tick =
+        new Notice(
+            "tick",
+            RecipientKind.CONNECTION,
+            "front",
+            List.of(first, refused),
+            List.of(),
+            new Source("one", 1, 10));
+    assertThat(connections.deliver(tick)).isTrue();
+
+    var answer = replies.remove();
+    assertThat(answer.commandResult().accepted()).isTrue();
+    assertThat(answer.outputs()).hasSize(2);
+    assertThat(answer.outputs().getFirst().payload().toString()).contains("You move north.");
+    assertThat(answer.outputs().getLast().payload().toString()).doesNotContain("You move");
+  }
+
+  @Test
+  void aTickWritesOnceAndOnlyDropsBystanderLinesWhenCongested() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var busy = new AtomicBoolean();
+    player.observe(replies::add, busy::get);
+    var line =
+        RegionalLine.newBuilder()
+            .setActor("Bryn")
+            .setKind("SAY")
+            .setText("hello")
+            .setObserver(true)
+            .build();
+    var crowd =
+        java.util.stream.IntStream.range(0, 99)
+            .mapToObj(i -> new Observation(10, i, line, List.of(FIRST_SOCKET)))
+            .toList();
+    player.receive(step("north"), replies::add);
+    var tick =
+        new Notice(
+            "tick",
+            RecipientKind.CONNECTION,
+            "front",
+            List.of(applied(take(), 102)),
+            crowd,
+            new Source("one", 1, 10));
+    assertThat(connections.deliver(tick)).isTrue();
+    assertThat(connections.deliver(tick)).isTrue();
+    assertThat(replies).hasSize(1);
+    var output = replies.remove().outputs();
+    assertThat(output).hasSize(100);
+    assertThat(output.getFirst().payload().toString()).contains("You move north.");
+    busy.set(true);
+    player.receive(step("south"), replies::add);
+    var slow =
+        new Notice(
+            "slow",
+            RecipientKind.CONNECTION,
+            "front",
+            List.of(applied(take(), 101)),
+            List.of(new Observation(11, 1, line, List.of(FIRST_SOCKET))),
+            new Source("one", 1, 11));
+    assertThat(connections.deliver(slow)).isTrue();
+    assertThat(replies.remove().outputs()).hasSize(1);
+    player.outputAvailable();
+    assertThat(replies).isEmpty();
+    busy.set(false);
+    player.outputAvailable();
+    player.outputAvailable();
+    assertThat(replies).hasSize(1);
+    assertThat(replies.remove().outputs().getFirst().payload().toString())
+        .contains("You missed some of what happened.");
+    var fresh =
+        new Notice(
+            "fresh",
+            RecipientKind.CONNECTION,
+            "front",
+            List.of(),
+            List.of(new Observation(12, 1, line, List.of(FIRST_SOCKET))),
+            new Source("one", 1, 12));
+    assertThat(connections.deliver(fresh)).isTrue();
+    assertThat(connections.deliver(slow)).isTrue();
+    assertThat(replies).hasSize(1);
+    assertThat(replies.remove().outputs()).hasSize(1);
+  }
+
+  @Test
+  void speechAndItemsNeverAnswerInTheWordsOfAStep() throws Exception {
+    var player =
+        open(
+            FIRST_SOCKET,
+            inputs ->
+                inputs.stream()
+                    .map(i ->
+                        Optional.of(new Reply(Admission.NO_PLACE, Optional.empty(), "NO_PLACE", 0)))
+                    .toList());
+    var say = new TextCommand(TextCommandType.SAY, List.of("hello"), "say hello");
+    waiting.set(true);
+    player.receive(say, replies::add);
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS))).contains("You can't do that right now.");
+    player.receive(step("north"), replies::add);
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS))).contains("Movement is paused.");
+    waiting.set(false);
+    player.receive(say, replies::add);
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS)))
+        .contains("Too many commands waiting. Try again shortly.");
+  }
+
+  @Test
+  void aSixthLineAtOnceHasToWait() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var say = new TextCommand(TextCommandType.SAY, List.of("hello"), "say hello");
+    for (int i = 0; i < 6; i++) assertThat(player.receive(say, replies::add)).isTrue();
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS))).contains("You're talking too fast.");
+    assertThat(player.receive(step("north"), replies::add)).isTrue();
+    for (int i = 1; i <= 6; i++) assertThat(take().command().getSessionSequence()).isEqualTo(i);
+    assertThat(replies).isEmpty();
+  }
+
+  @Test
+  void aFailedAwayMarkIsAnsweredAndNeverHoldsUpTheNextCommand() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var afk = new TextCommand(TextCommandType.AFK, List.of(), "afk");
+    when(look.away(any(), any(), org.mockito.ArgumentMatchers.anyBoolean()))
+        .thenThrow(new IllegalStateException("database"))
+        .thenReturn(true)
+        .thenReturn(false);
+    assertThat(player.receive(afk, replies::add)).isTrue();
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS))).contains("You can't do that right now.");
+    assertThat(player.receive(afk, replies::add)).isTrue();
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS))).contains("You are marked as away.");
+    assertThat(player.receive(step("north"), replies::add)).isTrue();
+    assertThat(take().command().getSessionSequence()).isEqualTo(1);
+  }
+
+  private static String text(TextCommandInterpretationResult result) {
+    assertThat(result).isNotNull();
+    return result.outputs().getFirst().payload().toString();
+  }
+
+  @Test
+  void linesFromAnotherRegionOrEpochAreNotTakenForOldOnes() {
+    open(FIRST_SOCKET, this::save).observe(replies::add, () -> false);
+    var line = RegionalLine.newBuilder().setActor("Bryn").setKind("TELL").setText("hi");
+    line.setObserver(true);
+    var said = line.build();
+    // A TELL from a quiet region, then the first region again after its ticks started over.
+    var heard = List.of(new Source("one", 1, 40), new Source("two", 1, 3), new Source("one", 2, 0));
+    for (int i = 0; i < 2; i++) {
+      for (var source : heard) {
+        var notice =
+            new Notice(
+                "tell",
+                RecipientKind.CONNECTION,
+                "front",
+                List.of(),
+                List.of(new Observation(source.tick(), 0, said, List.of(FIRST_SOCKET))),
+                source);
+        assertThat(connections.deliver(notice)).isTrue();
+      }
+    }
+    assertThat(replies).hasSize(3);
   }
 }

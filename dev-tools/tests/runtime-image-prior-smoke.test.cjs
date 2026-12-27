@@ -56,6 +56,13 @@ async function evaluate(runs, jobs) {
   return { failedRun: outputs.failed_run, info };
 }
 
+test('two Smoke jobs cannot supply the one required verdict', async () => {
+  const at = '2026-12-23T01:19:00Z';
+  const got = await evaluate([run(1, 'failure')], { 1: [...failedSmoke(1, at), ...passedSmoke(1, at)] });
+  assert.equal(got.failedRun, undefined);
+  assert.match(got.info.join('\n'), /run 1 has 2 Smoke jobs/);
+});
+
 test('an earlier skipped Smoke does not hide a failed one on the same merge', async () => {
   const got = await evaluate([run(1, 'failure'), run(2, 'success')], { 1: failedSmoke(1, '2026-12-23T01:19:00Z'), 2: skippedSmoke(2) });
   assert.equal(got.failedRun, '1');

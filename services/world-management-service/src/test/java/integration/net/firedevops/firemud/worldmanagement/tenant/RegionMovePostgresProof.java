@@ -11,7 +11,6 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
@@ -45,7 +44,6 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Runs from the fixed preset's real placement in an isolated, migrated PostgreSQL schema. */
 public final class RegionMovePostgresProof {
-  private static final Random EVIDENCE_RANDOM = new Random(31);
 
   private final DSLContext sql;
   private final AtomicInteger statements = new AtomicInteger();
@@ -92,15 +90,20 @@ public final class RegionMovePostgresProof {
     return List.of(RegionMoveLocations.routeQuery(false), RegionMoveLocations.routeQuery(true));
   }
 
+  public static String lockQuery() {
+    return RegionMoveLocations.LOCK_ACTORS;
+  }
+
   // The planner can flatten ordinary CTEs. Bound the search between materialization points
   // instead of asserting a time that varies with database load and connection history.
   private static void checkRouteJoinBudget() {
     for (String route : routeQueries()) {
       String query = route.toUpperCase(java.util.Locale.ROOT);
       assertThat(query.split("\\bAS\\s+MATERIALIZED\\s*\\(").length - 1).isEqualTo(4);
-      // Each CTE body and the outer SELECT has its own join search.
+      // Each CTE body, both parts of the character lookup and the outer SELECT have their own
+      // join search.
       String[] selects = query.split("\\bSELECT\\b");
-      assertThat(selects).hasSize(6); // WITH prefix, picks, world, actors, sources and exits.
+      assertThat(selects).hasSize(8); // WITH prefix, picks, world, actors (3), sources and exits.
       for (int i = 1; i < selects.length; i++) {
         String group = selects[i];
         assertThat(group.split("\\bJOIN\\b").length - 1).as(group).isLessThanOrEqualTo(2);
@@ -170,7 +173,7 @@ public final class RegionMovePostgresProof {
 
   private void copyPlacedWorld(long world, UUID placement) {
     // Copy the fixed preset's materialized projection only, without launching 200 worlds.
-    // Extra actors have controlled provenance and the same 247 KB evidence workload.
+    // Extra actors have controlled provenance.
     tx.executeWithoutResult(status -> {
       sql.execute("SET LOCAL session_replication_role=replica");
       sql.execute(
@@ -196,27 +199,34 @@ public final class RegionMovePostgresProof {
       sql.execute(
           "INSERT INTO room_instance_exit SELECT * FROM world_management_service.room_instance_exit"
               + " WHERE from_room_instance_record_id IN (SELECT id FROM room_instance)");
-      sql.execute(
-          "INSERT INTO character_location SELECT * FROM world_management_service.character_location"
-              + " WHERE initial_location_operation_id=?",
-          placement);
-      byte[] evidence = new byte[247000];
-      EVIDENCE_RANDOM.nextBytes(evidence);
+      // The V1080 benchmark needs the evidence bytes now kept only on the placement operation.
+      int copied =
+          sql.execute(
+              """
+              INSERT INTO character_location
+              SELECT restored.* FROM world_management_service.character_location l
+              JOIN world_management_service.world_canonical_initial_player_location_operation op
+                ON op.operation_id = l.initial_location_operation_id
+              CROSS JOIN LATERAL jsonb_populate_record(NULL::character_location,
+                  to_jsonb(l) || jsonb_build_object(
+                      'initial_lifecycle_evidence_bytes', op.original_lifecycle_evidence_bytes)) restored
+              WHERE l.initial_location_operation_id=?
+              """,
+              placement);
+      assertThat(copied).isEqualTo(1);
       sql.execute(
           """
           INSERT INTO character_location
           SELECT clone.* FROM character_location l CROSS JOIN generate_series(1,260) i
           CROSS JOIN LATERAL jsonb_populate_record(l, jsonb_build_object(
              'character_id',gen_random_uuid(), 'initial_location_operation_id',gen_random_uuid(),
-             'initial_lifecycle_evidence_bytes',?::bytea,
              'entity_assignment_operation_id',CASE WHEN i%2=0 THEN gen_random_uuid() END,
              'entity_assignment_digest',CASE WHEN i%2=0 THEN repeat('a',64) END,
              'entity_created_origin',CASE WHEN i%2=1 THEN jsonb_build_object(
                 'targetNamespace','playable-dev','creationOperationId',gen_random_uuid(),
                 'mutationDigest',repeat('b',64),'terminalId',gen_random_uuid(),'terminalSha256',repeat('c',64)) END
           )) clone
-          """,
-          evidence);
+          """);
     });
     assertThat(sql.fetchSingle("SHOW session_replication_role").get(0, String.class))
         .isEqualTo("origin");
@@ -525,6 +535,9 @@ public final class RegionMovePostgresProof {
     int reads = statements.getAndSet(0);
     assertThat(moves.apply(single).getStored().getAnswers(0).getAppliedVersion()).isOne();
     int writes = statements.getAndSet(0);
+    // Equal counts alone would let both batch sizes acquire the same expensive extra work.
+    assertThat(reads).as("World route statements").isBetween(1, 4);
+    assertThat(writes).as("World apply statements").isBetween(1, 12);
     var group = batch(owner, 3, 55, 200, "NORTH");
     assertThat(statements.getAndSet(0)).isEqualTo(reads);
     long start = System.nanoTime();
@@ -632,7 +645,8 @@ public final class RegionMovePostgresProof {
                 "SELECT prosrc FROM pg_proc WHERE"
                     + " oid='world_guard_character_movement()'::regprocedure")
             .get(0, String.class);
-    assertThat(columns).hasSize(30);
+    var protectedColumns = columns.getValues(0, String.class);
+    assertThat(protectedColumns).hasSize(29).contains("initial_lifecycle_evidence_digest");
     for (String alias : List.of("NEW", "OLD")) {
       var references =
           java.util.regex.Pattern.compile(alias + "[.]([a-z_]+)")
@@ -640,7 +654,7 @@ public final class RegionMovePostgresProof {
               .results()
               .map(m -> m.group(1))
               .toList();
-      assertThat(references).containsExactlyElementsOf(columns.getValues(0, String.class));
+      assertThat(references).containsExactlyElementsOf(protectedColumns);
     }
     for (boolean created : List.of(false, true)) {
       var actor =
@@ -656,7 +670,6 @@ public final class RegionMovePostgresProof {
               case "uuid" -> "gen_random_uuid()";
               case "bigint" -> name + "+1";
               case "timestamp with time zone" -> name + " + interval '1 second'";
-              case "bytea" -> "decode('00','hex')";
               case "jsonb" -> "jsonb_build_object('different',true)";
               default -> "'changed'";
             };

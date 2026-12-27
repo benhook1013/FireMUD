@@ -3,6 +3,7 @@ package net.firedevops.firemud.worldmanagement.tenant;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Upload;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceRepository.ConflictException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -66,6 +67,11 @@ public final class WorldDraftGraphApplicationService {
     transaction = new TransactionTemplate(Objects.requireNonNull(manager, "manager"));
     transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+  }
+
+  public void stage(Upload upload, String digest, byte[] bytes) {
+    requireCommittedBoundary();
+    transaction.executeWithoutResult(ignored -> repository.stage(upload, digest, bytes));
   }
 
   public WorldDraftGraphAppliedResult apply(WorldDraftGraphApplication application) {

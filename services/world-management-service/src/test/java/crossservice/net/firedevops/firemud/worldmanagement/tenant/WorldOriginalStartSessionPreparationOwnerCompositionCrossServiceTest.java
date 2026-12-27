@@ -102,6 +102,7 @@ import net.firedevops.firemud.common.account.startsession.GrpcAccountInitialAdmi
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionSettlementClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionWorldParticipationSettlementClient;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Upload;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
@@ -109,6 +110,8 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
+import net.firedevops.firemud.common.authoring.WorldContent;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.entity.CanonicalPlayerCreatedRuntimeReferenceEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
@@ -142,6 +145,7 @@ import net.firedevops.firemud.common.publication.WorldSelectedDraftPublicationFr
 import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifactInventoryEvidence;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof;
 import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProofCodec;
 import net.firedevops.firemud.common.world.GrpcWorldOriginalStartSessionActivationTerminalReadClient;
@@ -4999,6 +5003,18 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       AuthoredWorldSourceEvidence source,
       String characterCreationPolicy)
       throws Exception {
+    return publishWorld(
+        world, publicationActorId, source, characterCreationPolicy, Optional.empty());
+  }
+
+  /** Publishes a complete content file when supplied, or the two-room typed fixture. */
+  static PublishedWorld publishWorld(
+      Database world,
+      UUID publicationActorId,
+      AuthoredWorldSourceEvidence source,
+      String characterCreationPolicy,
+      Optional<WorldContent> further)
+      throws Exception {
     UUID tenant = source.canonicalTenantId();
     var intakeRepository = new WorldAuthoredSourceIntakeRepository(world.dsl());
     var versionRepository = new WorldAuthoredVersionIdentityRepository(world.dsl());
@@ -5029,195 +5045,282 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var fence = new WorldDesignPublicationFenceRepository(world.dsl(), intakeRepository);
     var topology = new WorldDraftTopologyCommitRepository(world.dsl(), fence, JSON);
     var applications = new WorldDraftGraphApplicationRepository(world.dsl(), fence, JSON);
-    var plan = topologyPlan(owner);
-    // The earlier Draft/publication issuer is controlled, not this proof's Account StartSession
-    // authority. World graph application, qualified first freeze, terminal, and selector readback
-    // below use their actual current owners.
+    var plan = topologyPlan(owner, further);
+    // Controlled issuer, real part storage, owner CAS, selector and publication.
     var application = application(plan, publicationActorId);
-    var applied =
+    var service =
         new WorldDraftGraphApplicationService(
-                applications,
-                world.manager(),
-                operation -> new WorldDraftGraphApplicationService.CommitOrderProof(operation))
-            .apply(application);
+            applications,
+            world.manager(),
+            operation -> new WorldDraftGraphApplicationService.CommitOrderProof(operation));
+    if (further.isPresent() && further.orElseThrow().rooms().size() == 100) {
+      var content = further.orElseThrow();
+      var binding = plan.binding();
+      var first = content.manifest().parts().getFirst();
+      WorldManifest.split(
+          content,
+          (ref, bytes) -> {
+            if (!ref.equals(first)) {
+              if (ref.equals(content.manifest().parts().get(1))) {
+                var wrong =
+                    new Upload(
+                        binding.commitId(),
+                        content.manifest().sourceDigest(),
+                        binding.target().canonicalTenantId(),
+                        binding.target().canonicalVersionId(),
+                        binding.target().gameDesignVersionRowId(),
+                        Optional.empty());
+                assertThatThrownBy(() -> service.stage(wrong, ref.digest(), bytes))
+                    .hasMessage("Unlisted zone part");
+              }
+              return;
+            }
+            var unlisted = content.manifest().sourceDigest();
+            assertThatThrownBy(
+                    () -> service.stage(Upload.forPart(binding, unlisted), unlisted, bytes))
+                .hasMessage("Unlisted zone part");
+            service.stage(Upload.forPart(binding, ref.digest()), ref.digest(), bytes);
+            bytes[0] ^= 1;
+            assertThatThrownBy(
+                    () -> service.stage(Upload.forPart(binding, ref.digest()), ref.digest(), bytes))
+                .hasMessageContaining("part digest or size differs")
+                .hasNoCause();
+          });
+      assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part_slot")))
+          .isEqualTo(content.manifest().parts().size());
+      assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part_pin"))).isOne();
+      var prepared =
+          world
+              .dsl()
+              .fetch(
+                  "SELECT template_id,private_row_key FROM world_draft_part_place ORDER BY template_id");
+      assertThat(prepared).isNotEmpty();
+      assertThatThrownBy(() -> service.apply(application))
+          .hasStackTraceContaining("Incomplete world part set");
+      assertThat(
+              world
+                  .dsl()
+                  .fetch(
+                      "SELECT template_id,private_row_key FROM world_draft_part_place ORDER BY template_id"))
+          .isEqualTo(prepared);
+      assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("world_design_aggregate_epoch")))
+          .isZero();
+      assertThat(service.readCommitted(application)).isEmpty();
+      assertThat(topology.readCommitted(plan)).isEmpty();
+      assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("room"))).isZero();
+    }
+    WorldDraftGraphAppliedResult applied;
+    try (var sample =
+        further.map(value -> new WorldContentFixture.Sample("commit", value)).orElse(null)) {
+      further.ifPresent(value ->
+          WorldManifest.split(
+              value,
+              (part, bytes) ->
+                  service.stage(
+                      Upload.forPart(plan.binding(), part.digest()), part.digest(), bytes)));
+      try (var activation =
+          further.map(value -> new WorldContentFixture.Sample("activate", value)).orElse(null)) {
+        applied = service.apply(application);
+      }
+    }
     assertThat(applications.readCommitted(application).orElseThrow().canonicalBytes())
         .containsExactly(applied.canonicalBytes());
     assertThat(topology.readCommitted(plan).orElseThrow().graphBytes())
         .containsExactly(applied.graphBytes());
-    String publicationId = "controlled-publication-" + UUID.randomUUID();
-    var selected = selection(plan.binding(), applied.canonicalBytes(), publicationId);
-    var originalPublicationBinding =
-        DraftAuthorizationFenceBinding.fromStored(application.operation().accountBindingBytes());
-    var publicationAccountBinding =
-        publicationAccountBinding(
-            source,
-            originalPublicationBinding,
-            selected,
-            publicationId,
-            version.canonicalVersionId());
-    String workflow =
-        PublicationDigestRequestBinding.full(tenant.toString(), "42", publicationId)
-            .derivedWorkflowIdentity();
-    var freeze =
-        new WorldDesignPublicationFenceEvidence(
-            NAMESPACE,
-            tenant,
-            version.canonicalVersionId(),
-            version.operationId(),
-            42L,
-            intake.intakeRequestId(),
-            intake.operationId(),
-            intake.requestDigest(),
-            source.operationId(),
-            source.evidenceDigest(),
-            intake.receiptDigest(),
-            publicationId,
-            selected.digest().substring(7),
-            1L,
-            workflow);
-    var digestService = digestService(world.dsl());
-    var authorizationRepository =
-        new WorldSelectedDraftPublicationAuthorizationRepository(world.dsl());
-    var inventoryRepository = new WorldSelectedPublicationArtifactInventoryRepository(world.dsl());
-    var checkpointRepository =
-        new WorldSelectedDraftPublicationCheckpointRepository(
-            fence, applications, topology, digestService);
-    var capturedCheckpoint =
-        new AtomicReference<WorldSelectedDraftPublicationCheckpointRepository.CapturedCheckpoint>();
-    var attemptCreatedInTransaction = new AtomicBoolean();
-    var frozenAttempt =
-        Objects.requireNonNull(
-            world
-                .write()
-                .execute(s -> {
-                  attemptCreatedInTransaction.set(false);
-                  var attempt =
-                      fence.claimFreeze(
-                          freeze,
-                          () -> {
-                            var captured = checkpointRepository.captureWithSource(freeze, plan);
-                            capturedCheckpoint.set(captured);
-                            attemptCreatedInTransaction.set(true);
-                            return captured.checkpoint();
-                          });
-                  var retained =
-                      authorizationRepository.retainOrRequireExact(
-                          attempt, publicationAccountBinding, attemptCreatedInTransaction.get());
-                  assertThat(retained.canonicalBytes())
-                      .containsExactly(publicationAccountBinding.canonicalBytes());
-                  inventoryRepository.retainOrRequireExact(
-                      attempt,
-                      retained,
-                      attemptCreatedInTransaction.get(),
-                      capturedCheckpoint.get());
-                  return attempt;
-                }));
-    assertThat(authorizationRepository.readCommitted(frozenAttempt).orElseThrow().canonicalBytes())
-        .containsExactly(publicationAccountBinding.canonicalBytes());
-    var freezeRequest =
-        WorldSelectedDraftPublicationFreezeEvidence.Request.create(
-            NAMESPACE,
-            tenant,
-            version.canonicalVersionId(),
-            publicationId,
-            1L,
-            selected.digest().substring("sha256:".length()),
-            publicationAccountBinding);
-    var freezeAcknowledgement =
-        new WorldSelectedDraftPublicationFreezeEvidence.Acknowledgement(
-            freezeRequest,
-            intake.intakeRequestId(),
-            1L,
-            frozenAttempt.publicationFence(),
-            WorldSelectedDraftPublicationFreezeEvidence.OwnerFreezePhase.FROZEN,
-            frozenAttempt.checkpoint().appliedCommitId(),
-            frozenAttempt.checkpoint().contentDigest(),
-            frozenAttempt.checkpoint().digestSchemaVersion());
-    var freezeEvidence =
-        WorldSelectedDraftPublicationFreezeGrpcCodec.fromResponse(
-            freezeRequest,
-            WorldSelectedDraftPublicationFreezeGrpcCodec.toResponse(freezeAcknowledgement));
-    WorldSelectedPublicationArtifactInventoryEvidence inventoryEvidence =
-        new WorldSelectedPublicationArtifactInventoryReadService(
-                NAMESPACE, fence, authorizationRepository, inventoryRepository)
-            .readRetained(freezeEvidence);
-    var tuples =
-        plan.binding().affectedUnits(Owner.WORLD_MANAGEMENT).stream()
-            .map(unit ->
-                new WorldAuthoredGraphSnapshot.OwnedAffectedTuple(
-                    unit.owner().name(),
-                    unit.aggregateType(),
-                    unit.aggregateId(),
-                    unit.scopeType(),
-                    unit.scopeId(),
-                    unit.expectedEpoch()))
-            .toList();
-    var captureRequest =
-        new WorldAuthoredGraphSnapshot.CaptureRequest(
-            NAMESPACE,
-            tenant,
-            version.canonicalVersionId(),
-            intake.intakeRequestId(),
-            frozenAttempt.publicationFence(),
-            publicationId,
-            freeze.requestDigest(),
-            1L,
-            workflow,
-            plan.binding().commitId().toString(),
-            frozenAttempt.checkpoint().contentDigest(),
-            4,
-            tuples);
-    var frozenRepository =
-        new WorldCanonicalFrozenTopologyRepository(
-            world.dsl(),
-            new WorldAuthoredGraphSnapshotRepository(world.dsl()),
-            topology,
-            digestService);
-    var captured =
-        new WorldCanonicalFrozenTopologyService(frozenRepository, world.manager())
-            .capture(new WorldCanonicalFrozenTopology.Request(plan, captureRequest));
-    assertThat(frozenRepository.readCommitted(captureRequest).orElseThrow().graphBytes())
-        .containsExactly(captured.graphBytes());
-    var selector =
-        publishedStartLocationEvidence(
-            new WorldPublishedStartLocationRepository(world.dsl(), frozenRepository, applications)
-                .readCommitted(captureRequest)
-                .orElseThrow());
+    if (further.isPresent() && further.orElseThrow().rooms().size() == 100) {
+      var closure =
+          plan.graph().freshGraphDeclaration().orElseThrow().inboundSourceClosure().orElseThrow();
+      long localTenant = intake.localTenantKey();
+      long localVersion = version.localVersionKey();
+      assertThat(WorldDraftPartDigest.compute(world.dsl(), localTenant, localVersion, closure))
+          .isEqualTo(
+              digestService(world.dsl())
+                  .getSelectedDraftDesignDigest(
+                      Long.toString(localTenant), Long.toString(localVersion), closure));
+    }
+    try (var sample =
+        further.map(value -> new WorldContentFixture.Sample("publish", value)).orElse(null)) {
+      String publicationId = "controlled-publication-" + UUID.randomUUID();
+      var selected = selection(plan.binding(), applied.canonicalBytes(), publicationId);
+      var originalPublicationBinding =
+          DraftAuthorizationFenceBinding.fromStored(application.operation().accountBindingBytes());
+      var publicationAccountBinding =
+          publicationAccountBinding(
+              source,
+              originalPublicationBinding,
+              selected,
+              publicationId,
+              version.canonicalVersionId());
+      String workflow =
+          PublicationDigestRequestBinding.full(tenant.toString(), "42", publicationId)
+              .derivedWorkflowIdentity();
+      var freeze =
+          new WorldDesignPublicationFenceEvidence(
+              NAMESPACE,
+              tenant,
+              version.canonicalVersionId(),
+              version.operationId(),
+              42L,
+              intake.intakeRequestId(),
+              intake.operationId(),
+              intake.requestDigest(),
+              source.operationId(),
+              source.evidenceDigest(),
+              intake.receiptDigest(),
+              publicationId,
+              selected.digest().substring(7),
+              1L,
+              workflow);
+      var digestService = digestService(world.dsl());
+      var authorizationRepository =
+          new WorldSelectedDraftPublicationAuthorizationRepository(world.dsl());
+      var inventoryRepository =
+          new WorldSelectedPublicationArtifactInventoryRepository(world.dsl());
+      var checkpointRepository =
+          new WorldSelectedDraftPublicationCheckpointRepository(
+              fence, applications, topology, digestService);
+      var capturedCheckpoint =
+          new AtomicReference<
+              WorldSelectedDraftPublicationCheckpointRepository.CapturedCheckpoint>();
+      var attemptCreatedInTransaction = new AtomicBoolean();
+      var frozenAttempt =
+          Objects.requireNonNull(
+              world
+                  .write()
+                  .execute(s -> {
+                    attemptCreatedInTransaction.set(false);
+                    var attempt =
+                        fence.claimFreeze(
+                            freeze,
+                            () -> {
+                              var captured = checkpointRepository.captureWithSource(freeze, plan);
+                              capturedCheckpoint.set(captured);
+                              attemptCreatedInTransaction.set(true);
+                              return captured.checkpoint();
+                            });
+                    var retained =
+                        authorizationRepository.retainOrRequireExact(
+                            attempt, publicationAccountBinding, attemptCreatedInTransaction.get());
+                    assertThat(retained.canonicalBytes())
+                        .containsExactly(publicationAccountBinding.canonicalBytes());
+                    inventoryRepository.retainOrRequireExact(
+                        attempt,
+                        retained,
+                        attemptCreatedInTransaction.get(),
+                        capturedCheckpoint.get());
+                    return attempt;
+                  }));
+      assertThat(
+              authorizationRepository.readCommitted(frozenAttempt).orElseThrow().canonicalBytes())
+          .containsExactly(publicationAccountBinding.canonicalBytes());
+      var freezeRequest =
+          WorldSelectedDraftPublicationFreezeEvidence.Request.create(
+              NAMESPACE,
+              tenant,
+              version.canonicalVersionId(),
+              publicationId,
+              1L,
+              selected.digest().substring("sha256:".length()),
+              publicationAccountBinding);
+      var freezeAcknowledgement =
+          new WorldSelectedDraftPublicationFreezeEvidence.Acknowledgement(
+              freezeRequest,
+              intake.intakeRequestId(),
+              1L,
+              frozenAttempt.publicationFence(),
+              WorldSelectedDraftPublicationFreezeEvidence.OwnerFreezePhase.FROZEN,
+              frozenAttempt.checkpoint().appliedCommitId(),
+              frozenAttempt.checkpoint().contentDigest(),
+              frozenAttempt.checkpoint().digestSchemaVersion());
+      var freezeEvidence =
+          WorldSelectedDraftPublicationFreezeGrpcCodec.fromResponse(
+              freezeRequest,
+              WorldSelectedDraftPublicationFreezeGrpcCodec.toResponse(freezeAcknowledgement));
+      WorldSelectedPublicationArtifactInventoryEvidence inventoryEvidence =
+          new WorldSelectedPublicationArtifactInventoryReadService(
+                  NAMESPACE, fence, authorizationRepository, inventoryRepository)
+              .readRetained(freezeEvidence);
+      var tuples =
+          plan.binding().affectedUnits(Owner.WORLD_MANAGEMENT).stream()
+              .map(unit ->
+                  new WorldAuthoredGraphSnapshot.OwnedAffectedTuple(
+                      unit.owner().name(),
+                      unit.aggregateType(),
+                      unit.aggregateId(),
+                      unit.scopeType(),
+                      unit.scopeId(),
+                      unit.expectedEpoch()))
+              .toList();
+      var captureRequest =
+          new WorldAuthoredGraphSnapshot.CaptureRequest(
+              NAMESPACE,
+              tenant,
+              version.canonicalVersionId(),
+              intake.intakeRequestId(),
+              frozenAttempt.publicationFence(),
+              publicationId,
+              freeze.requestDigest(),
+              1L,
+              workflow,
+              plan.binding().commitId().toString(),
+              frozenAttempt.checkpoint().contentDigest(),
+              4,
+              tuples);
+      var frozenRepository =
+          new WorldCanonicalFrozenTopologyRepository(
+              world.dsl(),
+              new WorldAuthoredGraphSnapshotRepository(world.dsl()),
+              topology,
+              digestService);
+      var captured =
+          new WorldCanonicalFrozenTopologyService(frozenRepository, world.manager())
+              .capture(new WorldCanonicalFrozenTopology.Request(plan, captureRequest));
+      assertThat(
+              frozenRepository.readCommitted(captureRequest.selection()).orElseThrow().graphBytes())
+          .containsExactly(captured.graphBytes());
+      var startLocation =
+          new WorldPublishedStartLocationRepository(world.dsl(), frozenRepository, applications)
+              .readCommitted(captureRequest.selection())
+              .orElseThrow();
+      var selector = publishedStartLocationEvidence(startLocation);
 
-    // The published policy only takes its public realm values from this request.
-    var catalogRequest =
-        new CreateCanonicalRealmCatalogRequest(
-            UUID.randomUUID(),
-            NAMESPACE,
-            tenant,
-            source.operationId(),
-            source.worldSlug(),
-            source.worldDisplayName(),
-            true,
-            true,
-            "SHARED",
-            characterCreationPolicy,
-            null,
-            null);
-    var publishedSet =
-        publishedSet(
-            catalogRequest,
-            source,
-            version.canonicalVersionId(),
-            42L,
-            publicationId,
-            "controlled-immutable-release",
-            "controlled-generation-free",
-            2L,
-            selector,
-            inventoryEvidence);
-    assertThat(
-            GameDesignPublicationOperationBinding.fromStored(publishedSet.operationBytes())
-                .account()
-                .canonicalBytes())
-        .containsExactly(publicationAccountBinding.canonicalBytes());
-    commitControlledPublicationTerminal(world, publishedSet);
-    return new PublishedWorld(source, intake, version, captured, publishedSet);
+      // The published policy only takes its public realm values from this request.
+      var catalogRequest =
+          new CreateCanonicalRealmCatalogRequest(
+              UUID.randomUUID(),
+              NAMESPACE,
+              tenant,
+              source.operationId(),
+              source.worldSlug(),
+              source.worldDisplayName(),
+              true,
+              true,
+              "SHARED",
+              characterCreationPolicy,
+              null,
+              null);
+      var publishedSet =
+          publishedSet(
+              catalogRequest,
+              source,
+              version.canonicalVersionId(),
+              42L,
+              publicationId,
+              "controlled-immutable-release",
+              "controlled-generation-free",
+              2L,
+              selector,
+              startLocation.appliedResult(),
+              inventoryEvidence);
+      assertThat(
+              GameDesignPublicationOperationBinding.fromStored(publishedSet.operationBytes())
+                  .account()
+                  .canonicalBytes())
+          .containsExactly(publicationAccountBinding.canonicalBytes());
+      commitControlledPublicationTerminal(world, publishedSet);
+
+      return new PublishedWorld(source, intake, version, captured, publishedSet);
+    }
   }
 
   private static WorldCanonicalInstancePreparation.Input preparationInputs(
@@ -5398,6 +5501,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         new WorldEntitySpawnBindingRepository(dsl));
   }
 
+  /** The template revision that Game Design writes for a world made from a content file. */
   private static AuthoredDraftPublishSelectionBinding selection(
       DraftCommitBinding draft, byte[] appliedBytes, String publicationId) throws Exception {
     var epochs =
@@ -6050,78 +6154,102 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     return UUID.nameUUIDFromBytes(("TEST_ONLY:" + value).getBytes(StandardCharsets.UTF_8));
   }
 
-  private static WorldDraftTopologyCommitPlan topologyPlan(OwnerFixture owner) throws Exception {
+  private static WorldDesignMutationRevision exit(
+      UUID commitId, UUID regionId, UUID from, UUID to, String direction) {
+    return mutation(
+            commitId,
+            UUID.randomUUID(),
+            regionId,
+            WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM_EXIT)
+        .setRoomExit(
+            RoomExitDesignMutation.newBuilder()
+                .setFromRoomId(from.toString())
+                .setToRoomId(to.toString())
+                .setDirection(direction))
+        .build();
+  }
+
+  private static WorldDraftTopologyCommitPlan topologyPlan(
+      OwnerFixture owner, Optional<WorldContent> further) throws Exception {
     UUID commitId = UUID.randomUUID();
-    UUID regionId = UUID.randomUUID();
-    UUID zoneId = UUID.randomUUID();
-    UUID firstRoomId = UUID.randomUUID();
-    UUID secondRoomId = UUID.randomUUID();
-    var mutations = new ArrayList<WorldDesignMutationRevision>();
-    mutations.add(
-        mutation(
-                commitId,
-                regionId,
-                regionId,
-                WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_REGION)
-            .setRegion(RegionDesignMutation.newBuilder().setName("Selected region"))
-            .build());
-    mutations.add(
-        mutation(
-                commitId,
-                zoneId,
-                regionId,
-                WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ZONE)
-            .setZone(
-                ZoneDesignMutation.newBuilder()
-                    .setName("Selected zone")
-                    .setRegionId(regionId.toString()))
-            .build());
-    mutations.add(
-        mutation(
-                commitId,
-                firstRoomId,
-                regionId,
-                WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM)
-            .setRoom(
-                RoomDesignMutation.newBuilder()
-                    .setName("Selected start")
-                    .setZoneId(zoneId.toString()))
-            .build());
-    mutations.add(
-        mutation(
-                commitId,
-                secondRoomId,
-                regionId,
-                WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM)
-            .setRoom(
-                RoomDesignMutation.newBuilder()
-                    .setName("Selected destination")
-                    .setZoneId(zoneId.toString()))
-            .build());
-    mutations.add(
-        mutation(
-                commitId,
-                UUID.randomUUID(),
-                regionId,
-                WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM_EXIT)
-            .setRoomExit(
-                RoomExitDesignMutation.newBuilder()
-                    .setFromRoomId(firstRoomId.toString())
-                    .setToRoomId(secondRoomId.toString())
-                    .setDirection("EAST"))
-            .build());
-    // This original preparation proof declares zero generation and spawn intent.
-    // Nonempty published intent remains refused by the canonical production owner.
-
-    WorldFreshGraphDeclaration declaration =
-        declaration(
+    var source = owner.source();
+    var target =
+        new DraftCommitBinding.TargetProof(
+            source.canonicalTenantId(),
             owner.version().canonicalVersionId(),
-            owner.intake().canonicalTenantId(),
-            firstRoomId,
-            mutations);
-    mutations.set(
-        0, mutations.getFirst().toBuilder().setFreshGraphDeclaration(declaration).build());
+            owner.version().gameDesignVersionId(),
+            source.sourceGameTenantKey(),
+            source.sourceGameRowId(),
+            source.sourceGameTenantKey(),
+            source.provenanceKind());
+    List<WorldDesignMutationRevision> mutations;
+    if (further.isPresent()) {
+      mutations =
+          further
+              .orElseThrow()
+              .manifest()
+              .regionHeaders(
+                  target, commitId, index -> UUID.randomUUID(), source.worldDisplayName());
+    } else {
+      UUID regionId = UUID.randomUUID();
+      UUID zoneId = UUID.randomUUID();
+      UUID firstRoomId = UUID.randomUUID();
+      UUID secondRoomId = UUID.randomUUID();
+      mutations = new ArrayList<>();
+      mutations.add(
+          mutation(
+                  commitId,
+                  regionId,
+                  regionId,
+                  WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_REGION)
+              .setRegion(RegionDesignMutation.newBuilder().setName("Selected region"))
+              .build());
+      mutations.add(
+          mutation(
+                  commitId,
+                  zoneId,
+                  regionId,
+                  WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ZONE)
+              .setZone(
+                  ZoneDesignMutation.newBuilder()
+                      .setName("Selected zone")
+                      .setRegionId(regionId.toString()))
+              .build());
+      mutations.add(
+          mutation(
+                  commitId,
+                  firstRoomId,
+                  regionId,
+                  WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM)
+              .setRoom(
+                  RoomDesignMutation.newBuilder()
+                      .setName("Selected start")
+                      .setZoneId(zoneId.toString()))
+              .build());
+      mutations.add(
+          mutation(
+                  commitId,
+                  secondRoomId,
+                  regionId,
+                  WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM)
+              .setRoom(
+                  RoomDesignMutation.newBuilder()
+                      .setName("Selected destination")
+                      .setZoneId(zoneId.toString()))
+              .build());
+      mutations.add(exit(commitId, regionId, firstRoomId, secondRoomId, "EAST"));
+      // This original preparation proof declares zero generation and spawn intent.
+      // Nonempty published intent remains refused by the canonical production owner.
 
+      WorldFreshGraphDeclaration declaration =
+          declaration(
+              owner.version().canonicalVersionId(),
+              owner.intake().canonicalTenantId(),
+              firstRoomId,
+              mutations);
+      mutations.set(
+          0, mutations.getFirst().toBuilder().setFreshGraphDeclaration(declaration).build());
+    }
     List<DraftCommitBinding.RevisionPayload> revisions = new ArrayList<>();
     List<AffectedUnit> affected = new ArrayList<>();
     UUID canonicalVersionId = owner.version().canonicalVersionId();
@@ -6130,7 +6258,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             "0",
             UUID.randomUUID(),
             Owner.GAME_DESIGN_CONTROL_PLANE,
-            "controlled selected Game Design Version original-order evidence"));
+            "{\"revisionKind\":\"GAMEPLAY_RULE\"}"));
     affected.add(
         new AffectedUnit(
             Owner.GAME_DESIGN_CONTROL_PLANE,
@@ -6163,25 +6291,18 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               family,
               mutation.getAggregateId(),
               "REGION_SUBTREE",
-              regionId.toString(),
+              mutation.getScopeId(),
               "0"));
     }
-    var source = owner.source();
     var binding =
         DraftCommitBinding.create(
-            new DraftCommitBinding.TargetProof(
-                source.canonicalTenantId(),
-                owner.version().canonicalVersionId(),
-                owner.version().gameDesignVersionId(),
-                source.sourceGameTenantKey(),
-                source.sourceGameRowId(),
-                source.sourceGameTenantKey(),
-                source.provenanceKind()),
+            target,
             UUID.randomUUID(),
             commitId,
             "controlled-base-commit",
             revisions,
-            affected);
+            affected,
+            further.map(WorldContent::manifest).orElse(null));
     OwnerBinding ownerBinding =
         new OwnerBinding(
             NAMESPACE,
@@ -6389,7 +6510,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             freeze.contentDigest(),
             freeze.digestSchemaVersion(),
             tuples);
-    return new WorldPublishedStartLocationEvidence(
+    return WorldPublishedStartLocationEvidence.fromOwnerBytes(
         request,
         source.selectorReceipt().canonicalBytes(),
         source.appliedResult().application().operation().accountBindingBytes(),
@@ -6406,6 +6527,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       String generationConfigRevision,
       long publicationVersionStateEpoch,
       WorldPublishedStartLocationEvidence seed,
+      WorldDraftGraphAppliedResult applied,
       WorldSelectedPublicationArtifactInventoryEvidence inventoryEvidence) {
     try {
       TargetProof target =
@@ -6417,12 +6539,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               source.sourceGameRowId(),
               source.sourceGameTenantKey(),
               source.provenanceKind());
-      var original = DraftAuthorizationFenceBinding.fromStored(seed.originalAccountBindingBytes());
+      var original =
+          DraftAuthorizationFenceBinding.fromStored(
+              applied.application().operation().accountBindingBytes());
       var draft =
           DraftCommitBinding.fromStored(
               new String(original.gameDesignBinding(), StandardCharsets.UTF_8),
               original.inputDigest());
-      var selected = selection(draft, seed.appliedResultBytes(), publishRequestId);
+      var selected = selection(draft, applied.canonicalBytes(), publishRequestId);
       var account =
           publicationAccountBinding(
               source, original, selected, publishRequestId, canonicalVersionId);
@@ -6523,7 +6647,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       var frame = new ByteArrayOutputStream();
       DraftAuthorizationFenceBinding.frame(frame, "game-design-realm-policy-source-capture/v1");
       DraftAuthorizationFenceBinding.frame(frame, operation.canonicalBytes());
-      DraftAuthorizationFenceBinding.frame(frame, capture.canonicalBytes());
+      DraftAuthorizationFenceBinding.frame(frame, capture.published().canonicalBytes());
       var policies = List.of(policy);
       String digest =
           RealmPolicyPublishedEvidence.computePolicySetDigest(

@@ -20,9 +20,10 @@ import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.security.PrivateMethodAccess;
-import net.firedevops.firemud.entitymanagement.service.impl.RegionLookEntities;
-import net.firedevops.firemud.entitymanagement.service.impl.RegionLookRpc;
-import net.firedevops.firemud.entitymanagement.v1.RegionLookServiceGrpc;
+import net.firedevops.firemud.entitymanagement.items.RegionItemRepository;
+import net.firedevops.firemud.entitymanagement.items.RegionItemsRpc;
+import net.firedevops.firemud.entitymanagement.items.WorldItemSetup;
+import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.gamelogic.client.RegionLookSources;
 import net.firedevops.firemud.gamelogic.region.MovePlanner;
 import net.firedevops.firemud.gamelogic.region.RegionPlanningRpc;
@@ -59,9 +60,13 @@ public final class RegionalSpeedServices implements AutoCloseable {
 
   public static String commandSchema(String schema) throws Exception {
     return prefix(
-        Path.of("src/main/resources/db/migration/V1094__region_commands.sql"),
-        "INSERT INTO game_session_runtime_family_classification",
-        schema);
+            Path.of("src/main/resources/db/migration/V1094__region_commands.sql"),
+            "INSERT INTO game_session_runtime_family_classification",
+            schema)
+        + prefix(
+            Path.of("src/main/resources/db/migration/V1095__region_actions.sql"),
+            "DO $migration$\nDECLARE definition text; original text; replacement text;",
+            schema);
   }
 
   public static LettuceConnectionFactory coordination(GenericContainer<?> redis) throws Exception {
@@ -156,7 +161,9 @@ public final class RegionalSpeedServices implements AutoCloseable {
             player.realm(),
             id.playableStateNamespaceId());
         db.execute(
-            "update players p set tenant=w.tenant,instance=w.instance,region=w.region,realm=w.realm,namespace=w.namespace,account=?,actor=?,session=? from worlds w",
+            "update players p set"
+                + " tenant=w.tenant,instance=w.instance,region=w.region,realm=w.realm,namespace=w.namespace,account=?,actor=?,session=?"
+                + " from worlds w",
             id.accountId(),
             id.characterId(),
             UUID.fromString(id.sessionId()));
@@ -170,12 +177,60 @@ public final class RegionalSpeedServices implements AutoCloseable {
       sql.execute(
           prefix(
               WORLD_MIGRATIONS.resolve("V1081__region_move_answers.sql"),
-              "INSERT INTO world_runtime_family_classification",
+              "CREATE OR REPLACE FUNCTION world_guard_character_movement()",
               "speed"));
+      // Match the migrated character_location shape. Move both the guard and its search_path
+      // into speed so it checks the fixture's own movement receipts.
       sql.execute(
-          "create trigger guard before update on character_location for each row execute function world_guard_character_movement()");
+          """
+          DO $fixture$
+          BEGIN
+            EXECUTE replace(
+                pg_get_functiondef('world_management_service.world_guard_character_movement()'::regprocedure),
+                'world_management_service', 'speed');
+          END;
+          $fixture$;
+          CREATE TRIGGER guard BEFORE UPDATE ON speed.character_location
+              FOR EACH ROW EXECUTE FUNCTION speed.world_guard_character_movement();
+          """);
+      sql.execute(
+          prefix(
+              Path.of(
+                  "../entity-management-service/src/main/resources/db/migration/V1031__region_items.sql"),
+              "INSERT INTO entity_runtime_family_classification",
+              "speed"));
       sql.execute(commandSchema("speed"));
       sql.execute("analyze");
+    }
+  }
+
+  /** Seed each item actor's own room through Entity's private launch seam. */
+  public static void lamps(DataSource pool, int worlds) {
+    var db = DSL.using(new TransactionAwareDataSourceProxy(pool), SQLDialect.POSTGRES);
+    var setup = new WorldItemSetup(db, new DataSourceTransactionManager(pool), 200);
+    for (var row : db.fetch("select tenant,instance,version from worlds")) {
+      var kind = UUID.randomUUID();
+      var version = row.get("version", UUID.class);
+      var lamp =
+          ItemKind.newBuilder()
+              .setKindId(kind.toString())
+              .setGameVersionId(version.toString())
+              .setName("a brass lamp")
+              .setPlural("brass lamps")
+              .addWords("lamp")
+              .setCanCarry(true)
+              .build();
+      var rooms =
+          db.fetch(
+                  "select room from players where instance=? and (player / ?) % 5=4 order by room",
+                  row.get("instance", UUID.class), worlds)
+              .map(r -> new WorldItemSetup.Placement(r.get("room", Long.class), kind, 1));
+      setup.install(
+          row.get("tenant", UUID.class),
+          row.get("instance", UUID.class),
+          version,
+          List.of(lamp),
+          rooms);
     }
   }
 
@@ -214,19 +269,27 @@ public final class RegionalSpeedServices implements AutoCloseable {
               instances);
       endpoints.setWorldManagementService(
           start(WORLD, service, GrpcRequestBytePolicy.worldRegionMoves()));
-      var entityAccess =
-          new PrivateMethodAccess(
-              Map.of(
-                  PrivateMethodAccess.workload(NS, LOGIC),
-                  Set.of(RegionLookServiceGrpc.getReadLookEntitiesMethod().getFullMethodName())));
-      var entity = new RegionLookRpc(entityAccess::requireCaller, new RegionLookEntities(entities));
+      var itemSource =
+          ((org.jooq.impl.DataSourceConnectionProvider)
+                  entities.configuration().connectionProvider())
+              .dataSource();
+      var itemDb = DSL.using(new TransactionAwareDataSourceProxy(itemSource), SQLDialect.POSTGRES);
+      var itemTransactions = new DataSourceTransactionManager(itemSource);
+      var repository = new RegionItemRepository(itemDb, itemTransactions, 100, 200);
+      var setup = new WorldItemSetup(itemDb, itemTransactions, 200);
       endpoints.setEntityManagementService(
-          start(ENTITY, entityAccess.bind(entity.bindService()), GrpcRequestBytePolicy.ordinary()));
+          start(
+              ENTITY,
+              RegionItemsRpc.bind(itemDb, repository, setup),
+              GrpcRequestBytePolicy.ordinary()));
 
       var tls = pki.clientProperties(scratch, pki.identity("planner"));
       var routes =
           factory.buildNonRetryingChannel(endpoints.getWorldManagementService(), 6565, tls, false);
       cleanup.push(() -> routes.shutdownNow().awaitTermination(5, TimeUnit.SECONDS));
+      var items =
+          factory.buildNonRetryingChannel(endpoints.getEntityManagementService(), 6565, tls, false);
+      cleanup.push(() -> items.shutdownNow().awaitTermination(5, TimeUnit.SECONDS));
       var sources = new RegionLookSources(endpoints, tls, factory);
       cleanup.push(sources);
       var reads =
@@ -237,12 +300,13 @@ public final class RegionalSpeedServices implements AutoCloseable {
                   PrivateMethodAccess.workload(NS, SESSION),
                   Set.of(
                       RegionPlanningServiceGrpc.getPlanMovesMethod().getFullMethodName(),
+                      RegionPlanningServiceGrpc.getResolveInventoryMethod().getFullMethodName(),
                       RegionPlanningServiceGrpc.getResolveRegionLookMethod().getFullMethodName())));
       var logic =
           new RegionPlanningRpc(
               NS,
               access::requireCaller,
-              new MovePlanner(routes, NS, 80, region -> 1000),
+              new MovePlanner(routes, items, NS, region -> 1000),
               reads::resolve);
       endpoints.setGameLogicService(
           start(LOGIC, access.bind(logic.bindService()), GrpcRequestBytePolicy.ordinary()));
@@ -261,6 +325,12 @@ public final class RegionalSpeedServices implements AutoCloseable {
 
   private String start(String name, ServerServiceDefinition service, GrpcRequestBytePolicy policy)
       throws Exception {
+    return start(name, List.of(service), policy);
+  }
+
+  private String start(
+      String name, List<ServerServiceDefinition> services, GrpcRequestBytePolicy policy)
+      throws Exception {
     var factory =
         new BoundedGrpcServerFactory(
             "127.0.0.1:0",
@@ -270,7 +340,7 @@ public final class RegionalSpeedServices implements AutoCloseable {
             TlsServerCredentials.ClientAuth.REQUIRE,
             policy,
             policy.transportMaximumBytes());
-    factory.addService(service);
+    services.forEach(factory::addService);
     var listener = factory.createServer().start();
     cleanup.push(() -> listener.shutdownNow().awaitTermination(5, TimeUnit.SECONDS));
     return "127.0.0.1:" + listener.getPort();
@@ -278,7 +348,8 @@ public final class RegionalSpeedServices implements AutoCloseable {
 
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP",
-      justification = "The schedulers under test make their calls through this live object")
+      justification =
+          "Both scheduler runs share one set of RPC channels. Only this fixture closes them.")
   public RegionCalls calls() {
     return calls;
   }

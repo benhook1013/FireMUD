@@ -49,7 +49,9 @@ class AuthoredDraftPublishSelectionBindingTest {
                 "\"expectedVersionStateEpoch\":\"900719925474099312346\""),
             json.replace("\"notes\":\"notes\"", "\"notes\":\"changed\""),
             json.replace("2026-10-05T00:00:00Z", "2026-10-05T00:00:01Z"),
-            json.replace("\"resultVectorJson\":\"[]\"", "\"resultVectorJson\":\"[1]\""))) {
+            withOtherDigest(json, "worldAffectedTuplesDigest"),
+            withOtherDigest(json, "helpTopicsDigest"),
+            withOtherDigest(json, "resultVectorDigest"))) {
       String digest =
           DraftAuthorizationFenceBinding.digest(
               changed.getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -77,10 +79,7 @@ class AuthoredDraftPublishSelectionBindingTest {
                       changed.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
           .isInstanceOf(IllegalArgumentException.class);
     }
-    String changedDigest =
-        json.replaceFirst(
-            "\\\"selectedCommitDigest\\\":\\\"sha256:[0-9a-f]{64}\\\"",
-            "\"selectedCommitDigest\":\"sha256:" + "0".repeat(64) + "\"");
+    String changedDigest = withOtherDigest(json, "selectedCommitDigest");
     assertThatThrownBy(() ->
             AuthoredDraftPublishSelectionBinding.fromStored(
                 changedDigest,
@@ -121,6 +120,12 @@ class AuthoredDraftPublishSelectionBindingTest {
     assertThat(restored(small)).isSameAs(restored(small));
     assertThat(restored(large)).isNotSameAs(restored(large));
     assertThat(restored(large).digest()).isEqualTo(large.digest());
+  }
+
+  private static String withOtherDigest(String json, String field) {
+    return json.replaceFirst(
+        "\"" + field + "\":\"sha256:[0-9a-f]{64}\"",
+        "\"" + field + "\":\"sha256:" + "0".repeat(64) + "\"");
   }
 
   private static AuthoredDraftPublishSelectionBinding restored(

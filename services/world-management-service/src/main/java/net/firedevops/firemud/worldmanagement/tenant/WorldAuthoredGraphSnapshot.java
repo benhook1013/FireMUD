@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 
 /** Immutable, owner-private capture of the six authored World template families. */
 public record WorldAuthoredGraphSnapshot(
@@ -177,6 +178,33 @@ public record WorldAuthoredGraphSnapshot(
         }
       }
       suppliedOwnedAffectedTuples = List.copyOf(ordered);
+    }
+
+    /** What a published release retains of this request: the affected set only by its digest. */
+    WorldPublishedStartLocationEvidence.Request selection() {
+      return new WorldPublishedStartLocationEvidence.Request(
+          targetNamespace,
+          canonicalTenantId,
+          canonicalVersionId,
+          intakeRequestId,
+          publicationFence,
+          publicationRequestId,
+          requestDigest,
+          versionStateEpoch,
+          publishWorkflowId,
+          appliedCommitId,
+          contentDigest,
+          digestSchemaVersion,
+          suppliedOwnedAffectedTuples.stream()
+              .map(tuple ->
+                  new WorldPublishedStartLocationEvidence.OwnedAffectedTuple(
+                      tuple.owner(),
+                      tuple.aggregateType(),
+                      tuple.aggregateId(),
+                      tuple.scopeType(),
+                      tuple.scopeId(),
+                      tuple.expectedEpoch()))
+              .toList());
     }
   }
 

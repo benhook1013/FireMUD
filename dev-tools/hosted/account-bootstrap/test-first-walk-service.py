@@ -264,6 +264,7 @@ class BackupTest(unittest.TestCase):
         (self.folder / "keys/passwords.json").write_text("{}", encoding="ascii")
         (self.folder / "telnet-edge").mkdir()
         (self.folder / "telnet-edge/client.pem").write_text("pem", encoding="ascii")
+        (self.folder / "world-content.json").write_text("{}", encoding="ascii")
         journal = state.Journal(self.folder)
         journal.finish("cluster", {"clusterUid": "c"})
         journal.finish("images", {"head": "a", "local": dict.fromkeys(layout.SERVICES, "image")})
@@ -306,7 +307,8 @@ class BackupTest(unittest.TestCase):
         self.assertEqual((self.copy, self.tool.journal.state("update")), (None, "DONE"))
         self.assertEqual({path.stat().st_mode & 0o077 for path in target.iterdir() if path.name != "data.tar.gz"}, {0})
         with tarfile.open(target / "installation.tar.gz") as archive:
-            self.assertEqual(archive.extractfile("keys/passwords.json").read(), b"{}")
+            for name in ("keys/passwords.json", "world-content.json"):
+                self.assertEqual(archive.extractfile(name).read(), b"{}")
             self.assertEqual(archive.extractfile("telnet-edge/client.pem").read(), b"pem")
             self.assertNotIn("update", json.load(archive.extractfile("journal.json"))["steps"])
             self.assertEqual([row["metadata"]["name"] for row in json.load(archive.extractfile("signer.json"))],
@@ -333,6 +335,12 @@ class BackupTest(unittest.TestCase):
             ("another installation", lambda: journal.finish("cluster", {"clusterUid": "other"}),
              lambda: journal.finish("cluster", {"clusterUid": "c"})),
             ("migrations differ", lambda: (journal.finish("images", {**images, "head": "b"}), setattr(self, "packaged", {})),
+             lambda: journal.finish("images", images)),
+            ("V1042 requires a new installation",
+             lambda: (journal.finish("images", {**images, "head": "b"}), setattr(self, "packaged", {**ROWS, (1042,): ROWS[(1,)]})),
+             lambda: journal.finish("images", images)),
+            ("V1082 requires a new installation",
+             lambda: (journal.finish("images", {**images, "head": "b"}), setattr(self, "packaged", {**ROWS, (1082,): ROWS[(1,)]})),
              lambda: journal.finish("images", images)),
             ("misses a part", lambda: setattr(self, "whole", False), lambda: setattr(self, "whole", True)),
             ("installation.tar.gz is damaged", lambda: (target / "installation.tar.gz").rename(target / "away"),

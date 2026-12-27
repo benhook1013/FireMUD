@@ -166,7 +166,11 @@ public sealed interface TextCommandPayload
     if (!StringUtils.hasText(reference)) {
       return java.util.Optional.empty();
     }
-    return java.util.Optional.of(new ItemReference(reference, Integer.parseInt(first)));
+    try {
+      return java.util.Optional.of(new ItemReference(reference, Integer.parseInt(first)));
+    } catch (NumberFormatException overflow) {
+      return java.util.Optional.empty();
+    }
   }
 
   private static ViewRequest viewRequestFor(TextCommandType type) {

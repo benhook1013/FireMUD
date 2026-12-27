@@ -53,9 +53,7 @@ public record SelectedDraftGameLogicReceipt(
     authorization.canonicalBytes();
     if (!selection.target().canonicalTenantId().equals(authorization.tenantId())
         || !selection.target().canonicalVersionId().equals(authorization.versionId())
-        || !Arrays.equals(
-            selection.selectedCommit().canonicalBytes(),
-            authorization.source().binding().canonicalBytes())) {
+        || !selection.selectedCommit().names(authorization.source().binding())) {
       throw new IllegalArgumentException("Intake differs from complete selected Draft binding");
     }
   }

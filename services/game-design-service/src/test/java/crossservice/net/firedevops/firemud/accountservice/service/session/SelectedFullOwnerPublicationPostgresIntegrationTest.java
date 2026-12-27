@@ -1839,7 +1839,8 @@ class SelectedFullOwnerPublicationPostgresIntegrationTest {
             UUID.randomUUID(),
             UUID.randomUUID(),
             actor,
-            selection.selectedCommit());
+            net.firedevops.firemud.gamedesign.draft.IsolatedPublicationOwnerSetup.selectedCommit(
+                gds.dsl(), selection.selectedCommit()));
     var export = new GameDesignSourceRepository(gds.dsl()).requireSelectedOwnerIntakeSource(scope);
     var content =
         net.firedevops.firemud.common.gamedesign.SelectedOwnerIntakeSourceContent.fromStored(

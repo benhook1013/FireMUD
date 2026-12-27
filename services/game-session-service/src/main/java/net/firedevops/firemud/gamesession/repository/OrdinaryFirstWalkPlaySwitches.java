@@ -6,8 +6,10 @@ import java.util.Objects;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
+import net.firedevops.firemud.gamesession.config.GameSessionAccountPublicJwksConfiguration;
 import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
+import org.springframework.core.convert.ConversionException;
 import org.springframework.core.env.Environment;
 
 /**
@@ -19,6 +21,8 @@ final class OrdinaryFirstWalkPlaySwitches implements BeanFactoryPostProcessor {
   static final String LOGIN = "firemud.game-session.authenticated-gameplay.enabled";
   static final String ADMISSION = "firemud.game-session.ordinary-first-walk-admission.enabled";
   static final String TEARDOWN = "firemud.game-session.admitted-teardown.enabled";
+  static final String CACHE_AGE =
+      "firemud.game-session.account-public-jwks.maximum-cache-age-millis";
   private static final Pattern DIGEST = Pattern.compile("sha256:[0-9a-f]{64}");
   static final List<String> SWITCHES =
       List.of(
@@ -47,6 +51,12 @@ final class OrdinaryFirstWalkPlaySwitches implements BeanFactoryPostProcessor {
     SWITCHES.stream().filter(key -> !on(key)).map(key -> key + "=true").forEach(wrong::add);
     if (!DIGEST.matcher(environment.getProperty(BINDING_ID, "")).matches()) {
       wrong.add(BINDING_ID + "=<the Coordination storage digest>");
+    }
+    try {
+      GameSessionAccountPublicJwksConfiguration.requiredMaximumAge(
+          environment.getProperty(CACHE_AGE, Long.class, 0L));
+    } catch (IllegalArgumentException | ConversionException unusable) {
+      wrong.add(CACHE_AGE + "=<2000 to 300000>");
     }
     var name = "firemud.services.account-service";
     var endpoint = FirstWalkWorkload.endpoint("account-service", 6565);

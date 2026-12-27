@@ -47,6 +47,7 @@ import net.firedevops.firemud.gamesession.service.impl.TickScheduler;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -210,27 +211,69 @@ class RegionSchedulerTest {
   }
 
   @Test
-  void waitingOnlyDuringTheAffectedRegionsRetryPause() throws Exception {
+  void anOwnerWhoseSuccessorDiedMakesWayForANewInstallation() throws Exception {
+    var installed = new java.util.concurrent.CopyOnWriteArrayList<RegionOwner>();
+    when(recovery.install(any(), any(), anyString()))
+        .thenAnswer(i -> {
+          installed.add(i.getArgument(1));
+          return new Installed(-1, Optional.empty());
+        });
+    var serving = new java.util.concurrent.CopyOnWriteArrayList<RegionOwner>();
+    doAnswer(i -> serving.add(i.getArgument(0))).when(lease).activated(any());
+    try (var scheduler = clock(250)) {
+      scheduler.reconcile(List.of(target(REGION, 250)));
+      pulseUntil(scheduler, () -> serving.size() == 1);
+      var first = serving.getFirst();
+      scheduler.reconcile(List.of(new Target(REGION, 1, Optional.of(first), 250)));
+      verify(lease, never()).retire();
+      // Its lease is still good, but a successor closed the region and was never heard of again.
+      var closing = List.of(new Target(REGION, 1, Optional.of(first), 250, true));
+      pulseUntil(
+          scheduler,
+          () -> {
+            scheduler.reconcile(closing);
+            return installed.size() == 2;
+          });
+      verify(lease).retire();
+      assertThat(installed.getLast().getOwnerCount()).isEqualTo(2);
+      // The successor sees the same region until its own installation commits, and carries on.
+      scheduler.reconcile(closing);
+      pulseUntil(scheduler, () -> serving.size() == 2);
+      assertThat(serving).isEqualTo(installed);
+      verify(lease).retire();
+    }
+  }
+
+  @Test
+  void waitingOnlyAfterRepeatedFailuresOfTheAffectedRegion() throws Exception {
     var other = REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build();
     var attempts = new AtomicInteger();
     when(lease.renew()).thenReturn(true);
     when(db.pickOrAdvance(any(), any()))
         .thenAnswer(i -> {
-          if (attempts.incrementAndGet() == 1) throw new IllegalStateException("connection");
+          if (attempts.incrementAndGet() <= 3) throw new IllegalStateException("connection");
           List<CommandTurn> turns = i.getArgument(0);
           var turn = turns.getFirst();
           return java.util.Map.of(turn, PlanMovesRequest.newBuilder().setTurn(turn).build());
         });
     try (var scheduler = clock(250)) {
       scheduler.reconcile(List.of(target(REGION, 250)));
-      pulseUntil(scheduler, () -> scheduler.waiting(REGION));
-      assertThat(scheduler.waiting(other)).isFalse();
+      pulseUntil(scheduler, () -> attempts.get() == 1);
       time.set(TimeUnit.MILLISECONDS.toNanos(249));
       scheduler.pulse();
       assertThat(attempts.get()).isOne();
+      assertThat(scheduler.waiting(REGION)).isFalse();
       time.set(TimeUnit.MILLISECONDS.toNanos(250));
+      pulseUntil(scheduler, () -> attempts.get() == 2);
+      time.set(TimeUnit.MILLISECONDS.toNanos(750));
+      pulseUntil(scheduler, () -> scheduler.waiting(REGION));
+      assertThat(attempts.get()).isEqualTo(3);
+      assertThat(scheduler.waiting(other)).isFalse();
+      // The first good tick is late, so the one after it opens the region again.
+      time.set(TimeUnit.MILLISECONDS.toNanos(1750));
+      pulseUntil(scheduler, () -> attempts.get() == 4);
+      time.set(TimeUnit.MILLISECONDS.toNanos(2000));
       pulseUntil(scheduler, () -> !scheduler.waiting(REGION));
-      assertThat(attempts.get()).isEqualTo(2);
     }
   }
 

@@ -131,16 +131,29 @@ final class CanonicalGameplayAdmittedTeardownRepository {
         dsl.fetchOne(
             """
             SELECT t.original_new_candidate_bytes, e.canonical_execution, e.execution_digest,
-                   e.status
+                   e.status, e.ambiguous
               FROM game_session_canonical_binding_transition t
-              JOIN game_session_original_new_capacity_execution e
-                ON e.transition_id = t.transition_id
+              CROSS JOIN LATERAL (
+                  -- A rearm keeps the closed executions before it, so the latest one decides.
+                  -- Any other earlier outcome, or a shared fence, proves nothing.
+                  SELECT latest.canonical_execution, latest.execution_digest, latest.status,
+                         EXISTS (
+                             SELECT 1 FROM game_session_original_new_capacity_execution other
+                              WHERE other.transition_id = latest.transition_id
+                                AND other.execution_digest <> latest.execution_digest
+                                AND (other.status <> 'CLOSED'
+                                     OR other.capacity_rearm_fence = latest.capacity_rearm_fence)
+                         ) AS ambiguous
+                    FROM game_session_original_new_capacity_execution latest
+                   WHERE latest.transition_id = t.transition_id
+                   ORDER BY latest.capacity_rearm_fence DESC LIMIT 1) e
              WHERE t.transition_id = ? AND t.admission_lease_kind = 'NEW_BINDING'
                AND (e.status = 'CLOSED' OR (e.status <> 'COMMITTED' AND t.status = 'PROVISIONAL')
                     OR (e.status = 'COMMITTED' AND t.status <> 'COMMITTED'))
             """,
             transitionId);
     if (row == null) return null;
+    if (row.get("ambiguous", Boolean.class)) throw conflict();
     var candidate =
         CanonicalGameplayOriginalNewCandidate.parseCanonical(
             row.get("original_new_candidate_bytes", byte[].class));
@@ -256,6 +269,7 @@ final class CanonicalGameplayAdmittedTeardownRepository {
     noAmbientTransaction();
     return dsl.transactionResult(configuration -> {
       var tx = DSL.using(configuration);
+      boundLockWait(tx);
       tx.execute(
           "SELECT 1 FROM " + INVENTORY + " WHERE transition_id = ? FOR UPDATE", transitionId);
       return Boolean.TRUE.equals(
@@ -273,6 +287,7 @@ final class CanonicalGameplayAdmittedTeardownRepository {
     try {
       dsl.transaction(configuration -> {
         var tx = DSL.using(configuration);
+        boundLockWait(tx);
         BigInteger clock = CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
         if (tx.execute(
                 "INSERT INTO game_session_original_new_admitted_teardown"
@@ -319,6 +334,7 @@ final class CanonicalGameplayAdmittedTeardownRepository {
     var receipt = work.receipt();
     dsl.transaction(configuration -> {
       var tx = DSL.using(configuration);
+      boundLockWait(tx);
       BigInteger clock = CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
       if (tx.execute(
               "UPDATE game_session_original_new_admitted_teardown SET state = 'TERMINAL',"
@@ -360,10 +376,25 @@ final class CanonicalGameplayAdmittedTeardownRepository {
   /** Only after Account's exact acknowledgement of the retained receipt. */
   void retire(Work work) {
     noAmbientTransaction();
-    dsl.execute(
-        "UPDATE game_session_original_new_admitted_teardown SET state = 'RETIRED'"
-            + " WHERE logout_id = ? AND state = 'TERMINAL'",
-        work.logoutId());
+    dsl.transaction(configuration -> {
+      var tx = DSL.using(configuration);
+      boundLockWait(tx);
+      tx.execute(
+          "UPDATE game_session_original_new_admitted_teardown SET state = 'RETIRED'"
+              + " WHERE logout_id = ? AND state = 'TERMINAL'",
+          work.logoutId());
+    });
+  }
+
+  /**
+   * A held row must fail this admission rather than block the sweep. Limit only the caller's
+   * teardown transaction, preserving any already stricter lock timeout.
+   */
+  static void boundLockWait(DSLContext tx) {
+    tx.fetch(
+        "SELECT set_config('lock_timeout',"
+            + " LEAST(5000, NULLIF(setting::bigint, 0))::text, true)"
+            + " FROM pg_settings WHERE name = 'lock_timeout'");
   }
 
   private static void advance(

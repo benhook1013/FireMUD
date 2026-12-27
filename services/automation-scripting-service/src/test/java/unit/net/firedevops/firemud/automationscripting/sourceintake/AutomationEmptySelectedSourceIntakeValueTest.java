@@ -219,7 +219,15 @@ class AutomationEmptySelectedSourceIntakeValueTest {
     when(freezeRequest.accountBinding()).thenReturn(publicationBinding);
     when(publicationBinding.input()).thenReturn(publicationInput);
     when(publicationInput.selection()).thenReturn(selection);
-    when(selection.selectedCommit()).thenReturn(selectedCommit);
+    var selectedReference =
+        new DraftCommitBinding.Reference(
+            new DraftCommitBinding.TargetProof(
+                tenantId, versionId, 1, "tenant", 2, "tenant", "NEW_GAME_ROW"),
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            "sha256:" + "a".repeat(64));
+    when(selectedCommit.reference()).thenReturn(selectedReference);
+    when(selection.selectedCommit()).thenReturn(selectedReference);
 
     AutomationEmptySelectedSourceIntakeRepository repository =
         mock(AutomationEmptySelectedSourceIntakeRepository.class);

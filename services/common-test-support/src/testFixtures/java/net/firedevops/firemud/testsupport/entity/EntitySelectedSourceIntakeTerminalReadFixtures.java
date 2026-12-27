@@ -1,6 +1,5 @@
 package net.firedevops.firemud.testsupport.entity;
 
-import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
@@ -21,7 +20,6 @@ import net.firedevops.firemud.common.entity.sourceintake.EntityEmptySelectedSour
 import net.firedevops.firemud.common.gamedesign.AssetSnapshot;
 import net.firedevops.firemud.common.gamedesign.BrandingSourceSnapshot;
 import net.firedevops.firemud.common.gamedesign.CommandSnapshot;
-import net.firedevops.firemud.common.gamedesign.DraftSynchronizedVisibilityEvidence.AppliedEpoch;
 import net.firedevops.firemud.common.gamedesign.RealmPolicySnapshot;
 import net.firedevops.firemud.common.gamedesign.SelectedOwnerIntakeSourceContent;
 import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceSnapshot;
@@ -378,16 +376,7 @@ public final class EntitySelectedSourceIntakeTerminalReadFixtures {
             List.of(),
             0,
             0,
-            selected.affectedUnits(Owner.WORLD_MANAGEMENT).stream()
-                .map(unit ->
-                    new AppliedEpoch(
-                        unit.aggregateType(),
-                        unit.aggregateId(),
-                        unit.scopeType(),
-                        unit.scopeId(),
-                        unit.expectedEpoch(),
-                        new BigInteger(unit.expectedEpoch()).add(BigInteger.ONE).toString()))
-                .toList(),
+            selection.worldAffectedTuplesDigest(),
             emptyInboundClosure());
     return new PublicEvidence(
         WorldSelectedPublicationArtifactInventoryEvidence.INBOUND_CLOSURE_SCHEMA,

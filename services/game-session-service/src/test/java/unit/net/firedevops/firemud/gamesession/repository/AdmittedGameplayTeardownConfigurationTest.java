@@ -151,4 +151,38 @@ class AdmittedGameplayTeardownConfigurationTest {
       release.countDown();
     }
   }
+
+  @Test
+  void blockedReceiptDeliveryDoesNotHoldOrSuppressSubsequentCleanupSweeps() throws Exception {
+    var owner = mock(CanonicalGameplayAdmittedTeardownOwner.class);
+    var delivering = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var firstCleanup = new CountDownLatch(1);
+    when(owner.resumeReceiptDelivery())
+        .thenAnswer(call -> {
+          delivering.countDown();
+          release.await();
+          return 0;
+        });
+    when(owner.resumeUnfinished())
+        .thenAnswer(call -> {
+          firstCleanup.countDown();
+          return 0;
+        });
+    var sweep = new AdmittedGameplayTeardownConfiguration.Sweep(owner);
+    try {
+      sweep.start();
+      assertThat(delivering.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(firstCleanup.await(5, TimeUnit.SECONDS)).isTrue();
+      // The receipt worker is definitely still inside Account. Cleanup can start another pass.
+      for (int i = 0; i < 100; i++) {
+        sweep.start();
+        Thread.sleep(10);
+      }
+      verify(owner, org.mockito.Mockito.atLeast(2)).resumeUnfinished();
+      verify(owner, after(200).times(1)).resumeReceiptDelivery();
+    } finally {
+      release.countDown();
+    }
+  }
 }

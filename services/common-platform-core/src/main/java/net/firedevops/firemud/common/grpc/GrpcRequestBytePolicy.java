@@ -148,6 +148,9 @@ public final class GrpcRequestBytePolicy {
                 WorldAuthoredVersionIdentityServiceGrpc.getAssociateAuthoredWorldVersionMethod(),
                 WorldAuthoredVersionIdentityGrpcCodec.MAX_REQUEST_WIRE_BYTES),
             new MethodBound(
+                WorldOriginalDraftGraphApplyServiceGrpc.getStageWorldPartMethod(),
+                DevReviewedDraftGrpcCodec.MAX_PART_WIRE_BYTES),
+            new MethodBound(
                 WorldOriginalDraftGraphApplyServiceGrpc.getApplyOriginalDraftGraphMethod(),
                 WorldOriginalDraftGraphApplyGrpcCodec.MAX_REQUEST_WIRE_BYTES),
             new MethodBound(
@@ -214,6 +217,9 @@ public final class GrpcRequestBytePolicy {
     return new GrpcRequestBytePolicy(
         DevReviewedDraftGrpcCodec.MAX_PUBLISH_REQUEST_WIRE_BYTES,
         List.of(
+            new MethodBound(
+                DevReviewedDraftProposalServiceGrpc.getStageWorldPartMethod(),
+                DevReviewedDraftGrpcCodec.MAX_PART_WIRE_BYTES),
             new MethodBound(
                 DevReviewedDraftProposalServiceGrpc.getPrepareReviewedDraftMethod(),
                 DevReviewedDraftGrpcCodec.MAX_PROPOSAL_REQUEST_WIRE_BYTES),
@@ -314,6 +320,10 @@ public final class GrpcRequestBytePolicy {
                 LAUNCH_TUPLE_REQUEST_BYTES),
             new MethodBound(
                 net.firedevops.firemud.worldmanagement.v1
+                    .WorldCanonicalInstancePreparationServiceGrpc.getReadPreparedRoomsMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
                     .WorldStartSessionExecutionTerminalReadServiceGrpc
                     .getReadWorldStartSessionExecutionTerminalMethod(),
                 net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminal
@@ -398,6 +408,14 @@ public final class GrpcRequestBytePolicy {
             new MethodBound(
                 net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc
                     .getListPublishedRealmEntryPoliciesMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc
+                    .getReadPublishedHelpTopicsMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc
+                    .getReadPublishedThingsMethod(),
                 AUTHORING_SELECTOR_BYTES),
             new MethodBound(
                 net.firedevops.firemud.gamedesign.v1

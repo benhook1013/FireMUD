@@ -509,7 +509,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
   }
 
   @Test
-  void aPlayerCanLogInAgainAfterWorldsFirstAnswerNeverCame() {
+  void aPlayerCanLogInAgainWhenPreparationOnlyRead() {
     var f = new Fixture();
     retainedScopeExpiry(f);
     var clock = mock(Clock.class);
@@ -548,18 +548,37 @@ class OrdinaryGameplayAdmissionOwnerTest {
     assertThatThrownBy(() -> owner.admit(unanswered, f.join, f.login, () -> true))
         .hasMessage("World did not answer");
     verifyNoInteractions(roster);
+    var unselected = owner.begin(f.join);
+    assertThatThrownBy(() -> owner.admit(unselected, f.join, f.login, () -> true))
+        .hasMessage("roster");
 
     // A later step may have had effects, and a repeat that World never answers cannot undo them.
-    var dispatched = owner.begin(f.join);
-    assertThatThrownBy(() -> owner.admit(dispatched, f.join, f.login, () -> true))
-        .hasMessage("roster");
-    assertThatThrownBy(() -> owner.admit(dispatched, f.join, f.login, () -> true))
-        .hasMessage("World did not answer");
+    var steps = new AtomicInteger();
+    var laterStep =
+        new OrdinaryGameplayAdmissionOwner(
+            (attempt, join, login, current) -> {
+              if (steps.incrementAndGet() > 1) attempt.preparationHadNoEffects();
+              throw new IllegalStateException("step " + steps);
+            },
+            f.bridge,
+            f.leases,
+            f.finalOwners,
+            f.reader,
+            clock,
+            60_000,
+            (installation, target) -> {});
+    var dispatched = laterStep.begin(f.join);
+    for (var step : new String[] {"step 1", "step 2"}) {
+      assertThatThrownBy(() -> laterStep.admit(dispatched, f.join, f.login, () -> true))
+          .hasMessage(step);
+    }
 
     when(clock.instant()).thenReturn(Instant.parse("2026-01-01T00:00:30Z"));
     assertThat(owner.cancelExpiredUnstartedAttempt(unanswered, f.scope, f.join.requestId()))
         .isTrue();
-    assertThat(owner.cancelExpiredUnstartedAttempt(dispatched, f.scope, f.join.requestId()))
+    assertThat(owner.cancelExpiredUnstartedAttempt(unselected, f.scope, f.join.requestId()))
+        .isTrue();
+    assertThat(laterStep.cancelExpiredUnstartedAttempt(dispatched, f.scope, f.join.requestId()))
         .isFalse();
   }
 
@@ -1165,6 +1184,17 @@ class OrdinaryGameplayAdmissionOwnerTest {
               p.owner.recoverAdmitted(
                   p.attempt, p.f.scope, p.f.join.requestId(), p.f.login, () -> false))
           .isInstanceOf(IllegalStateException.class);
+      // The connection closes while its recovery waits for a turn.
+      var checks = new AtomicInteger();
+      assertThatThrownBy(() ->
+              p.owner.recoverAdmitted(
+                  p.attempt,
+                  p.f.scope,
+                  p.f.join.requestId(),
+                  p.f.login,
+                  () -> checks.incrementAndGet() == 1))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(checks).hasValue(2);
       assertThatThrownBy(() ->
               p.owner.recoverAdmitted(
                   p.attempt, p.f.scope, UUID.randomUUID(), p.f.login, () -> true))

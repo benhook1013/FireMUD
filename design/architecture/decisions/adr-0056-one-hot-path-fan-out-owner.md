@@ -26,6 +26,10 @@ Current gameplay paths have bounded orchestration seams, but the universal one-o
 - Human review disposition: Revised
 - Review source: `HOTPATH-01`
 
+## Revision of 27 December 2026
+
+Game Session is also the fan-out owner of item commands: Game Logic plans, Entity applies. One tick may hold both kinds and ends when every service with members has answered.
+
 ## Revision of 26 December 2026
 
 The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies.

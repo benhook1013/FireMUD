@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Upload;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.gamedesign.DraftSynchronizedVisibilityEvidence;
@@ -35,6 +36,10 @@ public class WorldDraftGraphApplicationRepository {
     this.mapper = Objects.requireNonNull(mapper, "mapper");
     topology = new WorldDraftTopologyCommitRepository(dsl, fence, mapper);
     startLocations = new WorldDraftStartLocationReceiptRepository(dsl);
+  }
+
+  void stage(Upload upload, String digest, byte[] bytes) {
+    new WorldDraftParts(dsl).stage(upload, digest, bytes);
   }
 
   public Optional<WorldDraftGraphAppliedResult> readCommitted(
@@ -80,7 +85,7 @@ public class WorldDraftGraphApplicationRepository {
           "World selected-publication lookup differs from its canonical tenant or version");
     }
 
-    DraftCommitBinding selectedCommit = selection.selectedCommit();
+    DraftCommitBinding.Reference selectedCommit = selection.selectedCommit();
     var rows =
         dsl.fetch(
             selectSql() + " WHERE a.request_id=? OR a.commit_id=?",
@@ -96,10 +101,7 @@ public class WorldDraftGraphApplicationRepository {
     WorldDraftGraphApplication application = reconstruct(row);
     WorldDraftGraphAppliedResult result = readExact(application, row);
     if (!"APPLIED".equals(result.status())
-        || !selectedCommit.equals(application.operation().binding())
-        || !Arrays.equals(
-            selectedCommit.canonicalBytes(), application.operation().binding().canonicalBytes())
-        || !selectedCommit.digest().equals(application.operation().binding().digest())
+        || !selectedCommit.names(application.operation().binding())
         || !selectedCommit.requestId().equals(application.operation().requestId())
         || !selectedCommit.commitId().equals(application.operation().commitId())
         || !selection.target().equals(application.operation().binding().target())

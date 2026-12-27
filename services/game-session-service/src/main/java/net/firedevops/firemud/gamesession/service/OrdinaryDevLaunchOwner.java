@@ -108,7 +108,8 @@ public final class OrdinaryDevLaunchOwner {
       CanonicalWorldInstancePreparationClient worldPreparation,
       WorldOriginalStartSessionProtectedActivationClient worldActivation,
       WorldCanonicalInitialAdmissionHoldClient worldHold,
-      AccountStartSessionAdmissionProtectionSettlementClient accountSettlement) {}
+      AccountStartSessionAdmissionProtectionSettlementClient accountSettlement,
+      WorldStartingItems startingItems) {}
 
   public OrdinaryDevLaunchOwner(
       String namespace,
@@ -406,6 +407,14 @@ public final class OrdinaryDevLaunchOwner {
     verifier.verifyPreparing(
         new GameSessionWorldCanonicalLifecycleVerifier.Expected(lifecycleRequest, binding),
         preparing);
+    // Before the activation is retained, a launch that can't place its items can still be refused
+    // and started again.
+    clients
+        .startingItems()
+        .place(
+            association.canonicalTenantId(),
+            association.gameInstanceUuid(),
+            binding.releaseAttestation().canonicalVersionId());
     return repositories
         .launches()
         .retainActivation(

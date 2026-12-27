@@ -449,14 +449,11 @@ class AccountGameplayAdmissionLeaseGrpcServiceTest {
     var gameSession = peer(NAMESPACE, "game-session-service");
     assertThat(checkLineages(request, peer(NAMESPACE, "account-service")).code())
         .isEqualTo(Status.Code.PERMISSION_DENIED);
-    var tooMany = request.toBuilder();
-    for (int extra = 0; extra < 498; extra++) tooMany.addLineage(request.getLineage(0));
     for (var malformed :
         List.of(
             CheckOriginalNewGameplayLineagesRequest.getDefaultInstance(),
             request.toBuilder().clearLineage().build(),
-            request.toBuilder().addLineage(request.getLineage(0)).build(),
-            tooMany.build())) {
+            request.toBuilder().addLineage(request.getLineage(0)).build())) {
       assertThat(checkLineages(malformed, gameSession).code())
           .isEqualTo(Status.Code.INVALID_ARGUMENT);
     }
@@ -487,6 +484,35 @@ class AccountGameplayAdmissionLeaseGrpcServiceTest {
     var failed = checkLineages(request, gameSession);
     assertThat(failed.code()).isEqualTo(Status.Code.UNAVAILABLE);
     assertThat(failed.description).doesNotContain("private owner detail");
+  }
+
+  @Test
+  void lineageCheckEnforcesDistinctBatchSizeBoundary() {
+    var maximum = new ArrayList<AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage>();
+    for (int index = 0; index < 500; index++) maximum.add(lineage());
+    assertThat(maximum).hasSize(500).doesNotHaveDuplicates();
+    var request = AccountGameplayAdmissionLeaseGrpcCodec.toLineageCheckRequest(maximum);
+    var extra = AccountGameplayAdmissionLeaseGrpcCodec.toLineageCheckRequest(List.of(lineage()));
+    // Bypass the client-side count guard: every wire lineage is individually valid.
+    var overLimit = request.toBuilder().addLineage(extra.getLineage(0)).build();
+    assertThat(overLimit.getLineageList()).hasSize(501).doesNotHaveDuplicates();
+
+    var gameSession = peer(NAMESPACE, "game-session-service");
+    assertThat(checkLineages(overLimit, gameSession).code())
+        .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    verifyNoInteractions(owner, credentialOwner);
+
+    var answer = new AccountGameplayAdmissionLeaseGrpcCodec.LineageCheck(Set.of(), Set.of());
+    when(credentialOwner.checkLineages(maximum)).thenReturn(answer);
+    var accepted = checkLineages(request, gameSession);
+    assertThat(accepted.responses).isOne();
+    assertThat(accepted.completed).isTrue();
+    assertThat(
+            AccountGameplayAdmissionLeaseGrpcCodec.parseLineageCheckResponse(
+                maximum, accepted.response))
+        .isEqualTo(answer);
+    verify(credentialOwner).checkLineages(maximum);
+    verifyNoInteractions(owner);
   }
 
   private static AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage lineage() {

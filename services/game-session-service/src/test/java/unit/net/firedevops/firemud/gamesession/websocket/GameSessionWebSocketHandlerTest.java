@@ -271,6 +271,11 @@ class GameSessionWebSocketHandlerTest {
             argThat(message ->
                 "ERROR INVALID_CREDENTIALS Invalid credentials".equals(message.getPayload())));
     verify(session, never()).close(any());
+    // Before PLAY no player claims the line, and a refused LOGIN opens nothing.
+    verify(authenticatedSessions)
+        .receiveRegional(
+            Mockito.eq(session), Mockito.eq(command), Mockito.eq(localeTag), any(), any());
+    verify(authenticatedSessions).refusedTooManyLogins(session);
     verify(authenticatedSessions, never()).close(any(), any());
 
     when(authenticatedSessions.refusedTooManyLogins(session)).thenReturn(true);

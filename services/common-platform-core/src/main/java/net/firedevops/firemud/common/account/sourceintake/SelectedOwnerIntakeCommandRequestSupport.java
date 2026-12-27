@@ -48,6 +48,7 @@ public final class SelectedOwnerIntakeCommandRequestSupport {
             .equals(freezeEvidence.request().canonicalVersionId())
         || !originalAuthorizationBinding
             .selected()
+            .reference()
             .equals(freezeEvidence.request().accountBinding().input().selection().selectedCommit())
         || !originalAuthorizationBinding
             .selected()

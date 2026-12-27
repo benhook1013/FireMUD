@@ -32,6 +32,7 @@ import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.gamedesign.v1.WorldDesignMutationRevision;
 import net.firedevops.firemud.test.TestContainerImages;
+import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDraftReviewedBaseStaging.StagedDelta;
 import net.firedevops.firemud.worldmanagement.tenant.WorldSelectedFullPublicationEvidenceFixture.AppliedGraph;
 import net.firedevops.firemud.worldmanagement.v1.RegionDesignMutation;
@@ -136,17 +137,22 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
   @Test
   void freshAndRetainedUpgradeAppendExactInstalledCatalogWithoutChangingHistoricalBytes() {
     assertThat(retainedFacts(retained)).isEqualTo(retainedBeforeUpgrade);
-    assertThat(function("world_consume_region_execution_manifest(text,text,jsonb,jsonb)"))
-        .isEqualTo(consumerBeforeUpgrade);
+    // V1083 puts its own check in front of the original consumer and leaves the rest as it was.
+    var consumer = function("world_consume_region_execution_manifest(text,text,jsonb,jsonb)");
+    int kept = 0;
+    while (consumer.charAt(kept) == consumerBeforeUpgrade.charAt(kept)) kept++;
+    assertThat(consumer)
+        .endsWith(consumerBeforeUpgrade.substring(kept))
+        .hasSizeGreaterThan(consumerBeforeUpgrade.length());
     assertThat(function("world_guard_graph_application()")).isEqualTo(freshGuardBeforeUpgrade);
     assertThat(catalogFacts())
         .startsWith(catalogBeforeUpgrade.substring(0, catalogBeforeUpgrade.length() - 1));
-    assertCatalogSeal(dsl, 27);
+    assertCatalogSeal(dsl, 29);
     String freshSchema =
         "world_existing_region_fresh_" + UUID.randomUUID().toString().replace("-", "");
     var fresh = source(freshSchema);
     migration(fresh, freshSchema, null).migrate();
-    assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 27);
+    assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 29);
   }
 
   @Test
@@ -164,7 +170,7 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     for (String frontier :
         List.of(
             "1070.10", "1071", "1072", "1073", "1074", "1076", "1077", "1078", "1079", "1080",
-            "1081")) {
+            "1081", "1082", "1083")) {
       migration(isolated, schema, frontier).migrate();
       assertThat(
               one(context, "SELECT world_runtime_family_catalog_installed()").get(0, Boolean.class))
@@ -610,9 +616,7 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     var topology = new WorldDraftTopologyCommitRepository(dsl, fence, JSON);
     // The genuine checkpoint must refuse before any digest projection; no synthetic digest
     // or replacement graph can qualify a permission-unverified component update.
-    var digests =
-        org.mockito.Mockito.mock(
-            net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService.class);
+    var digests = org.mockito.Mockito.mock(WorldDraftDesignDigestService.class);
     var checkpoint =
         new WorldSelectedDraftPublicationCheckpointRepository(
             fence, applications, topology, digests);

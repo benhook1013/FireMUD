@@ -5,6 +5,8 @@ option java_multiple_files = true;
 
 // Unregistered Game Design-only original operation apply/recovery construction.
 service WorldOriginalDraftGraphApplyService {
+  // Staging is invisible until the matching original commit is applied.
+  rpc StageWorldPart(StageWorldPartRequest) returns (StageWorldPartResponse);
   rpc ApplyOriginalDraftGraph(ApplyOriginalDraftGraphRequest) returns (ApplyOriginalDraftGraphResponse);
 }
 message ApplyOriginalDraftGraphRequest {
@@ -18,4 +20,21 @@ message ApplyOriginalDraftGraphResponse {
   bytes original_account_binding = 3;
   // Canonical World COMMITTED owner readback with validated APPLIED result only.
   bytes owner_readback_bytes = 4;
+}
+
+message StageWorldPartRequest {
+  // HELP and the first zone part open their respective receiver's upload.
+  bytes canonical_draft_binding = 1;
+  string digest = 2;
+  bytes canonical_part = 3;
+  string commit_id = 4;
+  string binding_digest = 5;
+  string tenant_id = 6;
+  string version_id = 7;
+  int64 game_design_version_row_id = 8;
+}
+
+message StageWorldPartResponse {
+  string digest = 1;
+  string commit_id = 2;
 }

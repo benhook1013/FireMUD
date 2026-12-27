@@ -78,7 +78,9 @@ class CommandSpeedCrossServiceTest {
           scenario,
           seconds,
           arrival,
-          result.report());
+          "items".equals(System.getenv("FIREMUD_SPEED_MIX"))
+              ? result.report().replace("MOVE", "ACTION").replace("moves/s", "actions/s")
+              : result.report());
       assertEquals(players * seconds, result.sent());
       driver.verify(result.sent(), result.sent() - result.looks());
     }
@@ -97,6 +99,12 @@ class CommandSpeedCrossServiceTest {
     var quick = measure(new CommandScenario(1, 1, Mode.QUICK));
     var one = measure(new CommandScenario(1, 1, Mode.BATCH));
     var fifty = measure(new CommandScenario(50, 1, Mode.BATCH));
+    for (String counter : new String[] {"sql.game-session", "transactions", "redis", "grpc"}) {
+      for (String prefix : new String[] {"", "batch.1.", "batch.50."}) {
+        assertTrue(
+            limits.containsKey(prefix + counter), "Missing work limit for " + prefix + counter);
+      }
+    }
     System.out.println(
         "COMMAND SPEED batch growth (50 minus 1) "
             + CommandScenario.delta(one.counts(), fifty.counts()));
@@ -206,6 +214,9 @@ class CommandSpeedCrossServiceTest {
       int divisor = quick.counts().containsKey(name) ? quick.samples().size() : 1;
       BigDecimal allowed = limit.multiply(BigDecimal.valueOf(divisor));
       long actual = totals.get(name);
+      if (!name.startsWith("batch.growth.")) {
+        assertTrue(actual > 0, "No work recorded for " + name);
+      }
       assertTrue(
           BigDecimal.valueOf(actual).compareTo(allowed) <= 0,
           () -> name + " measured " + actual + " total, allowed " + allowed);

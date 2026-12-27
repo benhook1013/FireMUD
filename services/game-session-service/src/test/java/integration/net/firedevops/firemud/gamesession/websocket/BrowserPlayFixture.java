@@ -75,7 +75,8 @@ public final class BrowserPlayFixture {
             null,
             null,
             null,
-            beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class));
+            beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class),
+            null);
   }
 
   public CommandEnqueueResult worlds() {

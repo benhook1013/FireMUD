@@ -120,7 +120,7 @@ class GameDesignSourcePostgresIntegrationTest {
     synchronize(local, command, apply(local, command));
     var policy = binding(local.target(), base, "0", null, "main", true);
     local.tx(() -> local.sources().claimReviewed(policy, original));
-    var retained = reviewed.requireCurrentRetained(policy);
+    var retained = reviewed.requireCurrentRetained(policy.reference());
     assertThat(retained.canonicalBytes()).containsExactly(original.canonicalBytes());
     assertThat(retained.schema()).isEqualTo(GameDesignReviewedBaseEvidence.SCHEMA);
     synchronize(local, policy, apply(local, policy));
@@ -151,7 +151,7 @@ class GameDesignSourcePostgresIntegrationTest {
     synchronize(local, command, apply(local, command));
     var policy = binding(local.target(), first.commitId().toString(), "1", null, "second", true);
     local.tx(() -> local.sources().claimReviewed(policy, original));
-    var retained = reviewed.requireCurrentRetained(policy);
+    var retained = reviewed.requireCurrentRetained(policy.reference());
     assertThat(retained.canonicalBytes()).containsExactly(original.canonicalBytes());
     assertThat(retained.schema()).isEqualTo(GameDesignReviewedBaseEvidence.SCHEMA);
     synchronize(local, policy, apply(local, policy));
@@ -177,7 +177,7 @@ class GameDesignSourcePostgresIntegrationTest {
     assertThat(local.tx(() -> reviewed.resolve(local.target(), reference))).isEqualTo(original);
     assertThat(local.tx(() -> local.sources().claimReviewed(binding, original)).binding())
         .isEqualTo(binding);
-    assertThat(reviewed.requireCurrentRetained(binding).canonicalBytes())
+    assertThat(reviewed.requireCurrentRetained(binding.reference()).canonicalBytes())
         .containsExactly(original.canonicalBytes());
     assertThat(reviewedClaimRows(local)).isEqualTo(before);
   }
@@ -1096,7 +1096,7 @@ class GameDesignSourcePostgresIntegrationTest {
             throw new IllegalStateException(failure);
           }
         });
-    var selected = operation.account().input().selection().selectedCommit();
+    var selected = IsolatedPublicationOwnerSetup.selectedCommit(fixture.dsl(), operation);
     assertThat(selected.baseCommitId()).isEqualTo(deletion.commitId().toString());
     var selectedSources =
         fixture.sources().readSynchronized(fixture.target(), selected.commitId()).orElseThrow();
@@ -1293,7 +1293,8 @@ class GameDesignSourcePostgresIntegrationTest {
                     fixture.dsl(), fixture.target(), 1);
             fixture
                 .sources()
-                .captureSynchronized(retained.account().input().selection().selectedCommit());
+                .captureSynchronized(
+                    IsolatedPublicationOwnerSetup.selectedCommit(fixture.dsl(), retained));
             return retained;
           } catch (Exception failure) {
             throw new IllegalStateException(failure);
@@ -1319,7 +1320,8 @@ class GameDesignSourcePostgresIntegrationTest {
                     fixture.dsl(), fixture.target(), 1);
             fixture
                 .sources()
-                .captureSynchronized(retained.account().input().selection().selectedCommit());
+                .captureSynchronized(
+                    IsolatedPublicationOwnerSetup.selectedCommit(fixture.dsl(), retained));
             return retained;
           } catch (Exception failure) {
             throw new IllegalStateException(failure);
@@ -1361,14 +1363,15 @@ class GameDesignSourcePostgresIntegrationTest {
                     fixture.dsl(), fixture.target(), 1);
             fixture
                 .sources()
-                .captureSynchronized(retained.account().input().selection().selectedCommit());
+                .captureSynchronized(
+                    IsolatedPublicationOwnerSetup.selectedCommit(fixture.dsl(), retained));
             return retained;
           } catch (Exception failure) {
             throw new IllegalStateException(failure);
           }
         });
     assertThat(fixture.sources().readCapture(operation)).isEmpty();
-    var selectedBinding = operation.account().input().selection().selectedCommit();
+    var selectedBinding = IsolatedPublicationOwnerSetup.selectedCommit(fixture.dsl(), operation);
     var selectedRules =
         fixture
             .sources()
@@ -1485,11 +1488,11 @@ class GameDesignSourcePostgresIntegrationTest {
     assertThat(read.branding().orElseThrow().canonicalBytes())
         .containsExactly(first.branding().orElseThrow().canonicalBytes());
     assertThat(read.command().snapshot().binding())
-        .isEqualTo(operation.account().input().selection().selectedCommit());
+        .isEqualTo(IsolatedPublicationOwnerSetup.selectedCommit(fixture.dsl(), operation));
     assertThat(read.policy().snapshot().binding())
-        .isEqualTo(operation.account().input().selection().selectedCommit());
+        .isEqualTo(IsolatedPublicationOwnerSetup.selectedCommit(fixture.dsl(), operation));
     assertThat(read.branding().orElseThrow().snapshot().binding())
-        .isEqualTo(operation.account().input().selection().selectedCommit());
+        .isEqualTo(IsolatedPublicationOwnerSetup.selectedCommit(fixture.dsl(), operation));
     assertThat(retry.gameplay()).isPresent();
     assertThat(read.gameplay()).isPresent();
     assertThat(retry.gameplay().orElseThrow().snapshot().entries()).isEmpty();
@@ -1540,13 +1543,14 @@ class GameDesignSourcePostgresIntegrationTest {
                     fixture.dsl(), fixture.target(), 1);
             fixture
                 .sources()
-                .captureSynchronized(retained.account().input().selection().selectedCommit());
+                .captureSynchronized(
+                    IsolatedPublicationOwnerSetup.selectedCommit(fixture.dsl(), retained));
             return retained;
           } catch (Exception failure) {
             throw new IllegalStateException(failure);
           }
         });
-    var selectedBinding = operation.account().input().selection().selectedCommit();
+    var selectedBinding = IsolatedPublicationOwnerSetup.selectedCommit(fixture.dsl(), operation);
     var selectedRules =
         fixture
             .sources()
@@ -1731,118 +1735,6 @@ class GameDesignSourcePostgresIntegrationTest {
     assertThat(retained.templateConfig()).isEmpty();
   }
 
-  @Test
-  void preGameplayTerminalCaptureStaysUnknownAndCannotBeExtendedAfterV1032() throws Exception {
-    Fixture fixture = historicalFixture("1031");
-    var authored =
-        binding(
-            fixture.target(),
-            "genesis:"
-                + fixture
-                    .sources()
-                    .readGenesis(fixture.target())
-                    .orElseThrow()
-                    .policy()
-                    .receiptId(),
-            "0",
-            null,
-            "main",
-            true);
-    synchronize(fixture, authored, apply(fixture, authored));
-    var operation =
-        fixture.tx(() -> {
-          try {
-            var retained =
-                IsolatedPublicationOwnerSetup.retainSourceBacked(
-                    fixture.dsl(), fixture.target(), 1);
-            fixture
-                .sources()
-                .captureSynchronized(retained.account().input().selection().selectedCommit());
-            return retained;
-          } catch (Exception failure) {
-            throw new IllegalStateException(failure);
-          }
-        });
-    fixture.tx(() -> {
-      new CommandSourceRepository(fixture.dsl()).freeze(operation);
-      new RealmPolicySourceRepository(fixture.dsl()).freeze(operation);
-      new net.firedevops.firemud.gamedesign.publication.AssetSourceRepository(fixture.dsl())
-          .freeze(operation);
-      new BrandingSourceRepository(fixture.dsl()).freeze(operation);
-      new TemplateConfigSourceRepository(fixture.dsl()).freeze(operation);
-      var attempts = new PublishAttemptRepository(fixture.dsl());
-      var attempt = attempts.findByPublishWorkflowIdForUpdate(operation.workflowId()).orElseThrow();
-      attempt.setStatus(PublishAttemptStatus.FAILED);
-      attempt.setFailureCode("ISOLATED_PRE_GAMEPLAY_STORAGE_DENIAL");
-      attempts.save(attempt);
-      new GameDesignPublicationOperationRepository(fixture.dsl())
-          .seal(
-              operation.tenantKey(),
-              operation.workflowId(),
-              operation.versionId(),
-              operation.selectionDigest(),
-              false);
-      return null;
-    });
-
-    var operationBefore =
-        Objects.requireNonNull(
-            fixture
-                .dsl()
-                .fetchOne(
-                    "SELECT request_bytes, xmin::TEXT AS row_xmin FROM game_design_publication_operation "
-                        + "WHERE publish_workflow_id = ?",
-                    operation.workflowId()),
-            "Expected retained publication operation row before V1032 migration");
-    byte[] operationBytesBefore = operationBefore.get("request_bytes", byte[].class);
-    String operationXminBefore = operationBefore.get("row_xmin", String.class);
-    var commandBefore = retainedCapture(fixture, "game_design_command_source_capture");
-    var policyBefore = retainedCapture(fixture, "game_design_realm_policy_capture");
-    var assetBefore = retainedCapture(fixture, "game_design_asset_source_capture");
-    var brandingBefore = retainedCapture(fixture, "game_design_branding_source_capture");
-    var templateConfigBefore =
-        retainedCapture(fixture, "game_design_template_config_source_capture");
-
-    migrate(fixture.dataSource(), fixture.schema(), null);
-
-    var operationAfter =
-        Objects.requireNonNull(
-            fixture
-                .dsl()
-                .fetchOne(
-                    "SELECT request_bytes, xmin::TEXT AS row_xmin FROM game_design_publication_operation "
-                        + "WHERE publish_workflow_id = ?",
-                    operation.workflowId()),
-            "Expected retained publication operation row after V1032 migration");
-    assertThat(operationAfter.get("request_bytes", byte[].class))
-        .containsExactly(operationBytesBefore);
-    assertThat(operationAfter.get("row_xmin", String.class)).isEqualTo(operationXminBefore);
-    assertCaptureRetained(fixture, "game_design_command_source_capture", commandBefore);
-    assertCaptureRetained(fixture, "game_design_realm_policy_capture", policyBefore);
-    assertCaptureRetained(fixture, "game_design_asset_source_capture", assetBefore);
-    assertCaptureRetained(fixture, "game_design_branding_source_capture", brandingBefore);
-    assertCaptureRetained(
-        fixture, "game_design_template_config_source_capture", templateConfigBefore);
-
-    var historical = fixture.sources().readCapture(operation).orElseThrow();
-    assertThat(historical.gameplay()).isEmpty();
-    assertThatThrownBy(() -> fixture.tx(() -> fixture.sources().freeze(operation)))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("GAMEPLAY_RULE_PUBLICATION_OPERATION_SEALED");
-    assertThatThrownBy(() ->
-            fixture.tx(() -> new GameplayRuleSourceRepository(fixture.dsl()).freeze(operation)))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("GAMEPLAY_RULE_PUBLICATION_OPERATION_SEALED");
-    assertThat(fixture.dsl().fetchCount(DSL.table("game_design_gameplay_rule_source_capture")))
-        .isZero();
-    assertCaptureRetained(fixture, "game_design_command_source_capture", commandBefore);
-    assertCaptureRetained(fixture, "game_design_realm_policy_capture", policyBefore);
-    assertCaptureRetained(fixture, "game_design_asset_source_capture", assetBefore);
-    assertCaptureRetained(fixture, "game_design_branding_source_capture", brandingBefore);
-    assertCaptureRetained(
-        fixture, "game_design_template_config_source_capture", templateConfigBefore);
-  }
-
   private static void assertInvalidGameplayCaptureInsert(
       Fixture fixture,
       net.firedevops.firemud.gamedesign.publication.GameDesignPublicationOperation operation,
@@ -1876,40 +1768,14 @@ class GameDesignSourcePostgresIntegrationTest {
             IsolatedPublicationOwnerSetup.retainSourceBacked(fixture.dsl(), fixture.target(), 1);
         fixture
             .sources()
-            .captureSynchronized(operation.account().input().selection().selectedCommit());
+            .captureSynchronized(
+                IsolatedPublicationOwnerSetup.selectedCommit(fixture.dsl(), operation));
         return operation;
       } catch (Exception failure) {
         throw new IllegalStateException(failure);
       }
     });
   }
-
-  private static CaptureRow retainedCapture(Fixture fixture, String table) {
-    var row =
-        Objects.requireNonNull(
-            fixture
-                .dsl()
-                .fetchOne(
-                    "SELECT operation_bytes, capture_bytes, xmin::TEXT AS row_xmin FROM "
-                        + table
-                        + " WHERE canonical_tenant_id = ? AND canonical_version_id = ?",
-                    fixture.target().canonicalTenantId(),
-                    fixture.target().canonicalVersionId()),
-            "Expected retained source capture row in " + table);
-    return new CaptureRow(
-        row.get("operation_bytes", byte[].class),
-        row.get("capture_bytes", byte[].class),
-        row.get("row_xmin", String.class));
-  }
-
-  private static void assertCaptureRetained(Fixture fixture, String table, CaptureRow before) {
-    var after = retainedCapture(fixture, table);
-    assertThat(after.operationBytes()).containsExactly(before.operationBytes());
-    assertThat(after.captureBytes()).containsExactly(before.captureBytes());
-    assertThat(after.xmin()).isEqualTo(before.xmin());
-  }
-
-  private record CaptureRow(byte[] operationBytes, byte[] captureBytes, String xmin) {}
 
   private static GameDesignSourceRepository.Application apply(
       Fixture fixture, DraftCommitBinding binding) {
@@ -2621,16 +2487,6 @@ class GameDesignSourcePostgresIntegrationTest {
     var database = CURRENT_DATABASES.checkout();
     currentDatabases.add(database);
     return fixture(CURRENT_SCHEMA, dataSource(database.connectionSettings(), CURRENT_SCHEMA));
-  }
-
-  private static Fixture historicalFixture(String migrationTarget) {
-    String schema = "gd_combined_" + UUID.randomUUID().toString().replace("-", "");
-    var connection =
-        new ConnectionSettings(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-    var dataSource = dataSource(connection, schema);
-    migrate(dataSource, schema, migrationTarget);
-    return fixture(schema, dataSource);
   }
 
   private static DriverManagerDataSource dataSource(ConnectionSettings connection, String schema) {

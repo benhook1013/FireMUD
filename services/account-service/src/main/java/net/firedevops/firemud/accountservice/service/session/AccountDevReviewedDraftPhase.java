@@ -13,6 +13,7 @@ import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.CommitR
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.PublishRequest;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import net.firedevops.firemud.common.authoring.WorldContent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -68,22 +69,28 @@ final class AccountDevReviewedDraftPhase {
   }
 
   /** The caller has already authenticated the creator and re-read this settled initial Draft. */
-  DraftCommitBinding prepare(DevInitialDraftCreationReceipt initial, UUID commitOperationId) {
-    var request = new ProposalRequest(commitOperationId, initial);
-    return retained(request)
-        .map(CommitRequest::reviewed)
-        .orElseGet(() -> gameDesign.propose(request));
+  DraftCommitBinding prepare(
+      DevInitialDraftCreationReceipt initial, UUID commitOperationId, WorldContent content) {
+    var request = new ProposalRequest(commitOperationId, initial, content);
+    var reviewed =
+        retained(commitOperationId, initial)
+            .map(CommitRequest::reviewed)
+            .orElseGet(() -> gameDesign.propose(request));
+    requireContent(reviewed, content);
+    return reviewed;
   }
 
   Result commit(
       String creatorJwt,
       DevInitialDraftCreationReceipt initial,
       UUID commitOperationId,
+      WorldContent content,
       String reviewedDigest) {
-    var proposal = new ProposalRequest(commitOperationId, initial);
-    var retained = retained(proposal);
+    var proposal = new ProposalRequest(commitOperationId, initial, content);
+    var retained = retained(commitOperationId, initial);
     var reviewed =
         retained.map(CommitRequest::reviewed).orElseGet(() -> gameDesign.propose(proposal));
+    requireContent(reviewed, content);
     if (!reviewed.digest().equals(reviewedDigest)) throw unavailable();
     if (retained.isPresent()) {
       // The first reply may only have been lost, so read the owners before dispatching again.
@@ -95,6 +102,7 @@ final class AccountDevReviewedDraftPhase {
             actors.reserveReviewedDraft(
                 creatorJwt, proposal, reviewed, terms.captureCurrentEnvironmentBoundary()));
     try {
+      gameDesign.stage(reviewed, content);
       gameDesign.commit(original, creatorJwt);
     } catch (StatusRuntimeException unknown) {
       LOG.warn(
@@ -112,8 +120,7 @@ final class AccountDevReviewedDraftPhase {
       UUID commitOperationId,
       UUID publishOperationId) {
     var committed =
-        retained(new ProposalRequest(commitOperationId, initial))
-            .orElseThrow(AccountDevReviewedDraftPhase::unavailable);
+        retained(commitOperationId, initial).orElseThrow(AccountDevReviewedDraftPhase::unavailable);
     if (settle(committed).outcome() != Outcome.COMMITTED) throw unavailable();
     var request = new PublishRequest(publishOperationId, committed);
     var prior = outcome(request);
@@ -139,10 +146,11 @@ final class AccountDevReviewedDraftPhase {
             .orElse(PublishOutcome.UNRESOLVED));
   }
 
-  private Optional<CommitRequest> retained(ProposalRequest request) {
+  private Optional<CommitRequest> retained(
+      UUID commitOperationId, DevInitialDraftCreationReceipt initial) {
     return actors
-        .readRetainedOriginalDraft(request.commitOperationId())
-        .map(original -> new CommitRequest(request.initial(), original));
+        .readRetainedOriginalDraft(commitOperationId)
+        .map(original -> new CommitRequest(initial, original));
   }
 
   private Result settle(CommitRequest original) {
@@ -164,6 +172,10 @@ final class AccountDevReviewedDraftPhase {
           case FAILED_NONPUBLICATION -> Outcome.ABORTED;
           case PENDING -> Outcome.UNRESOLVED;
         });
+  }
+
+  private static void requireContent(DraftCommitBinding binding, WorldContent content) {
+    if (binding.world().filter(content.manifest()::equals).isEmpty()) throw unavailable();
   }
 
   private static IllegalStateException unavailable() {

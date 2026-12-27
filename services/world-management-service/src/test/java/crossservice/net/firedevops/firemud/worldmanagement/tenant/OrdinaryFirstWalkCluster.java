@@ -83,6 +83,7 @@ import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.core.type.classreading.MetadataReader;
 import org.springframework.core.type.classreading.MetadataReaderFactory;
+import org.springframework.http.client.ReactorResourceFactory;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
@@ -121,6 +122,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
   private final Path directory;
   private final Database world;
   private final Database gameSession;
+  private final Database entity;
   private final PostgreSQLContainer<?> worldPostgres;
   private final PostgreSQLContainer<?> gameSessionPostgres;
   private final PostgreSQLContainer<?> accountPostgres;
@@ -144,6 +146,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
   private FirstWalkTestInstall accountInstall;
   private FirstWalkTestInstall sessionInstall;
   private ConfigurableApplicationContext session;
+  private ConfigurableApplicationContext entityService;
   private String creatorCode;
   private int registrations;
 
@@ -151,6 +154,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
       Path directory,
       Database world,
       Database gameSession,
+      Database entity,
       PostgreSQLContainer<?> worldPostgres,
       PostgreSQLContainer<?> gameSessionPostgres,
       PostgreSQLContainer<?> accountPostgres,
@@ -161,6 +165,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     this.directory = Files.createDirectories(directory).toRealPath();
     this.world = world;
     this.gameSession = gameSession;
+    this.entity = entity;
     this.worldPostgres = worldPostgres;
     this.gameSessionPostgres = gameSessionPostgres;
     this.accountPostgres = accountPostgres;
@@ -314,12 +319,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
         published.version().gameDesignVersionId(),
         published.intake().intakeRequestId());
     FirstWalkPublicJwksMount.project(publicJwks(), accounts.publicJwks());
-    start(
-        ENTITY,
-        EntityManagementServiceApplication.class,
-        FirstWalkTestInstall.create(directory.resolve("entity"), PKI, ENTITY),
-        worldPostgres,
-        "entity_management_service");
+    startEntity();
     start(
         GAME_LOGIC,
         GameLogicServiceApplication.class,
@@ -328,6 +328,21 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
         "game_logic_service");
     startGameSession();
     if (connectContextKeys != null) startGateway();
+  }
+
+  void startEntity() throws Exception {
+    entityService =
+        start(
+            ENTITY,
+            EntityManagementServiceApplication.class,
+            FirstWalkTestInstall.create(directory.resolve("entity"), PKI, ENTITY),
+            worldPostgres,
+            entity.schema());
+  }
+
+  void stopEntity() {
+    opened.remove(entityService);
+    entityService.close();
   }
 
   private void browser(FirstWalkTestInstall install) {
@@ -593,6 +608,18 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
               beans
                   .getBeanFactory()
                   .registerSingleton("productionClassesOnly", new ProductionClassesOnly());
+              if (connectContextKeys != null
+                  && (GAME_SESSION.equals(service) || ENTITY.equals(service))) {
+                // These applications restart independently. Closing either must not stop Gateway's
+                // HTTP threads just because the test runs all three in one JVM.
+                beans.registerBean(
+                    ReactorResourceFactory.class,
+                    () -> {
+                      var resources = new ReactorResourceFactory();
+                      resources.setUseGlobalResources(false);
+                      return resources;
+                    });
+              }
               if (GAME_SESSION.equals(service)) {
                 FirstWalkPublicJwksMount.use(beans, publicJwks(), NAMESPACE);
               }
@@ -810,6 +837,20 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
       return reply;
     }
 
+    /** Types one line without waiting. Read the answer with {@link #next}. */
+    void send(String line) {
+      socket.sendText(line, true).join();
+    }
+
+    /** The next thing this player reads, or null if there is none within {@code nanos}. */
+    String next(long nanos) throws InterruptedException {
+      return replies.poll(nanos, TimeUnit.NANOSECONDS);
+    }
+
+    boolean isClosed() {
+      return closed.isDone();
+    }
+
     @Override
     public CompletionStage<?> onText(WebSocket from, CharSequence data, boolean last) {
       partial.append(data);
@@ -940,6 +981,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
           WORLD,
           GAME_DESIGN,
           GATEWAY,
+          "tcp-proxy-service",
           "redis-coord",
           "redis-cache");
     } catch (Exception failure) {

@@ -80,8 +80,8 @@ DO $migration$
 DECLARE definition text; original text; replacement text;
 BEGIN
     SELECT pg_get_functiondef('gs_runtime_family_catalog_installers()'::regprocedure) INTO STRICT definition;
-    original := $needle$        ('1094','V1094__region_commands.sql');$needle$;
-    replacement := left(original,-1)||E',\n'||$entry$        ('1095','V1095__replace_unfinished_region_start.sql');$entry$;
+    original := $needle$        ('1095','V1095__region_actions.sql');$needle$;
+    replacement := left(original,-1)||E',\n'||$entry$        ('1096','V1096__replace_unfinished_region_start.sql');$entry$;
     IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
         RAISE EXCEPTION 'Expected exact predecessor catalog installer registry'; END IF;
     EXECUTE replace(definition,original,replacement);
