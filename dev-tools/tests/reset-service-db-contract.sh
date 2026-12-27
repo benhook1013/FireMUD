@@ -67,7 +67,8 @@ case "$1 $2" in
     if [[ "$FAKE_FAULT" == lost && -s "$FAKE_CHANGES" ]]; then exit 1; fi
     echo -n "$FAKE_QUOTA" ;;
   "get deployment") echo -n "${FAKE_WANTED:-}" ;;
-  "get pods") [[ "$*" != *"-l "* ]] || exit 1; echo -n "${FAKE_PODS:-}" ;;
+  "get pods")
+    if [[ "$*" != *"-l "* || "$FAKE_PODS" == pod/account-service-* ]]; then echo -n "$FAKE_PODS"; fi ;;
   *) echo unexpected >>"$FAKE_CHANGES" ;;
 esac
 SH
