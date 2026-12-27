@@ -511,6 +511,13 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
         .isEqualTo(Outcome.COMMITTED);
 
     assertThat(loseReply).isFalse();
+    var changed = WorldContent.parse(CONTENT.canonicalJson().replace("Test Hall", "Lobby"));
+    assertThatThrownBy(() -> phase.prepare(initial, operation, changed))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> phase.commit(creator, initial, operation, changed, reviewed.digest()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(phase.commit(creator, initial, operation, CONTENT, reviewed.digest()).outcome())
+        .isEqualTo(Outcome.COMMITTED);
     assertCommitted(reviewed);
   }
 

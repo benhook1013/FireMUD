@@ -58,6 +58,39 @@ public final class RegionalSpeedServices implements AutoCloseable {
   }
 
   public static String commandSchema(String schema) throws Exception {
+    // These post-PLAY fixtures start with an empty admission inventory. Install the tables
+    // needed by open and by V1091's settlement check, which V1094 extends in place.
+    var migrations = Path.of("src/main/resources/db/migration");
+    String teardown =
+        prefix(
+            migrations.resolve("V1091__original_new_admitted_teardown.sql"),
+            "CREATE FUNCTION guard_gs_original_new_admitted_teardown()",
+            schema);
+    return prefix(
+            migrations.resolve("V29__canonical_gameplay_binding_inventory_foundation.sql"),
+            "CREATE TABLE game_session_canonical_binding_account_index_obligation",
+            schema)
+        + prefix(
+            migrations.resolve("V1063__original_new_tenant_capacity_execution.sql"),
+            "ALTER TABLE game_session_canonical_binding_transition",
+            schema)
+        + prefix(
+            migrations.resolve("V1066__original_new_admitted_logout_intent.sql"),
+            "CREATE FUNCTION guard_gs_original_new_admitted_logout_intent()",
+            schema)
+        + prefix(
+            migrations.resolve("V1075__canonical_movement_root.sql"),
+            "CREATE FUNCTION gs_guard_canonical_movement_batch()",
+            schema)
+        + prefix(
+            migrations.resolve("V1077__canonical_spatial_effect_barrier.sql"),
+            "CREATE FUNCTION gs_guard_pickup_barrier()",
+            schema)
+        + teardown.substring(teardown.indexOf("CREATE FUNCTION gs_admitted_effects_unsettled("))
+        + regionalTables(schema);
+  }
+
+  private static String regionalTables(String schema) throws Exception {
     return prefix(
             Path.of("src/main/resources/db/migration/V1094__region_commands.sql"),
             "INSERT INTO game_session_runtime_family_classification",

@@ -8,6 +8,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceValues;
 import net.firedevops.firemud.gamedesign.v1.DevCommittedDraftPublishRequest;
 import net.firedevops.firemud.gamedesign.v1.DevCommittedDraftPublishResponse;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftCommitRequest;
@@ -45,6 +46,11 @@ public final class DevReviewedDraftGrpcCodec {
     public ProposalRequest {
       Objects.requireNonNull(content, "content");
       requireOperation(commitOperationId, initial);
+    }
+
+    /** An operation ID and initial receipt alone do not identify the world under review. */
+    public boolean matchesContent(DraftCommitBinding reviewed) {
+      return TemplateConfigSourceValues.content(reviewed).filter(content::equals).isPresent();
     }
   }
 
@@ -144,7 +150,7 @@ public final class DevReviewedDraftGrpcCodec {
 
   public static DevReviewedDraftProposalResponse toResponse(
       ProposalRequest request, DraftCommitBinding proposal) {
-    requireProposal(request.commitOperationId(), request.initial(), proposal);
+    requireProposal(request, proposal);
     return closed(
         DevReviewedDraftProposalResponse.newBuilder()
             .setSchemaVersion(1)
@@ -172,7 +178,7 @@ public final class DevReviewedDraftGrpcCodec {
       throw new IllegalArgumentException("Exact reviewed Draft proposal required", corrupt);
     }
     if (!Arrays.equals(bytes, proposal.canonicalBytes())) throw invalid();
-    requireProposal(request.commitOperationId(), request.initial(), proposal);
+    requireProposal(request, proposal);
     return proposal;
   }
 
@@ -262,6 +268,11 @@ public final class DevReviewedDraftGrpcCodec {
                 initial.source().operationId(),
                 initial.source().registrationRequestId()));
     if (prior.contains(operation)) throw invalid();
+  }
+
+  private static void requireProposal(ProposalRequest request, DraftCommitBinding proposal) {
+    requireProposal(request.commitOperationId(), request.initial(), proposal);
+    if (!request.matchesContent(proposal)) throw invalid();
   }
 
   private static void requireProposal(

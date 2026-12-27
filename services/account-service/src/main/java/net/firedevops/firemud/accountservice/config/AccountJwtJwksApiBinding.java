@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -347,8 +348,14 @@ public final class AccountJwtJwksApiBinding {
           observationCaller == null ? requestTimeout : observationTimeout(observationCaller);
       long responseDeadlineNanos = System.nanoTime() + budget.toNanos();
       try {
+        HttpRequest httpRequest = request.timeout(budget).build();
         HttpResponse<java.io.InputStream> response =
-            client.send(request.timeout(budget).build(), HttpResponse.BodyHandlers.ofInputStream());
+            observationCaller == null
+                ? client.send(httpRequest, HttpResponse.BodyHandlers.ofInputStream())
+                : awaitResponse(
+                    client.sendAsync(httpRequest, HttpResponse.BodyHandlers.ofInputStream()),
+                    observationCaller,
+                    responseDeadlineNanos);
         try (java.io.InputStream body = response.body()) {
           ExecutorService bodyReader =
               Executors.newSingleThreadExecutor(task -> {
@@ -359,13 +366,10 @@ public final class AccountJwtJwksApiBinding {
           Future<byte[]> bodyFuture =
               bodyReader.submit(() -> readBounded(body, MAX_RESPONSE_BYTES));
           try {
-            long remainingNanos = responseDeadlineNanos - System.nanoTime();
-            if (remainingNanos <= 0L) {
-              throw new TimeoutException();
-            }
             ApiResponse complete =
                 new ApiResponse(
-                    response.statusCode(), bodyFuture.get(remainingNanos, TimeUnit.NANOSECONDS));
+                    response.statusCode(),
+                    awaitResponse(bodyFuture, observationCaller, responseDeadlineNanos));
             if (observationCaller != null && call == ApiCall.READ_JWKS_CONFIG_MAP) {
               // The final response must still belong to the operation's credential generation.
               ProtectedState afterRead = recheckProtectedState();
@@ -373,13 +377,10 @@ public final class AccountJwtJwksApiBinding {
               if (!credentialSnapshot.bearerIdentity().equals(afterRead.bearerIdentity())) {
                 throw new BearerRenewedException();
               }
-              observationTimeout(observationCaller);
             }
+            if (observationCaller != null) observationTimeout(observationCaller);
             answered = true;
             return complete;
-          } catch (TimeoutException ex) {
-            bodyFuture.cancel(true);
-            throw new IOException("Kubernetes API response exceeded its deadline");
           } finally {
             bodyReader.shutdownNow();
           }
@@ -393,7 +394,29 @@ public final class AccountJwtJwksApiBinding {
         throw new ApiTransportException();
       }
     } finally {
-      if (!answered) operation.closeClient();
+      if (!answered) {
+        // An abandoned async response may have acquired a stream before its waiter was canceled.
+        // Abort the client so an unconsumed response cannot stall cleanup.
+        if (observationCaller != null) client.shutdownNow();
+        operation.closeClient();
+      }
+    }
+  }
+
+  private static <T> T awaitResponse(Future<T> future, Context caller, long deadlineNanos)
+      throws InterruptedException, ExecutionException, TimeoutException {
+    Context.CancellationListener cancel = ignored -> future.cancel(true);
+    if (caller != null) caller.addListener(cancel, Runnable::run);
+    boolean received = false;
+    try {
+      long remainingNanos = deadlineNanos - System.nanoTime();
+      if (remainingNanos <= 0L) throw new TimeoutException();
+      T response = future.get(remainingNanos, TimeUnit.NANOSECONDS);
+      received = true;
+      return response;
+    } finally {
+      if (caller != null) caller.removeListener(cancel);
+      if (!received) future.cancel(true);
     }
   }
 

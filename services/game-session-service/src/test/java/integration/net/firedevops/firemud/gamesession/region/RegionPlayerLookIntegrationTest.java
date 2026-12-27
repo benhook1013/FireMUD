@@ -191,9 +191,9 @@ class RegionPlayerLookIntegrationTest {
             old.regionId(),
             old.epoch(),
             0);
-    assertThat(attempt(successor)).isEqualTo(Pending.WAIT);
+    assertThat(attempt(successor)).isEqualTo(Pending.WAIT_INHERITED);
     seal();
-    assertThat(attempt(successor)).isEqualTo(Pending.WAIT);
+    assertThat(attempt(successor)).isEqualTo(Pending.WAIT_INHERITED);
     verifyNoInteractions(client);
     finishRefusedStep();
     assertThat(attempt(successor)).isInstanceOf(View.class);
@@ -380,7 +380,7 @@ class RegionPlayerLookIntegrationTest {
     db.execute("UPDATE gs_command_actor SET last_settled_sequence = ?", sequence);
   }
 
-  private static ResolveRegionLookResponse answer(ResolveRegionLookRequest request) {
+  static ResolveRegionLookResponse answer(ResolveRegionLookRequest request) {
     var floor = request.getFloor().toBuilder().setRoomInstanceId(102);
     var read = LookRead.newBuilder().setFloor(floor).setPlayer(request.getPlayer());
     return ResolveRegionLookResponse.newBuilder()
