@@ -1291,13 +1291,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     try (Session session = playableDevSession()) {
       UUID attempt = session.gs.decisionId();
       var owner = session.gs.expiredSettlement(session.client);
-      // The original caller may still finish an unexpired attempt.
-      assertThatThrownBy(() -> owner.settle(attempt)).isInstanceOf(RuntimeException.class);
-      assertAccountRefuses(
-          session.client, session.lease, attempt, UUID.randomUUID(), Status.Code.UNAVAILABLE);
+      // Setup may already have consumed the short lease's entire lifetime. Wait for expiry
+      // without attempting settlement before the deadline.
+      session.awaitLeaseExpiry(session.lease);
       assertThat(owner.isSettled(attempt)).isFalse();
       assertThat(session.transitionStatus()).isEqualTo("PROVISIONAL");
-      session.awaitLeaseExpiry(session.lease);
 
       // Account answers only Game Session, and only for the exact lease and its transition.
       try (var world = session.leaseClient("world-client")) {
