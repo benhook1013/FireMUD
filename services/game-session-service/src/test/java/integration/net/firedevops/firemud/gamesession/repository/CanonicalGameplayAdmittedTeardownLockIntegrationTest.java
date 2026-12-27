@@ -73,4 +73,55 @@ class CanonicalGameplayAdmittedTeardownLockIntegrationTest {
       holder.rollback();
     }
   }
+
+  @Test
+  void expiredDecisionAndCompletionReleaseInventoryClockAfterTransitionLockTimeout()
+      throws Exception {
+    try (var caller =
+            DriverManager.getConnection(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+        var holder =
+            DriverManager.getConnection(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+        var independent =
+            DriverManager.getConnection(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())) {
+      var sql = DSL.using(caller, SQLDialect.POSTGRES);
+      sql.execute(
+          "CREATE TABLE game_session_canonical_binding_inventory_clock"
+              + " (singleton_id INTEGER PRIMARY KEY, inventory_revision NUMERIC)");
+      sql.execute("INSERT INTO game_session_canonical_binding_inventory_clock VALUES (1, 0)");
+      sql.execute(
+          "CREATE TABLE game_session_canonical_binding_transition (transition_id UUID PRIMARY KEY)");
+      UUID blocked = UUID.randomUUID();
+      sql.execute("INSERT INTO game_session_canonical_binding_transition VALUES (?)", blocked);
+      holder.setAutoCommit(false);
+      DSL.using(holder, SQLDialect.POSTGRES)
+          .execute(
+              "SELECT 1 FROM game_session_canonical_binding_transition WHERE transition_id=? FOR UPDATE",
+              blocked);
+      sql.execute("SET statement_timeout = '7s'");
+      var owner = new ExpiredGameplayAdmissionSettlementRepository(sql);
+      var work = org.mockito.Mockito.mock(ExpiredGameplayAdmissionSettlementRepository.Work.class);
+      org.mockito.Mockito.when(work.transitionId()).thenReturn(blocked);
+      var unrelated = DSL.using(independent, SQLDialect.POSTGRES);
+      unrelated.execute("SET lock_timeout = '100ms'");
+      for (Runnable operation :
+          java.util.List.<Runnable>of(() -> owner.decide(blocked), () -> owner.complete(work))) {
+        assertThatThrownBy(operation::run)
+            .isInstanceOfSatisfying(
+                DataAccessException.class,
+                failure -> assertThat(failure.sqlState()).isEqualTo("55P03"));
+        assertThat(
+                unrelated
+                    .fetchSingle(
+                        "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
+                            + " WHERE singleton_id=1 FOR UPDATE")
+                    .get(0, Integer.class))
+            .isZero();
+        assertThat(sql.fetchSingle("SHOW lock_timeout").get(0, String.class)).isEqualTo("0");
+      }
+      holder.rollback();
+    }
+  }
 }
