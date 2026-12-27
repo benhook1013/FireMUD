@@ -739,7 +739,9 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
   private record LineageLoanState(boolean autoCommit, int isolation, boolean readOnly) {
     private static LineageLoanState read(Connection connection) throws SQLException {
       return new LineageLoanState(
-          connection.getAutoCommit(), connection.getTransactionIsolation(), connection.isReadOnly());
+          connection.getAutoCommit(),
+          connection.getTransactionIsolation(),
+          connection.isReadOnly());
     }
   }
 
