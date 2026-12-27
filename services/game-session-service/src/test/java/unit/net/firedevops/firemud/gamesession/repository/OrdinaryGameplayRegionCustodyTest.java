@@ -134,6 +134,53 @@ class OrdinaryGameplayRegionCustodyTest {
   }
 
   @Test
+  void staleRenewalLossCannotClearTheReplacementGrantsLossMarker() throws Exception {
+    var held = custody(transfers, Duration.ofMillis(20));
+    var original = installation(first, grant(), true);
+    var replacement = installation(second, grant(), true);
+    var third = UUID.randomUUID();
+    var oldReadEntered = new CountDownLatch(1);
+    var finishOldRead = new CountDownLatch(1);
+    var oldRenewal = new java.util.concurrent.atomic.AtomicReference<Thread>();
+    when(owner.installForTransition(null, first, request, transfers, deadline))
+        .thenReturn(original);
+    when(owner.installForTransition(original, second, request, null, deadline))
+        .thenThrow(new IllegalStateException("Original lease unavailable"));
+    when(owner.installForTransition(null, second, request, transfers, deadline))
+        .thenReturn(replacement);
+    when(owner.installForTransition(replacement, third, request, null, deadline))
+        .thenThrow(new IllegalStateException("Replacement lease unavailable"));
+    when(owner.installForTransition(null, third, request, transfers, deadline))
+        .thenThrow(new IllegalStateException("Replacement transfer refused"));
+    doThrow(new IllegalStateException("Original renewal unavailable"))
+        .when(owner)
+        .renewRegionGrant(original);
+    when(owner.isRegionGrantLive(original, Long.MAX_VALUE))
+        .thenAnswer(ignored -> {
+          oldRenewal.set(Thread.currentThread());
+          oldReadEntered.countDown();
+          assertThat(finishOldRead.await(5, TimeUnit.SECONDS)).isTrue();
+          return false;
+        });
+    when(owner.isRegionGrantLive(original, deadline)).thenReturn(false);
+    when(owner.isRegionGrantLive(replacement, deadline)).thenReturn(false);
+
+    held.install(identity, first, request, deadline);
+    try {
+      assertThat(oldReadEntered.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(held.install(identity, second, request, deadline)).isSameAs(replacement);
+      assertThatThrownBy(() -> held.install(identity, third, request, deadline))
+          .hasMessage("Replacement transfer refused");
+      assertThat(held.serving(Region.of(identity))).isEmpty();
+    } finally {
+      finishOldRead.countDown();
+    }
+    oldRenewal.get().join(5_000);
+    assertThat(oldRenewal.get().isAlive()).isFalse();
+    assertThat(held.serving(Region.of(identity))).isEmpty();
+  }
+
+  @Test
   void heldRegionsTakeTurnsToRenew() throws Exception {
     var held = custody(null, Duration.ofMillis(20));
     var renewed = java.util.concurrent.ConcurrentHashMap.<Installation>newKeySet();
