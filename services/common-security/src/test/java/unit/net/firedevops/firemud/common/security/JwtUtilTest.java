@@ -6,10 +6,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jws;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.UnsupportedJwtException;
+import io.jsonwebtoken.security.Keys;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -24,6 +29,25 @@ class JwtUtilTest {
 
     assertEquals("demo", payload.getSubject());
     assertEquals("admin", payload.get("role"));
+  }
+
+  @Test
+  void rejectsCompressedSignedTokens() {
+    String secret = "mysecretkey123456789012345678901";
+    JwtUtil util = new JwtUtil(secret, 3600000L);
+    var key = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+
+    for (var algorithm : List.of(Jwts.ZIP.DEF, Jwts.ZIP.GZIP)) {
+      String token =
+          Jwts.builder()
+              .subject("demo")
+              .claim("role", "admin")
+              .expiration(Date.from(Instant.now().plusSeconds(60)))
+              .compressWith(algorithm)
+              .signWith(key)
+              .compact();
+      assertThrows(UnsupportedJwtException.class, () -> util.parseToken(token));
+    }
   }
 
   @Test

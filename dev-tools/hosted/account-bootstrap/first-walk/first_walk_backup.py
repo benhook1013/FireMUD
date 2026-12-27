@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import subprocess
 import tarfile
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -11,7 +12,7 @@ from pathlib import PurePosixPath
 import first_walk_layout as layout
 import first_walk_update as updates
 from first_walk_keys import lifecycle_objects
-from first_walk_release import applied_migrations, conflicts, image_migrations
+from first_walk_release import applied_migrations, image_migrations
 from kind_native_backing import require, write_private
 
 _SCHEMA = "firemud-playable-backup/v1"
@@ -88,9 +89,12 @@ def restore(tool, source, *, keep=None):
     if facts["version"] != images["head"]:
         require("local" in images, "This backup is from another version than the installed one")
         for service in layout.DATABASES:
-            require(not conflicts(_read(facts["migrations"][service]),
-                                  image_migrations(images["local"][service], tool.runner)),
-                    f"The installed version can't run on this backup, because {service}'s migrations differ")
+            applied = _read(facts["migrations"][service])
+            packaged = image_migrations(images["local"][service], tool.runner)
+            reasons = updates.world_conflicts(service, applied, packaged)
+            if reasons:
+                raise RuntimeError(f"The installed version can't run on this backup, because {service}'s migrations differ. "
+                                   + ", ".join(reasons))
     require(_only_data(source / _DATA), "The backup's data holds something that a backup never has")
     require(tool.cluster.data_can_be_copied(facts["bytes"]), "The node has too little free disk space for the backup")
     if keep is not None:
@@ -98,15 +102,37 @@ def restore(tool, source, *, keep=None):
         backup(tool, keep, before_restore=True)
     tool.out(f"restore: putting back the world of {facts['at']}")
     tool.out("restore: old passwords, accounts blocked since then and sign-ins ended since then come back with it")
-    tool.cluster.load_copy(source / _DATA)
-    if not tool.cluster.copy_is_whole():
-        tool.cluster.forget_copy()
+    slot = 1 if tool.journal.restore_slot() == 0 else 0
+    tool.cluster.load_copy(source / _DATA, slot)
+    if not tool.cluster.copy_is_whole(slot):
+        tool.cluster.forget_restore(slot)
         raise RuntimeError("The backup misses a part of the data. Nothing was changed")
-    updates.write_before(tool)
-    tool.journal.attempt(updates.STEP)  # If this is cut off, the next command finishes it.
-    updates.put_back(tool)
+    tool.journal.attempt_restore(slot)
+    finish_restore(tool)
     tool.reregister()
     tool.out(f"restore: finished. Before players come back, repeat every block and password change made since {facts['at']}")
+
+
+def finish_restore(tool):
+    """Repeat from the same complete copy until the installed services have started on it."""
+    slot = tool.journal.restore_slot()
+    require(slot is not None and tool.cluster.copy_is_whole(slot),
+            "The staged restore is incomplete. Supply a complete backup with restore --from DIR --discard-current")
+    with tool.registration.everything_stops():
+        tool.cluster.stop(layout.WORLD)
+        tool.stop_services()
+        tool.cluster.stop(*layout.BACKING)
+        tool.cluster.copy_back(slot)
+        tool.journal.registration = None
+        tool.cluster.start(*layout.BACKING)
+        updates.mark_restored(tool.cluster)
+        tool.start_services()
+    tool.journal.finish("restore", {})
+    try:
+        for previous in (0, 1):
+            tool.cluster.forget_restore(previous)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        tool.out("restore: a staged copy remains in the node. The next restore removes it")
 
 
 def _only_data(path):

@@ -2,6 +2,7 @@ package net.firedevops.firemud.worldmanagement.tenant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 
 import java.net.URI;
 import java.net.URLEncoder;
@@ -78,12 +79,43 @@ final class OrdinaryFirstWalkBrowser implements AutoCloseable {
     return value;
   }
 
-  /** Logs out on the page. The cookies it was given can stay usable for a moment longer. */
-  void logOut() throws Exception {
-    var response =
-        send(signedIn("/logout").header("Idempotency-Key", UUID.randomUUID().toString()), body());
-    assertThat(response.statusCode()).as(response.body()).isIn(200, 202);
+  /** The page clears its cookie while Account waits out any outstanding issuance. */
+  void logOut(String cookie) throws Exception {
+    var logoutId = UUID.randomUUID().toString();
+    boolean ended = logoutEnded(logoutId);
     assertThat(send(signedIn("/bootstrap/worlds"), null).statusCode()).isEqualTo(401);
+
+    var revoke =
+        HttpRequest.newBuilder(
+                URI.create("http://localhost:" + port + "/ws/game/connect-token/revoke"))
+            .timeout(Duration.ofSeconds(20))
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-CSRF-Token", requestId)
+            .POST(HttpRequest.BodyPublishers.noBody())
+            .build();
+    var revoked = client.send(revoke, HttpResponse.BodyHandlers.discarding());
+    assertThat(revoked.statusCode()).isEqualTo(204);
+    assertThat(revoked.headers().firstValue("Set-Cookie").orElseThrow())
+        .contains(COOKIE + ";", "Max-Age=0", "Path=/ws/game");
+
+    if (!ended) {
+      await()
+          .atMost(Duration.ofSeconds(45))
+          .pollInterval(Duration.ofSeconds(2))
+          .until(() -> logoutEnded(logoutId));
+    }
+  }
+
+  private boolean logoutEnded(String logoutId) throws Exception {
+    var response = send(signedIn("/logout").header("Idempotency-Key", logoutId), body());
+    assertThat(response.statusCode()).isIn(200, 202);
+    var result = JSON.readTree(response.body());
+    assertThat(result.path("status").textValue()).isEqualTo("SUCCESS");
+    var ended = result.path("data").path("ended");
+    assertThat(ended.isBoolean()).isTrue();
+    assertThat(ended.booleanValue()).isEqualTo(response.statusCode() == 200);
+    return ended.booleanValue();
   }
 
   OrdinaryFirstWalkCluster.Connection open(String cookie) {

@@ -5,6 +5,8 @@ import lombok.Data;
 
 @Data
 public class TickEffect {
+  public static final String ENTITY_DISPATCHED = "ENTITY_DISPATCHED";
+
   private Long id;
   private String effectId;
   private String tickBatchId;
@@ -17,4 +19,8 @@ public class TickEffect {
   private Instant completedAt;
   private String failureCode;
   private String failureMessage;
+
+  public boolean entityDispatched() {
+    return ENTITY_DISPATCHED.equals(status);
+  }
 }

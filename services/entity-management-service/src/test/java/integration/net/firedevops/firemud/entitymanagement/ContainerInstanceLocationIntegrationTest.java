@@ -15,6 +15,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import net.firedevops.firemud.common.security.GameplaySessionAttestationClaims;
 import net.firedevops.firemud.common.security.GameplaySessionAttestationService;
 import net.firedevops.firemud.common.security.SessionContext;
@@ -29,6 +30,8 @@ import net.firedevops.firemud.entitymanagement.repository.ItemStackRepository;
 import net.firedevops.firemud.entitymanagement.service.ContainerService;
 import net.firedevops.firemud.entitymanagement.service.InventoryService;
 import net.firedevops.firemud.entitymanagement.service.impl.EntityManagementGrpcService;
+import net.firedevops.firemud.entitymanagement.v1.ApplyActorConditionRequest;
+import net.firedevops.firemud.entitymanagement.v1.ApplyActorConditionResponse;
 import net.firedevops.firemud.entitymanagement.v1.DropItemToRoomRequest;
 import net.firedevops.firemud.entitymanagement.v1.DropItemToRoomResponse;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
@@ -350,8 +353,66 @@ class ContainerInstanceLocationIntegrationTest {
     var first = drop(request);
     assertThat(first.hasRoomGroundItem()).as(first.toString()).isTrue();
     assertThat(drop(request)).isEqualTo(first);
+    var resumed = drop(request.toBuilder().setSessionAttestation("resumed").build());
+    assertThat(resumed.getError().getCode()).isEqualTo("INVALID_ARGUMENT");
+    assertThat(resumed.hasRoomGroundItem()).isFalse();
     assertThat(drop(request.toBuilder().setSessionAttestation("renewed").build())).isEqualTo(first);
     assertSingleDrop();
+  }
+
+  @Test
+  void conditionReplayReturnsOriginalResultOnlyForTheOriginalExpiry() {
+    var request = conditionRequest();
+    var first = apply(request);
+    assertThat(first.hasActiveCondition()).as(first.toString()).isTrue();
+    assertThat(first.getActiveCondition().getExpiresAt()).isEqualTo(request.getExpiresAt());
+    var changed = apply(request.toBuilder().setExpiresAt("2099-04-24T00:00:06Z").build());
+    assertThat(changed.getError().getCode()).isEqualTo("INVALID_ARGUMENT");
+    assertThat(changed.hasActiveCondition()).isFalse();
+    // Simulate the expiry job deleting the live condition before the acknowledgement is retried.
+    assertThat(
+            jdbcTemplate.update(
+                "DELETE FROM actor_active_conditions WHERE tenant_id = ?", tenantId))
+        .isOne();
+    assertThat(apply(request.toBuilder().setSessionAttestation("renewed").build()))
+        .isEqualTo(first);
+  }
+
+  @Test
+  void expiredFirstApplicationCannotReportSuccessOrConsumeTheEffect() {
+    var request = conditionRequest().toBuilder().setExpiresAt("2000-01-01T00:00:00Z").build();
+    var response = apply(request);
+    assertThat(response.getError().getCode()).isEqualTo("INVALID_ARGUMENT");
+    assertThat(response.hasActiveCondition()).isFalse();
+    assertThat(
+            jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM actor_active_conditions WHERE tenant_id = ?",
+                Long.class,
+                tenantId))
+        .isZero();
+    assertThat(
+            jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM entity_mutation_effects WHERE tenant_id = ?",
+                Long.class,
+                tenantId))
+        .isZero();
+  }
+
+  private ApplyActorConditionRequest conditionRequest() {
+    var actor = attestedActor();
+    return ApplyActorConditionRequest.newBuilder()
+        .setTenantId(tenantId.toString())
+        .setCharacterId(actor.getId().toString())
+        .setGameInstanceId(GAME_INSTANCE_ID)
+        .setPlayableStateScope(PLAYABLE_STATE_SCOPE)
+        .setSessionAttestation("attestation")
+        .setConditionKey("blocking")
+        .setStackCount(1)
+        .setSourceType("ACTION_STATE")
+        .setSourceId(UUID.randomUUID().toString())
+        .setExpiresAt("2099-04-24T00:00:05Z")
+        .setEffectPayloadJson("{\"modifiers\":[]}")
+        .build();
   }
 
   @Test
@@ -388,19 +449,14 @@ class ContainerInstanceLocationIntegrationTest {
     assertSingleDrop();
   }
 
-  private DropItemToRoomRequest stackDrop() {
+  private Character attestedActor() {
     Character actor = characterRepository.save(character("Alice"));
-    Item item = ordinaryItem("Torches");
-    item.setStackable(true);
-    Long itemId = itemRepository.save(item).getId();
-    inventoryService.addItem(
-        tenantId, actor.getId(), GAME_INSTANCE_ID, PLAYABLE_STATE_SCOPE, itemId, 3);
     Mockito.when(attestations.requireValid(Mockito.anyString()))
-        .thenReturn(
+        .thenAnswer(call ->
             new GameplaySessionAttestationClaims(
                 "GAMEPLAY_SESSION",
                 tenantId.toString(),
-                "41",
+                "resumed".equals(call.getArgument(0)) ? "43" : "42",
                 actor.getAccountId().toString(),
                 actor.getId().toString(),
                 GAME_INSTANCE_ID,
@@ -409,6 +465,16 @@ class ContainerInstanceLocationIntegrationTest {
                 "production",
                 "17",
                 "SHARED"));
+    return actor;
+  }
+
+  private DropItemToRoomRequest stackDrop() {
+    Character actor = attestedActor();
+    Item item = ordinaryItem("Torches");
+    item.setStackable(true);
+    Long itemId = itemRepository.save(item).getId();
+    inventoryService.addItem(
+        tenantId, actor.getId(), GAME_INSTANCE_ID, PLAYABLE_STATE_SCOPE, itemId, 3);
     return DropItemToRoomRequest.newBuilder()
         .setTenantId(tenantId.toString())
         .setCharacterId(actor.getId().toString())
@@ -422,16 +488,23 @@ class ContainerInstanceLocationIntegrationTest {
         .build();
   }
 
+  private ApplyActorConditionResponse apply(ApplyActorConditionRequest request) {
+    return invoke(observer -> grpc.applyActorCondition(request, observer));
+  }
+
   private DropItemToRoomResponse drop(DropItemToRoomRequest request) {
+    return invoke(observer -> grpc.dropItemToRoom(request, observer));
+  }
+
+  private <T> T invoke(Consumer<StreamObserver<T>> rpc) {
     SessionContext.setContext(
         "test-account", List.of(), Map.of(), true, "game-session-service", "test-instance");
     try {
-      var result = new AtomicReference<DropItemToRoomResponse>();
-      grpc.dropItemToRoom(
-          request,
+      var result = new AtomicReference<T>();
+      rpc.accept(
           new StreamObserver<>() {
             @Override
-            public void onNext(DropItemToRoomResponse response) {
+            public void onNext(T response) {
               result.set(response);
             }
 
