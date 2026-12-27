@@ -1393,6 +1393,11 @@ public class AccountServiceImpl implements AccountService {
                 throw new AuthenticationException(
                     "CONNECT_SCOPE_MISMATCH", STALE_CONNECT_SCOPE_MESSAGE);
               }
+              requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
+              // Revalidate the original prepared membership and entitlement after the final
+              // target read. The committed token does not itself prove current authority.
+              requireBootstrapCharacterAuthority(
+                  consumers, scope, prepared, observeBootstrapCharacterSource(consumers, prepared));
               requireCanonicalScopeFresh(consumers, scope);
               requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
             });
