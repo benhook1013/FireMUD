@@ -14,6 +14,12 @@ CREATE TABLE account_gameplay_admission_expiry_settlements (
     settled_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+-- The expiry guard checks across tenants because the original lease binds the request and
+-- transition, not a tenant column. Index only still-held or admitted capacity.
+CREATE INDEX account_capacity_reservation_expiry_guard_idx
+    ON account_tenant_capacity_reservations (request_id, admission_id)
+    WHERE state IN ('RESERVED', 'FINALIZED');
+
 -- [jooq ignore start]
 CREATE FUNCTION account_gameplay_admission_expiry_settlement_guard() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
