@@ -58,6 +58,7 @@ final class CanonicalGameplayIssuerBindingLocalRetirementOperationRepository {
     CanonicalGameplayIssuerBindingLocalRetirementOperation prepared =
         dsl.transactionResult(configuration -> {
           DSLContext transaction = org.jooq.impl.DSL.using(configuration);
+          CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
           CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
           CanonicalGameplayIssuerCleanupSource currentSource =
               CanonicalGameplayBindingInventoryRepository.readIssuerCleanupSourceInTransaction(
@@ -456,6 +457,7 @@ final class CanonicalGameplayIssuerBindingLocalRetirementOperationRepository {
     CanonicalGameplayIssuerBindingLocalRetirementOperation completed =
         dsl.transactionResult(configuration -> {
           DSLContext transaction = org.jooq.impl.DSL.using(configuration);
+          CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
           CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
           CanonicalGameplayIssuerBindingLocalReleaseOperation release = expected.release();
           CanonicalGameplayIssuerCleanupSource source =
