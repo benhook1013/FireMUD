@@ -1194,7 +1194,12 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         coordinator(account, jwks, capacityClient, CLOCK)
             .reportingSteps(steps)
             .completeOriginalNew(
-                decision, originalLoginJwt, regionInstallation, 120_000L, deadline, capacityRequest);
+                decision,
+                originalLoginJwt,
+                regionInstallation,
+                120_000L,
+                deadline,
+                capacityRequest);
   }
 
   /** The issuer owners as ordinary admission composes them, for this admission's own barrier. */
