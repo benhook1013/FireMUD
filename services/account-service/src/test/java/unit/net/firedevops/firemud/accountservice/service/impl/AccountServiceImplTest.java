@@ -4136,6 +4136,71 @@ class AccountServiceImplTest {
     verifyNoInteractions(accountTenantMembershipRepository, accountAuditOutboxRepository);
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void issueConnectTokenChecksExpiryAfterTheFinalPublishedTargetRead(boolean expires) {
+    var f = canonicalJoinFixture();
+    f.joined.set(true);
+    var issuedAt = Instant.parse(f.scope.evaluatedAt()).plusSeconds(1);
+    var expiresAt = issuedAt.plusSeconds(10);
+    var finalRead = new AtomicBoolean();
+    var issuerReturned = new AtomicBoolean();
+    Clock clock = org.mockito.Mockito.mock(Clock.class);
+    when(clock.instant()).thenAnswer(ignored -> expires && finalRead.get() ? expiresAt : issuedAt);
+    f.compose(clock);
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              if (issuerReturned.get()) finalRead.set(true);
+              return f.resolve(invocation.getArgument(0), f.target);
+            })
+        .when(f.targets)
+        .resolvePublishedRealmAdmissionTarget(org.mockito.ArgumentMatchers.any());
+    var issuer =
+        org.mockito.Mockito.mock(
+            net.firedevops.firemud.accountservice.service.session.AccountConnectTokenIssuanceOwner
+                .class);
+    var original =
+        new net.firedevops.firemud.accountservice.dto.ConnectTokenResult(
+            f.scope.accountId(),
+            f.scope.tenantId(),
+            f.scope.gameInstanceId(),
+            f.scope.realmSlug(),
+            f.scope.connectScopeId(),
+            "retained-token",
+            f.requestId,
+            issuedAt.toString(),
+            expiresAt.toString(),
+            false);
+    when(issuer.issue(
+            org.mockito.ArgumentMatchers.eq(f.scope),
+            org.mockito.ArgumentMatchers.eq(f.requestId),
+            org.mockito.ArgumentMatchers.any(Runnable.class)))
+        .thenAnswer(invocation -> {
+          issuerReturned.set(true);
+          invocation.getArgument(2, Runnable.class).run();
+          return original;
+        });
+    service.setConnectTokenIssuanceOwner(issuer);
+    var request = new ConnectTokenRequest(f.scope.connectScopeId(), f.requestId);
+
+    if (expires) {
+      assertEquals(
+          "RESPONSE_RECOVERY_EXPIRED",
+          assertThrows(
+                  AuthenticationException.class,
+                  () -> service.issueConnectToken(f.bootstrap, request))
+              .getCode());
+    } else {
+      assertSame(original, service.issueConnectToken(f.bootstrap, request));
+    }
+    assertTrue(finalRead.get());
+    org.mockito.Mockito.verify(issuer)
+        .issue(
+            org.mockito.ArgumentMatchers.eq(f.scope),
+            org.mockito.ArgumentMatchers.eq(f.requestId),
+            org.mockito.ArgumentMatchers.any(Runnable.class));
+  }
+
   @Test
   void issueConnectTokenValidatesCanonicalScopeThenRefusesWithoutAnInstalledIssuer() {
     var f = canonicalJoinFixture();

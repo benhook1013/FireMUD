@@ -34,6 +34,7 @@ import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnv
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.GameplayConnectSource;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.TenantBillingCutoff;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
@@ -91,6 +92,18 @@ public final class AccountConnectTokenIssuanceOwner {
   }
 
   public ConnectTokenResult issue(CanonicalJoinScopeV2 scope, String requestId) {
+    return issue(scope, requestId, () -> {});
+  }
+
+  /** Final owner checks run outside SQL, before the last current Gateway opening is observed. */
+  public ConnectTokenResult issue(
+      CanonicalJoinScopeV2 scope, String requestId, Runnable beforeExposure) {
+    Objects.requireNonNull(beforeExposure);
+    if (TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isSynchronizationActive()) {
+      throw new AuthenticationException(
+          "AUTH_UNAVAILABLE", "Connect-token issuance requires no ambient SQL transaction");
+    }
     final Lookup request;
     try {
       request =
@@ -104,17 +117,39 @@ public final class AccountConnectTokenIssuanceOwner {
     try {
       Claimed claimed =
           Objects.requireNonNull(transaction.execute(status -> claim(request, replayFence)));
-      if (claimed.stored() != null) return answer(scope, requestId, claimed.stored(), true);
-
-      Candidate candidate = sign(scope, requestId, replayFence, claimed);
-      return Objects.requireNonNull(
-          transaction.execute(status -> commit(scope, request, replayFence, claimed, candidate)));
+      final ConnectTokenResult result;
+      if (claimed.stored() != null) {
+        result = answer(scope, requestId, claimed.stored(), true);
+      } else {
+        Candidate candidate = sign(scope, requestId, replayFence, claimed);
+        result =
+            Objects.requireNonNull(
+                transaction.execute(
+                    status -> commit(scope, request, replayFence, claimed, candidate)));
+      }
+      return finishExposure(result, replayFence, beforeExposure, readiness);
     } catch (AuthenticationException outcome) {
       throw outcome;
     } catch (RuntimeException unavailable) {
       throw new AuthenticationException(
           "AUTH_UNAVAILABLE", "Connect-token issuance is unavailable; retry", unavailable);
     }
+  }
+
+  static ConnectTokenResult finishExposure(
+      ConnectTokenResult result,
+      long replayFence,
+      Runnable beforeExposure,
+      AccountConnectTokenReplayReadiness readiness) {
+    // The SQL result is retained. Source/target checks can take time, and Gateway may close or
+    // advance while they run. Observe its opening only after those checks, for either result.
+    beforeExposure.run();
+    if (readiness.requireOpenFence() != replayFence) {
+      throw new AuthenticationException(
+          "CONNECT_REPLAY_PROTECTION_UNAVAILABLE",
+          "Browser connections are not open yet; retry later");
+    }
+    return result;
   }
 
   private Claimed claim(Lookup request, long replayFence) {

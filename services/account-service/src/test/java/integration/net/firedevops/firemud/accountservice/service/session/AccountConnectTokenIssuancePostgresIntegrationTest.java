@@ -25,6 +25,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.account.v1.AuthenticateRequest;
 import net.firedevops.firemud.account.v1.AuthenticateResponse;
 import net.firedevops.firemud.account.v1.FirstPartyConnectLogin;
@@ -68,6 +69,8 @@ import net.firedevops.firemud.common.security.JwtUtil;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -248,6 +251,46 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void currentReadinessMustStillAuthorizeFreshAndStoredResponses(boolean replay) throws Exception {
+    try (var stack = new Stack(Clock.systemUTC())) {
+      stack.readiness("OPEN", FENCE);
+      var original = replay ? stack.issuer.issue(stack.scope, "crossed-fence") : null;
+      var reads = new AtomicInteger();
+      var gate =
+          new AccountConnectTokenReplayReadiness(() -> {
+            reads.incrementAndGet();
+            return stack.client.connect(ByteArrayCodec.INSTANCE);
+          });
+      var observed = stack.issuer(Clock.systemUTC(), 30_000L, gate);
+      assertThatThrownBy(() ->
+              observed.issue(
+                  stack.scope,
+                  "crossed-fence",
+                  () -> {
+                    assertThat(
+                            org.springframework.transaction.support
+                                .TransactionSynchronizationManager.isActualTransactionActive())
+                        .isFalse();
+                    assertThat(stack.operations()).isEqualTo(1);
+                    stack.readiness("OPEN", FENCE + 1);
+                  }))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              failure ->
+                  assertThat(failure.getCode()).isEqualTo("CONNECT_REPLAY_PROTECTION_UNAVAILABLE"));
+      assertThat(reads.get()).isEqualTo(2);
+      assertThat(stack.operations()).isEqualTo(1);
+      // The advanced opening cannot get a replacement under the same request identity.
+      assertRefused(stack, "crossed-fence", "RESPONSE_RECOVERY_EXPIRED");
+      assertThat(stack.operations()).isEqualTo(1);
+      if (original != null) {
+        stack.assertTokenNotStoredInTheClear(original.connectToken());
+      }
+    }
+  }
+
   @Test
   void answerEndsWithTheToken() throws Exception {
     try (var stack = new Stack(Clock.systemUTC())) {
@@ -413,6 +456,14 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
     }
 
     private AccountConnectTokenIssuanceOwner issuer(Clock clock, long lifetimeMs) {
+      return issuer(
+          clock,
+          lifetimeMs,
+          new AccountConnectTokenReplayReadiness(() -> client.connect(ByteArrayCodec.INSTANCE)));
+    }
+
+    private AccountConnectTokenIssuanceOwner issuer(
+        Clock clock, long lifetimeMs, AccountConnectTokenReplayReadiness readiness) {
       return new AccountConnectTokenIssuanceOwner(
           sources.accounts,
           tokens,
@@ -421,7 +472,7 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
           memberships,
           original.signerFixture.signer,
           cryptography,
-          new AccountConnectTokenReplayReadiness(() -> client.connect(ByteArrayCodec.INSTANCE)),
+          readiness,
           sources.manager,
           lifetimeMs,
           clock);
