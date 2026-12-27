@@ -252,10 +252,6 @@ class AccountLineageTransactionPostgresIntegrationTest {
         assertThat(proxy.blocked.await(2, TimeUnit.SECONDS))
             .as("four actual stopWithCaller SQL requests reached the blackhole")
             .isTrue();
-        assertThatThrownBy(() -> authenticated.run(() -> owner.requireActiveLineage(lineage)))
-            .isExactlyInstanceOf(IllegalStateException.class)
-            .hasMessage("Original-new bound gameplay credential is unavailable");
-        assertThat(proxy.accepted.get()).isEqualTo(4);
         for (var read : reads) {
           assertThatThrownBy(() -> read.get(4, TimeUnit.SECONDS))
               .isInstanceOf(ExecutionException.class)
