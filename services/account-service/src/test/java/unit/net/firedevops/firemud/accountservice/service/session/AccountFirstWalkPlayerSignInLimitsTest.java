@@ -221,15 +221,18 @@ final class AccountFirstWalkPlayerSignInLimitsTest {
         catchThrowableOfType(
             AuthenticationException.class,
             () ->
-                limits.signIn(
-                    address,
-                    Transport.TCP_PROXY,
-                    name,
-                    () -> {
-                      checks++;
-                      if (denial != null) throw new AuthenticationException(denial, "Denied");
-                      return "signed in";
-                    }));
+                assertThat(
+                        limits.signIn(
+                            address,
+                            Transport.TCP_PROXY,
+                            name,
+                            () -> {
+                              checks++;
+                              if (denial != null)
+                                throw new AuthenticationException(denial, "Denied");
+                              return "signed in";
+                            }))
+                    .isEqualTo("signed in"));
     return refusal == null ? "signed in" : refusal.getCode();
   }
 
