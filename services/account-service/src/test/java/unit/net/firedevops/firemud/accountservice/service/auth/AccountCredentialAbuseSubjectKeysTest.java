@@ -105,6 +105,22 @@ class AccountCredentialAbuseSubjectKeysTest {
   }
 
   @Test
+  void existingTabbedUsernamesKeepAnOpaqueDistinctCanonicalSubject() {
+    try (var key = key("test-key")) {
+      var keys = new AccountCredentialAbuseSubjectKeys("login-v1", key);
+      var tabbed = keys.candidate("tab\tname", 7);
+      var alias = keys.candidate(" TAB\tNAME ", 7);
+      var spaced = keys.candidate("tab name", 7);
+      assertThat(tabbed.redisKey()).isEqualTo(alias.redisKey()).isNotEqualTo(spaced.redisKey());
+      assertThat(tabbed.collisionWitness())
+          .isEqualTo(alias.collisionWitness())
+          .isNotEqualTo(spaced.collisionWitness());
+      assertThat(tabbed.redisKey()).doesNotContain("tab", "name", "\t");
+      assertThat(tabbed.collisionWitness()).doesNotContain("tab", "name", "\t");
+    }
+  }
+
+  @Test
   void rejectsAmbiguousAddressAndIdentifierShapesBeforeMapping() {
     try (var key = key("test-key")) {
       var keys = new AccountCredentialAbuseSubjectKeys("login-v1", key);

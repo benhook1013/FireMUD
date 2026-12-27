@@ -107,7 +107,8 @@ public final class AccountPlayerSignInLimits {
   private static String canonical(String candidate) {
     try {
       String name = EmailCanonicalization.normalize(candidate);
-      if (name.length() <= MAX_CANDIDATE && name.chars().noneMatch(Character::isISOControl)) {
+      if (name.length() <= MAX_CANDIDATE
+          && !AccountCredentialAbuseSubjectKeys.hasUnsupportedCandidateControl(name)) {
         return name;
       }
     } catch (IllegalArgumentException malformed) {
