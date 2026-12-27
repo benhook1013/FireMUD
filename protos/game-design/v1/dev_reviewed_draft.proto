@@ -6,8 +6,9 @@ option java_package = "net.firedevops.firemud.gamedesign.v1";
 option java_multiple_files = true;
 
 // Explicit private playable-dev Account-only receiver that proposes one world from its content file.
-// Read-only: no claim, reservation, creator credential or owner mutation.
+// Preparing is read-only. Staging binds immutable content only and grants no authority.
 service DevReviewedDraftProposalService {
+  rpc StageWorldPart(StageWorldPartRequest) returns (StageWorldPartResponse);
   rpc PrepareReviewedDraft(DevReviewedDraftProposalRequest)
       returns (DevReviewedDraftProposalResponse);
 }
@@ -21,11 +22,30 @@ service DevReviewedDraftPhaseService {
       returns (DevCommittedDraftPublishResponse);
 }
 
+// Game Design accepts HELP and zone parts. Zone fields match the World staging call.
+message StageWorldPartRequest {
+  // HELP and the first zone part open their respective receiver's upload.
+  bytes canonical_draft_binding = 1;
+  string digest = 2;
+  bytes canonical_part = 3;
+  string commit_id = 4;
+  string binding_digest = 5;
+  string tenant_id = 6;
+  string version_id = 7;
+  int64 game_design_version_row_id = 8;
+}
+
+message StageWorldPartResponse {
+  string digest = 1;
+  string commit_id = 2;
+}
+
 message DevReviewedDraftProposalRequest {
   int32 schema_version = 1;
   string commit_operation_id = 2;
   bytes canonical_initial_receipt = 3;
-  string canonical_world_content = 4;
+  reserved 4;
+  string canonical_world_manifest = 5;
 }
 message DevReviewedDraftProposalResponse {
   int32 schema_version = 1;

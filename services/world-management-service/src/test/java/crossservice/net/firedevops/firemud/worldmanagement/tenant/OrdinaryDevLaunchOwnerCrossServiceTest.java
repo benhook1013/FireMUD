@@ -40,9 +40,11 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
@@ -50,7 +52,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -66,9 +70,12 @@ import net.firedevops.firemud.common.account.startsession.GrpcAccountInitialAdmi
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionSettlementClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionWorldParticipationSettlementClient;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
 import net.firedevops.firemud.common.authoring.WorldContent;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorClient;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
@@ -129,6 +136,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.transaction.TransactionExecution;
+import org.springframework.transaction.TransactionExecutionListener;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -496,20 +506,51 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    *       completed tenant creation and initial Draft, which are fixtures.
    * </ul>
    *
-   * <p>The world is as large as a content file may make it, because every step carries its content.
+   * <p>The world is as large as a content file may make it, and a record that repeated it would be
+   * too large to send.
    *
    * <p>The character is ordered through Account's real operator listener: the creator signs in, and
    * a separate account that has joined receives it.
    */
-  @Test
-  void aCharacterWalksToTheNextRoomAndIsStillThereAfterARestart() throws Exception {
+  @ParameterizedTest
+  @ValueSource(ints = {100, 500, 2000})
+  void aCharacterWalksToTheNextRoomAndIsStillThereAfterARestart(int rooms) throws Exception {
+    var content = WorldContentFixture.regional(rooms);
     try (var launch =
         new Composition(
-            temporary,
-            new LossyChannels(),
-            Duration.ofMinutes(5),
-            Optional.of(WorldContentFixture.largest(8, "words ")))) {
-      var launched = launch.owner().launch(launch.claim, launch.request);
+            temporary, new LossyChannels(), Duration.ofMinutes(5), Optional.of(content))) {
+      var binding = launch.published.captured().request().plan().binding();
+      assertThat(binding.world()).contains(content.manifest());
+      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part")))
+          .isEqualTo(content.manifest().parts().size());
+      launch.work.report("published", rooms);
+      verifyRegionRead(launch.world, binding);
+      OrdinaryFirstWalkLaunchResult launched;
+      try (var sample = new WorldContentFixture.Sample("launch", content)) {
+        launched = launch.owner().launch(launch.claim, launch.request);
+      }
+      launch.work.verify(content.manifest());
+      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("room_instance")))
+          .isEqualTo(rooms);
+      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("room_instance_exit")))
+          .isEqualTo(content.manifest().exits());
+      assertThat(
+              launch
+                  .world
+                  .dsl()
+                  .fetchSingle(
+                      """
+                      SELECT count(*) FROM room_instance a JOIN room_instance_exit x ON x.from_room_instance_record_id=a.id
+                      JOIN room_instance b ON x.to_room_instance_record_id=b.id
+                      WHERE x.direction='EAST' AND a.zone_instance_id<>b.zone_instance_id AND
+                      ((a.name=? AND b.name=? AND a.region_instance_id=b.region_instance_id)
+                      OR (a.name=? AND b.name='Room 2' AND a.region_instance_id<>b.region_instance_id))
+                      """,
+                      "Selected start",
+                      "Selected destination",
+                      "Selected destination")
+                  .get(0, Integer.class))
+          .isEqualTo(2);
       launch.assertCommitted(launched);
       launch.restartGameSession();
       launch.issuer.settleFirstWalkLaunch(launched);
@@ -535,27 +576,213 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           assertThat(player.type("LOOK")).contains(FIRST_ROOM);
           assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
           assertThat(player.type("LOOK")).contains(SECOND_ROOM);
+          if (rooms == 2000)
+            assertThat(tablesHoldingTheWorld())
+                .containsExactly("room", "room_instance", "world_draft_part");
           assertThat(cluster.numericTickInstances()).isZero();
           cluster.restartGameSession();
         }
+        var second = cluster.accounts().player(PASSWORD);
         // A clean restart releases the old grant. A retry loop would hide a leaked lease.
         try (var returning = cluster.connect()) {
           signIn(returning, first);
           assertThat(returning.type("JOIN " + world)).startsWith("OK");
           assertThat(returning.type("PLAY " + world)).startsWith("OK");
           assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
-          var second = cluster.accounts().player(PASSWORD);
           try (var other = playing(cluster, second, world, "Bryn")) {
             assertThat(other.type("LOOK")).contains(FIRST_ROOM);
             assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
           }
           assertThat(returning.type("LOGOUT")).startsWith("OK");
         }
+        // Leaving together must not refuse either player.
+        for (int round = 0; round < 3; round++) {
+          try (var one = playing(cluster, first, world, null);
+              var two = playing(cluster, second, world, null);
+              var leaving = Executors.newFixedThreadPool(2)) {
+            assertThat(one.type("LOOK")).contains(SECOND_ROOM);
+            assertThat(two.type("LOOK")).contains(FIRST_ROOM);
+            var answers =
+                leaving.invokeAll(
+                    List.<Callable<String>>of(
+                        () -> one.type("LOGOUT"), () -> two.type("LOGOUT")));
+            for (var answer : answers) assertThat(answer.get()).startsWith("OK");
+          }
+        }
         try (var returning = playing(cluster, first, world, null)) {
           assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
         }
       }
     }
+  }
+
+  /**
+   * Count work inside the real owner transactions, including triggers and index-only scans. Each
+   * size gets the same allowance per place and a fixed allowance for the operation. A nested scan
+   * of every previous row per place will exceed it regardless of machine speed.
+   */
+  private static final class WorldWork implements TransactionExecutionListener {
+    private record Sample(long writes, long reads) {}
+
+    private final Database database;
+    private final Map<TransactionExecution, Map<String, Sample>> baselines =
+        new ConcurrentHashMap<>();
+    private final Map<String, Long> reads = new ConcurrentHashMap<>();
+    private final Map<String, Long> writes = new ConcurrentHashMap<>();
+
+    WorldWork(Database database) {
+      this.database = database;
+    }
+
+    @Override
+    public void afterBegin(TransactionExecution transaction, Throwable failure) {
+      // A pooled backend can still have unflushed counts from the previous transaction.
+      if (failure == null) baselines.put(transaction, sample());
+    }
+
+    @Override
+    public void afterRollback(TransactionExecution transaction, Throwable failure) {
+      baselines.remove(transaction);
+    }
+
+    @Override
+    public void beforeCommit(TransactionExecution transaction) {
+      var start = baselines.remove(transaction);
+      sample()
+          .forEach((table, end) -> {
+            reads.merge(table, end.reads() - start.get(table).reads(), Long::sum);
+            writes.merge(table, end.writes() - start.get(table).writes(), Long::sum);
+          });
+    }
+
+    private Map<String, Sample> sample() {
+      var result = new java.util.HashMap<String, Sample>();
+      for (var row :
+          database
+              .dsl()
+              .fetch(
+                  """
+                  SELECT relname, n_tup_ins, seq_tup_read + idx_tup_fetch +
+                      (SELECT coalesce(sum(pg_stat_get_xact_tuples_returned(indexrelid)), 0)
+                       FROM pg_index WHERE indrelid = s.relid) AS reads
+                  FROM pg_stat_xact_user_tables s
+                  WHERE schemaname = current_schema() AND relname IN (
+                      'room', 'room_exit', 'world_design_aggregate_epoch',
+                      'world_authored_topology_identity', 'world_region_draft_execution_manifest',
+                      'world_draft_part_place', 'world_draft_part_transition', 'world_draft_part_activation',
+                      'world_canonical_frozen_topology', 'room_instance', 'room_instance_exit',
+                      'world_canonical_instance_topology_identity',
+                      'world_canonical_instance_preparation_execution_manifest')
+                  """)) {
+        String table = row.get(0, String.class);
+        result.put(table, new Sample(row.get(1, Long.class), row.get(2, Long.class)));
+      }
+      return result;
+    }
+
+    void report(String phase, int rooms) {
+      System.out.printf(
+          "WORLD_READS %s rooms=%d %s%n", phase, rooms, new java.util.TreeMap<>(reads));
+    }
+
+    void verify(WorldManifest manifest) {
+      database.manager().getTransactionExecutionListeners().remove(this);
+      int rooms = manifest.rooms();
+      report("launched", rooms);
+      assertThat(writes)
+          .containsEntry("world_draft_part_place", (long) rooms + manifest.exits())
+          .containsEntry("world_draft_part_transition", 3L * (rooms + manifest.exits()))
+          .containsEntry("world_draft_part_activation", 1L)
+          .containsEntry("room", (long) rooms)
+          .containsEntry("room_exit", (long) manifest.exits())
+          .containsEntry("world_canonical_frozen_topology", 1L)
+          .containsEntry("room_instance", (long) rooms)
+          .containsEntry("room_instance_exit", (long) manifest.exits());
+      long places = (long) rooms + manifest.exits() + manifest.zones();
+      assertThat(reads.get("room")).isGreaterThanOrEqualTo((long) rooms);
+      assertThat(reads.values().stream().mapToLong(Long::longValue).sum())
+          .as("World heap and index rows read for %s places: %s", places, reads)
+          .isLessThanOrEqualTo(5000L + 256L * places);
+    }
+  }
+
+  /** Observe the actual SQL result sets, including any unwanted read before filtering. */
+  private static void verifyRegionRead(Database database, DraftCommitBinding binding) {
+    var reads = new ArrayList<String>();
+    var listener =
+        new org.jooq.ExecuteListener() {
+          private static final long serialVersionUID = 1L;
+
+          @Override
+          public void recordEnd(org.jooq.ExecuteContext ctx) {
+            if (ctx.record() != null && ctx.record().field("content") != null)
+              reads.add(DevOperatorAction.sha256(ctx.record().get("content", byte[].class)));
+          }
+        };
+    var dsl = org.jooq.impl.DSL.using(database.dsl().configuration().deriveAppending(listener));
+    var destinations = new ArrayList<String>();
+    new WorldDraftParts(dsl)
+        .readRegion(
+            binding,
+            "north",
+            (ref, part) -> {
+              if (part.rooms().containsKey("r-1")) {
+                var destination = part.rooms().get("r-1").exits().get("east");
+                destinations.add(destination.region() + "/" + destination.room());
+              }
+            });
+    assertThat(destinations).containsExactly("south/r-2");
+    assertThat(reads)
+        .containsExactlyElementsOf(
+            binding.world().orElseThrow().parts().stream()
+                .filter(p -> p.region().equals("north"))
+                .map(p -> p.digest())
+                .toList());
+  }
+
+  /** Retain the original large-value check and independently bound the actual stored byte count. */
+  private static List<String> tablesHoldingTheWorld() throws Exception {
+    var tables = new ArrayList<String>();
+    for (var postgres : List.of(WORLD, GS, ACCOUNT)) {
+      try (var connection =
+              DriverManager.getConnection(
+                  postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+          var columns =
+              connection
+                  .createStatement()
+                  .executeQuery(
+                      "SELECT format('%I.%I', table_schema, table_name) AS place, table_name,"
+                          + " quote_ident(column_name) AS value, data_type FROM information_schema.columns"
+                          + " JOIN information_schema.tables USING (table_schema, table_name)"
+                          + " WHERE table_type = 'BASE TABLE' AND data_type IN"
+                          + " ('text', 'character varying', 'bytea', 'json', 'jsonb')"
+                          + " AND table_schema NOT IN ('pg_catalog', 'information_schema')"
+                          + " AND table_name NOT LIKE '%_runtime_family_catalog_epoch'")) {
+        while (columns.next()) {
+          boolean bytes = "bytea".equals(columns.getString("data_type"));
+          String value = columns.getString("value") + (bytes ? "" : "::text");
+          // One value never holds the world, and a copy split over many values still shows a
+          // room's own text. Encoded copies would need far more than one value may hold.
+          try (var held =
+              connection
+                  .createStatement()
+                  .executeQuery(
+                      "SELECT max(octet_length(%1$s)), count(*) FILTER (WHERE position(%2$s in %1$s) > 0) FROM %3$s"
+                          .formatted(
+                              value,
+                              bytes ? "'Meadows '::bytea" : "'Meadows '",
+                              columns.getString("place")))) {
+            held.next();
+            String table = columns.getString("table_name");
+            if (held.getLong(2) > 0) tables.add(table);
+            assertThat(held.getLong(1))
+                .as("%s.%s", columns.getString("place"), columns.getString("value"))
+                .isLessThanOrEqualTo(262144L);
+          }
+        }
+      }
+    }
+    return tables.stream().distinct().sorted().toList();
   }
 
   /**
@@ -656,6 +883,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     private final LossyChannels channels;
     private final LoopbackMtlsTestPki.Pki pki;
     private final Database world;
+    private final WorldWork work;
     private final Database gameSession;
     private final AccountControlUiOriginalOrderFixture account;
     private final AccountOriginalStartSessionAuthorizationProofFixture issuer;
@@ -714,6 +942,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                     creation,
                     true));
         world = open(database(WORLD, WORLD_SERVICE, true, true));
+        work = new WorldWork(world);
+        if (further.isPresent()) world.manager().addListener(work);
         gameSession = open(database(GS, GAME_SESSION, true));
         issuer =
             new AccountOriginalStartSessionAuthorizationProofFixture(

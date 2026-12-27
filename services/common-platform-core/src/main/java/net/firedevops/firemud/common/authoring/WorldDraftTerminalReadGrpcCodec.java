@@ -369,7 +369,12 @@ public final class WorldDraftTerminalReadGrpcCodec {
       exactText(result, "graphDigest", graphDigest);
       JsonNode graphValue = JSON.readTree(graph);
       boolean graph3 = v2 && originalGraph.inboundSourceClosure() != null;
-      fields(graphValue, graph3 ? GRAPH_V3_FIELDS : GRAPH_V2_FIELDS);
+      if (draft.world().isPresent()) {
+        var expectedFields = new HashSet<>(GRAPH_V3_FIELDS);
+        expectedFields.add("worldDigest");
+        fields(graphValue, expectedFields);
+        exactText(graphValue, "worldDigest", draft.digest());
+      } else fields(graphValue, graph3 ? GRAPH_V3_FIELDS : GRAPH_V2_FIELDS);
       exactText(graphValue, "schemaVersion", graph3 ? "3" : "2");
       exactText(graphValue, "canonicalTenantId", account.tenantId().toString());
       exactText(graphValue, "canonicalVersionId", account.versionId().toString());
@@ -530,6 +535,19 @@ public final class WorldDraftTerminalReadGrpcCodec {
       }
       int actualCount =
           (int) nodes.values().stream().filter(node -> node.family().equals(family)).count();
+      if (draft.world().isPresent()) {
+        var world = draft.world().orElseThrow();
+        if (nodes.size() != world.regions().size()
+            || !graph3
+            || !WorldManifest.placeId(tenantId, "room", world.start()).equals(roomTemplateId)
+            || !world.regions().keySet().stream()
+                .allMatch(key ->
+                    nodes.containsKey(
+                        "WORLD_DESIGN_AGGREGATE_TYPE_REGION:"
+                            + WorldManifest.placeId(tenantId, "region", key))))
+          throw new IllegalArgumentException("World region or start declaration differs");
+        actualCount = world.count(family.substring("WORLD_DESIGN_AGGREGATE_TYPE_".length()));
+      }
       if (actualCount != countNode.intValue()) {
         throw new IllegalArgumentException(
             "Original World graph family count differs from its complete typed input");
@@ -537,7 +555,7 @@ public final class WorldDraftTerminalReadGrpcCodec {
     }
     OriginalGraphNode selectedRoom =
         nodes.get("WORLD_DESIGN_AGGREGATE_TYPE_ROOM:" + roomTemplateId);
-    if (selectedRoom == null) {
+    if (selectedRoom == null && draft.world().isEmpty()) {
       throw new IllegalArgumentException(
           "Original World start selector is absent from its ROOM graph");
     }
@@ -658,7 +676,8 @@ public final class WorldDraftTerminalReadGrpcCodec {
       }
       rowIndex++;
     }
-    if (!selectedRoomFound || seenNodes.size() != original.nodes().size()) {
+    if ((!selectedRoomFound && original.selectedRoom() != null)
+        || seenNodes.size() != original.nodes().size()) {
       throw new IllegalArgumentException("World v2 graph omits the exact selected ROOM row");
     }
   }

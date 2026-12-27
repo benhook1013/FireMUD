@@ -267,7 +267,7 @@ final class WorldPublishedSpawnRequirementsReadOwner {
             .map(count -> new FamilyCount(count.family(), count.count()))
             .toList();
     for (FamilyCount count : familyCounts) {
-      if (frozenGraph.family(graphFamily(count.family())).size() != count.count()) {
+      if (frozenGraph.count(graphFamily(count.family())) != count.count()) {
         throw new IllegalArgumentException(
             "Frozen World family count differs from its complete original declaration");
       }
@@ -358,11 +358,7 @@ final class WorldPublishedSpawnRequirementsReadOwner {
     if (!selector.request().equals(freeze.selection())
         || !declaration.startLocation().equals(receipt.startLocation())
         || !receipt.bindingDigest().equals(binding.digest())
-        || frozenTopology.graph().family(Family.ROOM).stream()
-                .filter(room ->
-                    room.template().templateId().equals(receipt.startLocation().roomTemplateId()))
-                .count()
-            != 1) {
+        || !frozenTopology.graph().hasStartRoom(receipt.startLocation().roomTemplateId())) {
       throw new IllegalArgumentException(
           "Release selector differs from the exact frozen request, declaration or ROOM");
     }

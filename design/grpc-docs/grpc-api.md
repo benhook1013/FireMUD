@@ -567,6 +567,19 @@ for conventions on schema evolution and error handling. See each service's
 
     - [GameDesignAuthoredInitialActorCoreReadService](#game_design-v1-GameDesignAuthoredInitialActorCoreReadService)
 
+- [game-design/v1/dev_reviewed_draft.proto](#game-design_v1_dev_reviewed_draft-proto)
+    - [DevCommittedDraftPublishRequest](#gamedesign-v1-DevCommittedDraftPublishRequest)
+    - [DevCommittedDraftPublishResponse](#gamedesign-v1-DevCommittedDraftPublishResponse)
+    - [DevReviewedDraftCommitRequest](#gamedesign-v1-DevReviewedDraftCommitRequest)
+    - [DevReviewedDraftCommitResponse](#gamedesign-v1-DevReviewedDraftCommitResponse)
+    - [DevReviewedDraftProposalRequest](#gamedesign-v1-DevReviewedDraftProposalRequest)
+    - [DevReviewedDraftProposalResponse](#gamedesign-v1-DevReviewedDraftProposalResponse)
+    - [StageWorldPartRequest](#gamedesign-v1-StageWorldPartRequest)
+    - [StageWorldPartResponse](#gamedesign-v1-StageWorldPartResponse)
+
+    - [DevReviewedDraftPhaseService](#gamedesign-v1-DevReviewedDraftPhaseService)
+    - [DevReviewedDraftProposalService](#gamedesign-v1-DevReviewedDraftProposalService)
+
 - [game-design/v1/draft_terminal_service.proto](#game-design_v1_draft_terminal_service-proto)
     - [ReadGameDesignDraftTerminalOutcomeRequest](#game_design-v1-ReadGameDesignDraftTerminalOutcomeRequest)
     - [ReadGameDesignDraftTerminalOutcomeResponse](#game_design-v1-ReadGameDesignDraftTerminalOutcomeResponse)
@@ -1293,6 +1306,8 @@ for conventions on schema evolution and error handling. See each service's
 - [world-management/v1/world_original_draft_graph_apply_service.proto](#world-management_v1_world_original_draft_graph_apply_service-proto)
     - [ApplyOriginalDraftGraphRequest](#world_management-v1-ApplyOriginalDraftGraphRequest)
     - [ApplyOriginalDraftGraphResponse](#world_management-v1-ApplyOriginalDraftGraphResponse)
+    - [StageWorldPartRequest](#world_management-v1-StageWorldPartRequest)
+    - [StageWorldPartResponse](#world_management-v1-StageWorldPartResponse)
 
     - [WorldOriginalDraftGraphApplyService](#world_management-v1-WorldOriginalDraftGraphApplyService)
 
@@ -9587,6 +9602,189 @@ rechecks the original Account operation. This read is evidence, not admission.
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | ReadAuthoredInitialActorCore | [ReadAuthoredInitialActorCoreRequest](#game_design-v1-ReadAuthoredInitialActorCoreRequest) | [ReadAuthoredInitialActorCoreResponse](#game_design-v1-ReadAuthoredInitialActorCoreResponse) |  |
+
+
+
+
+
+<a name="game-design_v1_dev_reviewed_draft-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## game-design/v1/dev_reviewed_draft.proto
+
+
+
+<a name="gamedesign-v1-DevCommittedDraftPublishRequest"></a>
+
+### DevCommittedDraftPublishRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| publish_operation_id | [string](#string) |  |  |
+| canonical_initial_receipt | [bytes](#bytes) |  |  |
+| canonical_account_binding | [bytes](#bytes) |  | Account&#39;s original authorization for the commit it already settled as COMMITTED. |
+
+
+
+
+
+
+<a name="gamedesign-v1-DevCommittedDraftPublishResponse"></a>
+
+### DevCommittedDraftPublishResponse
+Acknowledgement only. Account decides the outcome from its own durable settlement.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| publish_operation_id | [string](#string) |  |  |
+| request_digest | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-DevReviewedDraftCommitRequest"></a>
+
+### DevReviewedDraftCommitRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| canonical_initial_receipt | [bytes](#bytes) |  |  |
+| canonical_account_binding | [bytes](#bytes) |  | Account&#39;s reserved original authorization, which embeds the exact reviewed proposal. |
+
+
+
+
+
+
+<a name="gamedesign-v1-DevReviewedDraftCommitResponse"></a>
+
+### DevReviewedDraftCommitResponse
+Acknowledgement only. Account settles from the independent durable owner readbacks.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| commit_operation_id | [string](#string) |  |  |
+| request_digest | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-DevReviewedDraftProposalRequest"></a>
+
+### DevReviewedDraftProposalRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| commit_operation_id | [string](#string) |  |  |
+| canonical_initial_receipt | [bytes](#bytes) |  |  |
+| canonical_world_manifest | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-DevReviewedDraftProposalResponse"></a>
+
+### DevReviewedDraftProposalResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| commit_operation_id | [string](#string) |  |  |
+| initial_receipt_digest | [string](#string) |  |  |
+| canonical_draft_binding | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-StageWorldPartRequest"></a>
+
+### StageWorldPartRequest
+Game Design accepts HELP and zone parts. Zone fields match the World staging call.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_draft_binding | [bytes](#bytes) |  | HELP and the first zone part open their respective receiver&#39;s upload. |
+| digest | [string](#string) |  |  |
+| canonical_part | [bytes](#bytes) |  |  |
+| commit_id | [string](#string) |  |  |
+| binding_digest | [string](#string) |  |  |
+| tenant_id | [string](#string) |  |  |
+| version_id | [string](#string) |  |  |
+| game_design_version_row_id | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-StageWorldPartResponse"></a>
+
+### StageWorldPartResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| digest | [string](#string) |  |  |
+| commit_id | [string](#string) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="gamedesign-v1-DevReviewedDraftPhaseService"></a>
+
+### DevReviewedDraftPhaseService
+Explicit private playable-dev Account-only receiver. The creator credential travels only in
+protected metadata bound to this method, operation and request digest.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| CommitReviewedDraft | [DevReviewedDraftCommitRequest](#gamedesign-v1-DevReviewedDraftCommitRequest) | [DevReviewedDraftCommitResponse](#gamedesign-v1-DevReviewedDraftCommitResponse) |  |
+| PublishCommittedDraft | [DevCommittedDraftPublishRequest](#gamedesign-v1-DevCommittedDraftPublishRequest) | [DevCommittedDraftPublishResponse](#gamedesign-v1-DevCommittedDraftPublishResponse) | Publishes only the Version this exact committed operation produced. |
+
+
+<a name="gamedesign-v1-DevReviewedDraftProposalService"></a>
+
+### DevReviewedDraftProposalService
+Explicit private playable-dev Account-only receiver that proposes one world from its content file.
+Preparing is read-only. Staging binds immutable content only and grants no authority.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| StageWorldPart | [StageWorldPartRequest](#gamedesign-v1-StageWorldPartRequest) | [StageWorldPartResponse](#gamedesign-v1-StageWorldPartResponse) |  |
+| PrepareReviewedDraft | [DevReviewedDraftProposalRequest](#gamedesign-v1-DevReviewedDraftProposalRequest) | [DevReviewedDraftProposalResponse](#gamedesign-v1-DevReviewedDraftProposalResponse) |  |
 
 
 
@@ -21416,6 +21614,44 @@ Explicitly unwired Account-authenticated read of one original StartSession World
 
 
 
+<a name="world_management-v1-StageWorldPartRequest"></a>
+
+### StageWorldPartRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_draft_binding | [bytes](#bytes) |  | HELP and the first zone part open their respective receiver&#39;s upload. |
+| digest | [string](#string) |  |  |
+| canonical_part | [bytes](#bytes) |  |  |
+| commit_id | [string](#string) |  |  |
+| binding_digest | [string](#string) |  |  |
+| tenant_id | [string](#string) |  |  |
+| version_id | [string](#string) |  |  |
+| game_design_version_row_id | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-StageWorldPartResponse"></a>
+
+### StageWorldPartResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| digest | [string](#string) |  |  |
+| commit_id | [string](#string) |  |  |
+
+
+
+
+
+
 
 
 
@@ -21429,6 +21665,7 @@ Unregistered Game Design-only original operation apply/recovery construction.
 
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
+| StageWorldPart | [StageWorldPartRequest](#world_management-v1-StageWorldPartRequest) | [StageWorldPartResponse](#world_management-v1-StageWorldPartResponse) | Staging is invisible until the matching original commit is applied. |
 | ApplyOriginalDraftGraph | [ApplyOriginalDraftGraphRequest](#world_management-v1-ApplyOriginalDraftGraphRequest) | [ApplyOriginalDraftGraphResponse](#world_management-v1-ApplyOriginalDraftGraphResponse) |  |
 
 

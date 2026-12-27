@@ -7,6 +7,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.gamedesign.v1.DevCommittedDraftPublishRequest;
 import net.firedevops.firemud.gamedesign.v1.DevCommittedDraftPublishResponse;
@@ -14,20 +15,24 @@ import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftCommitRequest;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftCommitResponse;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalRequest;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalResponse;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartResponse;
 
 /**
  * Strict wire mapping for the playable-dev reviewed Draft proposal and its one commit. Neither
  * message contains a credential, and neither response is an owner outcome.
  */
 public final class DevReviewedDraftGrpcCodec {
-  public static final int MAX_BINDING_BYTES = 256 * 1024;
+  public static final int MAX_REVIEW_BYTES = 64 * 1024;
+  public static final int MAX_PART_WIRE_BYTES =
+      WorldManifest.MAX_PART_BYTES + MAX_REVIEW_BYTES + 512;
 
   /** The Account binding embeds the proposal twice, beside bounded Account source evidence. */
   public static final int MAX_ACCOUNT_BINDING_BYTES = 1024 * 1024;
 
   public static final int MAX_PROPOSAL_REQUEST_WIRE_BYTES =
-      DevInitialDraftCreationGrpcCodec.MAX_RECEIPT_BYTES + WorldContent.MAX_SIZE + 256;
-  public static final int MAX_PROPOSAL_RESPONSE_WIRE_BYTES = MAX_BINDING_BYTES + 512;
+      DevInitialDraftCreationGrpcCodec.MAX_RECEIPT_BYTES + WorldManifest.MAX_HEADER_BYTES + 256;
+  public static final int MAX_PROPOSAL_RESPONSE_WIRE_BYTES = MAX_REVIEW_BYTES + 512;
   public static final int MAX_COMMIT_REQUEST_WIRE_BYTES =
       MAX_ACCOUNT_BINDING_BYTES + DevInitialDraftCreationGrpcCodec.MAX_RECEIPT_BYTES + 256;
   public static final int MAX_COMMIT_RESPONSE_WIRE_BYTES = 512;
@@ -41,11 +46,136 @@ public final class DevReviewedDraftGrpcCodec {
 
   /** One operator commit operation: one exact settled initial Draft and the world to author. */
   public record ProposalRequest(
-      UUID commitOperationId, DevInitialDraftCreationReceipt initial, WorldContent content) {
+      UUID commitOperationId, DevInitialDraftCreationReceipt initial, WorldManifest content) {
+    public ProposalRequest(
+        UUID operation, DevInitialDraftCreationReceipt initial, WorldContent source) {
+      this(operation, initial, source.manifest());
+    }
+
     public ProposalRequest {
       Objects.requireNonNull(content, "content");
       requireOperation(commitOperationId, initial);
     }
+  }
+
+  /** Later parts use a fixed-size reference to the target and the exact declared set. */
+  public record Upload(
+      UUID commitId,
+      String bindingDigest,
+      UUID tenantId,
+      UUID versionId,
+      long versionRowId,
+      Optional<DraftCommitBinding> header) {
+    public static Upload forPart(DraftCommitBinding binding, String digest) {
+      var target = binding.target();
+      var manifest = binding.world().orElseThrow(DevReviewedDraftGrpcCodec::invalid);
+      boolean first =
+          manifest.topicsDigest().equals(digest)
+              || manifest.parts().getFirst().digest().equals(digest);
+      return new Upload(
+          binding.commitId(),
+          binding.digest(),
+          target.canonicalTenantId(),
+          target.canonicalVersionId(),
+          target.gameDesignVersionRowId(),
+          first ? Optional.of(binding) : Optional.empty());
+    }
+  }
+
+  public static net.firedevops.firemud.gamedesign.v1.StageWorldPartRequest stage(
+      DraftCommitBinding binding, String digest, byte[] bytes) {
+    var upload = Upload.forPart(binding, digest);
+    var request =
+        net.firedevops.firemud.gamedesign.v1.StageWorldPartRequest.newBuilder()
+            .setCommitId(upload.commitId().toString())
+            .setBindingDigest(upload.bindingDigest())
+            .setTenantId(upload.tenantId().toString())
+            .setVersionId(upload.versionId().toString())
+            .setGameDesignVersionRowId(upload.versionRowId())
+            .setDigest(digest)
+            .setCanonicalPart(ByteString.copyFrom(bytes));
+    upload
+        .header()
+        .ifPresent(
+            value -> request.setCanonicalDraftBinding(ByteString.copyFrom(value.canonicalBytes())));
+    return closed(request.build(), MAX_PART_WIRE_BYTES);
+  }
+
+  /** Check the Game Design message before transferring its fields, including the original bytes. */
+  public static StageWorldPartRequest toWorldRequest(
+      net.firedevops.firemud.gamedesign.v1.StageWorldPartRequest wire) {
+    closed(wire, MAX_PART_WIRE_BYTES);
+    return StageWorldPartRequest.newBuilder()
+        .setCanonicalDraftBinding(wire.getCanonicalDraftBinding())
+        .setDigest(wire.getDigest())
+        .setCanonicalPart(wire.getCanonicalPart())
+        .setCommitId(wire.getCommitId())
+        .setBindingDigest(wire.getBindingDigest())
+        .setTenantId(wire.getTenantId())
+        .setVersionId(wire.getVersionId())
+        .setGameDesignVersionRowId(wire.getGameDesignVersionRowId())
+        .build();
+  }
+
+  /** Both hops check the bytes. World checks each continuation against its durable declaration. */
+  public static Upload stagedBinding(StageWorldPartRequest wire) {
+    closed(wire, MAX_PART_WIRE_BYTES);
+    byte[] header = wire.getCanonicalDraftBinding().toByteArray();
+    byte[] bytes = wire.getCanonicalPart().toByteArray();
+    if (header.length > MAX_REVIEW_BYTES
+        || bytes.length == 0
+        || bytes.length > WorldManifest.MAX_PART_BYTES
+        || !wire.getDigest().equals(DevOperatorAction.sha256(bytes))
+        || !wire.getBindingDigest().matches("sha256:[0-9a-f]{64}")
+        || wire.getGameDesignVersionRowId() <= 0) throw invalid();
+    try {
+      var upload =
+          new Upload(
+              uploadId(wire.getCommitId()),
+              wire.getBindingDigest(),
+              uploadId(wire.getTenantId()),
+              uploadId(wire.getVersionId()),
+              wire.getGameDesignVersionRowId(),
+              header.length == 0
+                  ? Optional.empty()
+                  : Optional.of(
+                      DraftCommitBinding.fromStored(
+                          new String(header, StandardCharsets.UTF_8), wire.getBindingDigest())));
+      if (upload.header().isEmpty()) return upload;
+      var binding = upload.header().orElseThrow();
+      if (!upload.equals(Upload.forPart(binding, wire.getDigest()))) throw invalid();
+      var manifest = binding.world().orElseThrow();
+      if (wire.getDigest().equals(manifest.topicsDigest())) {
+        if (bytes.length != manifest.topicsBytes()) throw invalid();
+        WorldHelpTopics.fromStored(bytes);
+      } else {
+        manifest.parts().getFirst().verify(bytes);
+      }
+      return upload;
+    } catch (RuntimeException malformed) {
+      throw invalid();
+    }
+  }
+
+  private static UUID uploadId(String value) {
+    UUID id = UUID.fromString(value);
+    if (!id.toString().equals(value) || id.equals(new UUID(0, 0))) throw invalid();
+    return id;
+  }
+
+  public static net.firedevops.firemud.gamedesign.v1.StageWorldPartResponse proposalReceipt(
+      UUID commitId, String digest) {
+    return net.firedevops.firemud.gamedesign.v1.StageWorldPartResponse.newBuilder()
+        .setDigest(digest)
+        .setCommitId(commitId.toString())
+        .build();
+  }
+
+  public static StageWorldPartResponse receipt(UUID commitId, String digest) {
+    return StageWorldPartResponse.newBuilder()
+        .setDigest(digest)
+        .setCommitId(commitId.toString())
+        .build();
   }
 
   /** Account's reserved original operation, whose operation ID is the operator's commit ID. */
@@ -125,7 +255,7 @@ public final class DevReviewedDraftGrpcCodec {
             .setSchemaVersion(1)
             .setCommitOperationId(request.commitOperationId().toString())
             .setCanonicalInitialReceipt(ByteString.copyFrom(request.initial().canonicalBytes()))
-            .setCanonicalWorldContent(request.content().canonicalJson())
+            .setCanonicalWorldManifest(request.content().canonicalJson())
             .build(),
         MAX_PROPOSAL_REQUEST_WIRE_BYTES);
   }
@@ -133,9 +263,8 @@ public final class DevReviewedDraftGrpcCodec {
   public static ProposalRequest fromRequest(DevReviewedDraftProposalRequest wire) {
     closed(wire, MAX_PROPOSAL_REQUEST_WIRE_BYTES);
     if (wire.getSchemaVersion() != 1) throw invalid();
-    var content =
-        WorldContent.parse(wire.getCanonicalWorldContent().getBytes(StandardCharsets.UTF_8));
-    if (!content.canonicalJson().equals(wire.getCanonicalWorldContent())) throw invalid();
+    var content = WorldManifest.parse(wire.getCanonicalWorldManifest());
+    if (!content.canonicalJson().equals(wire.getCanonicalWorldManifest())) throw invalid();
     return new ProposalRequest(
         WorldAuthoredVersionIdentityEvidence.parseUuid(wire.getCommitOperationId()),
         receipt(wire.getCanonicalInitialReceipt()),
@@ -145,6 +274,8 @@ public final class DevReviewedDraftGrpcCodec {
   public static DevReviewedDraftProposalResponse toResponse(
       ProposalRequest request, DraftCommitBinding proposal) {
     requireProposal(request.commitOperationId(), request.initial(), proposal);
+    if (!request.content().equals(proposal.world().orElseThrow(DevReviewedDraftGrpcCodec::invalid)))
+      throw invalid();
     return closed(
         DevReviewedDraftProposalResponse.newBuilder()
             .setSchemaVersion(1)
@@ -173,6 +304,8 @@ public final class DevReviewedDraftGrpcCodec {
     }
     if (!Arrays.equals(bytes, proposal.canonicalBytes())) throw invalid();
     requireProposal(request.commitOperationId(), request.initial(), proposal);
+    if (!request.content().equals(proposal.world().orElseThrow(DevReviewedDraftGrpcCodec::invalid)))
+      throw invalid();
     return proposal;
   }
 
@@ -267,10 +400,11 @@ public final class DevReviewedDraftGrpcCodec {
   private static void requireProposal(
       UUID commitOperationId, DevInitialDraftCreationReceipt initial, DraftCommitBinding proposal) {
     if (proposal == null
+        || proposal.world().isEmpty()
         || !initial.target().equals(proposal.target())
         || commitOperationId.equals(proposal.requestId())
         || commitOperationId.equals(proposal.commitId())
-        || proposal.canonicalBytes().length > MAX_BINDING_BYTES) throw invalid();
+        || proposal.canonicalBytes().length > MAX_REVIEW_BYTES) throw invalid();
   }
 
   private static DevInitialDraftCreationReceipt receipt(ByteString bytes) {

@@ -329,11 +329,7 @@ public final class WorldCanonicalInstancePreparation {
     if (!selector.request().equals(freeze.selection())
         || !declaration.startLocation().equals(receipt.startLocation())
         || !receipt.bindingDigest().equals(topologyPlan.sourceBinding().plan().binding().digest())
-        || topologyPlan.rooms().stream()
-                .filter(room ->
-                    room.identity().templateId().equals(receipt.startLocation().roomTemplateId()))
-                .count()
-            != 1) {
+        || !topologyPlan.hasStartRoom(receipt.startLocation().roomTemplateId())) {
       throw new IllegalArgumentException(
           "Release selector differs from the exact frozen request, declaration or ROOM");
     }
@@ -342,17 +338,7 @@ public final class WorldCanonicalInstancePreparation {
   static int entryCount(Input input, EntryType family) {
     Objects.requireNonNull(input, "input");
     Objects.requireNonNull(family, "family");
-    return (int)
-        input.topologyPlan().entries().stream().filter(entry -> matches(entry, family)).count();
-  }
-
-  private static boolean matches(WorldCanonicalInstanceTopologyPlan.Entry entry, EntryType family) {
-    return switch (family) {
-      case REGION -> entry instanceof WorldCanonicalInstanceTopologyPlan.Region;
-      case ZONE -> entry instanceof WorldCanonicalInstanceTopologyPlan.Zone;
-      case ROOM -> entry instanceof WorldCanonicalInstanceTopologyPlan.Room;
-      case ROOM_EXIT -> entry instanceof WorldCanonicalInstanceTopologyPlan.RoomExit;
-    };
+    return input.topologyPlan().count(WorldCanonicalAuthoredGraph.Family.valueOf(family.name()));
   }
 
   enum EntryType {

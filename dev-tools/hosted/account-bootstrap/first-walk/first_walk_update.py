@@ -141,9 +141,9 @@ def _references(images):
     return {images["driver"], images["materializer"], *images["workloads"].values()}
 
 
-# These migrations change how the services read an existing publication.
+# These migrations change how the services read an existing publication or its Draft.
 # Flyway can add the tables, but it cannot rewrite the installed world's records.
-_NEW_WORLD = {layout.ACCOUNT: {"V1064"}, layout.GAME_DESIGN: {"V1040"}, layout.WORLD: {"V1082"}}
+_NEW_WORLD = {layout.ACCOUNT: {"V1064"}, layout.GAME_DESIGN: {"V1040", "V1041"}, layout.WORLD: {"V1082", "V1083"}}
 
 
 def world_conflicts(service, applied, packaged):

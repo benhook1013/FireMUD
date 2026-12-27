@@ -47,7 +47,9 @@ class DevReviewedDraftGrpcCodecTest {
         () -> DevReviewedDraftGrpcCodec.fromRequest(wire.toBuilder().setSchemaVersion(2).build()));
     refused(() ->
         DevReviewedDraftGrpcCodec.fromRequest(
-            wire.toBuilder().setCanonicalWorldContent(WorldContentFixture.twoRoomsJson()).build()));
+            wire.toBuilder()
+                .setCanonicalWorldManifest(WorldContentFixture.twoRoomsJson())
+                .build()));
     refused(() ->
         DevReviewedDraftGrpcCodec.fromResponse(
             new ProposalRequest(UUID.randomUUID(), initial, proposal.content()), response));
@@ -58,6 +60,58 @@ class DevReviewedDraftGrpcCodecTest {
     refused(() ->
         DevReviewedDraftGrpcCodec.toResponse(
             proposal, reviewed(DevInitialDraftReceiptFixture.create().target())));
+  }
+
+  @Test
+  void theResponseAndEveryUploadMustMatchTheReviewedSource() {
+    var content = WorldContentFixture.twoRooms();
+    var changed =
+        new ProposalRequest(
+            operation,
+            initial,
+            WorldContent.parse(content.canonicalJson().replace("Test Hall", "Lobby")));
+    var response = DevReviewedDraftGrpcCodec.toResponse(proposal, reviewed);
+    refused(() -> DevReviewedDraftGrpcCodec.fromResponse(changed, response));
+    WorldManifest.split(
+        content,
+        (ref, bytes) -> {
+          var proposalPart = DevReviewedDraftGrpcCodec.stage(reviewed, ref.digest(), bytes);
+          var wire = DevReviewedDraftGrpcCodec.toWorldRequest(proposalPart);
+          assertThat(wire.toByteArray()).containsExactly(proposalPart.toByteArray());
+          assertThat(
+                  DevReviewedDraftGrpcCodec.proposalReceipt(reviewed.commitId(), ref.digest())
+                      .toByteArray())
+              .containsExactly(
+                  DevReviewedDraftGrpcCodec.receipt(reviewed.commitId(), ref.digest())
+                      .toByteArray());
+          refused(() ->
+              DevReviewedDraftGrpcCodec.toWorldRequest(
+                  proposalPart.toBuilder().setUnknownFields(UNKNOWN).build()));
+          refused(() ->
+              DevReviewedDraftGrpcCodec.toWorldRequest(
+                  proposalPart.toBuilder()
+                      .setCanonicalPart(
+                          ByteString.copyFrom(
+                              new byte[DevReviewedDraftGrpcCodec.MAX_PART_WIRE_BYTES + 1]))
+                      .build()));
+          assertThat(DevReviewedDraftGrpcCodec.stagedBinding(wire).header()).contains(reviewed);
+          refused(() ->
+              DevReviewedDraftGrpcCodec.stagedBinding(
+                  wire.toBuilder().setCommitId(UUID.randomUUID().toString()).build()));
+          refused(() ->
+              DevReviewedDraftGrpcCodec.stagedBinding(
+                  wire.toBuilder().setUnknownFields(UNKNOWN).build()));
+          bytes[0] ^= 1;
+          refused(() ->
+              DevReviewedDraftGrpcCodec.stagedBinding(
+                  wire.toBuilder().setCanonicalPart(ByteString.copyFrom(bytes)).build()));
+          refused(() ->
+              DevReviewedDraftGrpcCodec.stagedBinding(
+                  wire.toBuilder()
+                      .setCanonicalPart(ByteString.copyFrom(bytes))
+                      .setDigest(DevOperatorAction.sha256(bytes))
+                      .build()));
+        });
   }
 
   @Test
@@ -232,7 +286,8 @@ class DevReviewedDraftGrpcCodecTest {
                 "region",
                 "AGGREGATE",
                 "region",
-                "0")));
+                "0")),
+        WorldContentFixture.twoRooms().manifest());
   }
 
   private static void refused(org.assertj.core.api.ThrowableAssert.ThrowingCallable call) {

@@ -4,13 +4,13 @@ import java.util.Objects;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.CommitRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.PublishRequest;
 import net.firedevops.firemud.common.authoring.DraftBaseReference;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityClient;
-import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceValues;
 import net.firedevops.firemud.gamedesign.draft.DevReviewedDraftProposal;
 import net.firedevops.firemud.gamedesign.draft.DraftCommitCoordinatorRepository;
 import net.firedevops.firemud.gamedesign.draft.GameDesignDraftTerminalOutcome;
@@ -19,6 +19,8 @@ import net.firedevops.firemud.gamedesign.draft.GameDesignReviewedBaseRepository;
 import net.firedevops.firemud.gamedesign.draft.GameDesignWorldSourceCommitService;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
 import net.firedevops.firemud.gamedesign.publication.TemplateReferenceRepository;
+import net.firedevops.firemud.gamedesign.v1.StageWorldPartRequest;
+import net.firedevops.firemud.gamedesign.v1.StageWorldPartResponse;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -69,6 +71,27 @@ final class DevReviewedDraftService {
     write.setTimeout(15);
   }
 
+  StageWorldPartResponse stage(StageWorldPartRequest request) {
+    outsideSql();
+    var wire = DevReviewedDraftGrpcCodec.toWorldRequest(request);
+    var upload = DevReviewedDraftGrpcCodec.stagedBinding(wire);
+    if (upload.header().isPresent()
+        && upload
+            .header()
+            .orElseThrow()
+            .world()
+            .orElseThrow()
+            .topicsDigest()
+            .equals(wire.getDigest())) {
+      var binding = upload.header().orElseThrow();
+      write.executeWithoutResult(
+          ignored -> coordinator.stageTopics(binding, wire.getCanonicalPart().toByteArray()));
+    } else {
+      commits.stage(wire, upload);
+    }
+    return DevReviewedDraftGrpcCodec.proposalReceipt(upload.commitId(), wire.getDigest());
+  }
+
   /** Locks and reads the exact current Draft; retains nothing. */
   DraftCommitBinding propose(ProposalRequest request) {
     outsideSql();
@@ -90,13 +113,15 @@ final class DevReviewedDraftService {
       // A claimed proposal was checked when it was first retained; never re-resolve its base.
       if (reviewedBases.read(binding).isPresent()) return;
       var content =
-          TemplateConfigSourceValues.content(binding)
+          binding
+              .world()
               .orElseThrow(() -> new IllegalArgumentException("Authored world content required"));
       var proposal = new ProposalRequest(request.operationId(), request.initial(), content);
       var base = currentBase(proposal);
       if (!propose(proposal, base).equals(binding)) {
         throw new IllegalArgumentException("Commit differs from the exact reviewed proposal");
       }
+      coordinator.readTopics(binding);
       sources.claimReviewed(binding, base);
     });
     commits.commit(request.original(), creatorCredential);
