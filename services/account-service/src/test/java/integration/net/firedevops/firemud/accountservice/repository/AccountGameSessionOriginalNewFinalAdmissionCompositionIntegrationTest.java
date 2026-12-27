@@ -1576,7 +1576,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         assertThat(session.capacityUnits()).containsExactly(0L, 0L);
 
         var second = session.gs.prepareReturningAdmission("returning");
-        var returned = completeSecond(session, second, session.prepareSecondCapacityRequest(second));
+        var returned =
+            completeSecond(session, second, session.prepareSecondCapacityRequest(second));
         assertPhysicalSession(second.physicalSession(), returned);
         assertThat(session.capacityUnits()).containsExactly(1L, 0L);
       }

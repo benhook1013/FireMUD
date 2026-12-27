@@ -1098,8 +1098,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         issuer,
         region,
         new CanonicalGameplayOriginalNewBoundCredentialVerifier(jwks, CLOCK),
-        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-            finalClient, scripts, CLOCK, tags),
+        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(finalClient, scripts, CLOCK, tags),
         coordinatorClock,
         capacityClient,
         new CanonicalGameplayOriginalNewCapacityExecutionOwner(
@@ -1224,8 +1223,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                     Object[] raw = invocation.getRawArguments();
                     byte[][] args = (byte[][]) raw[3];
                     if ("FINAL".equals(new String(args[17], StandardCharsets.US_ASCII))) {
-                      captured.accept(
-                          new DelayedFinal((String) raw[0], (byte[][]) raw[2], args));
+                      captured.accept(new DelayedFinal((String) raw[0], (byte[][]) raw[2], args));
                       throw new IllegalStateException("Controlled hold of exact FINAL dispatch");
                     }
                   }
