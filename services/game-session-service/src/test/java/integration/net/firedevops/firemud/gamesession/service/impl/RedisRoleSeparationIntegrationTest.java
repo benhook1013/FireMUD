@@ -132,6 +132,48 @@ class RedisRoleSeparationIntegrationTest {
     }
   }
 
+  @Test
+  void lateCoordinationCannotBeUsedAsTheCacheDuringRecovery() throws Exception {
+    try (var late =
+            new GenericContainer<>(TestContainerImages.redis())
+                .withExposedPorts(REDIS_PORT)
+                .withCommand("redis-server", "--requirepass", "late-start");
+        var listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        var forwarding = Executors.newVirtualThreadPerTaskExecutor()) {
+      late.start();
+      var server = new AtomicReference<GenericContainer<?>>(late);
+      forwarding.execute(() -> acceptRedis(listener, forwarding, server::get));
+      try {
+        gameSession
+            .withPropertyValues(endpoint("coord", late))
+            .withPropertyValues(
+                "firemud.redis.cache.host=" + listener.getInetAddress().getHostAddress(),
+                "firemud.redis.cache.port=" + listener.getLocalPort())
+            .run(context -> {
+              var coordination =
+                  context.getBean("coordinationRedisHealthIndicator", HealthIndicator.class);
+              var cache = context.getBean("cacheRedisHealthIndicator", HealthIndicator.class);
+              assertThat(status(coordination)).isEqualTo(Status.DOWN);
+              redis(late, "-a", "late-start", "CONFIG", "SET", "requirepass", "");
+              // Before and after the background retry, the forwarded cache reaches the
+              // same server. No successful cache handshake may survive that discovery.
+              for (long end = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+                  System.nanoTime() < end;
+                  Thread.sleep(250)) {
+                assertThat(status(cache)).isEqualTo(Status.DOWN);
+                assertThat(status(coordination)).isEqualTo(Status.DOWN);
+              }
+              server.set(CACHE);
+              awaitStatus(coordination, Status.UP);
+              awaitStatus(cache, Status.UP);
+            });
+      } finally {
+        listener.close();
+        forwarding.shutdownNow();
+      }
+    }
+  }
+
   private static void acceptRedis(
       ServerSocket listener, ExecutorService forwarding, Supplier<GenericContainer<?>> server) {
     try {
@@ -253,6 +295,8 @@ class RedisRoleSeparationIntegrationTest {
               assertThat(status(check)).isEqualTo(Status.DOWN);
 
               server.set(COORDINATION);
+              // No writer, metrics scrape or established connection to drive recovery.
+              awaitStatus(check, Status.UP);
               enqueue(queue, "first");
               assertThat(status(check)).isEqualTo(Status.UP);
 

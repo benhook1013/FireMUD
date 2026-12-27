@@ -64,6 +64,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -4709,7 +4710,20 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       ClassLoader classLoader = PhysicalRedisFixture.class.getClassLoader();
       accountClient =
           new AccountGameplayDelegationRedisClient(
-              () -> accountOwnerClient.connect(ByteArrayCodec.INSTANCE),
+              new AccountCoordinationPinnedConnectionProvider() {
+                @Override
+                public StatefulRedisConnection<byte[], byte[]> openPinnedConnection() {
+                  return accountOwnerClient.connect(ByteArrayCodec.INSTANCE);
+                }
+
+                @Override
+                public CompletionStage<StatefulRedisConnection<byte[], byte[]>>
+                    openPinnedConnectionAsync(Duration remaining) {
+                  return accountOwnerClient.connectAsync(
+                      ByteArrayCodec.INSTANCE,
+                      RedisURI.builder(accountUri).withTimeout(remaining).build());
+                }
+              },
               RedisScriptCatalog.loadInstalled(classLoader),
               new AcknowledgementRequirements(1, 1, 5_000),
               Clock.systemUTC(),

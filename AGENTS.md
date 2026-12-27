@@ -44,7 +44,7 @@ FireMUD is a MUD game platform.
 
 - Work reaches `develop` through reviewed PRs of a reasonable size, each with a clear boundary. [PR lifecycle](design/developer-workflows/pr-lifecycle.md) covers PRs, findings, CI and Renovate.
 - Smoke doesn't gate `develop`: never build PRs, fixtures or CI changes just to get a stacked PR through it.
-- **Choosing and running checks:** [validation](design/developer-workflows/validation-and-runtime-proof.md). Run local Gradle through `bash dev-tools/validation/run-locked-gradle.sh`; paths have no `services:` prefix. **Before calling work complete:** [review checklists](design/project-management/review-checklists.md).
+- **Choosing and running checks:** [validation](design/developer-workflows/validation-and-runtime-proof.md). Run local Gradle through `bash dev-tools/validation/run-locked-gradle.sh`; paths have no `services:` prefix. Use the [review checklists](design/project-management/review-checklists.md) for architecture reviews, changes to cross-cutting contracts and marking a capability complete in its tracker.
 
 ## Where things are
 
