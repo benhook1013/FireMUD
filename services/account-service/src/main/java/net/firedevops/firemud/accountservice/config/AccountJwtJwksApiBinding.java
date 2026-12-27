@@ -366,6 +366,15 @@ public final class AccountJwtJwksApiBinding {
             ApiResponse complete =
                 new ApiResponse(
                     response.statusCode(), bodyFuture.get(remainingNanos, TimeUnit.NANOSECONDS));
+            if (observationCaller != null && call == ApiCall.READ_JWKS_CONFIG_MAP) {
+              // The final response must still belong to the operation's credential generation.
+              ProtectedState afterRead = recheckProtectedState();
+              if (!baseline.equals(afterRead.identity())) throw new BindingRejectedException();
+              if (!credentialSnapshot.bearerIdentity().equals(afterRead.bearerIdentity())) {
+                throw new BearerRenewedException();
+              }
+              observationTimeout(observationCaller);
+            }
             answered = true;
             return complete;
           } catch (TimeoutException ex) {
@@ -378,6 +387,8 @@ public final class AccountJwtJwksApiBinding {
       } catch (InterruptedException ex) {
         Thread.currentThread().interrupt();
         throw new ApiTransportException();
+      } catch (BindingRejectedException ex) {
+        throw ex;
       } catch (Exception ex) {
         throw new ApiTransportException();
       }

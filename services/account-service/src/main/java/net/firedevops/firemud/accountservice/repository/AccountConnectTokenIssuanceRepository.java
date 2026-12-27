@@ -21,7 +21,7 @@ public class AccountConnectTokenIssuanceRepository {
   private static final String RECEIPT_RETENTION = "interval '30 days'";
   private static final String FIELDS =
       "op.operation_id,op.account_uuid,op.status,op.token_jti,op.token_hash,"
-          + "op.replay_admission_fence,op.issuance_evidence,op.response_recovery_expires_at";
+          + "op.replay_admission_fence,op.issuance_evidence,op.failure_code,op.response_recovery_expires_at";
   private final DSLContext dsl;
 
   @SuppressFBWarnings(
@@ -56,23 +56,55 @@ public class AccountConnectTokenIssuanceRepository {
 
   @Transactional(propagation = Propagation.MANDATORY)
   public Operation lock(Lookup request, String bootstrapHash) {
+    return findLocked(request, bootstrapHash)
+        .orElseThrow(() -> new IllegalStateException("Exact Connect operation is unavailable"));
+  }
+
+  /** Reads a retained operation without creating a request. Its exact digest must still match. */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public Optional<Operation> findLocked(Lookup request, String bootstrapHash) {
     Record row =
         dsl.fetchOne(
             "SELECT "
                 + FIELDS
+                + ",op.request_digest_version,op.request_digest,op.bootstrap_token_hash"
                 + " FROM connect_token_issuance_operation op WHERE op.account_uuid=? AND"
-                + " op.tenant_uuid=? AND op.connect_scope_id=? AND op.request_id=? AND"
-                + " op.request_digest_version=? AND op.request_digest=? AND"
-                + " op.bootstrap_token_hash=? FOR UPDATE",
+                + " op.tenant_uuid=? AND op.connect_scope_id=? AND op.request_id=? FOR UPDATE",
             request.accountId(),
             request.tenantId(),
             request.connectScopeId(),
-            request.requestId(),
-            request.digestVersion(),
-            request.requestDigest(),
-            bootstrapHash);
-    if (row == null) throw new IllegalStateException("Exact Connect operation is unavailable");
-    return operation(row);
+            request.requestId());
+    if (row == null) return Optional.empty();
+    if (!Objects.equals(row.get("request_digest_version", Integer.class), request.digestVersion())
+        || !request.requestDigest().equals(row.get("request_digest", String.class))
+        || !Objects.equals(bootstrapHash, row.get("bootstrap_token_hash", String.class))) {
+      throw new net.firedevops.firemud.accountservice.service.exception.AuthenticationException(
+          "IDEMPOTENCY_CONFLICT", "Connect request identity conflicts");
+    }
+    return Optional.of(operation(row));
+  }
+
+  /** A deterministic refusal has no token or exchange; retain its authenticated envelope once. */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public void failJoinRequired(Operation pending, Envelope envelope, byte[] evidence) {
+    int stored =
+        dsl.execute(
+            "INSERT INTO connect_token_response_envelope (operation_id,encryption_key_id,"
+                + "encryption_version,encrypted_response,authenticated_binding) VALUES (?,?,1,?,?)",
+            pending.operationId(),
+            envelope.keyringId(),
+            envelope.ciphertext(),
+            envelope.binding());
+    int failed =
+        dsl.execute(
+            "UPDATE connect_token_issuance_operation SET"
+                + " status='FAILED',failure_code='JOIN_REQUIRED',reconciliation_blocked=FALSE,reconciliation_evidence=?"
+                + " WHERE operation_id=? AND status='PENDING'",
+            evidence,
+            pending.operationId());
+    if (stored != 1 || failed != 1) {
+      throw new IllegalStateException("Connect refusal was not committed exactly once");
+    }
   }
 
   /** Records the encrypted answer and the committed evidence together. */
@@ -166,6 +198,7 @@ public class AccountConnectTokenIssuanceRepository {
         row.get("token_hash", String.class),
         row.get("replay_admission_fence", Long.class),
         row.get("issuance_evidence", byte[].class),
+        row.get("failure_code", String.class),
         row.get("response_recovery_expires_at", OffsetDateTime.class).toInstant());
   }
 
@@ -178,6 +211,7 @@ public class AccountConnectTokenIssuanceRepository {
       String tokenHash,
       Long replayAdmissionFence,
       byte[] evidence,
+      String failureCode,
       Instant recoveryExpiresAt) {
     public Operation {
       evidence = evidence == null ? null : evidence.clone();

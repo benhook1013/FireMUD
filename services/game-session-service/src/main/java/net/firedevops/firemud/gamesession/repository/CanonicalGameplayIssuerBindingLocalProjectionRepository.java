@@ -20,6 +20,7 @@ import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdenti
 import net.firedevops.firemud.gamesession.binding.CanonicalIssuerPartitionReservation;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.jooq.impl.DSL;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** Read-only SQL owner for a current, complete one-partition view of ordinary local issuer work. */
@@ -623,8 +624,9 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
     List<byte[]> bindingRefs = operations.stream().map(row -> bytes(row, "binding_ref")).toList();
     Map<UUID, Record> reservations =
         readSourceRows(transaction, RESERVATION, "reservation_id", reservationIds);
-    Map<UUID, Record> transitions =
-        readSourceRows(transaction, TRANSITION, "transition_id", transitionIds);
+    // Read lifecycle witnesses with their transitions in one statement. All of these rows
+    // are protected by the inventory clock already held by this partition read.
+    Map<UUID, Record> transitions = readTransitionSources(transaction, transitionIds);
     Map<UUID, Record> obligations =
         readSourceRows(transaction, ISSUER_OBLIGATION, "transition_id", transitionIds);
     Map<ByteBuffer, Record> inventory = new HashMap<>();
@@ -645,6 +647,32 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
           != null) throw unavailable("Duplicate local issuer mutation source rows");
     }
     return new PartitionSources(reservations, inventory, transitions, obligations, mutations);
+  }
+
+  private static Map<UUID, Record> readTransitionSources(
+      DSLContext transaction, List<UUID> identities) {
+    Map<UUID, Record> rows = new HashMap<>();
+    for (Record row :
+        transaction
+            .select(
+                DSL.asterisk(),
+                DSL.field(
+                        "CASE WHEN original_new_abandonment_id IS NOT NULL THEN true "
+                            + "ELSE gs_settled_admission_unbound(transition_id) END",
+                        Boolean.class)
+                    .as("negative_terminal"),
+                DSL.field(
+                        "CASE WHEN status = 'COMMITTED' THEN gs_admitted_teardown_id(transition_id)"
+                            + " IS NOT NULL ELSE false END",
+                        Boolean.class)
+                    .as("admitted_teardown"))
+            .from(DSL.table(TRANSITION))
+            .where(DSL.field("transition_id", UUID.class).in(identities))
+            .fetch()) {
+      if (rows.put(uuid(row, "transition_id"), row) != null)
+        throw unavailable("Duplicate local issuer transition source rows");
+    }
+    return rows;
   }
 
   private static Map<UUID, Record> readSourceRows(
@@ -929,20 +957,9 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
           "The issuer operation's frozen candidate differs from the current V29 source");
     }
 
-    boolean negative =
-        transitionRow.get("original_new_abandonment_id", UUID.class) != null
-            || Boolean.TRUE.equals(
-                transaction.fetchValue(
-                    "SELECT gs_settled_admission_unbound(?)",
-                    uuid(transitionRow, "transition_id")));
+    boolean negative = Boolean.TRUE.equals(transitionRow.get("negative_terminal", Boolean.class));
     boolean admittedTeardown =
-        "COMMITTED".equals(transitionStatus)
-            && transaction
-                    .fetchSingle(
-                        "SELECT gs_admitted_teardown_id(?) AS logout_id",
-                        uuid(transitionRow, "transition_id"))
-                    .get("logout_id", UUID.class)
-                != null;
+        Boolean.TRUE.equals(transitionRow.get("admitted_teardown", Boolean.class));
     boolean bindingPresent;
     boolean counted;
     UUID projectedOperationId = uuid(operationRow, "operation_id");

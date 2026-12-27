@@ -47,6 +47,8 @@ def provision_entity_actor_writer(psql, directory):
         GRANT UPDATE (playable_state_namespace_id) ON {namespace} TO {role};
         GRANT UPDATE (entity_tenant_row_id) ON {tenant} TO {role};
         GRANT INSERT ON {db}.entity_preseeded_actor_runtime_projections TO {role};
+        -- The assignment table's own trigger looks for an earlier refusal, with the writer's rights.
+        GRANT SELECT (assignment_uuid) ON {db}.entity_ordinary_dev_assignment_refusals TO {role};
         GRANT USAGE ON SEQUENCE {db}.entity_runtime_entity_id_sequence, {db}.characters_id_seq,
             {db}.entity_tenant_identities_entity_tenant_row_id_seq TO {role};
         COMMIT;""")
