@@ -10,8 +10,11 @@ import net.firedevops.firemud.accountservice.dto.CreateAccountRequest;
 import net.firedevops.firemud.accountservice.dto.TenantDataExportDto;
 import net.firedevops.firemud.accountservice.dto.UpdateAccountLoginAuthModesRequest;
 import net.firedevops.firemud.accountservice.service.AccountService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.common.ApiResponse;
+import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.security.SessionContext;
+import org.springframework.core.env.Environment;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -23,23 +26,40 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 
 @RestController
 @RequestMapping("/accounts")
 public class AccountController {
+  /** Whether anyone may create an account here. An ordinary playable-dev leaves it off. */
+  static final String REGISTRATION_ENABLED = "firemud.account.public-registration.enabled";
+
   private final AccountService accountService;
+  private final AccountPlayerSignInLimits signInLimits;
+  private final boolean registrationOpen;
 
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
-      justification = "AccountService is injected and not exposed")
-  public AccountController(AccountService accountService) {
+      justification = "AccountService and the sign-in limits are injected and not exposed")
+  public AccountController(
+      AccountService accountService,
+      AccountPlayerSignInLimits signInLimits,
+      Environment environment) {
     this.accountService = accountService;
+    this.signInLimits = signInLimits;
+    boolean invitedPeopleOnly =
+        environment.getProperty(FirstWalkWorkload.ENABLED, Boolean.class, false);
+    registrationOpen =
+        environment.getProperty(REGISTRATION_ENABLED, Boolean.class, !invitedPeopleOnly);
   }
 
   @PostMapping
   public ResponseEntity<ApiResponse<AccountDto>> createAccount(
       @Valid @RequestBody CreateAccountRequest request) {
-    AccountDto dto = accountService.createAccount(request);
+    if (!registrationOpen) {
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Registration is closed");
+    }
+    AccountDto dto = signInLimits.bounded(() -> accountService.createAccount(request));
     return ResponseEntity.ok(ApiResponse.success(dto));
   }
 
@@ -62,7 +82,7 @@ public class AccountController {
     UUID parsedAccountUuid = AccountRequestReaders.requireAccountUuid(accountId);
     requireCurrentAccountOrGlobalPrivilegedRole(parsedAccountUuid);
     AccountRequestReaders.resolveAccountStorageId(accountService, parsedAccountUuid);
-    throw new org.springframework.web.server.ResponseStatusException(
+    throw new ResponseStatusException(
         HttpStatus.NOT_IMPLEMENTED,
         "Recent ordinary reauthentication for login-factor changes is unavailable; the game-creation evidence owner cannot authorize this mutation");
   }
@@ -84,8 +104,7 @@ public class AccountController {
     UUID parsedAccountUuid = AccountRequestReaders.requireAccountUuid(accountId);
     long parsedTenantId = AccountRequestReaders.requireTenantId(tenantId);
     if (!isCurrentAccount(parsedAccountUuid) && !SessionContext.hasTenantAccess(parsedTenantId)) {
-      throw new org.springframework.web.server.ResponseStatusException(
-          HttpStatus.FORBIDDEN, "Account access required");
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Account access required");
     }
     long parsedAccountId =
         AccountRequestReaders.resolveAccountStorageId(accountService, parsedAccountUuid);
@@ -107,7 +126,7 @@ public class AccountController {
     if (isCurrentAccount(accountUuid) || SessionContext.hasGlobalPrivilegedRole()) {
       return;
     }
-    throw new org.springframework.web.server.ResponseStatusException(
+    throw new ResponseStatusException(
         org.springframework.http.HttpStatus.FORBIDDEN, "Account access required");
   }
 

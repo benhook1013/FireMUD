@@ -38,7 +38,10 @@ public class AuthenticationExceptionHandler {
           "ADMISSION_POINTER_UNAVAILABLE", "CONNECT_SCOPE_MISMATCH", "RESPONSE_RECOVERY_EXPIRED");
   private static final java.util.Set<String> UNAVAILABLE_CODES =
       java.util.Set.of(
-          "AUTH_UNAVAILABLE", "ENTITLEMENT_UNAVAILABLE", "CONNECT_REPLAY_PROTECTION_UNAVAILABLE");
+          "AUTH_UNAVAILABLE",
+          "AUTH_ABUSE_CONTROL_UNAVAILABLE",
+          "ENTITLEMENT_UNAVAILABLE",
+          "CONNECT_REPLAY_PROTECTION_UNAVAILABLE");
 
   @ExceptionHandler(AuthenticationException.class)
   public ResponseEntity<ApiResponse<ErrorDetail>> handleAuthenticationException(
@@ -51,7 +54,9 @@ public class AuthenticationExceptionHandler {
                 ? HttpStatus.FORBIDDEN
                 : CONFLICT_CODES.contains(ex.getCode())
                     ? HttpStatus.CONFLICT
-                    : HttpStatus.UNAUTHORIZED;
+                    : "AUTH_RETRY_LATER".equals(ex.getCode())
+                        ? HttpStatus.TOO_MANY_REQUESTS
+                        : HttpStatus.UNAUTHORIZED;
     return new ResponseEntity<>(ApiResponse.error(detail), status);
   }
 }
