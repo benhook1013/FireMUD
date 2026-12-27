@@ -131,8 +131,8 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
             .hasMessage("Original-new bound gameplay credential is unavailable");
       });
     }
-    verify(dsl).fetch("SELECT set_config('statement_timeout', ?, true)", "2000ms");
-    verify(dsl).fetch("SELECT set_config('statement_timeout', ?, true)", "500ms");
+    verify(dsl).fetch(AccountOriginalNewBoundGameplayCredentialOwner.LINEAGE_TIMEOUT_SQL, 2000L);
+    verify(dsl).fetch(AccountOriginalNewBoundGameplayCredentialOwner.LINEAGE_TIMEOUT_SQL, 500L);
     verifyNoMoreInteractions(dsl);
   }
 
@@ -164,8 +164,8 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
             .hasMessage("Original-new bound gameplay credential is unavailable");
       });
     }
-    verify(dsl).fetch("SELECT set_config('statement_timeout', ?, true)", "1000ms");
-    verify(dsl).fetch("SELECT set_config('statement_timeout', ?, true)", "250ms");
+    verify(dsl).fetch(AccountOriginalNewBoundGameplayCredentialOwner.LINEAGE_TIMEOUT_SQL, 1000L);
+    verify(dsl).fetch(AccountOriginalNewBoundGameplayCredentialOwner.LINEAGE_TIMEOUT_SQL, 250L);
     verifyNoMoreInteractions(dsl);
   }
 
@@ -195,7 +195,7 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
                       dsl, operationDeadline))
               .isInstanceOf(IllegalStateException.class)
               .hasMessage("Original-new bound gameplay credential is unavailable"));
-      verify(dsl).fetch("SELECT set_config('statement_timeout', ?, true)", "2000ms");
+      verify(dsl).fetch(AccountOriginalNewBoundGameplayCredentialOwner.LINEAGE_TIMEOUT_SQL, 2000L);
       verifyNoMoreInteractions(dsl);
     }
   }
