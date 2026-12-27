@@ -4139,16 +4139,24 @@ class AccountServiceImplTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void issueConnectTokenChecksExpiryAfterTheFinalPublishedTargetRead(boolean expires) {
+  @CsvSource({
+    "0,10,OK",
+    "10,10,RESPONSE_RECOVERY_EXPIRED",
+    "14,30,OK",
+    "15,30,ENTITLEMENT_UNAVAILABLE",
+    "20,30,ENTITLEMENT_UNAVAILABLE"
+  })
+  void issueConnectTokenChecksExpiryAndAuthorityAfterTheFinalPublishedTargetRead(
+      long elapsedSeconds, long lifetimeSeconds, String outcome) {
     var f = canonicalJoinFixture();
     f.joined.set(true);
     var issuedAt = Instant.parse(f.scope.evaluatedAt()).plusSeconds(1);
-    var expiresAt = issuedAt.plusSeconds(10);
+    var expiresAt = issuedAt.plusSeconds(lifetimeSeconds);
     var finalRead = new AtomicBoolean();
     var issuerReturned = new AtomicBoolean();
     Clock clock = org.mockito.Mockito.mock(Clock.class);
-    when(clock.instant()).thenAnswer(ignored -> expires && finalRead.get() ? expiresAt : issuedAt);
+    when(clock.instant())
+        .thenAnswer(ignored -> finalRead.get() ? issuedAt.plusSeconds(elapsedSeconds) : issuedAt);
     f.compose(clock);
     f.afterPublishedOwnerRead =
         () -> {
@@ -4182,9 +4190,9 @@ class AccountServiceImplTest {
     service.setConnectTokenIssuanceOwner(issuer);
     var request = new ConnectTokenRequest(f.scope.connectScopeId(), f.requestId);
 
-    if (expires) {
+    if (!"OK".equals(outcome)) {
       assertEquals(
-          "RESPONSE_RECOVERY_EXPIRED",
+          outcome,
           assertThrows(
                   AuthenticationException.class,
                   () -> service.issueConnectToken(f.bootstrap, request))
@@ -4198,6 +4206,8 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.eq(f.scope),
             org.mockito.ArgumentMatchers.eq(f.requestId),
             org.mockito.ArgumentMatchers.any(Runnable.class));
+    org.mockito.Mockito.verify(issuer, org.mockito.Mockito.never())
+        .recordJoinRequired(f.scope, f.requestId);
   }
 
   @Test
