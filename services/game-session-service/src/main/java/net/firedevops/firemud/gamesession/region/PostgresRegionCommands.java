@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.command.BatchTransitions.Sealed;
 import net.firedevops.firemud.common.command.CommandTransitions;
@@ -278,6 +279,7 @@ public final class PostgresRegionCommands
           }
           if (!lost.isEmpty()) {
             var ends = new ArrayList<End>();
+            var broken = new HashMap<ActorKey, Long>();
             for (var c :
                 tx.fetch(
                     """
@@ -290,9 +292,14 @@ public final class PostgresRegionCommands
                     r.getGameInstanceId(),
                     r.getRegionId())) {
               var decision = lost.get(text(c, "governing"));
-              if (decision == Disposition.DROP)
-                ends.add(End.drop(c, State.NOT_APPLIED, "HOLDER_GONE", 0));
-              else if (decision == Disposition.LOST
+              if (decision == Disposition.DROP) {
+                long path = c.get("is_step", Boolean.class) ? number(c, "path_number") : 0;
+                if (path > 0) {
+                  var actor = new ActorKey(text(c, "namespace_id"), text(c, "actor_id"));
+                  broken.merge(actor, path, Math::max);
+                }
+                ends.add(End.drop(c, State.NOT_APPLIED, "HOLDER_GONE", path));
+              } else if (decision == Disposition.LOST
                   && CommandTransitions.lostWithServer(
                       State.WAITING,
                       number(c, "front_end_generation"),
@@ -301,6 +308,7 @@ public final class PostgresRegionCommands
                           || !text(c, "current_binding").equals(text(c, "binding_generation"))))
                 ends.add(End.drop(c, State.LOST_BEFORE_STAGING, "FRONT_END_LOST", 0));
             }
+            if (!broken.isEmpty()) breakDroppedPaths(tx, r, broken);
             CommandCompletion.archive(tx, ends, null, true);
           }
           return tx.execute(
@@ -310,6 +318,31 @@ public final class PostgresRegionCommands
                   r.getRegionId())
               == 1;
         });
+  }
+
+  private record DroppedPath(String namespace_id, String actor_id, long path) {}
+
+  // WAITING locked these actors. A timed-out holder can send more steps before it sees the notice.
+  private static void breakDroppedPaths(
+      DSLContext tx, CommandRegion region, Map<ActorKey, Long> broken) {
+    var paths = new ArrayList<DroppedPath>();
+    broken.forEach(
+        (actor, path) -> paths.add(new DroppedPath(actor.namespace_id(), actor.actor_id(), path)));
+    require(
+        tx.execute(
+                """
+                with paths as materialized (
+                  select ?::uuid as tenant_id,?::uuid as game_instance_id,p.*
+                    from jsonb_to_recordset(?::jsonb) p(namespace_id uuid,actor_id uuid,path bigint)
+                )
+                update gs_command_actor a set broken_path=greatest(a.broken_path,p.path)
+                from paths p where (a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id)
+                    =(p.tenant_id,p.game_instance_id,p.namespace_id,p.actor_id)
+                """,
+                region.getTenantId(),
+                region.getGameInstanceId(),
+                json(paths))
+            == paths.size());
   }
 
   @Override
@@ -499,10 +532,37 @@ public final class PostgresRegionCommands
     return transaction(
         db,
         tx -> {
-          var regionState = text(lockForWork(tx, owner), "state");
-          require(List.of("ACTIVE", "SETTLING", "CLOSING").contains(regionState));
           var r = owner.getRegion();
           var h = address.holder();
+          // Order the first open (no session row yet) and every retry against a logout intent.
+          // A second statement sees an intent that committed while we waited for the binding.
+          var admitted =
+              tx.fetchOne(
+                  """
+                  select transition_id,lifecycle from game_session_canonical_gameplay_binding_inventory
+                   where (tenant_id,game_instance_id,session_id,binding_generation)
+                       = (?::uuid,?::uuid,?,?::numeric)
+                     and (playable_state_namespace_id,character_id,account_id)=(?::uuid,?::uuid,?::uuid)
+                   for share
+                  """,
+                  r.getTenantId(),
+                  r.getGameInstanceId(),
+                  h.getSessionId(),
+                  h.getBindingGeneration(),
+                  namespace,
+                  actor,
+                  subject);
+          if (admitted != null) {
+            require(
+                "ACTIVE".equals(text(admitted, "lifecycle"))
+                    && tx.fetchOne(
+                            "select 1 from game_session_original_new_admitted_logout_intent where"
+                                + " transition_id=?",
+                            admitted.get("transition_id"))
+                        == null);
+          }
+          var regionState = text(lockForWork(tx, owner), "state");
+          require(List.of("ACTIVE", "SETTLING", "CLOSING").contains(regionState));
           int created =
               tx.execute(
                   """
@@ -693,35 +753,48 @@ public final class PostgresRegionCommands
 
   @Override
   public void end(Address address, EndReason reason) {
-    transaction(
-        db,
-        tx -> {
-          lockForWork(tx, address.region());
-          var s = binding(tx, address);
-          if (s == null || s.get("end_reason") != null) return false;
-          close(tx, s);
-          tx.execute(
-              """
-              update gs_command_session set end_reason=? where (tenant_id,game_instance_id,session_id)=(?,?,?)
-              """,
-              reason.name(),
-              s.get("tenant_id"),
-              s.get("game_instance_id"),
-              s.get("session_id"));
-          var rows =
-              tx.fetch(
-                  """
-                  select * from gs_region_command where state='WAITING' and session_id is not null
-                    and (tenant_id,game_instance_id,namespace_id,actor_id)=(?,?,?,?)
-                  """,
-                  s.get("tenant_id"),
-                  s.get("game_instance_id"),
-                  s.get("namespace_id"),
-                  s.get("actor_id"));
-          CommandCompletion.archive(
-              tx, rows.map(c -> End.drop(c, State.NOT_APPLIED, reason.name(), 0)), null, true);
-          return true;
-        });
+    transaction(db, tx -> end(tx, address, reason));
+  }
+
+  /** Run in the transaction recording the logout intent, after locking the admitted binding. */
+  public static void endAdmission(DSLContext tx, UUID transitionId) {
+    var current =
+        tx.fetchOne(
+            """
+            select s.*,a.region_id from gs_admitted_command_session(?) s
+            join gs_command_actor a using(tenant_id,game_instance_id,namespace_id,actor_id)
+            where s.end_reason is null
+            """,
+            transitionId);
+    if (current != null) end(tx, address(current), EndReason.CONTINUITY_OVER);
+  }
+
+  private static boolean end(DSLContext tx, Address address, EndReason reason) {
+    lockForWork(tx, address.region());
+    var s = binding(tx, address);
+    if (s == null || s.get("end_reason") != null) return false;
+    close(tx, s);
+    tx.execute(
+        """
+        update gs_command_session set end_reason=? where (tenant_id,game_instance_id,session_id)=(?,?,?)
+        """,
+        reason.name(),
+        s.get("tenant_id"),
+        s.get("game_instance_id"),
+        s.get("session_id"));
+    var rows =
+        tx.fetch(
+            """
+            select * from gs_region_command where state='WAITING' and session_id is not null
+              and (tenant_id,game_instance_id,namespace_id,actor_id)=(?,?,?,?)
+            """,
+            s.get("tenant_id"),
+            s.get("game_instance_id"),
+            s.get("namespace_id"),
+            s.get("actor_id"));
+    CommandCompletion.archive(
+        tx, rows.map(c -> End.drop(c, State.NOT_APPLIED, reason.name(), 0)), null, true);
+    return true;
   }
 
   @Override
