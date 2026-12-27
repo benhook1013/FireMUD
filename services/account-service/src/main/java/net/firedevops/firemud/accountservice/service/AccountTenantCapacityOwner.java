@@ -467,7 +467,8 @@ public final class AccountTenantCapacityOwner {
       if (reservation.state() != TenantCapacityAdmission.State.FINALIZED) throw unavailable();
       if (!reservation.reservationId().equals(execution.reservation().reservationId())
           || reservation.reservationFence() != execution.reservation().reservationFence()
-          || !receipt.isNamedBy(row.get("owner_readback", byte[].class))) throw conflict();
+          || !AccountFinalizedCapacityReadback.matches(
+              receipt, row.get("owner_readback", byte[].class))) throw conflict();
       if (!capacity.isRetired(receipt)) capacity.retire(receipt);
       return true;
     });

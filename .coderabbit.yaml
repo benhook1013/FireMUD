@@ -34,7 +34,8 @@ reviews:
   path_instructions:
     - path: "**"
       instructions: |
-        FireMUD is pre-v1. Focus on defects that break this PR's stated purpose, correctness, security, data integrity, or documented contracts.
+        FireMUD is pre-v1. Avoid support for old data formats and versions by default. The running game reads and writes only the new format. Once ADR 0185 permits it and the kept playtest world is installed, allow a one-time conversion during an update only when that world needs it. Remove the conversion once the server has moved past it. Keep the reset, security, protocol and recovery checks.
+        Focus on defects that break this PR's stated purpose, correctness, security, data integrity, or documented contracts.
         Still report worthwhile improvements that belong in this PR's purpose, especially small ones.
         For improvements outside the PR's purpose, outside v1 scope, or that would grow the PR materially (but not fixes or proof the PR needs to be correct), say so explicitly (for example "outside v1 scope" or "can be routed") so they can be routed instead of fixed here.
         Avoid speculative hardening, broad refactors, and style preferences unless they cause a real defect.
@@ -55,10 +56,10 @@ reviews:
       instructions: |
         Review docs for canonical-current-state consistency.
         Flag obsolete transitional guidance, conflicts between architecture docs, broken repo links, or instructions that contradict AGENTS.md.
-        Architecture owns technical target state; AGENTS.md states always-on AI intent, safety, and workflow routing; it owns no technical rules.
+        AGENTS.md explains how we work on FireMUD. Architecture documents define how the system should work.
     - path: "design/architecture/decisions/**"
       instructions: |
-        Before challenging an ADR's status or human-review metadata, apply the Status-to-Review Mapping in design/architecture/decisions/README.md, the checked rows in design/project-management/design-alignment/consequential-decision-inventory.md, and the checks in dev-tools/validation/check-adr-review-status.py. Pre-formal ADRs 0001 through 0011 are the historical exception. Do not infer review evidence from ADR-local text alone.
+        Before challenging an ADR's status or human-review metadata, apply the Status-to-Review Mapping in design/developer-workflows/adr-review-format.md, the checked rows in design/project-management/design-alignment/consequential-decision-inventory.md, and the checks in dev-tools/validation/check-adr-review-status.py. Pre-formal ADRs 0001 through 0011 are the historical exception. Do not infer review evidence from ADR-local text alone.
 knowledge_base:
   code_guidelines:
     enabled: true

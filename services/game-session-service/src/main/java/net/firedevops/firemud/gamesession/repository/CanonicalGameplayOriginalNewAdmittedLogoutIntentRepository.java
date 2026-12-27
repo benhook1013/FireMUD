@@ -10,6 +10,7 @@ import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
+import net.firedevops.firemud.gamesession.region.PostgresRegionCommands;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.impl.DSL;
@@ -86,6 +87,9 @@ final class CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository {
             new BigDecimal(expected.bindingGeneration()),
             expected.originalFinalSessionSha256(),
             expected.originalSessionSha1());
+        // The insert guard holds the binding lock through the regional close, even on expiry
+        // without a live connection holder. Either seal wins first or its waiting work is gone.
+        PostgresRegionCommands.endAdmission(transaction, expected.transitionId());
         retained = read(transaction, expected.executionDigest());
       }
       if (!expected.equals(retained)) throw conflict();

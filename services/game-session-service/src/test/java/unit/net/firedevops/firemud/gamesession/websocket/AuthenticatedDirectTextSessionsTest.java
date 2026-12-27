@@ -1103,6 +1103,50 @@ class AuthenticatedDirectTextSessionsTest {
   }
 
   @Test
+  void restartWaitsForTeardownEvenAfterTheTransportHasClosed() throws Exception {
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    var beans = new StaticListableBeanFactory(Map.of("teardown", teardown));
+    var ending =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class),
+            Duration.ZERO);
+    ending.start();
+    var socket = socket();
+    ending.open(socket);
+    var transition = UUID.randomUUID();
+    var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.of(transition));
+    ending.require(socket).ordinaryAttempt = attempt;
+    var teardownOwner = new CompletableFuture<Thread>();
+    var releaseTeardown = new CountDownLatch(1);
+    org.mockito.Mockito.doAnswer(
+            ignored -> {
+              teardownOwner.complete(Thread.currentThread());
+              await(releaseTeardown);
+              return null;
+            })
+        .when(teardown)
+        .end(transition);
+    try {
+      // Close synchronously so stop has no transport worker left to block restart.
+      ending.close(socket, CloseStatus.GOING_AWAY);
+      verify(socket).close(CloseStatus.GOING_AWAY);
+      Thread owner = teardownOwner.get(2, TimeUnit.SECONDS);
+      ending.stop();
+      assertThat(ending.isRunning()).isFalse();
+      assertThatThrownBy(ending::start).isInstanceOf(IllegalStateException.class);
+      releaseTeardown.countDown();
+      assertThat(owner.join(Duration.ofSeconds(2))).isTrue();
+      ending.start();
+      assertThat(ending.isRunning()).isTrue();
+    } finally {
+      releaseTeardown.countDown();
+      ending.stop();
+    }
+  }
+
+  @Test
   void selectionFailuresPropagateThroughCustodyWithoutDiscardingExactLogin() throws Exception {
     var socket = socket();
     sessions.open(socket);
