@@ -3,6 +3,40 @@ ALTER TABLE connect_token_issuance_operation
     ADD COLUMN bootstrap_token_hash VARCHAR(64) CHECK (bootstrap_token_hash ~ '^[0-9a-f]{64}$'),
     ADD COLUMN browser_accept_until TIMESTAMPTZ;
 
+-- Legacy compact receipts have neither field and cannot be used by the browser owner.
+-- A browser receipt captures its sign-in once; a successful outcome captures its exact
+-- bounded LOGIN acceptance time in the same terminal transition.
+ALTER TABLE connect_token_issuance_operation
+    ADD CONSTRAINT connect_token_browser_binding_shape CHECK (
+        (bootstrap_token_hash IS NULL AND browser_accept_until IS NULL)
+        OR (bootstrap_token_hash IS NOT NULL AND (
+            (status = 'COMMITTED' AND browser_accept_until IS NOT NULL)
+            OR (status <> 'COMMITTED' AND browser_accept_until IS NULL)
+        ))
+    );
+
+-- [jooq ignore start]
+CREATE FUNCTION connect_token_browser_binding_guard()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.bootstrap_token_hash IS DISTINCT FROM OLD.bootstrap_token_hash THEN
+        RAISE EXCEPTION 'Connect bootstrap sign-in is immutable' USING ERRCODE = '23514';
+    END IF;
+    IF NEW.browser_accept_until IS DISTINCT FROM OLD.browser_accept_until
+       AND NOT (OLD.status = 'PENDING' AND NEW.status = 'COMMITTED'
+           AND OLD.browser_accept_until IS NULL AND NEW.browser_accept_until IS NOT NULL
+           AND NEW.bootstrap_token_hash IS NOT NULL) THEN
+        RAISE EXCEPTION 'Connect browser acceptance deadline is immutable' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER connect_token_browser_binding_mutation
+BEFORE UPDATE ON connect_token_issuance_operation
+FOR EACH ROW EXECUTE FUNCTION connect_token_browser_binding_guard();
+-- [jooq ignore stop]
+
 CREATE INDEX connect_token_by_bootstrap
     ON connect_token_issuance_operation (account_uuid, bootstrap_token_hash, browser_accept_until)
     WHERE bootstrap_token_hash IS NOT NULL;

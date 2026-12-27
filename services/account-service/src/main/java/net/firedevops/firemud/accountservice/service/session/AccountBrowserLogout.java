@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.service.session;
 
 import java.util.Objects;
 import java.util.UUID;
+import net.firedevops.firemud.accountservice.AccountUuidText;
 import net.firedevops.firemud.accountservice.dto.AccountLogoutRequestDigest;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
@@ -39,6 +40,12 @@ public final class AccountBrowserLogout {
 
   /** False while the cookie acceptance window is still open. Retry with the same request ID. */
   public boolean logout(String bearer, UUID requestId) {
+    return logoutResult(bearer, requestId).ended();
+  }
+
+  public record Result(boolean ended, boolean expiredWithoutIntent) {}
+
+  public Result logoutResult(String bearer, UUID requestId) {
     if (bearer == null || bearer.isBlank() || bearer.length() > 16384 || requestId == null) {
       throw denied();
     }
@@ -46,9 +53,10 @@ public final class AccountBrowserLogout {
     try {
       var intent =
           Objects.requireNonNull(transaction.execute(status -> begin(bearer, hash, requestId)));
-      if (intent.committed()) return true;
+      if (intent.expiredWithoutIntent()) return new Result(intent.committed(), intent.committed());
+      if (intent.committed()) return new Result(true, false);
       // Commit the fence first. Even a lost Redis reply cannot permit another issuance or LOGIN.
-      return settle(intent, hash, requestId);
+      return new Result(settle(intent, hash, requestId), false);
     } catch (AuthenticationException refusal) {
       throw refusal;
     } catch (RuntimeException unavailable) {
@@ -65,7 +73,7 @@ public final class AccountBrowserLogout {
             requestId);
     UUID account =
         previous == null
-            ? callers.signedOwner(bearer).accountUuid()
+            ? callers.logoutOwner(bearer).caller().accountUuid()
             : previous.get("account_uuid", UUID.class);
     var locked =
         accounts.findByAccountUuidForUpdate(account).orElseThrow(AccountBrowserLogout::denied);
@@ -80,7 +88,33 @@ public final class AccountBrowserLogout {
             digest);
     if (prior != null) {
       return new Intent(
-          account, locked.getId(), Boolean.TRUE.equals(prior.get("committed", Boolean.class)));
+          account,
+          locked.getId(),
+          Boolean.TRUE.equals(prior.get("committed", Boolean.class)),
+          false);
+    }
+    // The Account lock orders both retained intents and connect issuance. Never create a
+    // new logout intent from an expired credential, even after a missing/lost first request.
+    var owner = callers.logoutOwner(bearer);
+    if (!account.equals(owner.caller().accountUuid())
+        || AccountUuidText.parseOrNull(owner.caller().jti()) == null) throw denied();
+    if (owner.expired()) {
+      if (dsl.fetchOne(
+              "SELECT 1 FROM browser_bootstrap_logout WHERE token_hash=? OR"
+                  + " (account_uuid=? AND request_id=?) LIMIT 1",
+              hash,
+              account,
+              requestId)
+          != null) throw denied();
+      boolean ended =
+          dsl.fetchOne(
+                  "SELECT 1 FROM connect_token_issuance_operation WHERE account_uuid=? AND"
+                      + " bootstrap_token_hash=? AND status='COMMITTED' AND"
+                      + " (browser_accept_until IS NULL OR browser_accept_until>clock_timestamp()) LIMIT 1",
+                  account,
+                  hash)
+              == null;
+      return new Intent(account, locked.getId(), ended, true);
     }
     var caller = callers.requireCaller(bearer);
     if (!account.equals(caller.accountUuid()) || caller.jti() == null) throw denied();
@@ -96,7 +130,7 @@ public final class AccountBrowserLogout {
             digest,
             account);
     if (inserted != 1) throw new IllegalStateException("Missing issuance fence");
-    return new Intent(account, locked.getId(), false);
+    return new Intent(account, locked.getId(), false, false);
   }
 
   /** Finish abandoned pages too. A failed removal must not starve the next page. */
@@ -113,7 +147,9 @@ public final class AccountBrowserLogout {
         UUID account = row.get("account_uuid", UUID.class);
         var owner = accounts.findByAccountUuid(account).orElseThrow(AccountBrowserLogout::denied);
         settle(
-            new Intent(account, owner.getId(), false), cursor, row.get("request_id", UUID.class));
+            new Intent(account, owner.getId(), false, false),
+            cursor,
+            row.get("request_id", UUID.class));
       }
       if (pending.size() < 16) cursor = "";
     } catch (RuntimeException unavailable) {
@@ -160,5 +196,6 @@ public final class AccountBrowserLogout {
     return new AuthenticationException("CONNECT_CONTEXT_INVALID", "Invalid bootstrap token");
   }
 
-  private record Intent(UUID account, long accountId, boolean committed) {}
+  private record Intent(
+      UUID account, long accountId, boolean committed, boolean expiredWithoutIntent) {}
 }

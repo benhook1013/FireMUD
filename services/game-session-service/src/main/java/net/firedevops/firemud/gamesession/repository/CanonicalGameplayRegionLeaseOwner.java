@@ -1590,18 +1590,28 @@ final class CanonicalGameplayRegionLeaseOwner {
 
   /**
    * Reads whether the exact grant is still live. An unreachable Redis throws, so only an actual
-   * negative read may be treated as loss.
+   * negative read may be treated as loss. The read ends by the caller's deadline.
    */
-  boolean isRegionGrantLive(Installation installation) {
+  boolean isRegionGrantLive(Installation installation, long absoluteDeadlineMillis) {
     if (Objects.requireNonNull(installation, "installation").owner != this) throw unavailable();
-    return redisOwner.isCurrent(installation.grant);
+    return isGrantLive(installation.grant, absoluteDeadlineMillis);
   }
 
   /** Reads whether an interrupted transfer still holds the exact grant it must resume with. */
-  boolean isRegionGrantLive(TransferCompletionUnconfirmed interrupted) {
+  boolean isRegionGrantLive(
+      TransferCompletionUnconfirmed interrupted, long absoluteDeadlineMillis) {
     var pending = Objects.requireNonNull(interrupted, "interrupted").pending;
     if (pending == null || pending.owner() != this) throw unavailable();
-    return redisOwner.isCurrent(pending.grant());
+    return isGrantLive(pending.grant(), absoluteDeadlineMillis);
+  }
+
+  private boolean isGrantLive(
+      CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant grant, long absoluteDeadlineMillis) {
+    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+        clock,
+        OperationDeadline.start(clock, absoluteDeadlineMillis),
+        budget -> redisOwner.forInstallation(clock, budget).isCurrent(grant),
+        null);
   }
 
   /**
