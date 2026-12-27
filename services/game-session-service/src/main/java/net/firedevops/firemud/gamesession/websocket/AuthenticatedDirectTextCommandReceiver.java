@@ -29,6 +29,7 @@ import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
+import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
@@ -316,13 +317,19 @@ public final class AuthenticatedDirectTextCommandReceiver {
             yield failure("FEATURE_UNAVAILABLE", "Canonical gameplay command owner unavailable");
           }
           case LOGOUT -> {
-            if ((connection.ordinaryAttempt != null || connection.admittedOrdinary != null)
-                && !connection.endOrdinaryAdmission()) {
-              yield failure(
-                  "ADMISSION_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
+            var teardown = AdmittedGameplayTeardown.Outcome.NOT_ADMITTED;
+            if (connection.ordinaryAttempt != null || connection.admittedOrdinary != null) {
+              teardown = connection.endOrdinaryAdmission();
+              if (teardown == AdmittedGameplayTeardown.Outcome.NOT_ADMITTED) {
+                yield failure(
+                    "ADMISSION_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
+              }
             }
             connection.logout();
-            yield success("Logged out");
+            yield success(
+                teardown == AdmittedGameplayTeardown.Outcome.CLOSING
+                    ? "Logged out of this connection. Character cleanup is pending; PLAY may be unavailable until it completes."
+                    : "Logged out of this connection");
           }
           default -> failure("FEATURE_UNAVAILABLE", "Command unavailable");
         };
@@ -350,9 +357,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
     } catch (AuthenticatedDirectTextSessions.FixtureAdmissionRecoveryRequiredException pending) {
       return failure("ADMISSION_RECOVERY_REQUIRED", pending.getMessage());
     } catch (AuthenticatedDirectTextSessions.GameplayReloginUnavailableException unavailable) {
-      return failure(
-          "LOGIN_UNAVAILABLE",
-          "Canonical gameplay reauthentication requires its actual termination owner");
+      return failure("LOGIN_UNAVAILABLE", unavailable.getMessage());
     } catch (AuthenticatedDirectTextSessions.GameplayLogoutUnavailableException unavailable) {
       return failure("LOGOUT_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
     } catch (AuthenticatedDirectTextSessions.LoginRequiredException missingLogin) {
