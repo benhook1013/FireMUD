@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.repository;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.grpc.Context;
 import io.grpc.Deadline;
 import io.grpc.Status;
@@ -8,6 +9,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -69,6 +72,7 @@ import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.springframework.jdbc.datasource.ConnectionHolder;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -652,13 +656,15 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
                 lineageCallerRemainingMillis(deadline);
                 // One authority check can issue several queries. Stop before each dispatch
                 // if cancellation arrived during the preceding query.
-                return inWritableSerializableTransaction(dsl ->
-                    read.apply(
-                        dsl.configuration()
-                            .deriveAppending(
-                                ExecuteListener.onExecuteStart(
-                                    ignored -> lineageCallerRemainingMillis(deadline)))
-                            .dsl()));
+                return inBoundedLineageTransaction(
+                    deadline,
+                    dsl ->
+                        read.apply(
+                            dsl.configuration()
+                                .deriveAppending(
+                                    ExecuteListener.onExecuteStart(
+                                        ignored -> lineageCallerRemainingMillis(deadline)))
+                                .dsl()));
               }));
       Context.CancellationListener cancel = ignored -> task.cancel(true);
       work.addListener(cancel, Runnable::run);
@@ -681,6 +687,79 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
         work.removeListener(cancel);
         // Interrupt a blocked pool borrow, including when only the local two-second cap expired.
         task.cancel(true);
+      }
+    }
+  }
+
+  private <T> T inBoundedLineageTransaction(Deadline deadline, Function<DSLContext, T> read)
+      throws SQLException {
+    // Borrow before Spring configures the transaction, so even the first SQL response and
+    // transaction setup are protected. The worker owns this exact loan through cleanup.
+    DataSource managed =
+        Objects.requireNonNull(new DataSourceTransactionManager(dataSource).getDataSource());
+    try (Connection connection = managed.getConnection()) {
+      int budgetMillis = Math.toIntExact(lineageCallerRemainingMillis(deadline));
+      int priorMillis = connection.getNetworkTimeout();
+      boolean shortened = priorMillis == 0 || priorMillis > budgetMillis;
+      LineageLoanState initialState = null;
+      if (shortened) {
+        try {
+          connection.setNetworkTimeout(Runnable::run, budgetMillis);
+          initialState = LineageLoanState.read(connection);
+        } catch (SQLException | RuntimeException failure) {
+          discardLineageConnection(managed, connection, failure);
+          throw failure;
+        }
+      }
+      try {
+        lineageCallerRemainingMillis(deadline);
+        return inWritableSerializableTransaction(
+            new SingleConnectionDataSource(connection, true), read);
+      } finally {
+        // Spring performs cleanup before returning, but can log and swallow a reset failure.
+        // Verify the original connection state while the response timeout is still bounded;
+        // never hand a dirty/uncertain loan back to the pool with a longer or unlimited timeout.
+        if (shortened) {
+          try {
+            if (!connection.isClosed()) {
+              if (!Objects.equals(initialState, LineageLoanState.read(connection))) {
+                throw new SQLException("Original-new lineage transaction did not restore its loan");
+              }
+              connection.setNetworkTimeout(Runnable::run, priorMillis);
+            }
+          } catch (SQLException | RuntimeException failure) {
+            discardLineageConnection(managed, connection, failure);
+            throw failure;
+          }
+        }
+      }
+    }
+  }
+
+  private record LineageLoanState(boolean autoCommit, int isolation, boolean readOnly) {
+    private static LineageLoanState read(Connection connection) throws SQLException {
+      return new LineageLoanState(
+          connection.getAutoCommit(),
+          connection.getTransactionIsolation(),
+          connection.isReadOnly());
+    }
+  }
+
+  private static void discardLineageConnection(
+      DataSource dataSource, Connection connection, Throwable failure) {
+    try {
+      connection.abort(Runnable::run);
+    } catch (SQLException | RuntimeException abortFailure) {
+      failure.addSuppressed(abortFailure);
+    } finally {
+      // The registered Account DataSource is Hikari. Explicit eviction also prevents a return
+      // to that pool if abort fails. Nonpooled JDBC connections are closed by the enclosing loan.
+      if (dataSource instanceof HikariDataSource pool) {
+        try {
+          pool.evictConnection(connection);
+        } catch (RuntimeException evictionFailure) {
+          failure.addSuppressed(evictionFailure);
+        }
       }
     }
   }
@@ -1352,7 +1431,12 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
 
   private <T> T inWritableSerializableTransaction(
       java.util.function.Function<DSLContext, T> operation) {
-    DataSourceTransactionManager manager = new DataSourceTransactionManager(dataSource);
+    return inWritableSerializableTransaction(dataSource, operation);
+  }
+
+  private static <T> T inWritableSerializableTransaction(
+      DataSource transactionDataSource, java.util.function.Function<DSLContext, T> operation) {
+    DataSourceTransactionManager manager = new DataSourceTransactionManager(transactionDataSource);
     TransactionTemplate transaction = new TransactionTemplate(manager);
     transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);
