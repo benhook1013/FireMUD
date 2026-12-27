@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.service.session;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.ExpiredJwtException;
 import io.jsonwebtoken.JwtException;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.AccountUuidText;
@@ -47,7 +48,35 @@ public final class AccountPlayerBootstrapCallerVerifier {
 
   /** Identifies the row to lock. Authorization still requires the active-session check. */
   VerifiedCaller signedOwner(String bootstrapToken) {
-    Claims claims = requireSignedBootstrapClaims(bootstrapToken);
+    return signedOwner(requireSignedBootstrapClaims(bootstrapToken));
+  }
+
+  /**
+   * An expired signature identifies an owner for read-only logout recovery, never authorization.
+   */
+  LogoutOwner logoutOwner(String bootstrapToken) {
+    if (bootstrapToken == null || bootstrapToken.isBlank()) {
+      throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Missing bootstrap token");
+    }
+    Claims claims;
+    boolean expired = false;
+    try {
+      claims = jwtUtil.parseToken(bootstrapToken).getPayload();
+    } catch (ExpiredJwtException expiration) {
+      // JJWT verifies the compact signature before checking exp. No other parse failure
+      // can supply identity, and these claims must never pass requireCaller.
+      claims = expiration.getClaims();
+      expired = true;
+    } catch (JwtException | IllegalArgumentException ex) {
+      throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Invalid bootstrap token");
+    }
+    requireBootstrapAudience(claims);
+    return new LogoutOwner(signedOwner(claims), expired);
+  }
+
+  record LogoutOwner(VerifiedCaller caller, boolean expired) {}
+
+  private VerifiedCaller signedOwner(Claims claims) {
     UUID subject =
         claims.get("sub") instanceof String text ? AccountUuidText.parseOrNull(text) : null;
     UUID accountUuid =
@@ -78,11 +107,15 @@ public final class AccountPlayerBootstrapCallerVerifier {
     } catch (JwtException | IllegalArgumentException ex) {
       throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Invalid bootstrap token");
     }
+    requireBootstrapAudience(claims);
+    return claims;
+  }
+
+  private static void requireBootstrapAudience(Claims claims) {
     try {
       if (!"player-bootstrap".equals(JwtClaims.requireText(claims.get("aud"), "aud"))) {
         throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Invalid bootstrap token");
       }
-      return claims;
     } catch (IllegalArgumentException ex) {
       throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Invalid bootstrap token");
     }

@@ -1,7 +1,10 @@
 package net.firedevops.firemud.springcloudgateway.filter;
 
+import com.google.protobuf.InvalidProtocolBufferException;
 import io.grpc.Channel;
 import io.grpc.Deadline;
+import io.grpc.Status;
+import io.grpc.protobuf.StatusProto;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Objects;
@@ -149,7 +152,7 @@ public final class BrowserSignInFilter implements GlobalFilter, Ordered {
         .subscribeOn(Schedulers.boundedElastic())
         .timeout(CALL_TIMEOUT)
         .map(BrowserSignInFilter::translate)
-        .onErrorReturn(unavailable());
+        .onErrorResume(failure -> Mono.just(translateFailure(failure)));
   }
 
   private static byte[] readAndRelease(DataBuffer buffer) {
@@ -205,6 +208,28 @@ public final class BrowserSignInFilter implements GlobalFilter, Ordered {
               "Authentication is unavailable");
       default -> unavailable();
     };
+  }
+
+  /** A transport failure remains a failure; only the known bounded code selects its HTTP detail. */
+  static Reply translateFailure(Throwable failure) {
+    if (Status.fromThrowable(failure).getCode() == Status.Code.UNAVAILABLE) {
+      try {
+        var status = StatusProto.fromThrowable(failure);
+        if (status != null && status.getSerializedSize() <= 1024 && status.getDetailsCount() == 1) {
+          var detail =
+              status.getDetails(0).unpack(net.firedevops.firemud.shared.v1.ErrorDetail.class);
+          if (AuthenticationErrorCodes.ABUSE_CONTROL_UNAVAILABLE.equals(detail.getCode())) {
+            return error(
+                HttpStatus.SERVICE_UNAVAILABLE,
+                AuthenticationErrorCodes.ABUSE_CONTROL_UNAVAILABLE,
+                "Authentication is unavailable");
+          }
+        }
+      } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
+        // Malformed remote details receive only the generic local unavailability response.
+      }
+    }
+    return unavailable();
   }
 
   private static Reply invalid() {

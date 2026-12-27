@@ -190,8 +190,8 @@ final class CanonicalGameplayAdmittedTeardownRepository {
   }
 
   /**
-   * Keyset page of admissions still to end: closed ones whose receipt Account has not acknowledged,
-   * and open ones whose session continuity is over.
+   * Keyset page of admissions still to end: unfinished closing ones and open ones whose session
+   * continuity is over. Terminal receipts have their own delivery sweep.
    */
   List<UUID> unfinished(long nowMillis, UUID after, int limit) {
     noAmbientTransaction();
@@ -202,7 +202,7 @@ final class CanonicalGameplayAdmittedTeardownRepository {
                   FROM game_session_original_new_admitted_logout_intent intent
                   LEFT JOIN game_session_original_new_admitted_teardown teardown
                     ON teardown.logout_id = intent.logout_id
-                 WHERE teardown.state IS DISTINCT FROM 'RETIRED'
+                 WHERE teardown.state IS NULL OR teardown.state = 'SETTLING'
                 UNION
                 SELECT expired.transition_id
                   FROM game_session_canonical_binding_transition expired
@@ -222,11 +222,29 @@ final class CanonicalGameplayAdmittedTeardownRepository {
         .getValues("transition_id", UUID.class);
   }
 
+  /** A different keyset scan prevents slow Account delivery from delaying character cleanup. */
+  List<UUID> pendingReceipts(UUID after, int limit) {
+    noAmbientTransaction();
+    return dsl.fetch(
+            """
+            SELECT intent.transition_id
+              FROM game_session_original_new_admitted_logout_intent intent
+              JOIN game_session_original_new_admitted_teardown teardown
+                ON teardown.logout_id = intent.logout_id
+             WHERE teardown.state = 'TERMINAL'
+               AND intent.transition_id > ? ORDER BY intent.transition_id LIMIT ?
+            """,
+            after,
+            limit)
+        .getValues("transition_id", UUID.class);
+  }
+
   /** Waits for any batch selection already in flight, then reports whether effects remain. */
   boolean effectsUnsettled(UUID transitionId) {
     noAmbientTransaction();
     return dsl.transactionResult(configuration -> {
       var tx = DSL.using(configuration);
+      boundLockWait(tx);
       tx.execute(
           "SELECT 1 FROM " + INVENTORY + " WHERE transition_id = ? FOR UPDATE", transitionId);
       return Boolean.TRUE.equals(
@@ -244,6 +262,7 @@ final class CanonicalGameplayAdmittedTeardownRepository {
     try {
       dsl.transaction(configuration -> {
         var tx = DSL.using(configuration);
+        boundLockWait(tx);
         BigInteger clock = CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
         if (tx.execute(
                 "INSERT INTO game_session_original_new_admitted_teardown"
@@ -290,6 +309,7 @@ final class CanonicalGameplayAdmittedTeardownRepository {
     var receipt = work.receipt();
     dsl.transaction(configuration -> {
       var tx = DSL.using(configuration);
+      boundLockWait(tx);
       BigInteger clock = CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
       if (tx.execute(
               "UPDATE game_session_original_new_admitted_teardown SET state = 'TERMINAL',"
@@ -331,10 +351,25 @@ final class CanonicalGameplayAdmittedTeardownRepository {
   /** Only after Account's exact acknowledgement of the retained receipt. */
   void retire(Work work) {
     noAmbientTransaction();
-    dsl.execute(
-        "UPDATE game_session_original_new_admitted_teardown SET state = 'RETIRED'"
-            + " WHERE logout_id = ? AND state = 'TERMINAL'",
-        work.logoutId());
+    dsl.transaction(configuration -> {
+      var tx = DSL.using(configuration);
+      boundLockWait(tx);
+      tx.execute(
+          "UPDATE game_session_original_new_admitted_teardown SET state = 'RETIRED'"
+              + " WHERE logout_id = ? AND state = 'TERMINAL'",
+          work.logoutId());
+    });
+  }
+
+  /**
+   * A held row must fail this admission rather than block the sweep. Limit only the caller's
+   * teardown transaction, preserving any already stricter lock timeout.
+   */
+  static void boundLockWait(DSLContext tx) {
+    tx.fetch(
+        "SELECT set_config('lock_timeout',"
+            + " LEAST(5000, NULLIF(setting::bigint, 0))::text, true)"
+            + " FROM pg_settings WHERE name = 'lock_timeout'");
   }
 
   private static void advance(

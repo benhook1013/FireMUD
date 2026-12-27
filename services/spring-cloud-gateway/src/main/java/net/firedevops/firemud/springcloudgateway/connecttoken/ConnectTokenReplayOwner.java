@@ -18,8 +18,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Supplier;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract.Readiness;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract.State;
@@ -42,15 +40,6 @@ public final class ConnectTokenReplayOwner {
   private final Connections connections;
   private final Settings settings;
   private final MeterRegistry metrics;
-
-  /**
-   * Uncertain writes so far, and how many of them a started quarantine covers. A difference is an
-   * owed quarantine; it is lost with this process.
-   */
-  private final AtomicLong uncertainWrites = new AtomicLong();
-
-  private volatile long quarantinedWrites;
-  private final Object quarantineStart = new Object();
 
   public ConnectTokenReplayOwner(
       Connections connections, Settings settings, MeterRegistry metrics) {
@@ -100,24 +89,22 @@ public final class ConnectTokenReplayOwner {
   public Consumption consume(GameplayConnectToken.Verified token) {
     var jti = UUID.fromString(token.source().connectTokenJti());
     try (var redis = pinned()) {
-      return certainOrQuarantined(() -> {
-        long result =
-            redis.run(
-                ConnectTokenReplayScripts.CONSUME,
-                List.of(
-                    GatewayConnectTokenReplayContract.READINESS_KEY,
-                    GatewayConnectTokenReplayContract.replayKey(jti),
-                    GatewayConnectTokenReplayContract.denyKey(jti)),
-                token.source().replayAdmissionFence(),
-                Long.toString(token.issuedAtSeconds()),
-                Long.toString(token.markerExpiresAtMillis(settings.clockSkewMillis())),
-                redis.runId);
-        if (result == 0L) return Consumption.REPLAYED;
-        if (result == -1L) return Consumption.REVOKED;
-        if (result != 1L) throw new UncertainWriteException("consume_reply");
-        redis.acknowledge();
-        return Consumption.CONSUMED;
-      });
+      long result =
+          redis.run(
+              ConnectTokenReplayScripts.CONSUME,
+              List.of(
+                  GatewayConnectTokenReplayContract.READINESS_KEY,
+                  GatewayConnectTokenReplayContract.replayKey(jti),
+                  GatewayConnectTokenReplayContract.denyKey(jti)),
+              token.source().replayAdmissionFence(),
+              Long.toString(token.issuedAtSeconds()),
+              Long.toString(token.markerExpiresAtMillis(settings.clockSkewMillis())),
+              redis.runId);
+      if (result == 0L) return Consumption.REPLAYED;
+      if (result == -1L) return Consumption.REVOKED;
+      if (result != 1L) throw new UncertainWriteException("consume_reply");
+      redis.acknowledge();
+      return Consumption.CONSUMED;
     }
   }
 
@@ -125,16 +112,13 @@ public final class ConnectTokenReplayOwner {
   public void revoke(GameplayConnectToken.Verified token) {
     var jti = UUID.fromString(token.source().connectTokenJti());
     try (var redis = pinned()) {
-      certainOrQuarantined(() -> {
-        long result =
-            redis.run(
-                ConnectTokenReplayScripts.REVOKE,
-                List.of(GatewayConnectTokenReplayContract.denyKey(jti)),
-                Long.toString(token.markerExpiresAtMillis(settings.clockSkewMillis())));
-        if (result != 1L && result != 0L) throw new UncertainWriteException("revoke_reply");
-        redis.acknowledge();
-        return result;
-      });
+      long result =
+          redis.run(
+              ConnectTokenReplayScripts.REVOKE,
+              List.of(GatewayConnectTokenReplayContract.denyKey(jti)),
+              Long.toString(token.markerExpiresAtMillis(settings.clockSkewMillis())));
+      if (result != 1L && result != 0L) throw new UncertainWriteException("revoke_reply");
+      redis.acknowledge();
     }
   }
 
@@ -199,19 +183,26 @@ public final class ConnectTokenReplayOwner {
       }
       // The probe can take the full acknowledgement timeout. Check this connection again.
       redis.recheckBeforeReopen();
-      var opened =
-          certainOrQuarantined(() -> {
-            if (redis.run(
-                    ConnectTokenReplayScripts.REOPEN,
-                    List.of(GatewayConnectTokenReplayContract.READINESS_KEY),
-                    fence,
-                    redis.runId)
-                != 1L) {
-              throw new ReopenRefusedException("the quarantine changed");
-            }
-            redis.acknowledge();
-            return redis.requireReadiness();
-          });
+      try {
+        if (redis.run(
+                ConnectTokenReplayScripts.REOPEN,
+                List.of(GatewayConnectTokenReplayContract.READINESS_KEY),
+                fence,
+                redis.runId)
+            != 1L) {
+          throw new ReopenRefusedException("the quarantine changed");
+        }
+        redis.acknowledge();
+      } catch (UncertainWriteException uncertain) {
+        // REOPEN changes shared readiness. Try to close only the fence we just tried to open.
+        try (var retry = pinned()) {
+          retry.quarantine(Optional.of(expectedFence), "write_uncertain");
+        } catch (RuntimeException unreachable) {
+          uncertain.addSuppressed(unreachable);
+        }
+        throw uncertain;
+      }
+      var opened = redis.requireReadiness();
       // A definite new quarantine supersedes this opening. Do not start another over it.
       if (opened.state() != State.OPEN || opened.replayAdmissionFence() != expectedFence) {
         throw new ReopenRefusedException("the quarantine changed");
@@ -233,43 +224,11 @@ public final class ConnectTokenReplayOwner {
     }
   }
 
-  /** Runs one write and its acknowledgement; losing either answer starts a new quarantine. */
-  private <T> T certainOrQuarantined(Supplier<T> write) {
-    try {
-      return write.get();
-    } catch (UncertainWriteException uncertain) {
-      // A write that may not survive ends continuity for every token under this fence.
-      uncertainWrites.incrementAndGet();
-      try {
-        // Opening a connection starts the owed quarantine; if this one can't, the next one does.
-        pinned().close();
-      } catch (RuntimeException unreachable) {
-        uncertain.addSuppressed(unreachable);
-      }
-      throw uncertain;
-    }
-  }
-
-  /**
-   * Nothing here reads, spends or reopens anything before an owed quarantine has started. While one
-   * caller starts it, the others wait; if that fails it stays owed and the next one tries.
-   */
-  private void settleOwedQuarantine(Pinned redis) {
-    if (uncertainWrites.get() == quarantinedWrites) return;
-    synchronized (quarantineStart) {
-      long owed = uncertainWrites.get();
-      if (owed == quarantinedWrites) return;
-      redis.quarantine(redis.readiness().map(Readiness::replayAdmissionFence), "write_uncertain");
-      quarantinedWrites = owed;
-    }
-  }
-
   private Pinned pinned() {
     StatefulRedisConnection<String, String> connection = null;
     try {
       connection = connections.open();
       var redis = new Pinned(connection);
-      settleOwedQuarantine(redis);
       redis.requireCapacity(redis.overCapacity);
       return redis;
     } catch (RuntimeException failure) {

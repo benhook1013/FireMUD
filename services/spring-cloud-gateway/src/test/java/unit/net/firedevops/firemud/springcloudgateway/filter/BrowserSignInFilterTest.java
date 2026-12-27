@@ -4,11 +4,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 
+import com.google.protobuf.Any;
 import io.grpc.Channel;
+import io.grpc.Status;
+import io.grpc.protobuf.StatusProto;
 import java.time.Duration;
+import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.BrowserBootstrap;
+import net.firedevops.firemud.account.v1.BrowserSignInRefusal;
 import net.firedevops.firemud.account.v1.IssuePlayerBootstrapResponse;
 import net.firedevops.firemud.common.ResultStatus;
+import net.firedevops.firemud.shared.v1.ErrorDetail;
 import org.junit.jupiter.api.Test;
 import org.springframework.cloud.gateway.filter.AdaptCachedBodyGlobalFilter;
 import org.springframework.cloud.gateway.route.Route;
@@ -125,6 +131,47 @@ class BrowserSignInFilterTest {
 
     assertThat(accepted.toString()).doesNotContain("private-token");
     assertThat(accepted.body().data().toString()).doesNotContain("private-token");
+  }
+
+  @Test
+  void mapsAbuseTransportUnavailableToTheExistingBoundedHttpError() {
+    var detail =
+        Any.pack(
+            ErrorDetail.newBuilder()
+                .setCode(AuthenticationErrorCodes.ABUSE_CONTROL_UNAVAILABLE)
+                .setMessage("private diagnostic")
+                .build());
+    var status =
+        com.google.rpc.Status.newBuilder()
+            .setCode(Status.Code.UNAVAILABLE.value())
+            .setMessage("private diagnostic")
+            .addDetails(detail)
+            .build();
+    var reply = BrowserSignInFilter.translateFailure(StatusProto.toStatusRuntimeException(status));
+    var exchange =
+        MockServerWebExchange.from(
+            MockServerHttpRequest.post("/api/account/auth/player-bootstrap").build());
+    reply.write(exchange).block(Duration.ofSeconds(2));
+    assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+    var body = exchange.getResponse().getBodyAsString().block(Duration.ofSeconds(2));
+    assertThat(body)
+        .contains(
+            AuthenticationErrorCodes.ABUSE_CONTROL_UNAVAILABLE, "Authentication is unavailable")
+        .doesNotContain("private diagnostic");
+
+    var generic = BrowserSignInFilter.translateFailure(Status.UNAVAILABLE.asRuntimeException());
+    assertThat(generic.body().error().code()).isEqualTo(AuthenticationErrorCodes.UNAVAILABLE);
+    var inconsistent =
+        BrowserSignInFilter.translateFailure(
+            StatusProto.toStatusRuntimeException(
+                status.toBuilder().setCode(Status.Code.INTERNAL.value()).build()));
+    assertThat(inconsistent.body().error().code()).isEqualTo(AuthenticationErrorCodes.UNAVAILABLE);
+    var typed =
+        BrowserSignInFilter.translate(
+            IssuePlayerBootstrapResponse.newBuilder()
+                .setRefusal(BrowserSignInRefusal.BROWSER_SIGN_IN_REFUSAL_INVALID_CREDENTIALS)
+                .build());
+    assertThat(typed.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
   }
 
   private void post(boolean verified, String body, int status) {
