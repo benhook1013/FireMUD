@@ -51,6 +51,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.crypto.spec.SecretKeySpec;
+import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository.SourceChange;
 import net.firedevops.firemud.accountservice.dto.AccountGameplayTokenIdentityFence.State;
@@ -86,6 +87,7 @@ import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.repository.AccountSecurityStateOperationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountSecurityStateOperationRepository.Capture;
 import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider.AcknowledgementRequirements;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCanonicalLoginOwner;
@@ -398,6 +400,159 @@ class AccountGameplayDelegationIssuancePersistenceIntegrationTest {
     assertThat(stored.get("caller_context_id", UUID.class)).isEqualTo(callerContextId);
     assertThat(harness.redis().registeredRecord()).isNotEmpty();
     assertThat(challenge.getId()).isNotNull();
+  }
+
+  @Test
+  void contendedPasswordLoginReturnsBothSignInPermitsWithoutUnlockingAccount() throws Exception {
+    TestContext context = newTestContext();
+    DSLContext dsl = context.dsl();
+    AccountAuthoritySourceEvidenceRepository sources =
+        sourceEvidence(dsl, new AccountAuthorityGenerationRepository(dsl));
+    Account heldAccount = createAccount(context);
+    Account independentAccount = createAccount(context);
+    AccountRepository accounts = spy(new AccountRepository(dsl, sources));
+    // The outer transaction deliberately keeps its stricter budget; local overrides do not leak.
+    inTransaction(
+        context,
+        () -> {
+          dsl.execute("SET LOCAL lock_timeout = '100ms'");
+          accounts.limitGameplayLoginPreparationLockWait();
+          assertThat(dsl.fetchSingle("SHOW lock_timeout").get(0, String.class)).isEqualTo("100ms");
+          return null;
+        });
+    inTransaction(
+        context,
+        () -> {
+          assertThat(dsl.fetchSingle("SHOW lock_timeout").get(0, String.class)).isEqualTo("0");
+          accounts.limitGameplayLoginPreparationLockWait();
+          assertThat(dsl.fetchSingle("SHOW lock_timeout").get(0, String.class)).isEqualTo("750ms");
+          return null;
+        });
+
+    var atAccountLock = new CountDownLatch(2);
+    doAnswer(
+            invocation -> {
+              atAccountLock.countDown();
+              assertThat(atAccountLock.await(5, TimeUnit.SECONDS)).isTrue();
+              return invocation.callRealMethod();
+            })
+        .when(accounts)
+        .findByIdForUpdate(heldAccount.getId());
+    var issuance =
+        transactionalIssuanceOwner(
+            new AccountGameplayDelegationIssuanceRepository(dsl, sources), context.manager());
+    var commitOwner = mock(AccountGameplayDelegationIssuanceCommitService.class);
+    var responseOwner = mock(AccountGameplayDelegationResponseRecoveryOwner.class);
+    var limits = AccountPlayerSignInLimits.concurrencyOnly();
+    var loginOwner =
+        new AccountGameplayCanonicalLoginOwner(
+            accounts,
+            issuance,
+            integrationDigestKeySource(),
+            commitOwner,
+            responseOwner,
+            context.manager(),
+            limits,
+            Clock.systemUTC());
+
+    var firstRequest =
+        canonicalLoginRequest(
+            heldAccount.getEmail(), "test-password", UUID.randomUUID(), UUID.randomUUID());
+    var secondRequest =
+        canonicalLoginRequest(
+            heldAccount.getEmail(), "test-password", UUID.randomUUID(), UUID.randomUUID());
+    var refusedVerifier = verifierMustNotRun(new AtomicInteger());
+    var executor = Executors.newFixedThreadPool(2);
+    try (var holding = context.dataSource().getConnection()) {
+      holding.setAutoCommit(false);
+      try {
+        try (var lock =
+            holding.prepareStatement("SELECT id FROM accounts WHERE id = ? FOR UPDATE")) {
+          lock.setLong(1, heldAccount.getId());
+          try (var result = lock.executeQuery()) {
+            assertThat(result.next()).isTrue();
+          }
+        }
+        var first = executor.submit(() -> loginRefusal(loginOwner, firstRequest, refusedVerifier));
+        var second =
+            executor.submit(() -> loginRefusal(loginOwner, secondRequest, refusedVerifier));
+        assertThat(atAccountLock.await(5, TimeUnit.SECONDS)).isTrue();
+        // Both real SELECT FOR UPDATE calls fail while the original lock is still held.
+        assertThat(first.get(5, TimeUnit.SECONDS)).isEqualTo(AuthenticationErrorCodes.RETRY_LATER);
+        assertThat(second.get(5, TimeUnit.SECONDS)).isEqualTo(AuthenticationErrorCodes.RETRY_LATER);
+        assertThat(
+                dsl.fetchCount(
+                    DSL.table("account_gameplay_delegation_issuance_operations"),
+                    DSL.field("request_id", UUID.class)
+                        .in(firstRequest.requestId(), secondRequest.requestId())))
+            .isZero();
+        verifyNoInteractions(commitOwner, responseOwner);
+
+        // Both semaphore slots can be taken again, even though the first Account is still locked.
+        CountDownLatch bothPermits = new CountDownLatch(2);
+        var availableFirst =
+            executor.submit(() ->
+                limits.bounded(() -> {
+                  bothPermits.countDown();
+                  awaitLatch(bothPermits, "recover both sign-in permits");
+                  return true;
+                }));
+        var availableSecond =
+            executor.submit(() ->
+                limits.bounded(() -> {
+                  bothPermits.countDown();
+                  awaitLatch(bothPermits, "recover both sign-in permits");
+                  return true;
+                }));
+        assertThat(availableFirst.get(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(availableSecond.get(5, TimeUnit.SECONDS)).isTrue();
+
+        // A separate real Account reaches its normal durable PENDING boundary, not a fake login.
+        var independentRequest =
+            canonicalLoginRequest(
+                independentAccount.getEmail(),
+                "test-password",
+                UUID.randomUUID(),
+                UUID.randomUUID());
+        var validVerifier = mock(AccountGameplayCanonicalLoginOwner.CredentialVerifier.class);
+        when(validVerifier.checksPassword()).thenReturn(true);
+        when(validVerifier.verify(any(Account.class), eq("test-password")))
+            .thenAnswer(invocation ->
+                new AccountGameplayCanonicalLoginOwner.CredentialVerification(
+                    invocation.getArgument(0, Account.class).getAccountUuid(), null));
+        String signatureStop = "controlled stop before signing";
+        when(commitOwner.commitPendingCandidate(independentRequest.requestId()))
+            .thenThrow(new IllegalStateException(signatureStop));
+        assertThatThrownBy(
+                () -> loginOwner.authenticate(independentRequest, CALLER_WORKLOAD, validVerifier))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage(signatureStop);
+        assertThat(
+                dsl.fetchSingle(
+                        "SELECT status FROM account_gameplay_delegation_issuance_operations WHERE request_id = ?",
+                        independentRequest.requestId())
+                    .get(0, String.class))
+            .isEqualTo("PENDING");
+        verifyNoInteractions(responseOwner);
+      } finally {
+        holding.rollback();
+      }
+    } finally {
+      executor.shutdownNow();
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  private static String loginRefusal(
+      AccountGameplayCanonicalLoginOwner owner,
+      CanonicalGameplayLoginRequest request,
+      AccountGameplayCanonicalLoginOwner.CredentialVerifier verifier) {
+    try {
+      owner.authenticate(request, CALLER_WORKLOAD, verifier);
+      throw new AssertionError("Contended login must not authenticate");
+    } catch (AuthenticationException refusal) {
+      return refusal.getCode();
+    }
   }
 
   @Test
