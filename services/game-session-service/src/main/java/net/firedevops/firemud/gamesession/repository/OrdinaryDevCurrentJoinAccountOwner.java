@@ -68,7 +68,8 @@ final class OrdinaryDevCurrentJoinAccountOwner {
             join.scope().original(),
             login,
             target.canonicalTenantId(),
-            target.playableStateNamespaceId());
+            target.playableStateNamespaceId(),
+            observation);
     if (!(proof instanceof CanonicalGameplayAccountInitialOpenProof.CurrentOpen)) {
       if (proof instanceof CanonicalGameplayAccountInitialOpenProof.Refused refused) {
         logger.warn("INITIAL Account barrier refused reason={}", refused.reason());

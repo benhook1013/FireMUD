@@ -89,7 +89,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           "absoluteLeaseExpiryMillis",
           "mayCreateFromAbsence",
           "absoluteDeadlineMillis");
-  private static final String BRIDGE_SCHEMA = "gs_region_binding_bridge/v2";
+  private static final String BRIDGE_SCHEMA = "gs_region_binding_bridge/v3";
   private static final List<String> BRIDGE_ARGUMENTS =
       List.of(
           "schema",
@@ -108,7 +108,11 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           new RedisScriptDescriptor.KeySpec(
               "regionMeta", "tick:", RedisScriptDescriptor.HashTagDeclaration.REQUIRED),
           new RedisScriptDescriptor.KeySpec(
-              "regionSessionBinding", "tick:", RedisScriptDescriptor.HashTagDeclaration.REQUIRED));
+              "regionSessionBinding", "tick:", RedisScriptDescriptor.HashTagDeclaration.REQUIRED),
+          new RedisScriptDescriptor.KeySpec(
+              "retiredSessionBindings",
+              "tick:",
+              RedisScriptDescriptor.HashTagDeclaration.REQUIRED));
 
   private static final String MOVEMENT_SCHEMA = "gs_region_movement_pending/v1";
   private static final List<String> MOVEMENT_ARGUMENTS =
@@ -1553,7 +1557,10 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
                   grant.source.tenantId(),
                   grant.source.gameInstanceId(),
                   grant.source.regionId(),
-                  runtimeEntityId.value()))
+                  runtimeEntityId.value())),
+          ascii(
+              CanonicalGameplayRegionRedisKeys.retiredSessionBindings(
+                  grant.source.tenantId(), grant.source.gameInstanceId(), grant.source.regionId()))
         };
     byte[][] arguments =
         new byte[][] {

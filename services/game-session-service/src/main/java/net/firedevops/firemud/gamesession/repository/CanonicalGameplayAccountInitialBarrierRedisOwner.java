@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Deadline;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -107,21 +108,34 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       CanonicalGameplayLoginResult accountLogin,
       UUID tenantId,
       UUID playableStateNamespaceId) {
+    return initializeOnce(original, accountLogin, tenantId, playableStateNamespaceId, null);
+  }
+
+  private CanonicalGameplayAccountInitialOpenProof initializeOnce(
+      InitialGameplayLoginAttemptCoordinates original,
+      CanonicalGameplayLoginResult accountLogin,
+      UUID tenantId,
+      UUID playableStateNamespaceId,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     Objects.requireNonNull(original, "original attempt");
     Objects.requireNonNull(accountLogin, "authenticated Account LOGIN result");
     CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot snapshot;
     try {
-      requireNoAmbientTransaction();
-      snapshot = repository.beginOrRead(original, accountLogin, tenantId, playableStateNamespaceId);
+      if (budget == null) requireNoAmbientTransaction();
+      checkBudget(budget);
+      snapshot =
+          initializer(budget)
+              .beginOrRead(original, accountLogin, tenantId, playableStateNamespaceId);
     } catch (RuntimeException unavailable) {
       return refused(
           CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE, unavailable);
     }
-    return createOnceOrVerify(snapshot);
+    return createOnceOrVerify(snapshot, budget);
   }
 
   private CanonicalGameplayAccountInitialOpenProof createOnceOrVerify(
-      CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot snapshot) {
+      CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot snapshot,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     boolean firstDispatch =
         snapshot.state()
             == CanonicalGameplayAccountInitialBarrierInitializerRepository.State.NEVER_DISPATCHED;
@@ -129,11 +143,11 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
         && snapshot.state()
             != CanonicalGameplayAccountInitialBarrierInitializerRepository.State
                 .DISPATCH_POSSIBLE) {
-      return verifyCurrentOpen(snapshot.originalRequestId());
+      return verifyCurrentOpen(snapshot.originalRequestId(), budget, true);
     }
     if (!firstDispatch) {
       // The first write may have arrived. Send it again only when it can't be read back.
-      var found = verifyCurrentOpen(snapshot.originalRequestId());
+      var found = verifyCurrentOpen(snapshot.originalRequestId(), budget, true);
       if (!(found instanceof CanonicalGameplayAccountInitialOpenProof.Refused refusal)
           || refusal.reason()
               != CanonicalGameplayAccountInitialOpenProof.Reason.REMOTE_OUTCOME_UNCERTAIN) {
@@ -143,23 +157,26 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
 
     try {
       CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
-          requireInitialAssignment(snapshot.originalRequestId(), snapshot, null, firstDispatch);
+          requireInitialAssignment(snapshot.originalRequestId(), snapshot, budget, firstDispatch);
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before =
-          incarnationReceiver.observeForInitialAccountBarrier(snapshot.originalRequestId());
+          observeInitial(snapshot.originalRequestId(), budget);
       requireObservation(snapshot, before);
       PreparedWrite prepared = prepareWrite(snapshot, assignment, before);
-      requireNoAmbientTransaction();
-      try (StatefulRedisConnection<byte[], byte[]> connection =
-          redisClient.connect(ByteArrayCodec.INSTANCE)) {
+      if (budget == null) requireNoAmbientTransaction();
+      checkBudget(budget);
+      var connection = connect(budget);
+      try {
         RedisAsyncCommands<byte[], byte[]> commands = requireCommands(connection);
-        requirePrincipal(await(commands.aclWhoami()));
+        requirePrincipal(await(budget, commands::aclWhoami));
         byte[] script = ascii(prepared.script());
-        String sha = await(commands.scriptLoad(script));
+        String sha = await(budget, () -> commands.scriptLoad(script));
         if (!digest("SHA-1", script).equals(sha)) throw unavailable();
-        repository.recordDispatchPossible(snapshot.originalRequestId(), before);
+        initializer(budget).recordDispatchPossible(snapshot.originalRequestId(), before);
         // The claim commits before EVAL on this same preflighted connection. After a lost SQL
         // commit reply this attempt sends nothing; a later one must claim again first.
-        tryCreateOnce(prepared, commands, sha);
+        tryCreateOnce(prepared, commands, sha, before, budget);
+      } finally {
+        close(connection, budget);
       }
     } catch (RuntimeException possibleDispatchOrSourceFailure) {
       logger.warn(
@@ -170,7 +187,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       // A positive exact readback can still finish the original receipt. Absence stays uncertain
       // here; the next LOGIN may send the same create-only value again.
     }
-    return verifyCurrentOpen(snapshot.originalRequestId());
+    return verifyCurrentOpen(snapshot.originalRequestId(), budget, true);
   }
 
   /**
@@ -184,21 +201,46 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       CanonicalGameplayLoginResult login,
       UUID tenantId,
       UUID playableStateNamespaceId) {
+    return verifyWithinBudget(original, login, tenantId, playableStateNamespaceId, null);
+  }
+
+  CanonicalGameplayAccountInitialOpenProof verifyOrInitialize(
+      InitialGameplayLoginAttemptCoordinates original,
+      CanonicalGameplayLoginResult login,
+      UUID tenantId,
+      UUID playableStateNamespaceId,
+      Deadline deadline) {
+    repository.requireNoAmbientSpringTransaction();
+    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+        Clock.systemUTC(),
+        Long.MAX_VALUE,
+        deadline,
+        budget -> verifyWithinBudget(original, login, tenantId, playableStateNamespaceId, budget));
+  }
+
+  private CanonicalGameplayAccountInitialOpenProof verifyWithinBudget(
+      InitialGameplayLoginAttemptCoordinates original,
+      CanonicalGameplayLoginResult login,
+      UUID tenantId,
+      UUID playableStateNamespaceId,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     UUID accountId = login.evidence().accountId();
     if (isNil(accountId) || isNil(tenantId) || isNil(playableStateNamespaceId)) {
       return refused(CanonicalGameplayAccountInitialOpenProof.Reason.ORIGINAL_ATTEMPT_MISMATCH);
     }
     CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot selected;
     try {
-      requireNoAmbientTransaction();
-      var target = repository.readTargetWithPending(accountId, tenantId, playableStateNamespaceId);
+      if (budget == null) requireNoAmbientTransaction();
+      checkBudget(budget);
+      var target =
+          initializer(budget).readTargetWithPending(accountId, tenantId, playableStateNamespaceId);
       selected = target.orElse(null);
     } catch (RuntimeException unavailable) {
       return refused(
           CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE, unavailable);
     }
     if (selected == null)
-      return initializeOnce(original, login, tenantId, playableStateNamespaceId);
+      return initializeOnce(original, login, tenantId, playableStateNamespaceId, budget);
     boolean ownTarget;
     try {
       if (!accountId.equals(selected.accountId())
@@ -208,7 +250,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       }
       if (selected.state()
           == CanonicalGameplayAccountInitialBarrierInitializerRepository.State.OPEN_INSTALLED) {
-        return verifyCurrentOpen(selected.originalRequestId());
+        return verifyCurrentOpen(selected.originalRequestId(), budget, false);
       }
       ownTarget =
           original.requestId().equals(selected.originalRequestId())
@@ -224,7 +266,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
                       .DISPATCH_POSSIBLE;
       if (!resumable
           || (!ownTarget && !repository.laterLoginMayFinishPending())
-          || !selected.equals(repository.readCurrent(selected.originalRequestId()))) {
+          || !selected.equals(initializer(budget).readCurrent(selected.originalRequestId()))) {
         return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
       }
     } catch (RuntimeException unavailable) {
@@ -234,17 +276,19 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
     // Retention excludes replacement between read and beginOrRead. Either pending state must win
     // a locked claim before it may write.
     return ownTarget
-        ? initializeOnce(original, login, tenantId, playableStateNamespaceId)
-        : createOnceOrVerify(selected);
+        ? initializeOnce(original, login, tenantId, playableStateNamespaceId, budget)
+        : createOnceOrVerify(selected, budget);
   }
 
   /** Typed read-only current-OPEN proof or refusal; it cannot authorize final admission. */
   CanonicalGameplayAccountInitialOpenProof verifyCurrentOpen(UUID originalRequestId) {
-    return verifyCurrentOpen(originalRequestId, null);
+    return verifyCurrentOpen(originalRequestId, null, true);
   }
 
   private CanonicalGameplayAccountInitialOpenProof verifyCurrentOpen(
-      UUID originalRequestId, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+      UUID originalRequestId,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      boolean mayRetainPending) {
     if (originalRequestId == null) {
       return refused(CanonicalGameplayAccountInitialOpenProof.Reason.ORIGINAL_ATTEMPT_MISMATCH);
     }
@@ -257,7 +301,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       return refused(
           CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE, unavailable);
     }
-    if (budget != null
+    if (!mayRetainPending
         && snapshot.state()
             != CanonicalGameplayAccountInitialBarrierInitializerRepository.State.OPEN_INSTALLED) {
       return refused(CanonicalGameplayAccountInitialOpenProof.Reason.CURRENT_CONTROL_CHANGED);
@@ -410,7 +454,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
         != CanonicalGameplayAccountInitialBarrierInitializerRepository.State.OPEN_INSTALLED) {
       return refused(CanonicalGameplayAccountInitialOpenProof.Reason.ORIGINAL_ATTEMPT_MISMATCH);
     }
-    return verifyCurrentOpen(snapshot.originalRequestId(), budget);
+    return verifyCurrentOpen(snapshot.originalRequestId(), budget, budget == null);
   }
 
   private CanonicalGameplayAccountInitialBarrierInitializerRepository initializer(
@@ -451,17 +495,25 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
   }
 
   private void tryCreateOnce(
-      PreparedWrite prepared, RedisAsyncCommands<byte[], byte[]> commands, String sha) {
-    requireNoAmbientTransaction();
+      PreparedWrite prepared,
+      RedisAsyncCommands<byte[], byte[]> commands,
+      String sha,
+      CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    if (budget == null) requireNoAmbientTransaction();
+    byte[][] keys = {ascii(prepared.key())};
+    byte[][] arguments =
+        prepared.arguments().stream()
+            .map(CanonicalGameplayAccountInitialBarrierRedisOwner::ascii)
+            .toArray(byte[][]::new);
+    // The SQL claim may have consumed the last of PLAY or the signed observation.
     Long outcome =
         await(
-            commands.evalsha(
-                sha,
-                ScriptOutputType.INTEGER,
-                new byte[][] {ascii(prepared.key())},
-                prepared.arguments().stream()
-                    .map(CanonicalGameplayAccountInitialBarrierRedisOwner::ascii)
-                    .toArray(byte[][]::new)));
+            budget,
+            () -> {
+              if (before.observationDeadline().isExpired()) throw unavailable();
+              return commands.evalsha(sha, ScriptOutputType.INTEGER, keys, arguments);
+            });
     if (outcome == null || outcome < 0 || outcome > 1) throw unavailable();
   }
 
@@ -725,10 +777,6 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       Supplier<RedisFuture<T>> command) {
     checkBudget(budget);
     return await(command.get(), budget);
-  }
-
-  private static <T> T await(RedisFuture<T> future) {
-    return await(future, null);
   }
 
   private static <T> T await(

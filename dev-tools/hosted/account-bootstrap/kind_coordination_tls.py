@@ -39,8 +39,10 @@ _ORIGINAL_NEW_TENANT_SET_KEYS = (
     f"~session:game:index:tenant:{_TENANT_TAG_GLOB}",
 )
 _ORIGINAL_NEW_ACCOUNT_MEMBER_KEY = f"~session:game:index:account:{_UUID_GLOB}"
+_RETIRED_ACCOUNT_MEMBERS = f"~session:game:index:account:retired:{{{_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY[1:]}}}"
 _REGION_TAG_GLOB = "{r1-" + "-".join((_HEX * 32,) * 3) + "}"
 _REGION_LEASE_KEY = f"~tick-executor-lease:{_REGION_TAG_GLOB}"
+_RETIRED_REGION_BINDINGS = f"~tick:{_REGION_TAG_GLOB}:retired-session-bindings"
 _REGION_META_KEY = f"~tick:{_REGION_TAG_GLOB}:meta"
 _REGION_PENDING_MOVEMENT_KEY = f"~tick:{_REGION_TAG_GLOB}:pending-movement"
 _REGION_BINDING_KEYS = tuple(
@@ -280,7 +282,8 @@ def game_session_selectors(*, initial_account_barrier, original_new_provisional,
             f" ({string_keys} {tenant_set_keys} +evalsha)"
             f" ({string_keys} +type +pttl +get +set)"
             f" ({tenant_set_keys} +type +pttl +sismember +sadd)"
-            f" ({_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY} +evalsha +type +pttl +sismember +sadd)"
+            f" ({_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY} {_RETIRED_ACCOUNT_MEMBERS} +evalsha +type +pttl +sismember)"
+            f" ({_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY} +sadd)"
         )
     if original_new_final:
         # Outer EVALSHA must authorize all keys in one selector. Scope each
@@ -288,7 +291,8 @@ def game_session_selectors(*, initial_account_barrier, original_new_provisional,
         region_bindings = " ".join(_REGION_BINDING_KEYS)
         account_barrier = f"~{_INITIAL_ACCOUNT_BARRIER_GLOB}"
         selectors += (
-            f" ({_REGION_LEASE_KEY} {_REGION_META_KEY} {region_bindings} +evalsha +time)"
+            f" ({_REGION_LEASE_KEY} {_REGION_META_KEY} {region_bindings} {_RETIRED_REGION_BINDINGS} +evalsha +time)"
+            f" ({_RETIRED_REGION_BINDINGS} +type +pttl +sismember)"
             f" ({_REGION_LEASE_KEY} +type +pttl +get +set +pexpire)"
             f" ({_REGION_META_KEY} +type +pttl +hget +hset)"
             f" ({region_bindings} +type +pttl +hlen +hget +hset)"
@@ -305,6 +309,7 @@ def game_session_selectors(*, initial_account_barrier, original_new_provisional,
         selectors += (
             f" ({_ORIGINAL_NEW_STRING_KEYS[1]} {' '.join(_REGION_BINDING_KEYS)} +del)"
             f" ({tenant_set_keys} {_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY} +srem)"
+            f" ({_RETIRED_ACCOUNT_MEMBERS} {_RETIRED_REGION_BINDINGS} +sadd)"
             f" (~{issuer_key} +hdel)"
             f" ({_LOGIN_CONTEXT_KEYS} +del)"
             f" ({string_keys} {tenant_set_keys} {_CAPACITY_EXECUTION_KEY} +evalsha_ro)"

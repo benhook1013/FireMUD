@@ -1,5 +1,5 @@
 -- Binding-local ADD_OR_RETAIN on the one untagged account index key.
--- KEYS[1] account key; ARGV carries the pinned SQL operation tuple and exact member.
+-- KEYS[2] is the persistent retirement set tagged with the whole untagged account key.
 local prefix = 'session:game:index:account:'
 local memberPrefix = 'accountIndexMember/v1:'
 local maxRefBytes = 6144
@@ -75,7 +75,7 @@ local function base64url(bytes)
   return table.concat(output)
 end
 
-if #KEYS ~= 1 or #ARGV ~= 12 then return -2 end
+if #KEYS ~= 2 or #ARGV ~= 12 then return -2 end
 local accountId = ARGV[1]
 local tenantId = ARGV[2]
 local refBytes = ARGV[3]
@@ -100,7 +100,13 @@ if not uuid(accountId) or not uuid(tenantId) or not bindingRef(refBytes, tenantI
 local expectedMember = memberPrefix .. base64url(refBytes) .. ':' .. generation .. ':' .. accountIndexFence
 if type(member) ~= 'string' or #member == 0 or #member > maxMemberBytes
     or member ~= expectedMember then return -2 end
-if KEYS[1] ~= prefix .. accountId then return -2 end
+if KEYS[1] ~= prefix .. accountId or KEYS[2] ~= prefix .. 'retired:{' .. KEYS[1] .. '}' then return -2 end
+
+local retired = redis.call('TYPE', KEYS[2]).ok
+if retired ~= 'none' then
+  if retired ~= 'set' or redis.call('PTTL', KEYS[2]) ~= -1 then return -1 end
+  if redis.call('SISMEMBER', KEYS[2], member) == 1 then return 0 end
+end
 
 local kind = redis.call('TYPE', KEYS[1]).ok
 if kind ~= 'none' and kind ~= 'set' then return -1 end

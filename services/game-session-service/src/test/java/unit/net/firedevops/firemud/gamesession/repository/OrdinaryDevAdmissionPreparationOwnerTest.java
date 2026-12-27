@@ -103,14 +103,19 @@ class OrdinaryDevAdmissionPreparationOwnerTest {
   void onlyAnOpenBarrierOfThisLoginAndRealmLetsAPlayerIn() {
     var f = new AccountFixture();
     f.barrier(mock(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class));
-    f.owner.requireInitialOpen(f.join, f.login, f.registration, PREPARATION);
+    var remaining = Deadline.after(3, TimeUnit.SECONDS);
+    f.owner.requireInitialOpen(f.join, f.login, f.registration, remaining);
     var order = inOrder(f.initial, f.barrier);
     order.verify(f.initial).loadTrust();
-    order.verify(f.initial).owner(eq(f.registration), any(), any(), any(), any());
+    order.verify(f.initial).owner(eq(f.registration), any(), any(), eq(remaining), any());
     order
         .verify(f.barrier)
         .verifyOrInitialize(
-            f.original, f.login, target.canonicalTenantId(), target.playableStateNamespaceId());
+            f.original,
+            f.login,
+            target.canonicalTenantId(),
+            target.playableStateNamespaceId(),
+            remaining);
     verifyNoInteractions(f.entitlements);
   }
 
@@ -188,7 +193,8 @@ class OrdinaryDevAdmissionPreparationOwnerTest {
     }
 
     void barrier(CanonicalGameplayAccountInitialOpenProof proof) {
-      when(barrier.verifyOrInitialize(any(), any(), any(), any())).thenReturn(proof);
+      when(barrier.verifyOrInitialize(any(), any(), any(), any(), any(Deadline.class)))
+          .thenReturn(proof);
     }
   }
 

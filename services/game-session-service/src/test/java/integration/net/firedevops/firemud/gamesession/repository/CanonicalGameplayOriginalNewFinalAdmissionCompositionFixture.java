@@ -960,7 +960,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   public Set<String> servingIndexImage() {
     var commands = administration.sync();
     Set<String> image = new java.util.TreeSet<>();
-    for (byte[] key : commands.keys("session:game:index:account:*")) {
+    for (byte[] key :
+        commands.keys("session:game:index:account:????????-????-????-????-????????????")) {
       commands
           .smembers(key)
           .forEach(member -> image.add("account:" + new String(member, StandardCharsets.UTF_8)));

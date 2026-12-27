@@ -310,6 +310,8 @@ class KeysTest(unittest.TestCase):
         execution = f"session:game:capacity-execution:{tag}:{one}"
         region_tag = "{r1-" + "-".join(("a" * 32,) * 3) + "}"
         region = f"tick:{region_tag}:session-binding:7"
+        retired_bindings = f"tick:{region_tag}:retired-session-bindings"
+        retired_members = f"session:game:index:account:retired:{{{account}}}"
         lease, meta = f"tick-executor-lease:{region_tag}", f"tick:{region_tag}:meta"
         move = f"tick:{region_tag}:pending-movement"
         issuer = installed_issuer_partition_key()
@@ -318,6 +320,10 @@ class KeysTest(unittest.TestCase):
             ("EVALSHA", "x", "4", *closing), ("EVALSHA", "x", "5", *closing, execution),
             ("EVALSHA_RO", "x", "5", *closing, execution), ("SET", session, "closed"), ("DEL", character),
             *(("SREM", key, one) for key in (*members, account)), ("SISMEMBER", account, one),
+            ("EVALSHA", "x", "2", account, retired_members),
+            ("EVALSHA", "x", "4", lease, meta, region, retired_bindings),
+            *(("SADD", key, one) for key in (retired_bindings, retired_members)),
+            *(("SISMEMBER", key, one) for key in (retired_bindings, retired_members)),
             ("EVALSHA", "x", "1", region), ("HLEN", region), ("HGET", region, "session_id"), ("DEL", region),
             ("EVALSHA", "x", "1", issuer), ("HGET", issuer, "x"), ("HDEL", issuer, "x"),
             ("EVALSHA", "x", "3", lease, meta, move), ("HSET", move, "x", "1"), ("HGET", move, "x"),
@@ -327,6 +333,8 @@ class KeysTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(dry_run(*command), "OK")
         for command in (("DEL", session), ("DEL", execution), ("DEL", issuer), ("SREM", issuer, one),
+                        ("SREM", retired_members, one), ("SREM", retired_bindings, one),
+                        ("DEL", retired_members), ("DEL", retired_bindings),
                         ("HDEL", execution, "x"), ("DEL", lease), ("DEL", meta)):
             with self.subTest(refused=command):
                 self.assertIn("no permissions", dry_run(*command))

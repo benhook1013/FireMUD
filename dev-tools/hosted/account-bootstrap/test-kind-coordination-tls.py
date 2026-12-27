@@ -153,6 +153,7 @@ class CoordinationTransportTest(unittest.TestCase):
         strings = f"~session:game:{tag}:{uuid}:{uuid} ~session:game:index:character:{tag}:{uuid}:{uuid}"
         tenant_sets = f"~session:game:index:account-tenant:{tag}:{uuid} ~session:game:index:tenant:{tag}"
         account_set = f"~session:game:index:account:{uuid}"
+        retired = f"~session:game:index:account:retired:{{{account_set[1:]}}}"
         self.assertEqual(
             enabled_acl[2],
             held_acl[2] + (
@@ -160,7 +161,8 @@ class CoordinationTransportTest(unittest.TestCase):
                 f" ({strings} {tenant_sets} +evalsha)"
                 f" ({strings} +type +pttl +get +set)"
                 f" ({tenant_sets} +type +pttl +sismember +sadd)"
-                f" ({account_set} +evalsha +type +pttl +sismember +sadd)"
+                f" ({account_set} {retired} +evalsha +type +pttl +sismember)"
+                f" ({account_set} +sadd)"
             ),
         )
 

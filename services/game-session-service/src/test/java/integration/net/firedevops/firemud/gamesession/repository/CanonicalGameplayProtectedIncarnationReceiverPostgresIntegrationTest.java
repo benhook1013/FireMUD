@@ -15,6 +15,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.google.protobuf.ByteString;
+import com.zaxxer.hikari.HikariDataSource;
 import io.grpc.Deadline;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.RedisClient;
@@ -519,6 +520,69 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
     assertThat(blocked)
         .as("PostgreSQL backend %s waits on exact holder %s", waitingPid, holderPid)
         .isTrue();
+  }
+
+  @Test
+  void firstOpenStopsWaitingForInventoryAtPlaysDeadline() throws Exception {
+    try (var fixture = Fixture.InitialFixture.openWithoutInitialTarget(BigInteger.ZERO);
+        var physical = InitialRedisFixture.open();
+        var login = fixture.originalLogin();
+        var holder = Fixture.dataSource(fixture.schema).getConnection();
+        var pool = new HikariDataSource()) {
+      pool.setDataSource(Fixture.dataSource(fixture.schema));
+      pool.setMaximumPoolSize(1);
+      var sql = DSL.using(pool, SQLDialect.POSTGRES);
+      var repository =
+          CanonicalGameplayAccountInitialBarrierInitializerRepository.forFirstWalk(
+              sql, Clock.systemUTC());
+      var owner = fixture.initialOwner(physical.ownerClient(), repository);
+      int pid = sql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+      var locked = DSL.using(holder, SQLDialect.POSTGRES);
+      int blocker = locked.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+      long keys = physical.connection().sync().dbsize();
+      holder.setAutoCommit(false);
+      locked.fetchSingle(
+          "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
+              + " WHERE singleton_id = 1 FOR UPDATE");
+      try (var executor = Executors.newSingleThreadExecutor()) {
+        try {
+          var attempt =
+              executor.submit(() -> {
+                try {
+                  return owner.verifyOrInitialize(
+                          fixture.original,
+                          login,
+                          fixture.tenantId,
+                          fixture.namespaceId,
+                          Deadline.after(2, TimeUnit.SECONDS))
+                      instanceof CanonicalGameplayAccountInitialOpenProof.CurrentOpen;
+                } catch (
+                    CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
+                  return false;
+                }
+              });
+          awaitInitialBackendBlockedBy(fixture.dsl, pid, blocker);
+          assertThat(attempt.get(4, TimeUnit.SECONDS)).isFalse();
+        } finally {
+          holder.rollback();
+        }
+      }
+      // Reacquire the only loan before checking that the old attempt cannot dispatch later.
+      sql.fetchSingle("SELECT 1");
+      assertThat(
+              repository.readTargetWithPending(
+                  fixture.accountId, fixture.tenantId, fixture.namespaceId))
+          .isEmpty();
+      assertThat(physical.connection().sync().dbsize()).isEqualTo(keys);
+      assertThat(
+              owner.verifyOrInitialize(
+                  fixture.original,
+                  login,
+                  fixture.tenantId,
+                  fixture.namespaceId,
+                  Deadline.after(10, TimeUnit.SECONDS)))
+          .isInstanceOf(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class);
+    }
   }
 
   @Test
