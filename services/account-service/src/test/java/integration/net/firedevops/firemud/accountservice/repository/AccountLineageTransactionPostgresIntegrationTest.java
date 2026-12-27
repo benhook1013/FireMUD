@@ -23,6 +23,7 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -316,7 +317,8 @@ class AccountLineageTransactionPostgresIntegrationTest {
     private final DriverManagerDataSource source;
 
     private LineageReplyBlackhole(DriverManagerDataSource upstream) throws IOException {
-      URI target = URI.create(upstream.getUrl().substring("jdbc:".length()));
+      URI target =
+          URI.create(Objects.requireNonNull(upstream.getUrl()).substring("jdbc:".length()));
       listener = new ServerSocket();
       listener.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
       source = new DriverManagerDataSource();

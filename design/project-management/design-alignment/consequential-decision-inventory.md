@@ -4,7 +4,7 @@ Status: Inventory and human-led review are complete and independently coverage/f
 
 ## Implementation Status
 
-`Complete` applies to inventory coverage, the human-owned review run, selective import of all `182` historical archive decision keys, and integration of the ten direct post-archive decisions; it does not claim runtime implementation or proof. The checked provenance below records reviewed outcomes present in this repository state. Canonical design owns the target state; accepted ADRs provide consequential rationale within that boundary, while the domain trackers define implementation and proof status. Decision integration is complete; remaining work is the planned whole-corpus authority review.
+`Complete` applies to inventory coverage, the human-owned review run, selective import of all `182` historical archive decision keys, and integration of the eleven direct post-archive decisions; it does not claim runtime implementation or proof. The checked provenance below records reviewed outcomes present in this repository state. Canonical design owns the target state; accepted ADRs provide consequential rationale within that boundary, while the domain trackers define implementation and proof status. Decision integration is complete; remaining work is the planned whole-corpus authority review.
 
 This inventory identifies important explicit and implicit product and architecture decisions in canonical FireMUD design. It preserves the evidence and merged provenance for the completed human-led review. Automated work on this inventory must not accept, reject, supersede, or resolve a future decision; accepted target state remains in canonical design and consequential rationale belongs in an ADR.
 
