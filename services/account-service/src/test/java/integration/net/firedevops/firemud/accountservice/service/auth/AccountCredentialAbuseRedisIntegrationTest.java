@@ -555,21 +555,53 @@ class AccountCredentialAbuseRedisIntegrationTest {
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
-      var service = atSample(policy, key, connection, freshWindowSample(inspector, policy));
-      for (int i = 0; i < 3; i++) {
-        assertThat(failOnce(service, source("192.0.2.1"), "wrong" + i + "@example.test"))
-            .isEqualTo(Outcome.FAILURE_RECORDED);
+      for (int phase = 0; phase < 2; phase++) {
+        if (phase > 0) inspector.sync().flushdb();
+        if (proveSourceBudgetInOneWindow(policy, key, connection, inspector)) return;
       }
-      long keys = inspector.sync().dbsize();
-      assertThat(keys).isEqualTo(5).isLessThan(policy.maximumActiveSubjects());
-      for (int i = 0; i < 4 * policy.maximumActiveSubjects(); i++) {
-        assertThat(service.admit(source("192.0.2.1"), "refused" + i + "@example.test").outcome())
-            .isEqualTo(Outcome.RETRY_LATER);
-      }
-      assertThat(service.admit(source("198.51.100.1"), "player@example.test").outcome())
-          .isEqualTo(Outcome.ADMITTED);
-      assertThat(inspector.sync().dbsize()).isEqualTo(keys);
+      throw new AssertionError("Source-budget proof did not stay in its Redis fixture window");
     }
+  }
+
+  private static boolean proveSourceBudgetInOneWindow(
+      AccountCredentialAbusePolicy policy,
+      AccountCredentialAbuseSubjectKeys.DigestKey key,
+      StatefulRedisConnection<byte[], byte[]> connection,
+      StatefulRedisConnection<byte[], byte[]> inspector)
+      throws InterruptedException {
+    long windowMillis = policy.window().toMillis();
+    long window = Math.floorDiv(freshWindowSample(inspector, policy).toEpochMilli(), windowMillis);
+    for (int i = 0; i < 3; i++) {
+      Instant sample = redisNow(inspector);
+      if (Math.floorDiv(sample.toEpochMilli(), windowMillis) != window) return false;
+      var outcome =
+          failOnce(
+              atSample(policy, key, connection, sample),
+              source("192.0.2.1"),
+              "wrong" + i + "@example.test");
+      if (!replicaProbeIsCurrent(sample, inspector, policy)) return false;
+      assertThat(outcome).isEqualTo(Outcome.FAILURE_RECORDED);
+    }
+    long keys = inspector.sync().dbsize();
+    assertThat(keys).isEqualTo(5).isLessThan(policy.maximumActiveSubjects());
+    for (int i = 0; i < 4 * policy.maximumActiveSubjects(); i++) {
+      Instant sample = redisNow(inspector);
+      if (Math.floorDiv(sample.toEpochMilli(), windowMillis) != window) return false;
+      var outcome =
+          atSample(policy, key, connection, sample)
+              .admit(source("192.0.2.1"), "refused" + i + "@example.test");
+      if (!replicaProbeIsCurrent(sample, inspector, policy)) return false;
+      assertThat(outcome.outcome()).isEqualTo(Outcome.RETRY_LATER);
+    }
+    Instant sample = redisNow(inspector);
+    if (Math.floorDiv(sample.toEpochMilli(), windowMillis) != window) return false;
+    var admitted =
+        atSample(policy, key, connection, sample)
+            .admit(source("198.51.100.1"), "player@example.test");
+    if (!replicaProbeIsCurrent(sample, inspector, policy)) return false;
+    assertThat(admitted.outcome()).isEqualTo(Outcome.ADMITTED);
+    assertThat(inspector.sync().dbsize()).isEqualTo(keys);
+    return true;
   }
 
   @Test
@@ -578,39 +610,55 @@ class AccountCredentialAbuseRedisIntegrationTest {
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
-      Instant now = freshWindowSample(inspector, policy);
-      long current = now.toEpochMilli() / policy.window().toMillis();
-      var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), key);
-      String script =
-          new AccountCredentialAbuseRedisScriptContribution()
-              .descriptors().stream()
-                  .filter(descriptor ->
-                      descriptor
-                          .scriptId()
-                          .equals(AccountCredentialAbuseRedisScriptContribution.BUCKET_ID))
-                  .findFirst()
-                  .orElseThrow()
-                  .resourcePath();
-      for (long window : new long[] {current - 1, current + 1}) {
-        var subject = keys.source("192.0.2.1", window);
-        for (String operation : List.of("READ", "FAIL")) {
-          var result =
-              invokeOwnedScript(
-                  connection,
-                  script,
-                  policy,
-                  now,
-                  window,
-                  subject.redisKey(),
-                  subject.collisionWitness(),
-                  operation);
-          assertThat(new String((byte[]) result.getFirst(), StandardCharsets.US_ASCII))
-              .isEqualTo(window < current && "FAIL".equals(operation) ? "APPLIED" : "UNAVAILABLE");
-        }
+      for (int phase = 0; phase < 2; phase++) {
+        if (phase > 0) inspector.sync().flushdb();
+        if (proveEndedWindowInOneWindow(policy, key, connection, inspector)) return;
       }
-      assertProbeStayedCurrent(now, inspector, policy);
-      assertThat(inspector.sync().dbsize()).isEqualTo(1);
+      throw new AssertionError("Ended-window proof did not stay in its Redis fixture window");
     }
+  }
+
+  private static boolean proveEndedWindowInOneWindow(
+      AccountCredentialAbusePolicy policy,
+      AccountCredentialAbuseSubjectKeys.DigestKey key,
+      StatefulRedisConnection<byte[], byte[]> connection,
+      StatefulRedisConnection<byte[], byte[]> inspector)
+      throws Exception {
+    long windowMillis = policy.window().toMillis();
+    long current = Math.floorDiv(freshWindowSample(inspector, policy).toEpochMilli(), windowMillis);
+    var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), key);
+    String script =
+        new AccountCredentialAbuseRedisScriptContribution()
+            .descriptors().stream()
+                .filter(descriptor ->
+                    descriptor
+                        .scriptId()
+                        .equals(AccountCredentialAbuseRedisScriptContribution.BUCKET_ID))
+                .findFirst()
+                .orElseThrow()
+                .resourcePath();
+    for (long window : new long[] {current - 1, current + 1}) {
+      var subject = keys.source("192.0.2.1", window);
+      for (String operation : List.of("READ", "FAIL")) {
+        Instant now = redisNow(inspector);
+        if (Math.floorDiv(now.toEpochMilli(), windowMillis) != current) return false;
+        var result =
+            invokeOwnedScript(
+                connection,
+                script,
+                policy,
+                now,
+                window,
+                subject.redisKey(),
+                subject.collisionWitness(),
+                operation);
+        if (!replicaProbeIsCurrent(now, inspector, policy)) return false;
+        assertThat(new String((byte[]) result.getFirst(), StandardCharsets.US_ASCII))
+            .isEqualTo(window < current && "FAIL".equals(operation) ? "APPLIED" : "UNAVAILABLE");
+      }
+    }
+    assertThat(inspector.sync().dbsize()).isEqualTo(1);
+    return true;
   }
 
   @Test
