@@ -4209,7 +4209,7 @@ class AccountServiceImplTest {
             org.mockito.ArgumentMatchers.eq(f.bootstrap),
             org.mockito.ArgumentMatchers.any(Runnable.class));
     org.mockito.Mockito.verify(issuer, org.mockito.Mockito.never())
-        .recordJoinRequired(f.scope, f.requestId);
+        .recordJoinRequired(f.scope, f.requestId, f.bootstrap);
   }
 
   @Test
