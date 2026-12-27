@@ -28,7 +28,6 @@ import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnv
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.GameplayConnectSource;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.GatewayContextMetadata;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.GatewaySigningKey;
-import net.firedevops.firemud.gamesession.client.DirectTextIssuedConnectScope;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandType;
@@ -301,7 +300,7 @@ class BrowserGameplaySocketTest {
     // The unchanged menu still resolves the exact target, but its issued scope has expired.
     var target = player.scope.publicTarget();
     when(player.selections.resolve(pending.menu(), "world")).thenReturn(Optional.of(target));
-    when(player.scope.issued().isLive(any())).thenReturn(false);
+    when(player.lobbies.isScopeLive(player.scope)).thenReturn(false);
 
     for (var command : List.of("JOIN world", "PLAY world")) {
       var refusal = player.type(command);
@@ -551,9 +550,7 @@ class BrowserGameplaySocketTest {
       when(target.catalogRevision()).thenReturn(2L);
       when(target.pointerVersion()).thenReturn(3L);
       var record = UUID.randomUUID();
-      var issuedScope = mock(DirectTextIssuedConnectScope.class);
-      when(issuedScope.isLive(any())).thenReturn(true);
-      when(scope.issued()).thenReturn(issuedScope);
+      when(lobbies.isScopeLive(scope)).thenReturn(true);
       when(scope.publicTarget()).thenReturn(target);
       when(scope.recordId()).thenReturn(record);
       when(selections.browse())

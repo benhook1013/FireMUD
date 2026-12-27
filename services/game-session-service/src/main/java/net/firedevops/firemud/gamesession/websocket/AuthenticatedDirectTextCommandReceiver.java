@@ -1,7 +1,6 @@
 package net.firedevops.firemud.gamesession.websocket;
 
 import io.grpc.Deadline;
-import java.time.Clock;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -603,7 +602,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
     try {
       return connection.menu == pending.menu()
           && connection.selectedScope == pending.scope()
-          && pending.scope().issued().isLive(Clock.systemUTC())
+          && required(lobbies).isScopeLive(pending.scope())
           && required(selections)
               .resolve(pending.menu(), pending.selector())
               .filter(pending.scope().publicTarget()::equals)
