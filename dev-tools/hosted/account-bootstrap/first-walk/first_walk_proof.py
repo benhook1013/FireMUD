@@ -17,15 +17,17 @@ TELNET_PORT, WEBSOCKET_PORT = 2323, 8080
 LOCAL_ORIGIN = "http://localhost:8080"  # One of the overlay's allowed origins, unless a public one replaces them.
 _COOKIE = "Firemud-Connect-Token"
 _COLOUR = re.compile(r"\x1b\[[0-9;]*m")
-_ROOM_LINE = re.compile(r"^Room: (.+?)(?: \(ID: [^)]*\))?$", re.MULTILINE)
+_LOOK = re.compile(r"^OK LOOK\n", re.MULTILINE)
+_ROOM_LINE = re.compile(r"Room: (.+?)(?: \(ID: [^)\n]*\))?$", re.MULTILINE)
 
 
 def shown_room(response, route):
-    """The room that LOOK names. Its description may well mention the other one."""
-    rooms = _ROOM_LINE.findall(_COLOUR.sub("", response).replace("\r", ""))
-    require(len(rooms) == 1 and rooms[0] in (route.start, route.far),
-            "LOOK did not show exactly one of the two rooms")
-    return rooms[0]
+    """Only the header immediately after OK LOOK names the room. The description can span lines."""
+    text = _COLOUR.sub("", response).replace("\r", "")
+    look = _LOOK.search(text)
+    room = look and _ROOM_LINE.match(text, look.end())
+    require(room and room[1] in (route.start, route.far), "LOOK did not show one of the two rooms")
+    return room[1]
 
 
 class Player:

@@ -1369,23 +1369,33 @@ def example_world():
     return json.loads(world_content.EXAMPLE.read_bytes())
 
 
-def prepared_draft(content):
-    """The Draft as Game Design answers it: payloads are JSON text inside JSON."""
-    rows = [("region", "region", {"region": {"name": "The world"}, "freshGraphDeclaration": {
-        "startLocation": {"roomTemplateId": "room " + content["start"]}}})]
-    rows += [("zone", key, {"zone": {"name": name}}) for key, name in content["zones"].items()]
+def prepared_draft(content, *, template=None):
+    """Game Design's template configJson and the separate World revision payloads."""
+    def place(kind, key):
+        return world_content.place_id(C, kind, key)
+
+    def revision(kind, key, **fields):
+        aggregate = "ROOM_EXIT" if kind == "exit" else kind.upper()
+        return {"owner": "WORLD_MANAGEMENT", "payload": json.dumps({
+            "aggregateType": "WORLD_DESIGN_AGGREGATE_TYPE_" + aggregate, "aggregateId": place(kind, key),
+            "operation": "WORLD_DESIGN_MUTATION_OPERATION_UPSERT", "logicalRevisionId": A, **fields})}
+
+    config = {"supportedSettings": [], "content": content if template is None else template}
+    rows = [{"owner": "GAME_DESIGN_CONTROL_PLANE", "payload": json.dumps({
+        "revisionKind": "TEMPLATE_CONFIG", "operation": "CREATE", "configJson": json.dumps(config)})}]
+    rows.append(revision("region", "region", region={"name": layout.WORLD_NAME}, freshGraphDeclaration={
+        "tenantId": C, "versionId": D, "startLocation": {
+            "tenantId": C, "versionId": D, "roomTemplateId": place("room", content["start"])}}))
+    for key, name in content["zones"].items():
+        rows.append(revision("zone", key, zone={"regionId": place("region", "region"), "name": name}))
     for key, room in content["rooms"].items():
-        rows.append(("room", key, {"room": {
-            "zoneId": "zone " + room["zone"], "name": room["name"], "description": room["description"]}}))
-        rows += [("exit", f"{key} {direction}", {"roomExit": {
-            "fromRoomId": "room " + key, "toRoomId": "room " + target, "direction": direction.upper()}})
-            for direction, target in room["exits"].items()]
-    template = {"config": json.dumps({"supportedSettings": [], "content": {
-        **content, "rooms": {key: {**room, "description": "{ not JSON"} for key, room in content["rooms"].items()}}})}
-    return wire.canonical({"revisions": [{"owner": "GAME_DESIGN_CONTROL_PLANE", "payload": json.dumps(template)}, *(
-        {"owner": "WORLD_MANAGEMENT", "payload": json.dumps({
-            "aggregateType": kind, "aggregateId": f"{kind} {key}", "logicalRevisionId": A, **row})}
-        for kind, key, row in rows)]})
+        rows.append(revision("room", key, room={
+            "zoneId": place("zone", room["zone"]), "name": room["name"], "description": room["description"]}))
+        for direction, target in room["exits"].items():
+            rows.append(revision("exit", key + "/" + direction, roomExit={
+                "fromRoomId": place("room", key), "toRoomId": place("room", target), "direction": direction.upper()}))
+    return wire.canonical({"canonicalTenantId": C, "canonicalVersionId": D, "revisions": rows})
+
 
 TERMS = {
     "operatorLegalIdentity": "Example Person", "operatorIdentityVersion": 1, "publicationEvidenceReference": "file 1",
@@ -1529,6 +1539,17 @@ class InstallOrderTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Nothing was changed"):
             self.run_tool(world_content=world_content.EXAMPLE)
         self.assertEqual(self.events, [])
+
+    def test_a_different_room_key_stops_before_commit_even_if_the_display_is_unchanged(self):
+        self.run_tool(last="deliver")
+        other = example_world()
+        other["rooms"]["grove"] = other["rooms"].pop("forest-clearing")
+        other["rooms"]["schoolroom"]["exits"]["east"] = "grove"
+        with patch(__name__ + ".prepared_draft", return_value=prepared_draft(other)):
+            with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
+                self.run_tool()
+        self.assertNotIn("commit", self.events)
+        self.assertNotIn("publish", self.events)
 
     def test_exact_order(self):
         self.run_tool()
@@ -1878,6 +1899,60 @@ class InstallOrderTest(unittest.TestCase):
 
 
 class InstallRefusalTest(unittest.TestCase):
+    def test_place_id_matches_the_permanent_game_design_vector(self):
+        # PlayableDevWorldInputTest pins this same tenant and room.
+        self.assertEqual(world_content.place_id("11111111-1111-4111-8111-111111111111", "room", "hall"),
+                         "17e12c56-5543-855e-bede-5ef950b70577")
+
+    def test_template_must_match_even_with_the_right_world_revisions(self):
+        world = example_world()
+        raw = example_world()
+        raw.update(step=2, people={}, things={}, defaults={})
+        raw["rooms"]["schoolroom"]["features"] = ["example"]
+        retained = json.dumps(raw).encode()
+        world_content.require_prepared(prepared_draft(world), retained)
+        other = example_world()
+        other["rooms"]["schoolroom"]["description"] = "Different text."
+        with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
+            world_content.require_prepared(prepared_draft(world, template=other), retained)
+        other = example_world()
+        other["zones"]["grounds"] = other["zones"].pop("school")
+        for room in other["rooms"].values():
+            room["zone"] = "grounds"
+        with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
+            world_content.require_prepared(prepared_draft(world, template=other), retained)
+
+    def test_a_matching_template_does_not_excuse_a_swapped_start_or_exit_between_namesakes(self):
+        world = example_world()
+        school = world["rooms"]["schoolroom"]
+        school["exits"]["north"] = "annex"
+        world["rooms"]["annex"] = {**school, "exits": {"south": "schoolroom"}}
+        retained = json.dumps(world).encode()
+        world_content.require_prepared(prepared_draft(world), retained)
+        other = json.loads(retained)
+        other["start"] = "annex"
+        with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
+            world_content.require_prepared(prepared_draft(other, template=world), retained)
+        other["start"] = "schoolroom"
+        other["rooms"]["forest-clearing"]["exits"]["west"] = "annex"
+        with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
+            world_content.require_prepared(prepared_draft(other, template=world), retained)
+
+    def test_missing_duplicate_and_malformed_revisions_are_refused_without_showing_content(self):
+        raw = world_content.EXAMPLE.read_bytes()
+        for alter in (lambda rows: rows.pop(), lambda rows: rows.append(rows[-1]),
+                      lambda rows: rows.append(rows[0]), lambda rows: rows[0].update(payload="private text")):
+            draft = json.loads(prepared_draft(example_world()))
+            alter(draft["revisions"])
+            with self.assertRaisesRegex(RuntimeError, "^The prepared Draft is not the world in your content file$"):
+                world_content.require_prepared(wire.canonical(draft), raw)
+
+    def test_json_examples_in_prose_are_not_revisions_or_template_configurations(self):
+        world = example_world()
+        world["rooms"]["schoolroom"]["description"] = '{"aggregateType":"room","logicalRevisionId":"example"}'
+        world["topics"]["clearing"]["body"] = '{"supportedSettings":[],"content":{"topics":{}}}'
+        world_content.require_prepared(prepared_draft(world), json.dumps(world).encode())
+
     def test_only_the_world_in_the_content_file_is_committed(self):
         raw = world_content.EXAMPLE.read_bytes()
         world_content.require_prepared(prepared_draft(example_world()), raw)
@@ -2801,7 +2876,7 @@ class ScriptedWorld:
                 topic = "HELP CLEARING" if line == "HELP" else "The clearing"
                 assert topic in expected
             return (f"{expected[0]}\n\x1b[1mRoom: {self.rooms.get(who[0])} (ID: 7)\x1b[0m\r\n"
-                    f"Long: Between the {ROUTE.start} and the {ROUTE.far}.\r\n")
+                    f"Long: Between the {ROUTE.start} and the {ROUTE.far}.\r\nRoom: Pantry\r\n")
 
         yield proof.Player(name, send)
 
@@ -2818,6 +2893,11 @@ class ScriptedWorld:
 
 class WalkingProofTest(unittest.TestCase):
     keys = SimpleNamespace(sign_in=lambda name: (name + "@x", f"secret of {name}"))
+
+    def test_a_room_in_the_description_cannot_replace_a_wrong_or_missing_header(self):
+        for header in ("Room: Elsewhere (ID: 9)", "Short: A door"):
+            with self.assertRaisesRegex(RuntimeError, "LOOK"):
+                proof.shown_room(f"OK LOOK\n{header}\nLong: A sign\nOK LOOK\nRoom: {ROUTE.start}\n", ROUTE)
 
     def walk(self, world, restart=lambda: None, unchecked=layout.PLAYERS):
         @contextmanager
