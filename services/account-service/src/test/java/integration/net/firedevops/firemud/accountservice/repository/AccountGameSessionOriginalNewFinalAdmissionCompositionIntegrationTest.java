@@ -1106,6 +1106,25 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                       receipt,
                       net.firedevops.firemud.gamesession.OperationDeadline.start(
                           CLOCK, CLOCK.millis() + 10_000L));
+      // A wrong FINAL session cannot consume the genuine receipt's first delivery.
+      var original = receipts.getFirst();
+      String hash = original.finalSessionSha256();
+      var wrongSession =
+          new net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt(
+              original.receiptId(),
+              original.execution(),
+              original.bindingGeneration(),
+              (hash.startsWith("0") ? "1" : "0") + hash.substring(1),
+              original.leaseId(),
+              original.leaseFence(),
+              original.leaseEvidenceSha256());
+      assertThatThrownBy(() -> account.deliver(wrongSession))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.ALREADY_EXISTS));
+      assertThat(session.capacityUnits()).containsExactly(1L, 1L);
+
       var receiptOwner = session.gs.teardown(account, CLOCK, true);
       assertThat(receiptOwner.resumeUnfinished()).isZero();
       assertThat(session.teardownState(first.transitionId())).isEqualTo("TERMINAL");
@@ -1128,7 +1147,6 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(evidence.get("outcome", String.class)).isEqualTo("COMMITTED");
       assertThat(evidence.get("observed_at", java.time.OffsetDateTime.class).toInstant())
           .isEqualTo(cutoff);
-      var original = receipts.getFirst();
       assertThatThrownBy(() ->
               account.deliver(
                   new net.firedevops.firemud.common.account.capacity
