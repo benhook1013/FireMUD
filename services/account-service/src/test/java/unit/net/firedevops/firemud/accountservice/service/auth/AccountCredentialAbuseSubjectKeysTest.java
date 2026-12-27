@@ -112,8 +112,8 @@ class AccountCredentialAbuseSubjectKeysTest {
       var seenKeys = new java.util.HashSet<String>();
       var seenWitnesses = new java.util.HashSet<String>();
       for (String control : List.of("\t", "\n", "\r", "\r\n", "\u0001", "\u0085")) {
-        var subject = keys.candidate("legacy" + control + "name", 7);
-        var alias = keys.candidate(" LEGACY" + control + "NAME ", 7);
+        var subject = keys.playerCandidate("legacy" + control + "name", 7);
+        var alias = keys.playerCandidate(" LEGACY" + control + "NAME ", 7);
         assertThat(subject.redisKey()).isEqualTo(alias.redisKey()).isNotEqualTo(spaced.redisKey());
         assertThat(subject.collisionWitness())
             .isEqualTo(alias.collisionWitness())
@@ -122,6 +122,27 @@ class AccountCredentialAbuseSubjectKeysTest {
         assertThat(subject.collisionWitness()).doesNotContain("legacy", "name", control);
         assertThat(seenKeys.add(subject.redisKey())).isTrue();
         assertThat(seenWitnesses.add(subject.collisionWitness())).isTrue();
+      }
+    }
+  }
+
+  @Test
+  void playerCompatibilityDoesNotChangeGenericSubjectValidationOrExistingDigests() {
+    try (var key = key("test-key")) {
+      var keys = new AccountCredentialAbuseSubjectKeys("login-v1", key);
+      for (String existing : List.of(" PLAYER@example.TEST ", "legacy\tname")) {
+        var generic = keys.candidate(existing, 7);
+        var player = keys.playerCandidate(existing, 7);
+        assertThat(player.redisKey()).isEqualTo(generic.redisKey());
+        assertThat(player.collisionWitness()).isEqualTo(generic.collisionWitness());
+      }
+      for (String malformed : List.of("legacy\nname", "legacy\rname", "legacy\u0001name")) {
+        assertThatThrownBy(() -> keys.candidate(malformed, 7))
+            .isInstanceOf(IllegalArgumentException.class);
+      }
+      for (String impossible : List.of("legacy\0name", "\0legacy", "legacy\ud800name")) {
+        assertThatThrownBy(() -> keys.playerCandidate(impossible, 7))
+            .isInstanceOf(IllegalArgumentException.class);
       }
     }
   }

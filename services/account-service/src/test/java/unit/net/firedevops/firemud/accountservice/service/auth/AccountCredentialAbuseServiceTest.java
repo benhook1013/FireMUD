@@ -58,6 +58,13 @@ class AccountCredentialAbuseServiceTest {
                   refusal -> assertThat(refusal.getCode()).isEqualTo("AUTH_INVALID_CREDENTIALS"));
         }
       }
+      // The generic operator admission and the prepare/custody path retain
+      // their previous malformed candidate refusal before any backend work.
+      for (String malformed : List.of("Legacy\nName", "Legacy\rName", "Legacy\u0001Name")) {
+        assertThat(owner.admit(source(Transport.HTTP), malformed).outcome())
+            .isEqualTo(Outcome.UNAVAILABLE);
+        assertThat(owner.prepare(source(Transport.HTTP), malformed)).isNull();
+      }
       assertThat(backend.buckets).hasSize(3);
       assertThat(backend.failures).isZero();
     }

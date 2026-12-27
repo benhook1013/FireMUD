@@ -58,6 +58,20 @@ final class AccountFirstWalkPlayerSignInLimitsTest {
   }
 
   @Test
+  void bothPlayerPoliciesReservePartOfTheSharedSubjectCeilingForOperators() {
+    var operator = AccountFirstWalkCredentialAbuse.POLICY;
+    assertThat(operator.maximumActiveSubjects()).isEqualTo(16_384);
+    assertThat(operator.maximumMemoryBytes()).isEqualTo(64L * 1024 * 1024);
+    for (var player :
+        java.util.List.of(
+            AccountFirstWalkCredentialAbuse.PLAYERS, AccountFirstWalkCredentialAbuse.SHARED_ENTRY)) {
+      assertThat(player.maximumActiveSubjects()).isEqualTo(13_107);
+      assertThat(player.maximumMemoryBytes()).isEqualTo(operator.maximumMemoryBytes());
+      assertThat(player.maximumBucketMemoryBytes()).isEqualTo(operator.maximumBucketMemoryBytes());
+    }
+  }
+
+  @Test
   void repeatedWrongPasswordsStopThatAddressButNotTheOwner() {
     for (int i = 0; i < 5; i++) wrong(ELSEWHERE, OWNER);
 
@@ -195,21 +209,23 @@ final class AccountFirstWalkPlayerSignInLimitsTest {
     assertThat(checks).isZero();
   }
 
-  @Test
-  void existingTabbedUsernamesAreAdmittedAndStillLimitedByCanonicalName() {
-    assertThat(right(null, "tab\tname")).isEqualTo("signed in");
-    for (int i = 0; i < 5; i++) wrong(null, "tab\tname");
+  @ParameterizedTest
+  @ValueSource(strings = {"\t", "\n", "\r", "\r\n"})
+  void existingControlCharacterUsernamesAreAdmittedAndStillLimitedByCanonicalName(String control) {
+    String username = "legacy" + control + "name";
+    assertThat(right(null, username)).isEqualTo("signed in");
+    for (int i = 0; i < 5; i++) wrong(null, username);
     assertThat(checks).isEqualTo(6);
-    assertThat(right(null, " TAB\tNAME ")).isEqualTo("AUTH_RETRY_LATER");
+    assertThat(right(null, " LEGACY" + control + "NAME ")).isEqualTo("AUTH_RETRY_LATER");
     assertThat(checks).isEqualTo(6);
-    assertThat(right(null, "tab name")).isEqualTo("signed in");
+    assertThat(right(null, "legacy name")).isEqualTo("signed in");
     assertThat(checks).isEqualTo(7);
   }
 
   @ParameterizedTest
   @NullSource
-  @ValueSource(strings = {" ", "line\nname", "line\rname", "nul\000name"})
-  void aNameNoAccountCanHaveIsRefusedWithoutACheck(String name) {
+  @ValueSource(strings = {" ", "nul\000name", "\000name", "bad\ud800name"})
+  void anUnusableNameIsRefusedWithoutACheck(String name) {
     assertThat(right(HOME, name)).isEqualTo("AUTH_INVALID_CREDENTIALS");
     assertThat(checks).isZero();
   }
