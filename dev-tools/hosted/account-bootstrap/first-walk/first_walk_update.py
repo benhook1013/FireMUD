@@ -141,13 +141,26 @@ def _references(images):
     return {images["driver"], images["materializer"], *images["workloads"].values()}
 
 
+# These migrations change how the services read an existing publication.
+# Flyway can add the tables, but it cannot rewrite the installed world's records.
+_NEW_WORLD = {layout.ACCOUNT: {"V1064"}, layout.GAME_DESIGN: {"V1040"}, layout.WORLD: {"V1082"}}
+
+
+def world_conflicts(service, applied, packaged):
+    reasons = conflicts(applied, packaged)
+    for version in pending(applied, packaged):
+        if version in _NEW_WORLD.get(service, ()):
+            reasons.append(f"{version} requires a new installation because this world uses the older publication format")
+    return reasons
+
+
 def _require_same_world(tool, before, images, objects, replaced):
     """Everything that would make the new version refuse, or lose, what is installed here."""
     reasons = []
     for service, database in layout.DATABASES.items():
         applied = applied_migrations(tool.cluster, database)
         packaged = image_migrations(images["local"][service], tool.runner)
-        reasons += [f"{service}: migration {reason}" for reason in conflicts(applied, packaged)]
+        reasons += [f"{service}: migration {reason}" for reason in world_conflicts(service, applied, packaged)]
         added = pending(applied, packaged)
         if added:
             tool.out(f"update: {service} brings {', '.join(added)}")

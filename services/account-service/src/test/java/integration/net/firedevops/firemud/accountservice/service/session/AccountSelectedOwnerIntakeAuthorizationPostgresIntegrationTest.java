@@ -4,7 +4,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.ByteArrayOutputStream;
-import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -50,7 +49,6 @@ import net.firedevops.firemud.common.gamedesign.AssetSnapshot;
 import net.firedevops.firemud.common.gamedesign.BrandingSourceSnapshot;
 import net.firedevops.firemud.common.gamedesign.CommandSnapshot;
 import net.firedevops.firemud.common.gamedesign.CommandSource;
-import net.firedevops.firemud.common.gamedesign.DraftSynchronizedVisibilityEvidence.AppliedEpoch;
 import net.firedevops.firemud.common.gamedesign.RealmPolicySnapshot;
 import net.firedevops.firemud.common.gamedesign.SelectedOwnerIntakeSourceContent;
 import net.firedevops.firemud.common.gamedesign.TemplateConfigOwnerSourceInventoryDeclaration;
@@ -2259,7 +2257,7 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
     var acknowledgement = freezeEvidence.acknowledgement();
     var account = request.accountBinding();
     var selection = account.input().selection();
-    var selected = selection.selectedCommitContent();
+    var selected = selection.selectedCommit();
     var closure =
         new InboundSourceClosureDeclaration(
             1,
@@ -2320,16 +2318,7 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
             List.of(),
             0,
             0,
-            selected.affectedUnits(Owner.WORLD_MANAGEMENT).stream()
-                .map(unit ->
-                    new AppliedEpoch(
-                        unit.aggregateType(),
-                        unit.aggregateId(),
-                        unit.scopeType(),
-                        unit.scopeId(),
-                        unit.expectedEpoch(),
-                        new BigInteger(unit.expectedEpoch()).add(BigInteger.ONE).toString()))
-                .toList(),
+            selection.worldAffectedTuplesDigest(),
             closure);
     var ownerScope =
         new PublicOwnerScope(

@@ -65,9 +65,8 @@ ALTER TABLE character_location ADD PRIMARY KEY(canonical_tenant_id,playable_stat
 CREATE INDEX idx_world_character_location_occupants ON character_location(canonical_tenant_id,playable_state_namespace_id,canonical_game_instance_id,runtime_room_instance_id);
 INSERT INTO character_location (canonical_tenant_id,realm_id,playable_state_namespace_id,playable_state_scope,
     canonical_game_instance_id,world_instance_id,canonical_account_id,character_id,canonical_version_id,
-    active_lifecycle_epoch,runtime_room_instance_id,row_version,initial_lifecycle_evidence_bytes)
-SELECT tenant,realm,namespace,'SHARED',instance,id,account,actor,version,1,room,0,
-    decode(repeat('ab',247000),'hex') FROM players;
+    active_lifecycle_epoch,runtime_room_instance_id,row_version)
+SELECT tenant,realm,namespace,'SHARED',instance,id,account,actor,version,1,room,0 FROM players;
 
 CREATE TABLE entity_preseeded_actor_runtime_projections AS
 SELECT actor assignment_uuid,actor character_uuid,tenant tenant_uuid,namespace playable_state_namespace_id,

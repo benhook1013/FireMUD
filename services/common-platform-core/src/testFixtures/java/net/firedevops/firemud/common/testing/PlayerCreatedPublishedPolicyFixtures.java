@@ -127,7 +127,7 @@ public final class PlayerCreatedPublishedPolicyFixtures {
                     unit.expectedEpoch()))
             .toList();
     var world =
-        new WorldPublishedStartLocationEvidence(
+        WorldPublishedStartLocationEvidence.fromOwnerBytes(
             new WorldPublishedStartLocationEvidence.Request(
                 "test",
                 selected.target().canonicalTenantId(),
@@ -195,8 +195,6 @@ public final class PlayerCreatedPublishedPolicyFixtures {
         Map.of(
             "schema",
             PublishedRealmEntryPolicySetEvidence.SNAPSHOT_SCHEMA,
-            "bindingJson",
-            prepared.selected().canonicalJson(),
             "bindingDigest",
             prepared.selected().digest(),
             "sourceEpoch",

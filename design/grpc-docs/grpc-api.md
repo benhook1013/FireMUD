@@ -1309,7 +1309,6 @@ for conventions on schema evolution and error handling. See each service's
 - [world-management/v1/world_published_start_location_read.proto](#world-management_v1_world_published_start_location_read-proto)
     - [ReadWorldPublishedStartLocationRequest](#world_management-v1-ReadWorldPublishedStartLocationRequest)
     - [ReadWorldPublishedStartLocationResponse](#world_management-v1-ReadWorldPublishedStartLocationResponse)
-    - [WorldPublishedStartLocationAffectedTuple](#world_management-v1-WorldPublishedStartLocationAffectedTuple)
 
     - [WorldPublishedStartLocationReadService](#world_management-v1-WorldPublishedStartLocationReadService)
 
@@ -12038,6 +12037,7 @@ Explicit composition only; no runtime publication or lifecycle authority is enab
 
 
 
+
 <a name="game_design-v1-ReadPublishedHelpTopicsRequest"></a>
 
 ### ReadPublishedHelpTopicsRequest
@@ -12068,7 +12068,6 @@ Explicit composition only; no runtime publication or lifecycle authority is enab
 | ----- | ---- | ----- | ----------- |
 | request | [ReadPublishedHelpTopicsRequest](#game_design-v1-ReadPublishedHelpTopicsRequest) |  |  |
 | help_topics | [bytes](#bytes) |  | Canonical JSON whose SHA-256 is the requested digest. |
-
 
 
 
@@ -12126,8 +12125,8 @@ Exact same-namespace Game Session workload only; explicit composition, not runti
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | ResolvePublishedRealmEntryPolicy | [ResolvePublishedRealmEntryPolicyRequest](#game_design-v1-ResolvePublishedRealmEntryPolicyRequest) | [ResolvePublishedRealmEntryPolicyResponse](#game_design-v1-ResolvePublishedRealmEntryPolicyResponse) |  |
-| ReadPublishedHelpTopics | [ReadPublishedHelpTopicsRequest](#game_design-v1-ReadPublishedHelpTopicsRequest) | [ReadPublishedHelpTopicsResponse](#game_design-v1-ReadPublishedHelpTopicsResponse) | The HELP topics that one publication names by digest; callers keep them, as they never change. |
 | ListPublishedRealmEntryPolicies | [ListPublishedRealmEntryPoliciesRequest](#game_design-v1-ListPublishedRealmEntryPoliciesRequest) | [ListPublishedRealmEntryPoliciesResponse](#game_design-v1-ListPublishedRealmEntryPoliciesResponse) |  |
+| ReadPublishedHelpTopics | [ReadPublishedHelpTopicsRequest](#game_design-v1-ReadPublishedHelpTopicsRequest) | [ReadPublishedHelpTopicsResponse](#game_design-v1-ReadPublishedHelpTopicsResponse) | The HELP topics that one publication names by digest; callers keep them, as they never change. |
 
 
 
@@ -21607,7 +21606,7 @@ Exact immutable source read for the verified same-namespace Entity workload.
 | applied_commit_id | [string](#string) |  |  |
 | content_digest | [string](#string) |  |  |
 | digest_schema_version | [int32](#int32) |  |  |
-| world_affected_tuples | [WorldPublishedStartLocationAffectedTuple](#world_management-v1-WorldPublishedStartLocationAffectedTuple) | repeated |  |
+| world_affected_tuples_digest | [string](#string) |  | Digest of the complete ordered World affected set. |
 
 
 
@@ -21635,30 +21634,10 @@ Exact immutable source read for the verified same-namespace Entity workload.
 | applied_commit_id | [string](#string) |  |  |
 | content_digest | [string](#string) |  |  |
 | digest_schema_version | [int32](#int32) |  |  |
-| world_affected_tuples | [WorldPublishedStartLocationAffectedTuple](#world_management-v1-WorldPublishedStartLocationAffectedTuple) | repeated |  |
+| world_affected_tuples_digest | [string](#string) |  | Digest of the complete ordered World affected set. |
 | selector_receipt_bytes | [bytes](#bytes) |  | Exact original World receipt, Account binding, and APPLIED result bytes. |
 | original_account_binding_bytes | [bytes](#bytes) |  |  |
 | applied_result_bytes | [bytes](#bytes) |  |  |
-
-
-
-
-
-
-<a name="world_management-v1-WorldPublishedStartLocationAffectedTuple"></a>
-
-### WorldPublishedStartLocationAffectedTuple
-
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| owner | [string](#string) |  |  |
-| aggregate_type | [string](#string) |  |  |
-| aggregate_id | [string](#string) |  |  |
-| scope_type | [string](#string) |  |  |
-| scope_id | [string](#string) |  |  |
-| expected_epoch | [string](#string) |  |  |
 
 
 

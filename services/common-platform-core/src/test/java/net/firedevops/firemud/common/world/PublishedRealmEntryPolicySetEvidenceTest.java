@@ -125,15 +125,15 @@ public class PublishedRealmEntryPolicySetEvidenceTest {
         });
 
     ObjectNode corrupted = (ObjectNode) JSON.readTree(selection.canonicalJson());
-    corrupted.put("selectedCommitBindingJson", "{}");
+    corrupted.put("helpTopicsDigest", "{}");
     String corruptedJson = JSON.writeValueAsString(corrupted);
     assertThatThrownBy(() ->
             AuthoredDraftPublishSelectionBinding.fromStored(corruptedJson, selection.digest()))
         .isInstanceOf(IllegalArgumentException.class)
         .satisfies(failure -> {
           assertThat(failure.getCause())
-              .isInstanceOf(IllegalStateException.class)
-              .hasMessageContaining("corrupt");
+              .isInstanceOf(IllegalArgumentException.class)
+              .hasMessageContaining("helpTopicsDigest");
         });
   }
 
@@ -410,7 +410,7 @@ public class PublishedRealmEntryPolicySetEvidenceTest {
   static Fixture fixture(boolean includeSide) throws Exception {
     GameDesignPublicationOperationBinding operation = operation(5L);
     var target = operation.account().input().selection().target();
-    var sourceBinding = operation.account().input().selection().selectedCommitContent();
+    var sourceBinding = operation.account().input().selection().selectedCommit();
     var terminal = terminal(operation, release(operation, "generation-1"), 6L);
     List<Source> sources = new ArrayList<>();
     sources.add(
@@ -547,7 +547,7 @@ public class PublishedRealmEntryPolicySetEvidenceTest {
 
   private static byte[] capture(
       GameDesignPublicationOperationBinding operation,
-      DraftCommitBinding binding,
+      DraftCommitBinding.Reference binding,
       String sourceEpoch,
       List<Source> sources)
       throws IOException {
@@ -564,7 +564,6 @@ public class PublishedRealmEntryPolicySetEvidenceTest {
             .toList();
     Map<String, Object> snapshot = new LinkedHashMap<>();
     snapshot.put("schema", PublishedRealmEntryPolicySetEvidence.SNAPSHOT_SCHEMA);
-    snapshot.put("bindingJson", binding.canonicalJson());
     snapshot.put("bindingDigest", binding.digest());
     snapshot.put("sourceEpoch", sourceEpoch);
     snapshot.put("policies", policies);
@@ -623,7 +622,7 @@ public class PublishedRealmEntryPolicySetEvidenceTest {
 
   public static GameDesignPublicationOperationBinding operation(long epoch) throws Exception {
     var seed = AuthoringFixtures.startLocationEvidence();
-    var original = DraftAuthorizationFenceBinding.fromStored(seed.originalAccountBindingBytes());
+    var original = AuthoringFixtures.freshGraphRequest().accountBinding();
     var draft =
         DraftCommitBinding.fromStored(
             new String(original.gameDesignBinding(), StandardCharsets.UTF_8),
@@ -685,10 +684,9 @@ public class PublishedRealmEntryPolicySetEvidenceTest {
                 requestEvidence.appliedCommitId(),
                 requestEvidence.contentDigest(),
                 requestEvidence.digestSchemaVersion(),
-                requestEvidence.worldAffectedTuples()),
+                requestEvidence.worldAffectedTuplesDigest()),
             seed.selectorReceiptBytes(),
-            seed.originalAccountBindingBytes(),
-            seed.appliedResultBytes());
+            seed.appliedResultDigest());
     return new GameDesignPublicationOperationBinding(
         account,
         world,
@@ -710,7 +708,7 @@ public class PublishedRealmEntryPolicySetEvidenceTest {
   record Fixture(
       DraftCommitBinding.TargetProof target,
       GameDesignPublicationOperationBinding operation,
-      DraftCommitBinding sourceBinding,
+      DraftCommitBinding.Reference sourceBinding,
       GameDesignPublicationTerminalEvidence terminal,
       byte[] captureBytes,
       List<Source> sources,

@@ -161,7 +161,7 @@ class WorldPublishedStartLocationClientTest {
         source.appliedCommitId(),
         source.contentDigest(),
         source.digestSchemaVersion(),
-        source.worldAffectedTuples());
+        source.worldAffectedTuplesDigest());
   }
 
   private static CommonGrpcClientProperties tls(Path directory) throws Exception {

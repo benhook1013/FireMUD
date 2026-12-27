@@ -3,11 +3,9 @@ package net.firedevops.firemud.common.world;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Message;
 import java.util.Objects;
-import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence.OwnedAffectedTuple;
 import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence.Request;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldPublishedStartLocationRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldPublishedStartLocationResponse;
-import net.firedevops.firemud.worldmanagement.v1.WorldPublishedStartLocationAffectedTuple;
 
 /** Closed wire mapping and exact request-echo validation for the World selector read. */
 public final class WorldPublishedStartLocationGrpcCodec {
@@ -15,25 +13,22 @@ public final class WorldPublishedStartLocationGrpcCodec {
 
   public static ReadWorldPublishedStartLocationRequest toRequest(Request request) {
     Objects.requireNonNull(request, "request");
-    var builder =
-        ReadWorldPublishedStartLocationRequest.newBuilder()
-            .setSchemaVersion(Request.SCHEMA_VERSION)
-            .setTargetNamespace(request.targetNamespace())
-            .setCanonicalTenantId(request.canonicalTenantId().toString())
-            .setCanonicalVersionId(request.canonicalVersionId().toString())
-            .setIntakeRequestId(request.intakeRequestId().toString())
-            .setPublicationFence(request.publicationFence().toString())
-            .setPublicationRequestId(request.publicationRequestId())
-            .setRequestDigest(request.requestDigest())
-            .setVersionStateEpoch(request.versionStateEpoch())
-            .setPublishWorkflowId(request.publishWorkflowId())
-            .setAppliedCommitId(request.appliedCommitId())
-            .setContentDigest(request.contentDigest())
-            .setDigestSchemaVersion(request.digestSchemaVersion());
-    request.worldAffectedTuples().stream()
-        .map(WorldPublishedStartLocationGrpcCodec::toWireTuple)
-        .forEach(builder::addWorldAffectedTuples);
-    return builder.build();
+    return ReadWorldPublishedStartLocationRequest.newBuilder()
+        .setSchemaVersion(Request.SCHEMA_VERSION)
+        .setTargetNamespace(request.targetNamespace())
+        .setCanonicalTenantId(request.canonicalTenantId().toString())
+        .setCanonicalVersionId(request.canonicalVersionId().toString())
+        .setIntakeRequestId(request.intakeRequestId().toString())
+        .setPublicationFence(request.publicationFence().toString())
+        .setPublicationRequestId(request.publicationRequestId())
+        .setRequestDigest(request.requestDigest())
+        .setVersionStateEpoch(request.versionStateEpoch())
+        .setPublishWorkflowId(request.publishWorkflowId())
+        .setAppliedCommitId(request.appliedCommitId())
+        .setContentDigest(request.contentDigest())
+        .setDigestSchemaVersion(request.digestSchemaVersion())
+        .setWorldAffectedTuplesDigest(request.worldAffectedTuplesDigest())
+        .build();
   }
 
   /**
@@ -59,7 +54,7 @@ public final class WorldPublishedStartLocationGrpcCodec {
         request.getAppliedCommitId(),
         request.getContentDigest(),
         request.getDigestSchemaVersion(),
-        request.getWorldAffectedTuplesList());
+        request.getWorldAffectedTuplesDigest());
   }
 
   public static ReadWorldPublishedStartLocationResponse toResponse(
@@ -70,28 +65,25 @@ public final class WorldPublishedStartLocationGrpcCodec {
     Objects.requireNonNull(request, "request");
     WorldPublishedStartLocationEvidence.fromOwnerBytes(
         request, selectorReceiptBytes, originalAccountBindingBytes, appliedResultBytes);
-    var builder =
-        ReadWorldPublishedStartLocationResponse.newBuilder()
-            .setSchemaVersion(Request.SCHEMA_VERSION)
-            .setTargetNamespace(request.targetNamespace())
-            .setCanonicalTenantId(request.canonicalTenantId().toString())
-            .setCanonicalVersionId(request.canonicalVersionId().toString())
-            .setIntakeRequestId(request.intakeRequestId().toString())
-            .setPublicationFence(request.publicationFence().toString())
-            .setPublicationRequestId(request.publicationRequestId())
-            .setRequestDigest(request.requestDigest())
-            .setVersionStateEpoch(request.versionStateEpoch())
-            .setPublishWorkflowId(request.publishWorkflowId())
-            .setAppliedCommitId(request.appliedCommitId())
-            .setContentDigest(request.contentDigest())
-            .setDigestSchemaVersion(request.digestSchemaVersion())
-            .setSelectorReceiptBytes(ByteString.copyFrom(selectorReceiptBytes))
-            .setOriginalAccountBindingBytes(ByteString.copyFrom(originalAccountBindingBytes))
-            .setAppliedResultBytes(ByteString.copyFrom(appliedResultBytes));
-    request.worldAffectedTuples().stream()
-        .map(WorldPublishedStartLocationGrpcCodec::toWireTuple)
-        .forEach(builder::addWorldAffectedTuples);
-    return builder.build();
+    return ReadWorldPublishedStartLocationResponse.newBuilder()
+        .setSchemaVersion(Request.SCHEMA_VERSION)
+        .setTargetNamespace(request.targetNamespace())
+        .setCanonicalTenantId(request.canonicalTenantId().toString())
+        .setCanonicalVersionId(request.canonicalVersionId().toString())
+        .setIntakeRequestId(request.intakeRequestId().toString())
+        .setPublicationFence(request.publicationFence().toString())
+        .setPublicationRequestId(request.publicationRequestId())
+        .setRequestDigest(request.requestDigest())
+        .setVersionStateEpoch(request.versionStateEpoch())
+        .setPublishWorkflowId(request.publishWorkflowId())
+        .setAppliedCommitId(request.appliedCommitId())
+        .setContentDigest(request.contentDigest())
+        .setDigestSchemaVersion(request.digestSchemaVersion())
+        .setWorldAffectedTuplesDigest(request.worldAffectedTuplesDigest())
+        .setSelectorReceiptBytes(ByteString.copyFrom(selectorReceiptBytes))
+        .setOriginalAccountBindingBytes(ByteString.copyFrom(originalAccountBindingBytes))
+        .setAppliedResultBytes(ByteString.copyFrom(appliedResultBytes))
+        .build();
   }
 
   /** Validates the complete echoed capture tuple and all three exact retained World byte values. */
@@ -118,7 +110,7 @@ public final class WorldPublishedStartLocationGrpcCodec {
             response.getAppliedCommitId(),
             response.getContentDigest(),
             response.getDigestSchemaVersion(),
-            response.getWorldAffectedTuplesList());
+            response.getWorldAffectedTuplesDigest());
     if (!request.equals(echoed)) {
       throw new IllegalArgumentException(
           "World published selector response changed exact selection request");
@@ -129,7 +121,7 @@ public final class WorldPublishedStartLocationGrpcCodec {
       throw new IllegalArgumentException(
           "World published selector response lacks retained evidence bytes");
     }
-    return new WorldPublishedStartLocationEvidence(
+    return WorldPublishedStartLocationEvidence.fromOwnerBytes(
         request,
         response.getSelectorReceiptBytes().toByteArray(),
         response.getOriginalAccountBindingBytes().toByteArray(),
@@ -149,50 +141,21 @@ public final class WorldPublishedStartLocationGrpcCodec {
       String appliedCommit,
       String contentDigest,
       int digestSchema,
-      java.util.List<WorldPublishedStartLocationAffectedTuple> tuples) {
-    var affected =
-        tuples.stream().map(WorldPublishedStartLocationGrpcCodec::fromWireTuple).toList();
-    Request decoded =
-        new Request(
-            namespace,
-            canonicalUuid(tenant, "canonicalTenantId"),
-            canonicalUuid(version, "canonicalVersionId"),
-            canonicalUuid(intakeRequest, "intakeRequestId"),
-            canonicalUuid(publicationFence, "publicationFence"),
-            publicationRequest,
-            requestDigest,
-            versionStateEpoch,
-            workflow,
-            appliedCommit,
-            contentDigest,
-            digestSchema,
-            affected);
-    if (!decoded.worldAffectedTuples().equals(affected)) {
-      throw new IllegalArgumentException("World affected tuples are not in canonical order");
-    }
-    return decoded;
-  }
-
-  private static WorldPublishedStartLocationAffectedTuple toWireTuple(OwnedAffectedTuple tuple) {
-    return WorldPublishedStartLocationAffectedTuple.newBuilder()
-        .setOwner(tuple.owner())
-        .setAggregateType(tuple.aggregateType())
-        .setAggregateId(tuple.aggregateId())
-        .setScopeType(tuple.scopeType())
-        .setScopeId(tuple.scopeId())
-        .setExpectedEpoch(tuple.expectedEpoch())
-        .build();
-  }
-
-  private static OwnedAffectedTuple fromWireTuple(WorldPublishedStartLocationAffectedTuple tuple) {
-    requireNoUnknownFields(tuple, "WorldPublishedStartLocationAffectedTuple");
-    return new OwnedAffectedTuple(
-        tuple.getOwner(),
-        tuple.getAggregateType(),
-        tuple.getAggregateId(),
-        tuple.getScopeType(),
-        tuple.getScopeId(),
-        tuple.getExpectedEpoch());
+      String worldAffectedTuplesDigest) {
+    return new Request(
+        namespace,
+        canonicalUuid(tenant, "canonicalTenantId"),
+        canonicalUuid(version, "canonicalVersionId"),
+        canonicalUuid(intakeRequest, "intakeRequestId"),
+        canonicalUuid(publicationFence, "publicationFence"),
+        publicationRequest,
+        requestDigest,
+        versionStateEpoch,
+        workflow,
+        appliedCommit,
+        contentDigest,
+        digestSchema,
+        worldAffectedTuplesDigest);
   }
 
   private static java.util.UUID canonicalUuid(String value, String label) {
