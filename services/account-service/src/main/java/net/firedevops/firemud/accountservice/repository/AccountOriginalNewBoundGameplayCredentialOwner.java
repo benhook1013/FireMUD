@@ -656,13 +656,15 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
                 lineageCallerRemainingMillis(deadline);
                 // One authority check can issue several queries. Stop before each dispatch
                 // if cancellation arrived during the preceding query.
-                return inBoundedLineageTransaction(deadline, dsl ->
-                    read.apply(
-                        dsl.configuration()
-                            .deriveAppending(
-                                ExecuteListener.onExecuteStart(
-                                    ignored -> lineageCallerRemainingMillis(deadline)))
-                            .dsl()));
+                return inBoundedLineageTransaction(
+                    deadline,
+                    dsl ->
+                        read.apply(
+                            dsl.configuration()
+                                .deriveAppending(
+                                    ExecuteListener.onExecuteStart(
+                                        ignored -> lineageCallerRemainingMillis(deadline)))
+                                .dsl()));
               }));
       Context.CancellationListener cancel = ignored -> task.cancel(true);
       work.addListener(cancel, Runnable::run);
@@ -689,8 +691,8 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     }
   }
 
-  private <T> T inBoundedLineageTransaction(
-      Deadline deadline, Function<DSLContext, T> read) throws SQLException {
+  private <T> T inBoundedLineageTransaction(Deadline deadline, Function<DSLContext, T> read)
+      throws SQLException {
     // Borrow before Spring configures the transaction, so even the first SQL response and
     // transaction setup are protected. The worker owns this exact loan through cleanup.
     DataSource managed =

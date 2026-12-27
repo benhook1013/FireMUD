@@ -27,8 +27,8 @@ import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -195,7 +195,8 @@ class AccountLineageTransactionPostgresIntegrationTest {
       // minting authority. The actual owner SELECT sees a deliberately empty private table.
       try (var connection = source.getConnection()) {
         DSL.using(connection, SQLDialect.POSTGRES)
-            .execute("CREATE TABLE account_original_new_bound_gameplay_issuances (lease_id uuid PRIMARY KEY)");
+            .execute(
+                "CREATE TABLE account_original_new_bound_gameplay_issuances (lease_id uuid PRIMARY KEY)");
       }
       try (var pool = new HikariDataSource();
           var proxy = new LineageReplyBlackhole(source);
@@ -276,7 +277,8 @@ class AccountLineageTransactionPostgresIntegrationTest {
               try (var context = authenticated.withDeadlineAfter(2, TimeUnit.SECONDS, timer)) {
                 assertThatThrownBy(() -> context.run(() -> owner.requireActiveLineage(lineage)))
                     .isExactlyInstanceOf(
-                        AccountOriginalNewBoundGameplayCredentialOwner.LineageNotActiveException.class);
+                        AccountOriginalNewBoundGameplayCredentialOwner.LineageNotActiveException
+                            .class);
               }
             });
         assertThat(proxy.accepted.get()).isGreaterThanOrEqualTo(5);
@@ -327,25 +329,28 @@ class AccountLineageTransactionPostgresIntegrationTest {
       properties.setProperty("connectTimeout", "10");
       properties.setProperty("socketTimeout", "60");
       source.setConnectionProperties(properties);
-      acceptor = Thread.ofVirtual().start(() -> {
-        while (!closing.get()) {
-          try {
-            Socket client = listener.accept();
-            sockets.add(client);
-            var server = new Socket();
-            sockets.add(server);
-            server.connect(new InetSocketAddress(target.getHost(), target.getPort()), 5_000);
-            client.setTcpNoDelay(true);
-            server.setTcpNoDelay(true);
-            boolean selected = accepted.incrementAndGet() <= 4;
-            var dropReplies = new AtomicBoolean();
-            workers.submit(() -> forwardRequests(client, server, selected, dropReplies));
-            workers.submit(() -> forwardReplies(server, client, dropReplies));
-          } catch (IOException error) {
-            if (!closing.get()) failure.compareAndSet(null, error);
-          }
-        }
-      });
+      acceptor =
+          Thread.ofVirtual()
+              .start(() -> {
+                while (!closing.get()) {
+                  try {
+                    Socket client = listener.accept();
+                    sockets.add(client);
+                    var server = new Socket();
+                    sockets.add(server);
+                    server.connect(
+                        new InetSocketAddress(target.getHost(), target.getPort()), 5_000);
+                    client.setTcpNoDelay(true);
+                    server.setTcpNoDelay(true);
+                    boolean selected = accepted.incrementAndGet() <= 4;
+                    var dropReplies = new AtomicBoolean();
+                    workers.submit(() -> forwardRequests(client, server, selected, dropReplies));
+                    workers.submit(() -> forwardReplies(server, client, dropReplies));
+                  } catch (IOException error) {
+                    if (!closing.get()) failure.compareAndSet(null, error);
+                  }
+                }
+              });
     }
 
     private DriverManagerDataSource source() {
@@ -420,5 +425,4 @@ class AccountLineageTransactionPostgresIntegrationTest {
       }
     }
   }
-
 }
