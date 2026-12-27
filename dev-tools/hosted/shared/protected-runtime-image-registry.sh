@@ -113,15 +113,26 @@ registry_digest() {
   printf '%s\n' "$digest"
 }
 
-assert_current_branch_head() {
-  local current_sha
+# Sets the named variable to `current` while HEAD_SHA is the branch head, or to
+# `superseded` once the branch has moved on with HEAD_SHA still in its history.
+# A commit outside that history is refused.
+read_branch_position() {
+  local output_name="$1" current_sha comparison
   current_sha="$(gh api \
     "repos/${GITHUB_REPOSITORY}/git/ref/heads/${HEAD_BRANCH}" \
-    --jq '.object.sha')"
-  [[ "$current_sha" == "$HEAD_SHA" ]] || {
-    echo "Refusing canonical runtime publication: ${HEAD_BRANCH} moved from ${HEAD_SHA} to ${current_sha}." >&2
+    --jq '.object.sha')" || exit 1
+  if [[ "$current_sha" == "$HEAD_SHA" ]]; then
+    printf -v "$output_name" '%s' current
+    return
+  fi
+  comparison="$(gh api \
+    "repos/${GITHUB_REPOSITORY}/compare/${HEAD_SHA}...${current_sha}" \
+    --jq '.status')" || exit 1
+  [[ "$comparison" == ahead ]] || {
+    echo "Refusing canonical runtime publication: ${HEAD_SHA} is not in the history of ${HEAD_BRANCH} at ${current_sha}." >&2
     exit 1
   }
+  printf -v "$output_name" '%s' superseded
 }
 
 select_existing_fixed_digests() {
