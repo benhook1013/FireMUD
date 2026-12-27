@@ -5,6 +5,8 @@ import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -15,6 +17,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -38,6 +41,7 @@ import net.firedevops.firemud.common.config.CommonSecurityServletAutoConfigurati
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
@@ -241,6 +245,48 @@ class AuthControllerTest {
           .andExpect(status().is(status))
           .andExpect(jsonPath("$.error.code").value(code));
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void webSignInPostgresLockTimeoutIsRetryable(boolean translated) throws Exception {
+    var cause = new SQLException("fixture lock timeout", "55P03");
+    RuntimeException failure =
+        translated
+            ? new org.springframework.dao.CannotAcquireLockException("fixture", cause)
+            : new org.jooq.exception.DataAccessException("fixture", cause);
+    when(accountService.issuePlayerBootstrap("demo", "password")).thenThrow(failure);
+    when(accountService.authenticate("demo", "password")).thenThrow(failure);
+    for (var signIn :
+        Map.of(
+                "/auth/player-bootstrap",
+                new PlayerBootstrapRequest("demo", "password"),
+                "/auth/login",
+                new LoginRequest("demo", "password"))
+            .entrySet()) {
+      mockMvc
+          .perform(
+              post(signIn.getKey())
+                  .contentType(MediaType.APPLICATION_JSON)
+                  .content(objectMapper.writeValueAsString(signIn.getValue())))
+          .andExpect(status().isTooManyRequests())
+          .andExpect(jsonPath("$.error.code").value("AUTH_RETRY_LATER"))
+          .andExpect(content().string(not(containsString("fixture lock timeout"))));
+    }
+  }
+
+  @Test
+  void webSignInDoesNotClassifyOtherSqlFailuresAsLockContention() {
+    var failure =
+        new org.jooq.exception.DataAccessException("fixture", new SQLException("fixture", "08006"));
+    when(accountService.authenticate("demo", "password")).thenThrow(failure);
+    var controller =
+        new AuthController(accountService, AccountPlayerSignInLimits.concurrencyOnly());
+    assertSame(
+        failure,
+        assertThrows(
+            org.jooq.exception.DataAccessException.class,
+            () -> controller.login(new LoginRequest("demo", "password"))));
   }
 
   @Test

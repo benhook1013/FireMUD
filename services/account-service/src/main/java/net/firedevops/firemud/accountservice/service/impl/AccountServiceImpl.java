@@ -372,6 +372,7 @@ public class AccountServiceImpl implements AccountService {
   @Timed(value = "account.authenticate")
   public net.firedevops.firemud.accountservice.dto.AuthenticationResult authenticate(
       String username, String password) {
+    accountRepository.limitGameplayLoginPreparationLockWait();
     PrimaryAuthentication authentication = authenticateAccountIdentity(username, password, true);
     Account account = authentication.account();
     String accountUuid = requireAuthenticationAccountUuid(account).toString();
@@ -488,6 +489,7 @@ public class AccountServiceImpl implements AccountService {
   @Transactional
   @Timed(value = "account.player_bootstrap")
   public PlayerBootstrapResult issuePlayerBootstrap(String accountIdentifier, String secret) {
+    accountRepository.limitGameplayLoginPreparationLockWait();
     PrimaryAuthentication authentication =
         authenticateAccountIdentity(accountIdentifier, secret, true);
     Account account = authentication.account();
