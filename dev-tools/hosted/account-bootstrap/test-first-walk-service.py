@@ -320,6 +320,16 @@ class BackupTest(unittest.TestCase):
         backups.restore(self.tool, target)
         self.assertEqual((self.data, self.events[-1]), (b"world", "reregister"))
 
+    def test_an_older_realm_policy_cannot_replace_the_running_world(self):
+        target, keep = private_temporary(self), self.folder / "keep"
+        backups.backup(self.tool, target)
+        self.events.clear()
+        self.tool.journal.finish("images", {**self.tool.journal.receipt("images"), "head": "b"})
+        self.packaged = {**ROWS, (1039,): ROWS[(1,)]}
+        with self.assertRaisesRegex(RuntimeError, "V1039"):
+            backups.restore(self.tool, target, keep=keep)
+        self.assertEqual((self.events, keep.exists()), ([], False))
+
     def test_a_backup_that_is_cut_off_never_puts_an_older_copy_back(self):
         self.copy = b"older"
         self.tool.stop_services = lambda: self.fail("cut off")

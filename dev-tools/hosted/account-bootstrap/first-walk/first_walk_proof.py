@@ -21,12 +21,14 @@ _LOOK = re.compile(r"^OK LOOK\n", re.MULTILINE)
 _ROOM_LINE = re.compile(r"Room: (.+?)(?: \(ID: [^)\n]*\))?$", re.MULTILINE)
 
 
-def shown_room(response, route):
+def shown_room(response, route=None):
     """Only the header immediately after OK LOOK names the room. The description can span lines."""
     text = _COLOUR.sub("", response).replace("\r", "")
     look = _LOOK.search(text)
     room = look and _ROOM_LINE.match(text, look.end())
-    require(room and room[1] in (route.start, route.far), "LOOK did not show one of the two rooms")
+    require(room, "LOOK did not show a room")
+    if route is not None:
+        require(room[1] in (route.start, route.far), "LOOK did not show one of the two rooms")
     return room[1]
 
 
@@ -64,7 +66,7 @@ class Player:
         for key, title in sorted(topics.items())[:1]:
             self.say(f"HELP {key.upper()}", "OK HELP", "HELP", 30, title)
 
-    def look(self, route):
+    def look(self, route=None):
         return shown_room(self.say("LOOK", "OK LOOK", "LOOK"), route)
 
     def walk(self, room, route, *, seconds=20, pause=1, clock=time.monotonic, sleep=time.sleep):
@@ -178,20 +180,8 @@ def join_world(cluster, keys, person, *, telnet=telnet_player):
         player.leave()
 
 
-def round_trip(player, person, sign_in, route, *, expected=None, topics=None, playing=nullcontext, checked=lambda _person: None,
-               arrived=lambda: None):
-    """Enter, check where the character is, walk there and back, and stop in the far room.
-
-    ``checked`` is told before the first MOVE, because after that the start can never be checked again.
-    ``arrived`` is told after every MOVE.
-    """
-    player.enter(sign_in, playing)
-    if topics is not None:
-        player.help(topics)
-    room = player.look(route)
-    require(expected in (None, room), f"The {person} started in another room")
-    if expected is not None:
-        checked(person)
+def round_trip(player, person, room, route, *, arrived=lambda: None):
+    """Walk there and back, calling ``arrived`` after each MOVE, and stop in the far room."""
     visited = [room]
     for _ in range(2):
         visited.append(player.walk(visited[-1], route))
@@ -232,22 +222,34 @@ def walking_proof(cluster, keys, restart, *, route, topics, unchecked, checked, 
     """
     first, second = layout.PLAYERS
 
-    def start(connected, person, **options):
-        return round_trip(connected, person, keys.sign_in(person), route, playing=playing, checked=checked, **options,
-                          expected=route.start if person in unchecked else None)
-
     with telnet(cluster, keys) as player:
-        sessions = [start(player, first, topics=topics)]
+        player.enter(keys.sign_in(first), playing)
+        player.help(topics)
+        here = player.look()
 
         def stayed():
             require(player.look(route) == route.far, "The other player's walk moved the first player")
 
         with telnet(cluster, keys) as other:
-            sessions.append(start(other, second, arrived=stayed))
+            other.enter(keys.sign_in(second), playing)
+            there = other.look()
+            # Never move either player until both positions are known. A return visit may follow manual play.
+            for person, room in ((first, here), (second, there)):
+                if person in unchecked:
+                    require(room == route.start, f"The {person} started in another room")
+                else:
+                    require(room in (route.start, route.far),
+                            f"Use play to walk {person} from {room} to {route.start} or {route.far}, then run walk again")
+            for person in unchecked:
+                checked(person)
+            sessions = [round_trip(player, first, here, route)]
+            require(other.look(route) == there, "The first player's walk moved the other player")
+            sessions.append(round_trip(other, second, there, route, arrived=stayed))
             other.leave()
         with browser(cluster, keys) as other:
-            sessions.append(round_trip(other, second, keys.sign_in(second), route, expected=route.far,
-                                       playing=playing))
+            other.enter(keys.sign_in(second), playing)
+            require(other.look(route) == route.far, f"The {second} started in another room")
+            sessions.append(round_trip(other, second, route.far, route))
             other.leave()
         stayed()
         player.leave()

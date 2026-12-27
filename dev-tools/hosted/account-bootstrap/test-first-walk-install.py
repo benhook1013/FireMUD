@@ -1545,9 +1545,9 @@ class InstallOrderTest(unittest.TestCase):
         other = example_world()
         other["rooms"]["grove"] = other["rooms"].pop("forest-clearing")
         other["rooms"]["schoolroom"]["exits"]["east"] = "grove"
-        with patch(__name__ + ".prepared_draft", return_value=prepared_draft(other)):
-            with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
-                self.run_tool()
+        with (patch(__name__ + ".prepared_draft", return_value=prepared_draft(other)),
+              self.assertRaisesRegex(RuntimeError, "not the world in your content file")):
+            self.run_tool()
         self.assertNotIn("commit", self.events)
         self.assertNotIn("publish", self.events)
 
@@ -2932,7 +2932,7 @@ class WalkingProofTest(unittest.TestCase):
         # Where the first player stands: four times itself, after each of the other's three moves, and twice at the end.
         self.assertEqual(world.lines.count("player: LOOK"), 9)
         self.assertEqual(world.lines[restarts[0]:][:1], ["player: LOGIN"])
-        self.assertEqual(world.lines[:11], [f"player: {line}" for line in (
+        self.assertEqual([line for line in world.lines if line.startswith("player: ")][:11], [f"player: {line}" for line in (
             "LOGIN", "WORLDS", "REALMS first-walk/school-and-forest", "JOIN first-walk/school-and-forest", "PLAY first-walk/school-and-forest", "HELP",
             "HELP CLEARING", "LOOK",
             "CHECKED", "MOVE EAST", "LOOK")])
@@ -2941,6 +2941,17 @@ class WalkingProofTest(unittest.TestCase):
         self.assertFalse(any(line.startswith("creator") for line in world.lines))
         self.assertEqual(len(restarts), 1)
         self.assertNotIn("secret", json.dumps(sessions))
+
+    def test_a_return_from_a_third_room_checks_both_players_before_any_move(self):
+        for person in layout.PLAYERS:
+            world = ScriptedWorld(ROUTE.far)
+            world.rooms[person] = "Pantry"
+            before = world.rooms.copy()
+            with self.subTest(person=person), self.assertRaisesRegex(RuntimeError, f"play.*{person}.*{ROUTE.start}.*{ROUTE.far}"):
+                self.walk(world, unchecked=[])
+            self.assertEqual(world.rooms, before)
+            self.assertEqual([line for line in world.lines if line.endswith("LOOK")], [f"{p}: LOOK" for p in layout.PLAYERS])
+            self.assertFalse(any("MOVE" in line or "CHECKED" in line for line in world.lines))
 
     def test_smoke_walks_once_on_each_connection_and_never_restarts(self):
         world = ScriptedWorld()

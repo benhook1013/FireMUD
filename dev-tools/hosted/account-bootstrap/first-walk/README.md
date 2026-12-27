@@ -72,7 +72,7 @@ Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root:
 | Command | Use |
 | --- | --- |
 | `status` | Shows the installed version, each step and World's registration, also while the game is open. |
-| `walk` | Repeats the walking proof. |
+| `walk` | Repeats the walking proof. Like a repeat `install`, it checks both positions before moving either player. If someone has explored farther, use `play` to walk them back to either room named by the tool and try again. |
 | `play` | Keeps the game open so that you can log in and walk by hand; see below. |
 | `update` | Moves the installation to another version and keeps the world; see [Update](#update). |
 | `play --service` | Keeps the game open for a service manager; see [Always on](#always-on). |
@@ -127,6 +127,8 @@ Data that was put back is marked before Game Session starts, so that it keeps ev
 | 30 | Putting the old version back failed too. Run `update` again; if that doesn't help, look at the logs. The copy of the old data stays in the node until the old version is back. |
 
 **Exit 10** has one of these causes: the installation was made before characters had names, which also means before the services kept coordination records and caches in separate Redis servers, a migration that was already applied has changed or disappeared, a new migration would run before one that was applied, Game Session's Redis scripts changed, Coordination Redis has other settings, Coordination Redis or PostgreSQL has another version, the version needs a key that is only made at installation, or Kubernetes refuses to change an installed object that way. Before v1 those changes are allowed and need a new world ([ADR 0185](../../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)).
+
+An update that would apply Game Design V1039 also stops with exit 10. Game Session's saved realm policy uses an older format that the migration cannot rewrite. The tool checks this before shutdown and also refuses to restore a backup across that change.
 
 **Which checkout.** `play`, `walk`, `restart-services`, `reregister` and `install` run only from the installed version's checkout, because they describe that version to Account and World. `status` shows which one that is. After exit 0 it is the new checkout, otherwise still the old one. After exit 20, the old checkout's next `play`, `walk` or `reregister` registers the old version again; until then nobody can log in.
 
