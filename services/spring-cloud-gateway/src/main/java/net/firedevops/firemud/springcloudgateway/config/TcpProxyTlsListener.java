@@ -76,10 +76,6 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
   }
 
   @Autowired
-  @SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification =
-          "Injected configuration and policy are framework-owned singleton dependencies.")
   public TcpProxyTlsListener(
       GatewayTcpProxyListenerProperties properties,
       TcpProxyTrustPolicy trustPolicy,
@@ -95,6 +91,10 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
         FirstWalkWorkload.enabled(firstWalk));
   }
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification =
+          "Injected configuration and policy are framework-owned singleton dependencies.")
   public TcpProxyTlsListener(
       GatewayTcpProxyListenerProperties properties,
       TcpProxyTrustPolicy trustPolicy,
