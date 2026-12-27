@@ -1,7 +1,6 @@
 package net.firedevops.firemud.common.account.capacity;
 
 import java.math.BigInteger;
-import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -68,19 +67,6 @@ public record FinalizedCapacityTerminalReceipt(
 
   public String digest() {
     return "sha256:" + OriginalNewCapacityExecution.sha256(canonicalBytes());
-  }
-
-  /** Whether retained FINAL readback bytes name this exact execution. */
-  public boolean isNamedBy(byte[] ownerReadback) {
-    return contains(ownerReadback, execution.digest().getBytes(StandardCharsets.US_ASCII))
-        || contains(ownerReadback, execution.canonicalBytes());
-  }
-
-  private static boolean contains(byte[] content, byte[] value) {
-    if (content == null) return false;
-    // ISO-8859-1 maps every byte to one character, so this is an exact byte search.
-    return new String(content, StandardCharsets.ISO_8859_1)
-        .contains(new String(value, StandardCharsets.ISO_8859_1));
   }
 
   @Override
