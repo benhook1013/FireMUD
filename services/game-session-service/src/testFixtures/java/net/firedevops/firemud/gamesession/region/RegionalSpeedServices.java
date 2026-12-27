@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.region;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.ServerServiceDefinition;
 import io.grpc.TlsServerCredentials;
 import java.nio.file.Files;
@@ -325,6 +326,10 @@ public final class RegionalSpeedServices implements AutoCloseable {
     return "127.0.0.1:" + listener.getPort();
   }
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification =
+          "Both scheduler runs share one set of RPC channels. Only this fixture closes them.")
   public RegionCalls calls() {
     return calls;
   }
