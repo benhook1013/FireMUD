@@ -63,6 +63,17 @@ class DevReviewedDraftGrpcCodecTest {
   }
 
   @Test
+  void aProposalRequiresTheSameAuthoredKeysEvenWhenTheDisplayTextMatches() {
+    var json = WorldContentFixture.twoRoomsJson().replace("\"hall\"", "\"lobby\"");
+    var renamed = WorldContent.parse(json);
+    var changed = new ProposalRequest(operation, initial, renamed);
+    var response = DevReviewedDraftGrpcCodec.toResponse(proposal, reviewed);
+
+    refused(() -> DevReviewedDraftGrpcCodec.toResponse(changed, reviewed));
+    refused(() -> DevReviewedDraftGrpcCodec.fromResponse(changed, response));
+  }
+
+  @Test
   void theResponseAndEveryUploadMustMatchTheReviewedSource() {
     var content = WorldContentFixture.twoRooms();
     var changed =

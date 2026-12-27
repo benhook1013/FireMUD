@@ -1,18 +1,12 @@
 # Recurring Code Review Sweeps
 
-This is the standing guide for repeated review patterns found by CodeRabbit, human, or AI review. It identifies reusable sweep families; it is not permission for speculative repo-wide churn. [AGENTS.md](../../AGENTS.md) states always-on intent and safety; [PR lifecycle](../developer-workflows/pr-lifecycle.md), [AI delegation and review](../developer-workflows/ai-delegation-and-review.md), and [validation and runtime proof](../developer-workflows/validation-and-runtime-proof.md) own the procedures. [review-checklists.md](./review-checklists.md) and [testing-focus-areas.md](./testing-focus-areas.md) supply broader completion and regression-risk context.
+Use a sweep when reviews show the same concrete problem more than once. A search hit is a lead. Confirm the problem, name the scope and exclusions, and report what you covered and what remains. Follow [AGENTS.md](../../AGENTS.md), [delegation and review](../developer-workflows/ai-delegation-and-review.md) and [validation and runtime proof](../developer-workflows/validation-and-runtime-proof.md).
 
-## 1. Evidence and Execution Rules
+## Recurring Sweep Matrix
 
-- A search hit is a candidate, not a finding. Before widening, record the repeated concrete defect, fragility, inconsistency, or operational cost.
-- Declare the package, service, workflow family, or contract seam; name adjacent risks intentionally excluded. Do not mix independent safety seams into a convenience cleanup.
-- `Aggressive` means standardize throughout the touched cluster when the pattern is clear. `Bounded` means keep the change in the declared seam and prove its local assumption. `Needs proof` means correctness, external contract, schema, routing, CI, or observability behavior is at stake; never treat it as style cleanup.
-- Preserve target-state behavior directly. FireMUD is pre-v1: replace obsolete paths and update their callers, tests, and docs rather than adding compatibility scaffolding unless it is explicitly required.
-- Keep delegated write scopes disjoint. A worker may perform `Aggressive` work in its assigned cluster and obvious local `Bounded` work, but must not self-direct a repo-wide `Needs proof` sweep.
-- Use [validation and runtime proof](../developer-workflows/validation-and-runtime-proof.md): formatting and affected code checks for code changes; `linkCheck lintMarkdown` for documentation; canonical fresh smoke proof for runtime wiring, startup, auth, persistence, migrations, or packaged behavior. Diagnostic output and partial test runs are not completion evidence.
-- Record completed commands, the proof surface inspected, and any excluded danger. For an exhaustive external audit, require a per-item coverage ledger, named source/design documents read, and an incomplete-review gate; an unsupported "no findings" result is not evidence.
-
-## 2. Recurring Sweep Matrix
+- `Aggressive` means apply a clear pattern throughout the affected group.
+- `Bounded` means limit the change to the named area and test the local assumption.
+- `Needs proof` means the orchestrator owns the decision and verification. A worker cannot start a repository-wide `Needs proof` sweep on its own.
 
 | Family | Mode and risk | Evidence threshold | Expected proof |
 | --- | --- | --- | --- |
@@ -31,15 +25,7 @@ This is the standing guide for repeated review patterns found by CodeRabbit, hum
 | CI and workflow hardening | `Needs proof`; mechanical security edits can break automation. | Workflow findings involve unpinned actions, write credentials, broad permissions, or expression/shell interpolation. | Review one workflow family at a time; validate syntax, credential/permission intent, and required CI behavior. |
 | Observability and alert semantics | `Needs proof`; alerts or docs can encode misleading failure and cardinality contracts. | Failure alerts include success states, label suggestions are unbounded, or examples diverge from runtime metric labels. | Verify runtime labels first, then align alert selectors, metric-cardinality policy, docs, and focused observability proof. |
 
-## 3. Autonomous Orchestration Recipe
-
-1. The orchestrator selects one cluster or invariant seam, reads its authoritative architecture/service docs, and records the candidate pattern, boundary, exclusions, mode, and expected proof.
-2. The investigator inventories occurrences with the appendix commands and returns a coverage ledger that distinguishes confirmed instances from search noise.
-3. The implementer receives a disjoint scope and explicit success conditions. The orchestrator retains design decisions, integration, and all `Needs proof` ownership. Roles and delegation follow [AI delegation and review](../developer-workflows/ai-delegation-and-review.md), and model choice follows [model routing](../developer-workflows/model-routing.md).
-4. The verifier checks the exact public contract, implementation, and focused proof. For runtime, schema, routing, authentication, or packaging changes, it requires the relevant canonical fresh proof rather than stale local state.
-5. The orchestrator records completed validation and exclusions, then either converges every in-scope adopter or leaves a narrowly described follow-up; do not claim a broad sweep from partial coverage.
-
-## 4. Search Commands Appendix
+## Search Commands
 
 ### Test and mapping convergence
 

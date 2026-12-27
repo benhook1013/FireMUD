@@ -816,7 +816,59 @@ class InitialGameplayLoginContextRedisIntegrationTest {
     assertThat(cleanup.resumeUnfinished()).isOne();
     assertThat(Context.current()).isSameAs(caller);
     verify(account).retireInitialGameplayLogin(any());
-    assertThat(journal.claimDueAbandonments(64)).hasSize(1);
+    // The 63 unattempted rows are immediately available alongside the one outside the page.
+    assertThat(journal.claimDueAbandonments(64)).hasSize(64);
+  }
+
+  @Test
+  void anUnansweredOriginalCannotRepeatedlyBlockAnotherDueRetirement() {
+    var account = mock(CanonicalGameplayLoginAccountClient.class);
+    var cleanup = cleanup(sweepContexts(new TracedProvider(writer)), account);
+    seedDueAbandonments(2);
+    var dsl = DSL.using(journalDataSource, SQLDialect.POSTGRES);
+    String table = "game_session_initial_gameplay_login_journal";
+    var originals =
+        dsl.fetch("SELECT request_id FROM " + table + " ORDER BY next_try_at, request_id")
+            .getValues(0, UUID.class);
+    var failing = originals.getFirst();
+    var healthy = originals.getLast();
+    var calls = new ArrayList<UUID>();
+    when(account.retireInitialGameplayLogin(any()))
+        .thenAnswer(invocation -> {
+          var original =
+              coordinates(invocation.getArgument(0, RetireInitialGameplayLoginRequest.class));
+          calls.add(original.requestId());
+          if (original.requestId().equals(failing))
+            throw io.grpc.Status.UNAVAILABLE.asRuntimeException();
+          return new InitialGameplayLoginDisposalResult(
+              original.requestId(),
+              original.callerContextId(),
+              UUID.randomUUID(),
+              Disposition.NO_TOKEN,
+              ProofKind.NO_ISSUANCE_BINDING);
+        });
+
+    var ticker = mock(Deadline.Ticker.class);
+    assertThat(cleanup.drain(Deadline.after(5, TimeUnit.SECONDS, ticker))).isOne();
+    assertThat(calls).containsExactly(failing);
+    assertThat(
+            dsl.fetch("SELECT request_id FROM " + table + " WHERE next_try_at <= now()")
+                .getValues(0, UUID.class))
+        .containsExactly(healthy);
+
+    // Let both come due without changing their relative order.
+    assertThat(
+            dsl.execute(
+                "UPDATE " + table + " SET next_try_at = next_try_at - interval '2 minutes'"))
+        .isEqualTo(2);
+    assertThat(cleanup.drain(Deadline.after(5, TimeUnit.SECONDS, ticker))).isOne();
+    assertThat(calls).containsExactly(failing, healthy, failing);
+    assertThat(
+            dsl.fetch(
+                    "SELECT request_id FROM " + table + " WHERE disposal_disposition = 'NO_TOKEN'")
+                .getValues(0, UUID.class))
+        .containsExactly(healthy);
+    assertThat(journal.claimDueAbandonments(64)).isEmpty();
   }
 
   private static InitialGameplayLoginContextRedisClient sweepContexts(TracedProvider provider) {

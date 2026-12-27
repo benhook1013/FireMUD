@@ -146,7 +146,7 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
   private ScheduledFuture<?> unreadOutputFuture;
   private final AtomicReference<ScheduledFuture<?>> disconnectWriteDeadline =
       new AtomicReference<>();
-  private final Set<ScheduledFuture<?>> gatewayWriteDeadlines = ConcurrentHashMap.newKeySet();
+  private final Set<ScheduledFuture<?>> playerWriteDeadlines = ConcurrentHashMap.newKeySet();
   private final AtomicBoolean outputCloseStarted = new AtomicBoolean();
   private ScheduledFuture<?> firstCommandFuture;
   private volatile long lastActivityNanos;
@@ -569,7 +569,8 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
         writeDisconnectAndClose(ctx, STARTUP_UNAVAILABLE_MESSAGE);
         return;
       }
-      ctx.writeAndFlush(INITIAL_GUIDANCE_MESSAGE);
+      answer(ctx, INITIAL_GUIDANCE_MESSAGE);
+      if (closing) return;
       firstCommandFuture =
           ctx.executor()
               .schedule(
@@ -647,17 +648,34 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
       closeUnreadOutput(ctx);
       return;
     }
-    ctx.writeAndFlush(message);
+    writePlayerOutput(ctx, message, () -> {});
   }
 
-  /** Writability is a byte watermark, not proof that an individual write will finish. */
   private void writeGatewayLine(ChannelHandlerContext ctx, WebSocket socket, String line) {
+    writePlayerOutput(
+        ctx,
+        line + "\n",
+        () -> {
+          if (webSocket.get() == socket) socket.request(1);
+        });
+  }
+
+  /** Writability is a byte watermark, not proof that any player-facing write will finish. */
+  private void writePlayerOutput(ChannelHandlerContext ctx, Object message, Runnable onSuccess) {
+    if (closing) {
+      ReferenceCountUtil.release(message);
+      return;
+    }
     final ChannelFuture written;
     final ScheduledFuture<?> deadline;
     try {
-      written = ctx.writeAndFlush(line + "\n");
+      written = ctx.writeAndFlush(message);
       if (written == null) {
         closePlayerOutput(ctx, false);
+        return;
+      }
+      if (written.isDone()) {
+        completePlayerWrite(ctx, written.isSuccess(), onSuccess);
         return;
       }
       deadline =
@@ -668,24 +686,36 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
                   },
                   UNREAD_OUTPUT_TIMEOUT.toMillis(),
                   TimeUnit.MILLISECONDS);
+      if (deadline == null) {
+        closePlayerOutput(ctx, false);
+        return;
+      }
     } catch (RuntimeException failure) {
       closePlayerOutput(ctx, false);
       return;
     }
-    gatewayWriteDeadlines.add(deadline);
+    playerWriteDeadlines.add(deadline);
     if (closing) {
       deadline.cancel(false);
-      gatewayWriteDeadlines.remove(deadline);
+      playerWriteDeadlines.remove(deadline);
     }
-    written.addListener(done -> {
+    try {
+      written.addListener(done -> {
+        deadline.cancel(false);
+        playerWriteDeadlines.remove(deadline);
+        completePlayerWrite(ctx, done.isSuccess(), onSuccess);
+      });
+    } catch (RuntimeException failure) {
       deadline.cancel(false);
-      gatewayWriteDeadlines.remove(deadline);
-      if (!done.isSuccess()) {
-        if (!closing) closePlayerOutput(ctx, false);
-      } else if (!closing && webSocket.get() == socket) {
-        socket.request(1);
-      }
-    });
+      playerWriteDeadlines.remove(deadline);
+      closePlayerOutput(ctx, false);
+    }
+  }
+
+  private void completePlayerWrite(ChannelHandlerContext ctx, boolean success, Runnable onSuccess) {
+    if (closing) return;
+    if (!success) closePlayerOutput(ctx, false);
+    else onSuccess.run();
   }
 
   @Override
@@ -762,8 +792,8 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
       cancelIdleCheck();
       if (unreadOutputFuture != null) unreadOutputFuture.cancel(false);
       cancelDisconnectWriteDeadline();
-      gatewayWriteDeadlines.forEach(deadline -> deadline.cancel(false));
-      gatewayWriteDeadlines.clear();
+      playerWriteDeadlines.forEach(deadline -> deadline.cancel(false));
+      playerWriteDeadlines.clear();
       if (firstCommandFuture != null) firstCommandFuture.cancel(false);
       closeGatewayWebSocket();
       onDisconnect.run();
@@ -1023,10 +1053,11 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
         ctx.close();
         return;
       }
-      written.addListener(ChannelFutureListener.CLOSE);
       if (written.isDone()) {
+        ctx.close();
         return;
       }
+      written.addListener(ChannelFutureListener.CLOSE);
       ScheduledFuture<?> deadline =
           ctx.executor()
               .schedule(

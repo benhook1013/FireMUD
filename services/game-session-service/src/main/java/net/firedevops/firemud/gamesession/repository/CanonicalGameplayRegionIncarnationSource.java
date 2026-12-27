@@ -18,6 +18,12 @@ interface CanonicalGameplayRegionIncarnationSource {
   /** Reads current typed deployment evidence for exactly this canonical region key scope. */
   StableEvidence readCurrent(RegionScope scope);
 
+  /** Sources that borrow connections or call another service must share the installer's budget. */
+  default StableEvidence readCurrent(
+      RegionScope scope, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return readCurrent(scope);
+  }
+
   static CanonicalGameplayRegionIncarnationSource unavailable() {
     return scope -> {
       throw new IllegalStateException("Stable region incarnation source is unavailable");

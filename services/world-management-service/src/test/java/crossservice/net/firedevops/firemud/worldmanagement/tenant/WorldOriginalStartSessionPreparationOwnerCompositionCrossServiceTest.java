@@ -4095,6 +4095,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .isEmpty();
     var from = startingLocation.location();
     var initialRead = locationClient.readCurrentPlacedPlayerLocation(placement);
+    var initialRegion = locationClient.readInitialPlayerLocationRegion(placement);
+    assertThat(initialRegion.getObservedRuntimeRoomKey()).isEqualTo(from.roomInstanceId());
+    assertThat(initialRegion.getOperationalRegionUuid()).isEqualTo(regionId.toString());
     assertThat(initialRead.getRoomInstance().getRoomInstanceId())
         .isEqualTo("R-" + from.roomInstanceId());
     assertThat(initialRead.getOperationalRegionUuid()).isEqualTo(regionId.toString());
@@ -4233,6 +4236,11 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     assertThat(currentRead.getRoomInstance().getRoomInstanceId())
         .isEqualTo("R-" + current.roomInstanceId());
     assertThat(currentRead.getLocationVersion()).isEqualTo(current.version());
+    var movedRegion = locationClient.readInitialPlayerLocationRegion(placement);
+    assertThat(movedRegion.getObservedRuntimeRoomKey()).isEqualTo(current.roomInstanceId());
+    assertThat(movedRegion.getOperationalRegionUuid()).isEqualTo(regionId.toString());
+    assertThat(movedRegion.getPlacementResult().toByteArray())
+        .containsExactly(initialRegion.getPlacementResult().toByteArray());
     assertThat(
             CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), command)
                 .applied())
@@ -5053,6 +5061,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             applications,
             world.manager(),
             operation -> new WorldDraftGraphApplicationService.CommitOrderProof(operation));
+    List<Long> otherPlaces = List.of();
+    String privateIds =
+        "SELECT private_row_key FROM world_draft_part_place WHERE commit_id<>? ORDER BY commit_id,template_id";
     if (further.isPresent() && further.orElseThrow().rooms().size() == 100) {
       var content = further.orElseThrow();
       var binding = plan.binding();
@@ -5108,6 +5119,33 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       assertThat(service.readCommitted(application)).isEmpty();
       assertThat(topology.readCommitted(plan)).isEmpty();
       assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("room"))).isZero();
+      // Unfinished uploads share the first part but still need the second. The normal pin
+      // trigger allocates their private rows outside the measured application transactions.
+      world
+          .dsl()
+          .execute(
+              """
+              WITH others AS (
+                INSERT INTO world_draft_upload
+                SELECT gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),n,binding_digest
+                FROM world_draft_upload CROSS JOIN generate_series(1,512) n WHERE commit_id=?
+                RETURNING commit_id
+              ), slots AS (
+                INSERT INTO world_draft_part_slot
+                SELECT o.commit_id,s.digest,s.region_key,s.zone_key,s.part_number,s.part_bytes
+                FROM others o CROSS JOIN world_draft_part_slot s
+                WHERE s.commit_id=? AND s.digest IN (?,?) RETURNING *
+              )
+              INSERT INTO world_draft_part_pin
+              SELECT commit_id,region_key,zone_key,part_number,digest FROM slots WHERE digest=?
+              """,
+              binding.commitId(),
+              binding.commitId(),
+              first.digest(),
+              content.manifest().parts().get(1).digest(),
+              first.digest());
+      otherPlaces = world.dsl().fetch(privateIds, binding.commitId()).getValues(0, Long.class);
+      assertThat(otherPlaces).hasSize(512 * prepared.size());
     }
     WorldDraftGraphAppliedResult applied;
     try (var sample =
@@ -5118,6 +5156,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               (part, bytes) ->
                   service.stage(
                       Upload.forPart(plan.binding(), part.digest()), part.digest(), bytes)));
+      if (!otherPlaces.isEmpty()) world.dsl().execute("ANALYZE world_draft_part_place");
       try (var activation =
           further.map(value -> new WorldContentFixture.Sample("activate", value)).orElse(null)) {
         applied = service.apply(application);
@@ -5128,6 +5167,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     assertThat(topology.readCommitted(plan).orElseThrow().graphBytes())
         .containsExactly(applied.graphBytes());
     if (further.isPresent() && further.orElseThrow().rooms().size() == 100) {
+      assertThat(world.dsl().fetch(privateIds, plan.binding().commitId()).getValues(0, Long.class))
+          .isEqualTo(otherPlaces);
       var closure =
           plan.graph().freshGraphDeclaration().orElseThrow().inboundSourceClosure().orElseThrow();
       long localTenant = intake.localTenantKey();
