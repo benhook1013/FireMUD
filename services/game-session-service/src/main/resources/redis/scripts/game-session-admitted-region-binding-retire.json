@@ -1,7 +1,7 @@
 {
   "scriptId": "game-session.admitted-region-binding-retire.v1",
   "resourcePath": "redis/lua/game-session-admitted-region-binding-retire.lua",
-  "sha256": "60b26d8351a62e494efc6b9b66e1367cd489e77a8582c151b56e5ee4377fa7fb",
+  "sha256": "670c7ce71ab6d82ff97633ffece5e8a36af6a40ac3b0760e368dc3427f695848",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",

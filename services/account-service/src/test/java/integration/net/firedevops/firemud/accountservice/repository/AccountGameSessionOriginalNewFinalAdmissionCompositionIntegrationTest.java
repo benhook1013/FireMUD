@@ -1206,7 +1206,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       // Players still in the region can be handed over while this ended admission is retained.
       assertThat(session.gs.isRegionTopologyReadable(first.transitionId())).isTrue();
       assertThat(session.gs.servingIndexImage()).isEmpty();
-      assertThat(resumed.resumeUnfinished()).isOne();
+      assertThat(resumed.resumeUnfinished()).isZero();
+      assertThat(receipts).hasSize(1);
+      assertThat(resumed.resumeReceiptDelivery()).isOne();
       assertThat(receipts).hasSize(2);
       assertThat(receipts.get(1)).isEqualTo(receipts.get(0));
       assertThat(session.capacityUnits()).containsExactly(1L, 0L);
@@ -1240,7 +1242,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                       receipt,
                       net.firedevops.firemud.gamesession.OperationDeadline.start(
                           CLOCK, CLOCK.millis() + 10_000L));
-      assertThat(session.gs.teardown(account, CLOCK, true).resumeUnfinished()).isZero();
+      var receiptOwner = session.gs.teardown(account, CLOCK, true);
+      assertThat(receiptOwner.resumeUnfinished()).isZero();
+      assertThat(session.teardownState(first.transitionId())).isEqualTo("TERMINAL");
+      assertThat(receiptOwner.resumeReceiptDelivery()).isZero();
       assertThat(session.teardownState(first.transitionId())).isEqualTo("RETIRED");
       assertThat(session.capacityUnits()).containsExactly(1L, 0L);
       // A lost acknowledgement redelivers the same receipt; a different one for it conflicts.
@@ -1278,7 +1283,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(session.gs.teardown(account, CLOCK, true).resumeUnfinished()).isZero();
       assertThat(second.physicalSession()).containsExactly(returnedSession);
       var later = Clock.offset(CLOCK, Duration.ofHours(1));
-      assertThat(session.gs.teardown(account, later, true).resumeUnfinished()).isZero();
+      var expired = session.gs.teardown(account, later, true);
+      assertThat(expired.resumeUnfinished()).isZero();
+      assertThat(session.teardownState(returned.transitionId())).isEqualTo("TERMINAL");
+      assertThat(expired.resumeReceiptDelivery()).isZero();
       assertThat(session.teardownState(returned.transitionId())).isEqualTo("RETIRED");
       assertThat(session.gs.servingIndexImage()).isEmpty();
       assertThat(session.capacityUnits()).containsExactly(0L, 0L);
@@ -1315,8 +1323,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .isInstanceOf(RuntimeException.class);
 
       var later = Clock.offset(CLOCK, Duration.ofHours(1));
-      assertThat(session.gs.teardown(session.accountRetirement(), later, true).resumeUnfinished())
-          .isZero();
+      var expired = session.gs.teardown(session.accountRetirement(), later, true);
+      assertThat(expired.resumeUnfinished()).isZero();
+      assertThat(session.teardownState(session.gs.decisionId())).isEqualTo("TERMINAL");
+      assertThat(expired.resumeReceiptDelivery()).isZero();
       assertThat(session.teardownState(session.gs.decisionId())).isEqualTo("RETIRED");
       assertThat(session.gs.servingIndexImage()).isEmpty();
       assertThat(session.capacityUnits()).containsExactly(0L, 0L);
