@@ -59,9 +59,13 @@ public final class RegionalSpeedServices implements AutoCloseable {
 
   public static String commandSchema(String schema) throws Exception {
     return prefix(
-        Path.of("src/main/resources/db/migration/V1094__region_commands.sql"),
-        "INSERT INTO game_session_runtime_family_classification",
-        schema);
+            Path.of("src/main/resources/db/migration/V1094__region_commands.sql"),
+            "INSERT INTO game_session_runtime_family_classification",
+            schema)
+        + prefix(
+            Path.of("src/main/resources/db/migration/V1095__region_actions.sql"),
+            "DO $migration$\nDECLARE definition text; original text; replacement text;",
+            schema);
   }
 
   public static LettuceConnectionFactory coordination(GenericContainer<?> redis) throws Exception {
