@@ -32,8 +32,8 @@ final class RegionMoveLocations {
       )
       """;
   // Look each pick up on its own. Otherwise PostgreSQL can read every character in the world and
-  // then match them to the picks, even with fresh statistics. Only the primary key returns this
-  // order, so the range and ORDER BY keep it from preferring the index of a room's occupants.
+  // then match them to the picks, even with fresh statistics. The primary key provides the
+  // requested order. V1081 puts the room first in the separate index for finding occupants.
   private static final String LOCATIONS =
       """
       CROSS JOIN (SELECT * FROM picked ORDER BY actor OFFSET 0) p

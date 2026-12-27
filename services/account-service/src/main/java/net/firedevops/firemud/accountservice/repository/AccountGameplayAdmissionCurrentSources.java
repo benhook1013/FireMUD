@@ -436,7 +436,10 @@ public final class AccountGameplayAdmissionCurrentSources {
     if (AccountGlobalPendingIntentReader.hasPending(dsl, accountId)) return false;
     var snapshot =
         membershipSnapshots.readCurrentForConfirmedLineage(
-            accountId, tenantId, admitted.issuanceFence());
+            accountId,
+            tenantId,
+            admitted.issuanceFence(),
+            admittedTenantGeneration(admitted, tenantId));
     if (snapshot.isEmpty()) return false;
     Snapshot current = snapshot.orElseThrow();
     return current.membershipExists()
@@ -447,6 +450,15 @@ public final class AccountGameplayAdmissionCurrentSources {
             admitted.authorityTupleCanonicalBytes(), currentAuthorityTuple(current))
         && sameCanonicalJson(
             admitted.membershipBaselineCanonicalBytes(), currentMembershipBaseline(current));
+  }
+
+  private static long admittedTenantGeneration(Genesis admitted, UUID tenantId) {
+    var generation =
+        JSON.readTree(admitted.authorityTupleCanonicalBytes())
+            .path("tenantAuthorityGeneration")
+            .path(tenantId.toString());
+    if (!generation.isString() || !isPositiveDecimal(generation.asText())) throw unavailable();
+    return Long.parseLong(generation.asText());
   }
 
   private static boolean sameCanonicalJson(byte[] admitted, Object current) {

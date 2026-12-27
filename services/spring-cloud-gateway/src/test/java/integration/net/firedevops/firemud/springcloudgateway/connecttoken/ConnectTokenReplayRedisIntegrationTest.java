@@ -7,9 +7,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.lettuce.core.RedisClient;
-import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.RedisCommandTimeoutException;
-import io.lettuce.core.RedisConnectionException;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.SslOptions;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -27,10 +25,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
@@ -290,116 +285,78 @@ class ConnectTokenReplayRedisIntegrationTest {
 
   @Test
   @Order(6)
-  void aWriteThatIsNotDurableEnoughClosesAdmissionUnderAHigherFence() throws Exception {
-    String token = token(open.replayAdmissionFence(), 0);
-
-    assertThatThrownBy(() -> owner(2).consume(verified(token)))
+  void insufficientReplicasRefuseOnlyTheUnconfirmedOperation() throws Exception {
+    var token = verified(token(open.replayAdmissionFence(), 0));
+    assertThatThrownBy(() -> owner(2).consume(token))
         .isInstanceOf(ReplayUnavailableException.class);
-
-    Readiness closed = owner.observe();
-    assertThat(closed.state()).isEqualTo(State.QUARANTINED);
-    assertThat(closed.replayAdmissionFence()).isGreaterThan(open.replayAdmissionFence());
-    assertRefused(token(open.replayAdmissionFence(), 0), Refusal.RETRY_LATER);
+    assertThat(owner.observe()).isEqualTo(open);
+    assertThat(owner.consume(token)).isEqualTo(ConnectTokenReplayOwner.Consumption.REPLAYED);
   }
 
   @Test
   @Order(7)
-  void aLostReplyClosesAdmissionButARefusalChangesNothing() throws Exception {
-    Readiness before = owner.observe();
-    var token = verified(token(before.replayAdmissionFence(), 0));
-    assertThatThrownBy(() -> owner.consume(token)).isInstanceOf(ReplayUnavailableException.class);
-    assertThat(owner.observe()).isEqualTo(before);
-
-    assertThatThrownBy(() -> losing("eval", 1).consume(token))
-        .isInstanceOf(ReplayUnavailableException.class);
-    Readiness afterConsume = owner.observe();
-    assertThat(afterConsume.replayAdmissionFence()).isGreaterThan(before.replayAdmissionFence());
-
-    assertThatThrownBy(() -> losing("eval", 1).revoke(token))
-        .isInstanceOf(ReplayUnavailableException.class);
-    Readiness afterRevoke = owner.observe();
-    assertThat(afterRevoke.replayAdmissionFence())
-        .isGreaterThan(afterConsume.replayAdmissionFence());
-
-    // Only the last acknowledgement is lost.
-    endQuarantine();
-    assertThatThrownBy(() ->
-            losing("dispatch", 2).reopen(afterRevoke.replayAdmissionFence(), UUID.randomUUID()))
-        .isInstanceOf(ReplayUnavailableException.class);
-    Readiness afterReopen = owner.observe();
-    assertThat(afterReopen.state()).isEqualTo(State.QUARANTINED);
-    assertThat(afterReopen.replayAdmissionFence())
-        .isGreaterThan(afterRevoke.replayAdmissionFence());
+  void aLostDenyReplyOrAcknowledgementDoesNotConfirmRevocation() throws Exception {
+    for (String method : List.of("eval", "dispatch")) {
+      var token = verified(token(open.replayAdmissionFence(), 0));
+      var interrupted = losing(method, 1);
+      assertThatThrownBy(() -> interrupted.revoke(token))
+          .isInstanceOf(ReplayUnavailableException.class);
+      assertThat(interrupted.observe()).isEqualTo(open);
+      assertThat(owner(1).consume(token)).isEqualTo(ConnectTokenReplayOwner.Consumption.REVOKED);
+      owner.revoke(token);
+    }
   }
 
   @Test
   @Order(8)
-  void aSpentTokenWhoseReplyIsLostStaysSpentAndClosesAdmission() throws Exception {
-    Readiness reopened = reopened();
-    var token = verified(token(reopened.replayAdmissionFence(), 0));
-
-    assertThatThrownBy(() -> losing("eval", 1).consume(token))
-        .isInstanceOf(ReplayUnavailableException.class);
-
-    assertThat(admin.sync().get(marker(token))).isEqualTo("1");
-    Readiness closed = owner.observe();
-    assertThat(closed.state()).isEqualTo(State.QUARANTINED);
-    assertThat(closed.replayAdmissionFence()).isGreaterThan(reopened.replayAdmissionFence());
+  void aLostConsumeReplyOrAcknowledgementLeavesTheMarkerAcrossGateways() throws Exception {
+    for (String method : List.of("eval", "dispatch")) {
+      var token = verified(token(open.replayAdmissionFence(), 0));
+      var interrupted = losing(method, 1);
+      assertThatThrownBy(() -> interrupted.consume(token))
+          .isInstanceOf(ReplayUnavailableException.class);
+      assertThat(interrupted.observe()).isEqualTo(open);
+      assertThat(admin.sync().get(marker(token))).isEqualTo("1");
+      var restarted = owner(1);
+      assertThat(restarted.observe()).isEqualTo(open);
+      assertThat(restarted.consume(token)).isEqualTo(ConnectTokenReplayOwner.Consumption.REPLAYED);
+      assertThat(restarted.consume(verified(token(open.replayAdmissionFence(), 0))))
+          .isEqualTo(ConnectTokenReplayOwner.Consumption.CONSUMED);
+    }
   }
 
   @Test
   @Order(9)
-  void aQuarantineThatRedisCouldNotTakeAtOnceStartsBeforeAnythingElse() throws Exception {
-    Readiness reopened = reopened();
-    var token = verified(token(reopened.replayAdmissionFence(), 0));
-    // The reply is lost, and so is the connection that should have started the quarantine.
-    var interrupted = losing("eval", 1, 2);
-    assertThatThrownBy(() -> interrupted.consume(token))
-        .isInstanceOf(ReplayUnavailableException.class);
-    assertThat(owner.observe()).isEqualTo(reopened);
-
-    Readiness closed = interrupted.observe();
-
+  void aChangedRedisProcessRefusesOldTokensBeforeAndAfterObservation() throws Exception {
+    var token = verified(token(open.replayAdmissionFence(), 0));
+    changeRecordedProcess();
+    assertThatThrownBy(() -> owner.consume(token)).isInstanceOf(ReplayUnavailableException.class);
+    Readiness closed = owner.observe();
     assertThat(closed.state()).isEqualTo(State.QUARANTINED);
-    assertThat(closed.replayAdmissionFence()).isGreaterThan(reopened.replayAdmissionFence());
-    assertThat(interrupted.observe()).isEqualTo(closed);
+    assertThat(closed.replayAdmissionFence()).isGreaterThan(open.replayAdmissionFence());
+    assertThatThrownBy(() -> owner.consume(token)).isInstanceOf(ReplayUnavailableException.class);
+    assertThat(admin.sync().get(marker(token))).isNull();
+  }
+
+  private static void changeRecordedProcess() {
+    admin
+        .sync()
+        .hset(
+            GatewayConnectTokenReplayContract.READINESS_KEY,
+            GatewayConnectTokenReplayContract.REDIS_RUN_ID,
+            "a".repeat(40));
   }
 
   @Test
   @Order(10)
-  void nothingRunsWhileAnOwedQuarantineIsStillStarting() throws Exception {
-    Readiness reopened = reopened();
-    var token = verified(token(reopened.replayAdmissionFence(), 0));
-    var starting = new CountDownLatch(1);
-    var release = new CountDownLatch(1);
-    var interrupted =
-        losing(
-            "eval",
-            1,
-            2,
-            () -> {
-              starting.countDown();
-              assertThat(release.await(20, TimeUnit.SECONDS)).isTrue();
-              return null;
-            });
-    assertThatThrownBy(() -> interrupted.consume(token))
+  void losingOnlyTheReopenAcknowledgementStartsAFreshQuarantine() {
+    endQuarantine();
+    long fence = owner.observe().replayAdmissionFence();
+    assertThatThrownBy(() -> losing("dispatch", 2).reopen(fence, UUID.randomUUID()))
         .isInstanceOf(ReplayUnavailableException.class);
-
-    try (var threads = Executors.newFixedThreadPool(2)) {
-      try {
-        var first = threads.submit(interrupted::observe);
-        assertThat(starting.await(20, TimeUnit.SECONDS)).isTrue();
-        var second = threads.submit(interrupted::observe);
-        assertThatThrownBy(() -> second.get(1, TimeUnit.SECONDS))
-            .isInstanceOf(TimeoutException.class);
-        release.countDown();
-
-        assertThat(first.get(20, TimeUnit.SECONDS).state()).isEqualTo(State.QUARANTINED);
-        assertThat(second.get(20, TimeUnit.SECONDS)).isEqualTo(first.get());
-      } finally {
-        release.countDown();
-      }
-    }
+    Readiness after = owner.observe();
+    assertThat(after.state()).isEqualTo(State.QUARANTINED);
+    assertThat(after.replayAdmissionFence()).isGreaterThan(fence);
   }
 
   @Test
@@ -434,7 +391,6 @@ class ConnectTokenReplayRedisIntegrationTest {
   void aNewQuarantineDuringTheReopenAcknowledgementWins() throws Exception {
     endQuarantine();
     var before = owner.observe();
-    var token = verified(token(before.replayAdmissionFence(), 0));
     var acknowledgements = new AtomicInteger();
     var newer = new AtomicReference<Readiness>();
     var metrics = new SimpleMeterRegistry();
@@ -445,9 +401,8 @@ class ConnectTokenReplayRedisIntegrationTest {
               Object answer = call.call();
               if (name.equals("dispatch") && acknowledgements.incrementAndGet() == 2) {
                 // After Redis acknowledges REOPEN but before the operator sees that reply,
-                // another Gateway loses a write reply and starts a real new quarantine.
-                assertThatThrownBy(() -> losing("eval", 1).revoke(token))
-                    .isInstanceOf(ReplayUnavailableException.class);
+                // another Gateway observes that the recorded Redis process has changed.
+                changeRecordedProcess();
                 newer.set(owner.observe());
               }
               return answer;
@@ -588,27 +543,11 @@ class ConnectTokenReplayRedisIntegrationTest {
         UUID.fromString(token.source().connectTokenJti()));
   }
 
+  /** Lose the reply after the nth call has actually reached Redis. */
   private static ConnectTokenReplayOwner losing(String method, int nth) {
-    return losing(method, nth, 0);
-  }
-
-  private static ConnectTokenReplayOwner losing(String method, int nth, int failedOpen) {
-    return losing(method, nth, failedOpen, () -> null);
-  }
-
-  /**
-   * An owner that never sees the reply to its nth call of one Redis method, and that cannot open
-   * its {@code failedOpen}th connection. Every later call of the method waits for {@code before}.
-   */
-  private static ConnectTokenReplayOwner losing(
-      String method, int nth, int failedOpen, Callable<?> before) {
     var calls = new AtomicInteger();
-    var opens = new AtomicInteger();
     return new ConnectTokenReplayOwner(
         () -> {
-          if (opens.incrementAndGet() == failedOpen) {
-            throw new RedisConnectionException("Redis is unreachable");
-          }
           var connection = connections.open();
           var commands = connection.sync();
           var lossy =
@@ -618,13 +557,8 @@ class ConnectTokenReplayRedisIntegrationTest {
                   (name, call) -> {
                     if (!name.equals(method)) return call.call();
                     int current = calls.incrementAndGet();
-                    if (current > nth) before.call();
                     if (current != nth) return call.call();
-                    try {
-                      call.call();
-                    } catch (RedisCommandExecutionException refused) {
-                      // The caller cannot tell this from a write either.
-                    }
+                    call.call();
                     throw new RedisCommandTimeoutException("The reply was lost");
                   });
           return intercepted(

@@ -165,6 +165,10 @@ for job in ["pr-smoke-images", "pr-local-smoke", "pr-controller-smoke"]:
 runtime_script, = (step["run"] for step in runtime_definition["jobs"]["publish-runtime-images"]["steps"]
                    if step["name"] == "Promote smoke-tested service digests")
 runtime_path.write_text(runtime_script, encoding="utf-8")
+# Requalifying a superseded commit republishes its service images only.
+for job in ["build-backup-verifier", "publish-backup-verifier", "build-hosted-identity-controller", "publish-hosted-identity-controller"]:
+    if "&& needs.image-meta.outputs.head_current == 'true' &&" not in runtime_definition["jobs"][job]["if"]:
+        raise SystemExit(job + " must not run for a superseded commit")
 PY
 
 node - "$resolver_script" "$dispatch_script" "$RUNTIME_WORKFLOW" "$WORKFLOW" "$fixture_dir/download-inputs.json" "$smoke_scope_script" "$refresh_selector_script" <<'JS'
@@ -717,6 +721,38 @@ try:
             assert f"checkout_ref={merge_sha}" in outputs, (label, outputs)
         else:
             assert not outputs, (label, outputs)
+
+    # A full re-run may requalify a commit its branch has moved past, but only for
+    # that commit's own images. Automatic runs and rewritten commits still stop.
+    for label, attempt, head, live, event, conclusion, current in (
+        ("current head", "1", tip, tip, "workflow_run", "success", "true"),
+        ("first run of a superseded commit", "1", event_base, tip, "workflow_run", "success", None),
+        ("re-run of a superseded commit", "2", event_base, tip, "workflow_run", "success", "false"),
+        ("re-run of a commit outside the branch", "2", sibling, tip, "workflow_run", "success", None),
+        ("re-run of a commit ahead of the branch", "2", tip, event_base, "workflow_run", "success", None),
+        ("re-run without successful CI", "2", event_base, tip, "workflow_run", "failure", None),
+        ("manual dispatch re-run", "2", event_base, tip, "workflow_dispatch", "success", None),
+    ):
+        paths[2].write_text(live + "\n")
+        Path(env["GITHUB_OUTPUT"]).write_text("")
+        branch_script = script_template
+        for expression, value in {
+            "github.event_name": event,
+            "github.event.workflow_run.event": "push",
+            "github.event.workflow_run.conclusion": conclusion,
+            "github.event.workflow_run.head_sha": head,
+        }.items():
+            branch_script = branch_script.replace("${{ " + expression + " }}", value)
+        result = subprocess.run(["bash", "-c", branch_script], text=True, capture_output=True, env={
+            **env, "EVENT_HEAD_SHA": "", "EVENT_HEAD_BRANCH": "develop", "GITHUB_REF_NAME": "develop",
+            "GITHUB_SHA": head, "GITHUB_RUN_ATTEMPT": attempt, "SYNTHETIC_GIT_DIR": str(graph),
+        })
+        outputs = Path(env["GITHUB_OUTPUT"]).read_text().splitlines()
+        assert (result.returncode == 0) == (conclusion == "success"), (label, result.stderr)
+        if current is None:
+            assert not outputs, (label, outputs)
+        else:
+            assert {f"head_current={current}", f"head_sha={head}", f"checkout_ref={head}", f"image_tag={head}"} <= set(outputs), (label, outputs)
 
     merge_tree_supported = subprocess.run(
         ["git", "merge-tree", "--write-tree", earlier, earlier], cwd=graph, capture_output=True
@@ -1485,20 +1521,33 @@ PY
 cat > "$fixture_dir/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+moved_sha='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+if [[ "$*" == "api repos/benhook1013/FireMUD/compare/$HEAD_SHA...$moved_sha --jq .status" ]]; then
+  case "$RUNTIME_HEAD_MODE" in
+    rewritten) echo diverged ;;
+    behind) echo behind ;;
+    compare-failure) exit 1 ;;
+    *) echo ahead ;;
+  esac
+  exit 0
+fi
 [[ "$*" == "api repos/benhook1013/FireMUD/git/ref/heads/$HEAD_BRANCH --jq .object.sha" ]] || exit 2
 current_sha="$HEAD_SHA"
 prior_reads="$(wc -l < "$RUNTIME_HEAD_READ_LOG")"
-if [[ "$RUNTIME_HEAD_MODE" == advance && "$prior_reads" -ge 1 ]] ||
-   [[ "$RUNTIME_HEAD_MODE" == advance-before-latest && "$prior_reads" -ge 2 ]]; then
+# One read per SHA tag (11), one before the first service's branch tags, then one
+# right before each branch tag write.
+if [[ "$RUNTIME_HEAD_MODE" == advance && "$prior_reads" -ge 12 ]] ||
+   [[ "$RUNTIME_HEAD_MODE" == advance-before-latest && "$prior_reads" -ge 13 ]]; then
   alias_name=develop
   [[ "$RUNTIME_HEAD_MODE" != advance-before-latest ]] || alias_name=latest
   grep -Fxq "benhook1013/account-service/manifests/$alias_name" "$RUNTIME_MANIFEST_LOG"
   if [[ "$RUNTIME_TARGET_MODE" == alias-different ]]; then
     grep -Fxq "ghcr.io/benhook1013/account-service:$alias_name" "$RUNTIME_INSPECT_LOG"
   fi
-  current_sha='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
-  : > "$RUNTIME_HEAD_MOVED_MARKER"
+  current_sha="$moved_sha"
 fi
+case "$RUNTIME_HEAD_MODE" in superseded|rewritten|behind|compare-failure) current_sha="$moved_sha" ;; esac
+[[ "$current_sha" == "$HEAD_SHA" ]] || : > "$RUNTIME_HEAD_MOVED_MARKER"
 printf '%s\n' "$current_sha" >> "$RUNTIME_HEAD_READ_LOG"
 printf '%s\n' "$current_sha"
 EOF
@@ -1533,6 +1582,13 @@ fi
 case "${RUNTIME_TARGET_MODE:-}" in
   missing|denied-package|candidate-moved|source-digest-mismatch|target-digest-mismatch|partial-retained-missing) printf '404\n' ;;
   matching|different|fixed-reuse|inspect-failure) printf '200\n' ;;
+  alias-unreadable)
+    if [[ "$image_url" == */manifests/"$HEAD_SHA" ]]; then
+      printf '404\n'
+    else
+      printf '503\n'
+    fi
+    ;;
   alias-different)
     if [[ "$image_url" == */manifests/develop ]]; then
       printf '200\n'
@@ -1699,21 +1755,19 @@ from pathlib import Path
 import sys
 
 writes, head, digests, retained, branch = sys.argv[1:]
-expected = []
 retained = json.loads(retained)
-for service, digest in json.loads(digests).items():
-    repository = f"ghcr.io/benhook1013/{service}"
-    tags = [] if service in retained else [head]
-    tags.append(branch)
-    if branch == "develop":
-        tags.append("latest")
-    expected += [f"buildx imagetools create --prefer-index=false --tag {repository}:{tag} {repository}@{digest}" for tag in tags]
+digests = json.loads(digests)
+targets = [(service, head) for service in digests if service not in retained]
+targets += [(service, tag) for service in digests for tag in ([branch, "latest"] if branch == "develop" else [branch])]
+expected = [
+    f"buildx imagetools create --prefer-index=false --tag ghcr.io/benhook1013/{service}:{tag} ghcr.io/benhook1013/{service}@{digests[service]}"
+    for service, tag in targets
+]
 if Path(writes).read_text().splitlines() != expected:
     raise SystemExit("promotion write trace differs from the expected alias writes")
 PY_ALIASES
 }
 expected_account='ghcr.io/benhook1013/account-service'
-expected_create='buildx imagetools create --prefer-index=false --tag'
 
 # A manifest 404 with no positive package read must leave immutable tags untouched.
 rm -f "$fixture_dir/runtime-registry-marker"
@@ -1770,49 +1824,67 @@ if grep -Fq ':candidate-' "$fixture_dir/runtime-registry-marker"; then
   exit 1
 fi
 
-# Admit A at the first promotion read, allow its immutable tag, then observe B
-# at the fence immediately before develop/latest. The sink logs even refused
-# alias attempts, so its safety guard cannot hide a missing production fence.
-rm -f "$fixture_dir/runtime-registry-marker"
-movement_status=0
-run_runtime missing advance >"$fixture_dir/runtime-head-movement.output" \
-  2>"$fixture_dir/runtime-head-movement.error" || movement_status=$?
-if [[ "$movement_status" -ne 1 || ! -f "$fixture_dir/runtime-head-moved" ]]; then
-  echo "runtime publisher did not reject observed A-to-B branch movement at its publication fence" >&2
-  exit 1
-fi
-grep -Fq "Refusing canonical runtime publication: develop moved from ${head_sha} to ${base_sha}." \
-  "$fixture_dir/runtime-head-movement.error"
-if [[ "$(cat "$fixture_dir/runtime-head-reads")" != "${head_sha}"$'\n'"${base_sha}" ]]; then
-  echo "runtime branch movement fixture must expose A first and B before mutable alias promotion" >&2
-  exit 1
-fi
-if [[ ! -f "$fixture_dir/runtime-registry-marker" || \
-      "$(cat "$fixture_dir/runtime-registry-marker")" != "$expected_create ${expected_account}:${head_sha} ${expected_account}@${candidate_digest}" ]]; then
-  echo "runtime publisher must permit only the immutable A tag before rejecting movement, never develop/latest after it" >&2
-  exit 1
-fi
+# Once develop moves past A, A still publishes its own SHA tags, but no branch
+# tag is written after the move, whether it was missing or held other bytes. The
+# sink logs every attempted write, so a missing production fence cannot hide.
+assert_superseded_publication() {
+  local target_mode="$1" head_mode="$2" expected_tags="$3" expected_reads="$4"
+  rm -f "$fixture_dir/runtime-registry-marker"
+  run_runtime "$target_mode" "$head_mode" >"$fixture_dir/runtime-head-movement.output"
+  [[ -f "$fixture_dir/runtime-head-moved" ]]
+  python3 - "$fixture_dir" "$head_sha" "$base_sha" "$candidate_map" "$expected_tags" "$expected_reads" <<'PY_SUPERSEDED'
+import json
+from pathlib import Path
+import sys
 
-# An existing alias with a different digest requires the same post-read branch check.
-rm -f "$fixture_dir/runtime-registry-marker"
-movement_status=0
-run_runtime alias-different advance >"$fixture_dir/runtime-head-movement.output" \
-  2>"$fixture_dir/runtime-head-movement.error" || movement_status=$?
-[[ "$movement_status" -eq 1 && -f "$fixture_dir/runtime-head-moved" ]]
-grep -Fq "Refusing canonical runtime publication: develop moved from ${head_sha} to ${base_sha}." \
-  "$fixture_dir/runtime-head-movement.error"
-[[ "$(cat "$fixture_dir/runtime-registry-marker")" == "$expected_create ${expected_account}:${head_sha} ${expected_account}@${candidate_digest}" ]]
+root, head, moved, digests, first_tags, reads_at_head = sys.argv[1:]
+root = Path(root)
+digests = json.loads(digests)
+targets = [(service, head) for service in digests] + [("account-service", tag) for tag in first_tags.split()]
+expected = [
+    f"buildx imagetools create --prefer-index=false --tag ghcr.io/benhook1013/{service}:{tag} ghcr.io/benhook1013/{service}@{digests[service]}"
+    for service, tag in targets
+]
+if (root / "runtime-registry-marker").read_text().splitlines() != expected:
+    raise SystemExit("superseded promotion must write every SHA tag and no branch tag after the move")
+reads = (root / "runtime-head-reads").read_text().splitlines()
+at_head = int(reads_at_head)
+if reads[:at_head] != [head] * at_head or set(reads[at_head:]) != {moved}:
+    raise SystemExit("branch movement fixture did not move the branch at the expected read")
+PY_SUPERSEDED
+}
+assert_superseded_publication missing superseded '' 0
+# A run that is already superseded doesn't depend on the branch tags at all.
+assert_superseded_publication alias-unreadable superseded '' 0
+assert_superseded_publication missing advance '' 12
+assert_superseded_publication alias-different advance '' 12
+# A later move must independently fence the latest tag.
+assert_superseded_publication missing advance-before-latest develop 13
 
-# A third-read movement must independently fence the latest alias.
+# An unreadable branch tag fails a current run, but only after its SHA set is complete.
 rm -f "$fixture_dir/runtime-registry-marker"
-movement_status=0
-run_runtime missing advance-before-latest >"$fixture_dir/runtime-head-movement.output" \
-  2>"$fixture_dir/runtime-head-movement.error" || movement_status=$?
-[[ "$movement_status" -eq 1 && -f "$fixture_dir/runtime-head-moved" ]]
-grep -Fq "Refusing canonical runtime publication: develop moved from ${head_sha} to ${base_sha}." \
-  "$fixture_dir/runtime-head-movement.error"
-[[ "$(cat "$fixture_dir/runtime-head-reads")" == "${head_sha}"$'\n'"${head_sha}"$'\n'"${base_sha}" ]]
-[[ "$(cat "$fixture_dir/runtime-registry-marker")" == "$expected_create ${expected_account}:${head_sha} ${expected_account}@${candidate_digest}"$'\n'"$expected_create ${expected_account}:develop ${expected_account}@${candidate_digest}" ]]
+if run_runtime alias-unreadable 2>"$fixture_dir/alias-unreadable.error"; then
+  echo "runtime publisher accepted an unreadable branch tag" >&2
+  exit 1
+fi
+grep -Fq 'Immutable target preflight failed for ghcr.io/benhook1013/account-service:develop' "$fixture_dir/alias-unreadable.error"
+[[ "$(grep -Fc -- ":$head_sha ghcr.io/" "$fixture_dir/runtime-registry-marker")" == 11 ]]
+[[ "$(wc -l < "$fixture_dir/runtime-registry-marker")" == 11 ]]
+
+# A commit that is not in the branch's history, or whose position cannot be read,
+# publishes nothing at all.
+for head_mode in rewritten behind compare-failure; do
+  rm -f "$fixture_dir/runtime-registry-marker"
+  if run_runtime missing "$head_mode" >"$fixture_dir/runtime-head-movement.output" \
+    2>"$fixture_dir/runtime-head-movement.error"; then
+    echo "runtime publisher accepted a commit outside the branch history ($head_mode)" >&2
+    exit 1
+  fi
+  [[ ! -e "$fixture_dir/runtime-registry-marker" ]]
+  [[ "$head_mode" == compare-failure ]] ||
+    grep -Fq "Refusing canonical runtime publication: ${head_sha} is not in the history of develop at ${base_sha}." \
+      "$fixture_dir/runtime-head-movement.error"
+done
 
 rm -f "$fixture_dir/runtime-registry-marker"
 run_runtime matching
