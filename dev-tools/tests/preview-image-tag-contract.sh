@@ -198,7 +198,8 @@ publish_text = "\n".join(
     if isinstance(step, dict)
 )
 for required in (
-    "assert_current_branch_head",
+    "read_branch_position",
+    "may_move_branch_tag",
     'docker buildx imagetools create --prefer-index=false --tag "$target" "$source"',
     "Refusing to overwrite fixed runtime tag",
 ):

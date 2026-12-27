@@ -78,6 +78,10 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
 
   @Override
   public Outcome end(UUID transitionId) {
+    return end(transitionId, true);
+  }
+
+  private Outcome end(UUID transitionId, boolean deliverReceipt) {
     Work work = teardowns.read(transitionId);
     if (work == null) {
       if (!resolveFinal(transitionId)) return Outcome.NOT_ADMITTED;
@@ -116,7 +120,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       teardowns.complete(work);
       work = required(transitionId);
     }
-    if (work.state() == State.TERMINAL) deliver(work);
+    if (deliverReceipt && work.state() == State.TERMINAL) deliver(work);
     return Outcome.ENDED;
   }
 
@@ -158,9 +162,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       var page = teardowns.unfinished(clock.millis(), after, PAGE);
       for (UUID transitionId : page) {
         try {
-          end(transitionId);
-          var work = teardowns.read(transitionId);
-          if (work != null && work.state() != State.RETIRED) remaining++;
+          if (end(transitionId, false) != Outcome.ENDED) remaining++;
         } catch (RuntimeException unresolved) {
           remaining++;
           LOG.warn("Admitted gameplay teardown will be retried", unresolved);
@@ -189,6 +191,29 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       capacityStep.run();
     } finally {
       capacityTurn.release();
+    }
+  }
+
+  /** Delivers durable receipts independently of the admission-cleanup sweep. */
+  public int resumeReceiptDelivery() {
+    int remaining = 0;
+    UUID after = new UUID(0, 0);
+    while (true) {
+      var page = teardowns.pendingReceipts(after, PAGE);
+      for (UUID transitionId : page) {
+        try {
+          var work = teardowns.read(transitionId);
+          if (work != null && work.state() == State.TERMINAL) {
+            deliver(work);
+            if (required(transitionId).state() == State.TERMINAL) remaining++;
+          }
+        } catch (RuntimeException unresolved) {
+          remaining++;
+          LOG.warn("Terminal admission receipt delivery will be retried", unresolved);
+        }
+      }
+      if (page.size() < PAGE) return remaining;
+      after = page.getLast();
     }
   }
 

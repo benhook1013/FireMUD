@@ -86,7 +86,21 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
       @Lazy @Qualifier("httpHandler") HttpHandler httpHandler,
       @Value("${firemud.gateway.gameplay.bridge.installed-tcp-readiness-enabled:false}")
           boolean installedReadiness,
-      @Value("${" + FirstWalkWorkload.ENABLED + ":false}") boolean firstWalk) {
+      @Value("${" + FirstWalkWorkload.ENABLED + ":false}") String firstWalk) {
+    this(
+        properties,
+        trustPolicy,
+        httpHandler,
+        installedReadiness,
+        FirstWalkWorkload.enabled(firstWalk));
+  }
+
+  public TcpProxyTlsListener(
+      GatewayTcpProxyListenerProperties properties,
+      TcpProxyTrustPolicy trustPolicy,
+      HttpHandler httpHandler,
+      boolean installedReadiness,
+      boolean firstWalk) {
     this.properties = Objects.requireNonNull(properties);
     this.trustPolicy = Objects.requireNonNull(trustPolicy);
     this.httpHandler = Objects.requireNonNull(httpHandler);
@@ -162,7 +176,8 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
     }
     if (untilExpiry.isZero() || untilExpiry.isNegative()) {
       LOG.warn(
-          "TCP Proxy internal TLS listener trust profile was already expired at listener startup; terminating listener and bridges profile={}",
+          "TCP Proxy internal TLS listener trust profile was already expired at listener startup;"
+              + " terminating listener and bridges profile={}",
           trustPolicy.profileName());
     }
     long delayMillis = Math.max(1L, untilExpiry.toMillis());
@@ -176,7 +191,8 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
         expiryExecutor.schedule(
             () -> {
               LOG.warn(
-                  "TCP Proxy internal TLS listener trust profile expired; terminating listener and bridges profile={}",
+                  "TCP Proxy internal TLS listener trust profile expired; terminating listener and"
+                      + " bridges profile={}",
                   trustPolicy.profileName());
               stop();
             },
@@ -251,7 +267,8 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
       } catch (Exception ex) {
         tlsMaterialReloadHealthy = false;
         LOG.error(
-            "TCP Proxy internal TLS listener rejected a credential update; keeping the last known-good context profile={}",
+            "TCP Proxy internal TLS listener rejected a credential update; keeping the last"
+                + " known-good context profile={}",
             trustPolicy.profileName(),
             ex);
         throw new IllegalStateException("Unable to reload TCP Proxy listener TLS credentials", ex);
