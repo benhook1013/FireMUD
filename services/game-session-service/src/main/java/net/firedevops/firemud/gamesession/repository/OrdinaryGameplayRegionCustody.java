@@ -224,7 +224,17 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
       if (unknown != refused) refused.addSuppressed(unknown);
       return false;
     }
-    slot.lostGrant = held.grant;
+    // The liveness read ran outside the installation lock during renewal. A newer
+    // grant may already be installed (and itself proved lost) by the time it returns.
+    slot.lock.lock();
+    try {
+      var current = slot.installation;
+      if (current != null && current.grant == held.grant) {
+        slot.lostGrant = held.grant;
+      }
+    } finally {
+      slot.lock.unlock();
+    }
     return true;
   }
 

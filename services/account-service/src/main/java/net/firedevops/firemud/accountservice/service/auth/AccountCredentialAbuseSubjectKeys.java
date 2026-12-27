@@ -66,13 +66,18 @@ public final class AccountCredentialAbuseSubjectKeys {
     } catch (IllegalArgumentException malformed) {
       throw invalid();
     }
-    if (canonical.chars().anyMatch(Character::isISOControl)) throw invalid();
+    if (hasUnsupportedCandidateControl(canonical)) throw invalid();
     byte[] encoded = utf8(canonical);
     try {
       return subject("candidate", encoded, window);
     } finally {
       Arrays.fill(encoded, (byte) 0);
     }
+  }
+
+  /** Existing usernames can contain horizontal tabs; keep line breaks and other controls out. */
+  static boolean hasUnsupportedCandidateControl(String candidate) {
+    return candidate.chars().anyMatch(value -> value != '\t' && Character.isISOControl(value));
   }
 
   /** Deliberately shared pressure/admission signal; never an individual subject's identity. */

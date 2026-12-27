@@ -195,9 +195,20 @@ final class AccountFirstWalkPlayerSignInLimitsTest {
     assertThat(checks).isZero();
   }
 
+  @Test
+  void existingTabbedUsernamesAreAdmittedAndStillLimitedByCanonicalName() {
+    assertThat(right(null, "tab\tname")).isEqualTo("signed in");
+    for (int i = 0; i < 5; i++) wrong(null, "tab\tname");
+    assertThat(checks).isEqualTo(6);
+    assertThat(right(null, " TAB\tNAME ")).isEqualTo("AUTH_RETRY_LATER");
+    assertThat(checks).isEqualTo(6);
+    assertThat(right(null, "tab name")).isEqualTo("signed in");
+    assertThat(checks).isEqualTo(7);
+  }
+
   @ParameterizedTest
   @NullSource
-  @ValueSource(strings = {" ", "tab\tname@example.test"})
+  @ValueSource(strings = {" ", "line\nname", "line\rname", "nul\000name"})
   void aNameNoAccountCanHaveIsRefusedWithoutACheck(String name) {
     assertThat(right(HOME, name)).isEqualTo("AUTH_INVALID_CREDENTIALS");
     assertThat(checks).isZero();
@@ -221,15 +232,18 @@ final class AccountFirstWalkPlayerSignInLimitsTest {
         catchThrowableOfType(
             AuthenticationException.class,
             () ->
-                limits.signIn(
-                    address,
-                    Transport.TCP_PROXY,
-                    name,
-                    () -> {
-                      checks++;
-                      if (denial != null) throw new AuthenticationException(denial, "Denied");
-                      return "signed in";
-                    }));
+                assertThat(
+                        limits.signIn(
+                            address,
+                            Transport.TCP_PROXY,
+                            name,
+                            () -> {
+                              checks++;
+                              if (denial != null)
+                                throw new AuthenticationException(denial, "Denied");
+                              return "signed in";
+                            }))
+                    .isEqualTo("signed in"));
     return refusal == null ? "signed in" : refusal.getCode();
   }
 
