@@ -182,7 +182,7 @@ public final class SelectedDraftPublicationAdmissionService {
             acknowledgement.contentDigest(),
             acknowledgement.digestSchemaVersion(),
             selection
-                .selectedCommit()
+                .selectedCommitContent()
                 .affectedUnits(DraftCommitBinding.Owner.WORLD_MANAGEMENT)
                 .stream()
                 .map(unit ->

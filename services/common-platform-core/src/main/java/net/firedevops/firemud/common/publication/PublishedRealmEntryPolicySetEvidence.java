@@ -476,7 +476,7 @@ public record PublishedRealmEntryPolicySetEvidence(
 
     CapturedSource captured = parseCapture(captureBytes, operationBytes);
     if (!captured.target().equals(target)
-        || !captured.binding().equals(selection.selectedCommit())
+        || !selection.selectedCommit().names(captured.binding())
         || !captured.binding().commitId().equals(sourceCommitId)
         || !captured.sourceEpoch().equals(sourceEpoch)
         || !captured.policies().equals(policies.stream().map(PolicySource::from).toList())) {

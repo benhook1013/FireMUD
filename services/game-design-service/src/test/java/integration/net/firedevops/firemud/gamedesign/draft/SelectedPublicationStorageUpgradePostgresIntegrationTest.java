@@ -692,7 +692,7 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
         baseReference == null
             ? IsolatedPublicationOperationFixtures.fresh(target)
             : IsolatedPublicationOperationFixtures.fresh(target, baseReference);
-    var draft = seed.account().input().selection().selectedCommit();
+    var draft = seed.account().input().selection().selectedCommitContent();
     var coordinator = new DraftCommitCoordinatorRepository(dsl);
     coordinator.claim(draft);
     if (reviewedGenesis != null) {
@@ -1135,7 +1135,7 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
   private Map<String, Object> inventory(GameDesignPublicationOperation operation) throws Exception {
     var account = operation.account();
     var selection = account.input().selection();
-    var commit = selection.selectedCommit();
+    var commit = selection.selectedCommitContent();
     var world = operation.world();
     var request = world.request();
     var original = DraftAuthorizationFenceBinding.fromStored(world.originalAccountBindingBytes());

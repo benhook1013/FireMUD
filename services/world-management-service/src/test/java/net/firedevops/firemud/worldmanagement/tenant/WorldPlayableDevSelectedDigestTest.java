@@ -228,7 +228,6 @@ class WorldPlayableDevSelectedDigestTest {
     var input = mock(AccountPublicationAuthorizationBinding.PreallocationInput.class);
     var selected = mock(AuthoredDraftPublishSelectionBinding.class);
     var target = mock(DraftCommitBinding.TargetProof.class);
-    var selectedCommit = mock(DraftCommitBinding.class);
     when(account.input()).thenReturn(input);
     when(input.selection()).thenReturn(selected);
     when(selected.target()).thenReturn(target);
@@ -236,8 +235,8 @@ class WorldPlayableDevSelectedDigestTest {
     when(target.canonicalVersionId()).thenReturn(version);
     when(target.gameDesignVersionRowId()).thenReturn(7L);
     when(target.sourceProvenanceKind()).thenReturn("NEW_GAME_ROW");
-    when(selected.selectedCommit()).thenReturn(selectedCommit);
-    when(selectedCommit.commitId()).thenReturn(commit);
+    when(selected.selectedCommit())
+        .thenReturn(new DraftCommitBinding.Reference(target, UUID.randomUUID(), commit, SHA));
     when(selected.intent())
         .thenReturn(
             new AuthoredDraftPublishSelectionBinding.PublishIntent(

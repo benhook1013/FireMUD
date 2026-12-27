@@ -80,7 +80,7 @@ public class WorldDraftGraphApplicationRepository {
           "World selected-publication lookup differs from its canonical tenant or version");
     }
 
-    DraftCommitBinding selectedCommit = selection.selectedCommit();
+    DraftCommitBinding.Reference selectedCommit = selection.selectedCommit();
     var rows =
         dsl.fetch(
             selectSql() + " WHERE a.request_id=? OR a.commit_id=?",
@@ -96,10 +96,7 @@ public class WorldDraftGraphApplicationRepository {
     WorldDraftGraphApplication application = reconstruct(row);
     WorldDraftGraphAppliedResult result = readExact(application, row);
     if (!"APPLIED".equals(result.status())
-        || !selectedCommit.equals(application.operation().binding())
-        || !Arrays.equals(
-            selectedCommit.canonicalBytes(), application.operation().binding().canonicalBytes())
-        || !selectedCommit.digest().equals(application.operation().binding().digest())
+        || !selectedCommit.names(application.operation().binding())
         || !selectedCommit.requestId().equals(application.operation().requestId())
         || !selectedCommit.commitId().equals(application.operation().commitId())
         || !selection.target().equals(application.operation().binding().target())

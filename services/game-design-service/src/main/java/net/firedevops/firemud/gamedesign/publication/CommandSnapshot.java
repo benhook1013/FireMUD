@@ -61,7 +61,7 @@ public record CommandSnapshot(
     public Capture {
       Objects.requireNonNull(operation, "operation");
       Objects.requireNonNull(snapshot, "snapshot");
-      if (!operation.account().input().selection().selectedCommit().equals(snapshot.binding())) {
+      if (!operation.account().input().selection().selectedCommit().names(snapshot.binding())) {
         throw new IllegalArgumentException(
             "Frozen command source differs from the exact selected synchronized commit");
       }

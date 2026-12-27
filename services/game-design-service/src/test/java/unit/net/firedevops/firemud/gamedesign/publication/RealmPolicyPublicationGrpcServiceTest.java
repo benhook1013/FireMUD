@@ -345,7 +345,8 @@ class RealmPolicyPublicationGrpcServiceTest {
     var snapshot =
         Map.of(
             "schema", PublishedRealmEntryPolicySetEvidence.SNAPSHOT_SCHEMA,
-            "bindingJson", operation.account().input().selection().selectedCommit().canonicalJson(),
+            "bindingJson",
+                operation.account().input().selection().selectedCommitContent().canonicalJson(),
             "bindingDigest", operation.account().input().selection().selectedCommit().digest(),
             "sourceEpoch", epoch,
             "policies",

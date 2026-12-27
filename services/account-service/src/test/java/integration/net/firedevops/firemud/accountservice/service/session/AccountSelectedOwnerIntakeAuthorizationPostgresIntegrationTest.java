@@ -2259,7 +2259,7 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
     var acknowledgement = freezeEvidence.acknowledgement();
     var account = request.accountBinding();
     var selection = account.input().selection();
-    var selected = selection.selectedCommit();
+    var selected = selection.selectedCommitContent();
     var closure =
         new InboundSourceClosureDeclaration(
             1,

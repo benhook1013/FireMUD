@@ -147,7 +147,7 @@ public final class GameDesignSourceRepository {
     boolean brandingMutation = !BrandingSource.mutations(binding).isEmpty();
     boolean templateConfigMutation = !TemplateConfigSource.mutations(binding).isEmpty();
     requireGenesis(binding.target());
-    requireReviewed(binding);
+    requireReviewed(binding.reference());
     Optional<CommandApplication> command = commands.apply(binding);
     if (command.isPresent() != !commandMutations.isEmpty()) {
       throw new IllegalStateException("GAME_DESIGN_COMMAND_APPLICATION_INCOMPLETE");
@@ -274,7 +274,7 @@ public final class GameDesignSourceRepository {
     requireWrite();
     Objects.requireNonNull(binding, "binding");
     requireGenesis(binding.target());
-    requireReviewed(binding);
+    requireReviewed(binding.reference());
     CommandSnapshot command = commands.captureSynchronized(binding);
     RealmPolicySnapshot policy = policies.captureSynchronized(binding);
     AssetSnapshot asset = assets.captureSynchronized(binding);
@@ -466,7 +466,7 @@ public final class GameDesignSourceRepository {
     }
   }
 
-  private void requireReviewed(DraftCommitBinding binding) {
+  private void requireReviewed(DraftCommitBinding.Reference binding) {
     new GameDesignReviewedBaseRepository(dsl).requireCurrentRetained(binding);
   }
 
