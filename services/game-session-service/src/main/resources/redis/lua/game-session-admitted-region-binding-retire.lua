@@ -8,9 +8,12 @@ local function positive(value)
 end
 
 local function uuid(value)
-  return type(value) == 'string'
-    and string.match(value, '^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$')
-      ~= nil
+  if type(value) ~= 'string' or #value ~= 36
+      or string.sub(value, 9, 9) ~= '-' or string.sub(value, 14, 14) ~= '-'
+      or string.sub(value, 19, 19) ~= '-' or string.sub(value, 24, 24) ~= '-'
+      or value == '00000000-0000-0000-0000-000000000000' then return false end
+  local hex = string.gsub(value, '%-', '')
+  return #hex == 32 and string.match(hex, '^[0-9a-f]+$') ~= nil
 end
 
 if not string.match(bindingKey, '^tick:{r1%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+}:session%-binding:[1-9][0-9]*$')
