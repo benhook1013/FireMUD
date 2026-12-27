@@ -98,7 +98,8 @@ public final class PostgresRegionCommands
                       open ? number(row, "region_epoch") : target.epoch(),
                       Optional.of(owner(row)),
                       open ? row.get("tick_interval_ms", Integer.class) : target.intervalMs(),
-                      "CLOSING".equals(text(row, "state"))));
+                      "CLOSING".equals(text(row, "state")),
+                      open));
             }
           }
           return List.copyOf(result);
@@ -192,15 +193,18 @@ public final class PostgresRegionCommands
 
   private static void requireInstallable(Record row, Target target, RegionOwner installing) {
     var current = owner(row);
+    boolean open = row.get("open_batch_id") != null;
     require(!List.of("STALLED", "PAUSED").contains(text(row, "state")));
+    // The prior writer can finish even while CLOSING. Rediscover the assignment if the batch
+    // that justified installing at its original cadence has gone away.
+    require(!target.openBatch() || open || current.equals(installing));
     require(
         current.getRegionEpoch() != target.epoch()
             || number(row, "tick_interval_ms") == target.intervalMs());
     require(
         (current.equals(installing) && !"CLOSING".equals(text(row, "state")))
             || (target.prior().filter(current::equals).isPresent()
-                && CommandTransitions.installsSuccessor(
-                    current, installing, row.get("open_batch_id") != null)));
+                && CommandTransitions.installsSuccessor(current, installing, open)));
   }
 
   private static void resetEpoch(DSLContext tx, CommandRegion r, long epoch) {

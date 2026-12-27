@@ -38,19 +38,24 @@ final class CommandSql {
     });
   }
 
-  /**
-   * True only when nothing can have been committed. Either PostgreSQL itself reported the error,
-   * which rolls the transaction back, or the pool had no free connection to begin with. A lost
-   * connection, a shutdown or a lost commit reply can hide a committed transaction.
-   */
-  static boolean rolledBack(Throwable failure) {
+  enum SealFailure {
+    RETRY,
+    STALL,
+    UNKNOWN
+  }
+
+  /** A known rollback only permits another seal when the failure was transient. */
+  static SealFailure sealFailure(Throwable failure) {
     for (var cause = failure; cause != null; cause = cause.getCause())
-      if (cause instanceof java.sql.SQLTransientConnectionException) return true;
+      // The pool had no connection to lend. Its exception may carry the last connection error.
+      if (cause instanceof java.sql.SQLTransientConnectionException) return SealFailure.RETRY;
     String state = sqlState(failure);
-    return state != null
-        && !state.startsWith("08")
-        && !state.startsWith("57P")
-        && !state.equals("40003");
+    // A lost connection, shutdown or lost commit reply can hide a committed transaction.
+    if (state == null || state.startsWith("08") || state.startsWith("57P") || state.equals("40003"))
+      return SealFailure.UNKNOWN;
+    if (state.startsWith("22") || state.startsWith("23") || state.equals("P0001"))
+      return SealFailure.STALL;
+    return SealFailure.RETRY;
   }
 
   static String sqlState(Throwable failure) {

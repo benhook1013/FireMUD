@@ -1028,6 +1028,39 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
+  void discoveryOfAnOpenBatchCannotAuthorizeAStaleInstallationAfterFinish() {
+    save(player(OWNER, 3));
+    var batch = seal(pick(OWNER, 0), false);
+    var assigned = new Target(REGION, 2, Optional.empty(), 100);
+    var recovery =
+        new PostgresRegionCommands(db, "commands", () -> List.of(assigned), Duration.ofSeconds(5));
+    var masked = recovery.targets().iterator().next();
+    assertThat(masked.openBatch()).isTrue();
+    assertThat(masked.epoch()).isEqualTo(OWNER.getRegionEpoch());
+    assertThat(masked.intervalMs()).isEqualTo(250);
+
+    store.finish(OWNER, batch, answers(batch));
+    assertThatThrownBy(() -> recovery.install(masked, NEXT, NEXT_TOKEN))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(store.active(OWNER, TOKEN, "commands")).isTrue();
+    var revealed = recovery.targets().iterator().next();
+    assertThat(revealed.openBatch()).isFalse();
+    assertThat(revealed.epoch()).isEqualTo(2);
+    assertThat(revealed.intervalMs()).isEqualTo(100);
+  }
+
+  @Test
+  void stallBeforeSealKeepsTheWaitingCommandAndDoesNotAdvance() {
+    save(player(OWNER, 3));
+    store.stall(OWNER, "SEAL SQLSTATE 23514");
+    assertThat(connect().targets()).isEmpty();
+    assertThat(scalar("select last_tick from gs_command_region")).isEqualTo(-1);
+    assertThat(scalar("select count(*) from gs_region_command where state='WAITING'")).isOne();
+    assertThat(scalar("select count(*) from gs_command_batch")).isZero();
+    assertThat(scalar("select count(*) from gs_command_history")).isZero();
+  }
+
+  @Test
   void ownerIdentityAndEpochResetAreFenced() {
     assertThat(store.active(OWNER, TOKEN, "commands")).isTrue();
     assertThat(store.active(OWNER, "b".repeat(64), "commands")).isFalse();

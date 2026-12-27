@@ -69,7 +69,6 @@ final class RegionRun {
   private Optional<MoveBatchAnswers> answers = Optional.empty();
   private long picked;
   private boolean takeover;
-  private boolean recheckAssignment;
   boolean finished;
   private final RegionBackoff retry;
   private String stallReason;
@@ -98,11 +97,11 @@ final class RegionRun {
             .build();
     if (!MoveBatchContract.validOwner(owner)
         || target.intervalMs() < 1
-        || (target.intervalMs() != services.settings.intervalMs()
-            && target.prior().filter(p -> p.getRegionEpoch() == target.epoch()).isEmpty())
+        || (target.intervalMs() != services.settings.intervalMs() && !target.openBatch())
+        || (target.openBatch() && target.prior().isEmpty())
         || target
             .prior()
-            .filter(p -> !CommandTransitions.installsSuccessor(p, owner, false))
+            .filter(p -> !CommandTransitions.installsSuccessor(p, owner, target.openBatch()))
             .isPresent()) {
       throw new IllegalArgumentException("Invalid owner or cadence change inside an epoch");
     }
@@ -182,6 +181,8 @@ final class RegionRun {
    * has started closing our region we can never serve it again, even if that successor has died.
    */
   boolean superseded(Target observed) {
+    if (target.openBatch() && !observed.openBatch() && target.prior().equals(observed.prior()))
+      return true;
     return observed
         .prior()
         .filter(
@@ -290,9 +291,18 @@ final class RegionRun {
     }
   }
 
+  /** Recording a conflict checks the installed SQL owner, even after the Redis lease is lost. */
+  boolean dispatchable() {
+    return stallReason != null || permitted();
+  }
+
+  boolean retryingStall(Target observed) {
+    return stallReason != null && observed.prior().filter(owner::equals).isPresent();
+  }
+
   /** Never loop on an error. Only a later dispatch can use a retry slot. */
   void run() {
-    if (!permitted()) return;
+    if (!dispatchable()) return;
     try {
       switch (phase) {
         case INSTALL -> install();
@@ -301,10 +311,7 @@ final class RegionRun {
         case PLAN -> plan();
         case APPLY -> apply(true);
         case FINISH -> finish(true);
-        case STALL -> {
-          services.recovery.stall(owner, stallReason);
-          retire();
-        }
+        case STALL -> persistStall();
         default -> throw new IllegalStateException("Not dispatchable");
       }
     } catch (RuntimeException failure) {
@@ -339,7 +346,6 @@ final class RegionRun {
       retire();
       return;
     }
-    recheckAssignment = batch != null;
     if (lastTick < -1
         || (batch != null
             && (!batch.turn().hasTickId()
@@ -392,21 +398,21 @@ final class RegionRun {
     }
   }
 
+  private boolean stillAssigned() {
+    // The old writer may have finished the batch between discovery and installation. Either
+    // writer finishing can reveal a new assignment. Check again on each attempt to activate.
+    return target.intervalMs() == services.settings.intervalMs()
+        && services.recovery.targets().stream()
+            .anyMatch(t ->
+                t.region().equals(target.region())
+                    && t.epoch() == target.epoch()
+                    && t.intervalMs() == target.intervalMs()
+                    && !t.closing()
+                    && !t.openBatch()
+                    && t.prior().filter(owner::equals).isPresent());
+  }
+
   private void holders() {
-    if (recheckAssignment) {
-      // Closing the batch may reveal a newer epoch. Never admit work under the old owner.
-      if (target.intervalMs() != services.settings.intervalMs()
-          || services.recovery.targets().stream()
-              .noneMatch(t ->
-                  t.region().equals(target.region())
-                      && t.epoch() == target.epoch()
-                      && t.intervalMs() == target.intervalMs()
-                      && t.prior().filter(owner::equals).isPresent())) {
-        retire();
-        return;
-      }
-      recheckAssignment = false;
-    }
     var decisions = new HashMap<Address, Disposition>();
     var waiting = services.recovery.waiting(owner);
     firstProbe.keySet().retainAll(waiting);
@@ -427,6 +433,10 @@ final class RegionRun {
               Duration.ofNanos(now() - start));
       if (disposition == Disposition.WAIT || disposition == Disposition.ASK_HOLDER) ready = false;
       decisions.put(address, disposition);
+    }
+    if (ready && target.prior().isPresent() && !stillAssigned()) {
+      retire();
+      return;
     }
     if (!ready || !current() || !services.recovery.activate(owner, Map.copyOf(decisions))) {
       retryAt = now() + TimeUnit.MILLISECONDS.toNanos(50);
@@ -457,11 +467,15 @@ final class RegionRun {
     try {
       sealed = services.commands.seal(pick, planned);
     } catch (RuntimeException failure) {
-      // PostgreSQL reported the error, so nothing was sealed and the same pick is still good.
-      if (CommandSql.rolledBack(failure)) throw failure;
-      // No new pick or new effect IDs until the next owner has inspected the durable seal.
-      LOG.warn("Region {} lost the reply to a seal", target.region().getRegionId(), failure);
-      retire();
+      switch (CommandSql.sealFailure(failure)) {
+        case RETRY -> throw failure;
+        case STALL -> stall("SEAL SQLSTATE " + CommandSql.sqlState(failure));
+        case UNKNOWN -> {
+          // No new pick or new effect IDs until the next owner has inspected the durable seal.
+          LOG.warn("Region {} lost the reply to a seal", target.region().getRegionId(), failure);
+          retire();
+        }
+      }
       return;
     }
     retry.recovered(now());
@@ -586,5 +600,17 @@ final class RegionRun {
     LOG.error("Region {} stalled during {}", target.region().getRegionId(), reason);
     stallReason = reason;
     phase = Phase.STALL;
+    persistStall();
+  }
+
+  private void persistStall() {
+    try {
+      services.recovery.stall(owner, stallReason);
+    } catch (RuntimeException failure) {
+      retryAt = retry.failed(now(), "STALL", failure);
+      return;
+    }
+    stallReason = null;
+    retire();
   }
 }
