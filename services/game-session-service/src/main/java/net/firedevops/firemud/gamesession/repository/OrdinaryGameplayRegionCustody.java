@@ -32,7 +32,7 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
   /** Installation work is serialized by {@code lock}; readers use the volatiles. */
   private static final class Slot {
     private final ReentrantLock lock = new ReentrantLock(true);
-    private CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant handedOff;
+    private volatile CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant handedOff;
     private volatile Installation installation;
     // The grant proved lost, compared by identity so a replacement grant is never marked.
     private volatile CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant lostGrant;
@@ -73,7 +73,17 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
       Deadline playDeadline) {
     if (closed) throw unavailable("closed");
     var region = new Region(source.tenantId(), source.gameInstanceId(), source.regionId());
-    if (serving(region).isEmpty()) owner.awaitRestart(source, epoch, playDeadline);
+    var slot = slots.get(region);
+    if (slot != null) {
+      var held = slot.installation;
+      // A provisional installation is still under PLAY's control until FINAL hands it off.
+      if (held != null) {
+        if (slot.handedOff != held.grant && slot.lostGrant != held.grant) return;
+        owner.awaitRestart(source, epoch, playDeadline, held.grant);
+        return;
+      }
+    }
+    owner.awaitRestart(source, epoch, playDeadline, null);
   }
 
   Installation installForPlay(
@@ -118,6 +128,10 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
           slot.handedOff = held.grant;
           slot.lostGrant = null;
         } else if (slot.handedOff == held.grant) {
+          // The scheduler may still be settling this exact grant. Only a negative Redis read
+          // permits a new transfer. A pending or unconfirmed handoff retains the installation.
+          if (owner.isRegionGrantLive(held, absoluteDeadlineMillis))
+            throw new OrdinaryGameplayAdmissionOwner.RegionStartingException();
           slot.lostGrant = held.grant;
           return establish(slot, transitionId, worldRequest, absoluteDeadlineMillis);
         }

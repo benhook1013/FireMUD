@@ -5,14 +5,21 @@ import static net.firedevops.firemud.common.command.RegionCommandExamples.REGION
 import static net.firedevops.firemud.common.command.RegionCommandExamples.SEVEN;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ScheduledExecutorService;
 import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
+import net.firedevops.firemud.gamesession.command.text.TextCommand;
+import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
 import net.firedevops.firemud.gamesession.region.RegionCommands.RecipientKind;
@@ -22,6 +29,9 @@ import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.GenericContainer;
@@ -177,6 +187,97 @@ class RegionRosterIntegrationTest {
     } finally {
       redis.destroy();
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aProvenEpochChangeEndsTheOldPlayEvenOnTheSameServer(boolean lostReply) throws Exception {
+    var schema = "epoch_" + lostReply;
+    var source = new DriverManagerDataSource(PG.getJdbcUrl(), PG.getUsername(), PG.getPassword());
+    try (var c = source.getConnection();
+        var sql = c.createStatement()) {
+      sql.execute("create schema " + schema);
+      c.setSchema(schema);
+      sql.execute(RegionalSpeedServices.commandSchema(schema));
+    }
+    source.setSchema(schema);
+    var db = DSL.using(source, SQLDialect.POSTGRES);
+    var roster = new RegionRoster(db, "pod", 250);
+    var leases = mock(RegionalLeaseOwner.class);
+    var connections =
+        roster.connections(
+            t -> {
+              throw new AssertionError("Unexpected teardown");
+            },
+            leases);
+    var store = new PostgresRegionCommands(db, "pod", roster::targets, Duration.ofSeconds(5));
+    roster.assigned(REGION, 1);
+    var first = SEVEN.toBuilder().setOwnerCount(1).build();
+    var target = store.targets().iterator().next();
+    connections.installing(target, first);
+    store.install(target, first, "1".repeat(64));
+    connections.installed(target, first);
+    assertThat(store.activate(first, Map.of())).isTrue();
+    when(leases.registered(REGION)).thenReturn(Optional.of(first));
+    var actor = FIRST.getPlayer();
+    var address = roster.address(first, actor.getSessionId(), "1");
+    store.open(
+        first,
+        address,
+        actor.getPlayableStateNamespaceId(),
+        actor.getCharacterId(),
+        actor.getAccountId(),
+        32);
+    var workers = mock(ScheduledExecutorService.class);
+    var intake = mock(RegionIntake.class);
+    var look = mock(RegionPlayerLook.class);
+    var socket =
+        new RegionPlayerCommands(
+            new RegionPlayerCommands.Binding(address, actor, 101, 0, 1, 1000),
+            first,
+            () -> true,
+            () -> false,
+            intake,
+            look,
+            workers,
+            () -> roster.owner(REGION, 1).orElseThrow());
+    connections.open(socket);
+    var move = new TextCommand(TextCommandType.MOVE, List.of("north"), "north");
+    assertThat(socket.receive(move, ignored -> true)).isTrue();
+    var queued = ArgumentCaptor.forClass(Runnable.class);
+    verify(workers).execute(queued.capture());
+
+    roster.assigned(REGION, 2);
+    target = store.targets().iterator().next();
+    var next = first.toBuilder().setRegionEpoch(2).setOwnerCount(2).setExecutorFence("b").build();
+    connections.installing(target, next);
+    store.install(target, next, "2".repeat(64));
+    if (lostReply) {
+      target = store.targets().iterator().next();
+      next = next.toBuilder().setOwnerCount(3).setExecutorFence("c").build();
+      connections.installing(target, next);
+      store.install(target, next, "3".repeat(64));
+    }
+    assertThat(connections.probe(address)).isEqualTo(HolderEvidence.SERVED);
+    connections.installed(target, next);
+    assertThat(roster.address(next, actor.getSessionId(), "2").holder().getFrontEndGeneration())
+        .isEqualTo(2);
+    assertThat(socket.served()).isFalse();
+    assertThat(socket.receive(move, ignored -> true)).isFalse();
+    assertThat(
+            socket.receive(
+                new TextCommand(TextCommandType.LOOK, List.of(), "look"), ignored -> true))
+        .isFalse();
+    queued.getValue().run();
+    verifyNoInteractions(intake, look);
+    assertThat(connections.probe(address)).isEqualTo(HolderEvidence.CRASHED);
+    assertThat(roster.abandoned()).isEmpty();
+    when(leases.registered(REGION)).thenReturn(Optional.of(next));
+    assertThat(connections.deliver(notice(address))).isFalse();
+    assertThat(store.activate(next, Map.of())).isTrue();
+    when(leases.confirms(next, "pod")).thenReturn(true);
+    assertThat(roster.abandoned()).containsExactly(address);
+    assertThat(connections.deliver(notice(address))).isTrue();
   }
 
   @Test

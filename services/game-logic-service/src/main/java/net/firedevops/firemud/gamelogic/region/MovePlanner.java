@@ -9,6 +9,7 @@ import io.grpc.Context;
 import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -20,7 +21,6 @@ import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemFacts;
 import net.firedevops.firemud.entitymanagement.v1.ReadCarriedRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
-import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsResponse;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveInventoryRequest;
@@ -136,29 +136,39 @@ public final class MovePlanner {
 
   private List<ItemFacts> itemFacts(ReadItemFactsRequest request, Deadline limit) {
     if (request.getMovesCount() == 0) return List.of();
-    ReadItemFactsResponse response;
-    try {
-      response = await(reads.items().apply(request, limit), limit);
+    var result = new ArrayList<ItemFacts>(request.getMovesCount());
+    // World is already in flight. Cancel a malformed stream without waiting for its tail.
+    try (var read = Context.current().withCancellation()) {
+      var previous = read.attach();
+      try {
+        var frames = reads.items().apply(request, limit);
+        for (var move : request.getMovesList()) {
+          if (!frames.hasNext()) throw Status.DATA_LOSS.asRuntimeException();
+          var frame = frames.next();
+          if (!frame.getTurn().equals(request.getTurn())
+              || frame.getFactsCount() != 1
+              || !frame.getUnknownFields().asMap().isEmpty())
+            throw Status.DATA_LOSS.asRuntimeException();
+          var facts = frame.getFacts(0);
+          if (!facts.getUnknownFields().asMap().isEmpty()
+              || !facts.getCommandId().equals(move.getCommandId())
+              || (facts.getUnreadable() && facts.getItemsCount() > 0))
+            throw Status.DATA_LOSS.asRuntimeException();
+          ItemPlanner.checkFacts(facts.getItemsList());
+          result.add(facts);
+        }
+        if (frames.hasNext()) throw Status.DATA_LOSS.asRuntimeException();
+        return result;
+      } finally {
+        read.detach(previous);
+      }
     } catch (StatusRuntimeException failure) {
       var code = failure.getStatus().getCode();
-      if (code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED)
-        return List.of();
+      if (code == Status.Code.UNAVAILABLE
+          || code == Status.Code.DEADLINE_EXCEEDED
+          || code == Status.Code.RESOURCE_EXHAUSTED) return List.of();
       throw failure;
     }
-    if (!request.getTurn().equals(response.getTurn())
-        || request.getMovesCount() != response.getFactsCount()
-        || !response.getUnknownFields().asMap().isEmpty())
-      throw Status.DATA_LOSS.asRuntimeException();
-    for (int i = 0; i < request.getMovesCount(); i++) {
-      var facts = response.getFacts(i);
-      if (!facts.getUnknownFields().asMap().isEmpty()
-          || !facts.getCommandId().equals(request.getMoves(i).getCommandId()))
-        throw Status.DATA_LOSS.asRuntimeException();
-      if (facts.getUnreadable() && facts.getItemsCount() > 0)
-        throw Status.DATA_LOSS.asRuntimeException();
-      ItemPlanner.checkFacts(facts.getItemsList());
-    }
-    return response.getFactsList();
   }
 
   private static List<MoveRouteAnswer> routeAnswers(

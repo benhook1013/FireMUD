@@ -15,11 +15,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.stub.StreamObserver;
+import java.net.InetSocketAddress;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
@@ -27,6 +32,7 @@ import net.firedevops.firemud.entitymanagement.v1.ItemFacts;
 import net.firedevops.firemud.entitymanagement.v1.ReadCarriedResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsResponse;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceGrpc;
 import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveInventoryRequest;
@@ -140,7 +146,7 @@ class RegionalPlanningTest {
   }
 
   private static MovePlanner parallel(
-      BiFunction<ReadItemFactsRequest, Deadline, Future<ReadItemFactsResponse>> items) {
+      BiFunction<ReadItemFactsRequest, Deadline, Iterator<ReadItemFactsResponse>> items) {
     var routes = new CompletableFuture<ReadMoveRoutesResponse>();
     var limits = new ArrayList<Deadline>();
     var reads =
@@ -177,12 +183,15 @@ class RegionalPlanningTest {
   void oneReadPerParticipantStartsBeforeEitherWaitAndResultsStayInOrder() {
     var planner =
         parallel((query, limit) ->
-            completedFuture(
-                ReadItemFactsResponse.newBuilder()
-                    .setTurn(TURN)
-                    .addFacts(
-                        ItemFacts.newBuilder().setCommandId(GET_LAMP.getCommandId()).addItems(LAMP))
-                    .build()));
+            List.of(
+                    ReadItemFactsResponse.newBuilder()
+                        .setTurn(TURN)
+                        .addFacts(
+                            ItemFacts.newBuilder()
+                                .setCommandId(GET_LAMP.getCommandId())
+                                .addItems(LAMP))
+                        .build())
+                .iterator());
     var plans = planner.plan(mixed()).getPlansList();
     assertThat(plans).hasSize(3);
     assertThat(plans.getFirst().getItem()).isEqualTo(PICKUP.getItem());
@@ -194,13 +203,92 @@ class RegionalPlanningTest {
   }
 
   @Test
+  void twoHundredGetsInOneFullRoomAndAStepFitOneCappedRead() throws Exception {
+    int cap = 4 * 1024 * 1024;
+    var picked = PlanMovesRequest.newBuilder().setTurn(TURN);
+    var ground = new ArrayList<ItemFact>();
+    var kind = LAMP.getKind().toBuilder().setGameVersionId(UUID.randomUUID().toString()).build();
+    for (int i = 0; i < 200; i++) {
+      String id = "019d22d0-8000-789a-8152-" + (100000000000L + i);
+      ground.add(LAMP.toBuilder().setKind(kind).setItemId(id).build());
+      picked.addMoves(
+          GET_LAMP.toBuilder()
+              .setCommandId("019d22d0-9000-789a-8152-" + (100000000000L + i))
+              .setPlayer(
+                  GET_LAMP.getPlayer().toBuilder().setCharacterId(UUID.randomUUID().toString())));
+    }
+    picked.addMoves(NORTH);
+    var frames = new ArrayList<ReadItemFactsResponse>();
+    for (int i = 0; i < 200; i++) {
+      frames.add(
+          ReadItemFactsResponse.newBuilder()
+              .setTurn(TURN)
+              .addFacts(
+                  ItemFacts.newBuilder()
+                      .setCommandId(picked.getMoves(i).getCommandId())
+                      .addAllItems(ground))
+              .build());
+    }
+    assertThat(frames.stream().mapToInt(ReadItemFactsResponse::getSerializedSize).sum())
+        .isGreaterThan(cap);
+    var service =
+        new RegionItemsServiceGrpc.RegionItemsServiceImplBase() {
+          @Override
+          public void readItemFacts(
+              ReadItemFactsRequest query, StreamObserver<ReadItemFactsResponse> replies) {
+            frames.forEach(replies::onNext);
+            replies.onCompleted();
+          }
+        };
+    var server =
+        NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+            .addService(service)
+            .build()
+            .start();
+    try {
+      var channel =
+          NettyChannelBuilder.forAddress("127.0.0.1", server.getPort())
+              .usePlaintext()
+              .maxInboundMessageSize(cap)
+              .build();
+      try {
+        var stub = RegionItemsServiceGrpc.newBlockingStub(channel);
+        var routes =
+            ReadMoveRoutesResponse.newBuilder()
+                .setTurn(TURN)
+                .addAnswers(MoveRouteAnswer.newBuilder().setMove(NORTH).setRoute(ROUTE.getRoute()))
+                .build();
+        var reads =
+            new PlanningReads(
+                (query, limit) -> completedFuture(routes),
+                (query, limit) -> {
+                  assertThat(query.getMovesCount()).isEqualTo(200);
+                  return stub.withDeadline(limit).readItemFacts(query);
+                },
+                (query, limit) -> {
+                  throw new AssertionError();
+                });
+        var plans = new MovePlanner(reads, region -> 1000).plan(picked.build()).getPlansList();
+        assertThat(plans).hasSize(201);
+        assertThat(plans.subList(0, 200))
+            .allMatch(plan -> plan.getItem().getItemId().equals(ground.getFirst().getItemId()));
+        assertThat(plans.getLast()).isEqualTo(ROUTE);
+      } finally {
+        channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+      }
+    } finally {
+      server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
   void oneActorsUnreadableItemsRefuseOnlyTheirOwnCommand() {
     var facts =
         ItemFacts.newBuilder().setCommandId(GET_LAMP.getCommandId()).setUnreadable(true).build();
     var planner =
         parallel((query, limit) ->
-            completedFuture(
-                ReadItemFactsResponse.newBuilder().setTurn(TURN).addFacts(facts).build()));
+            List.of(ReadItemFactsResponse.newBuilder().setTurn(TURN).addFacts(facts).build())
+                .iterator());
     var plans = planner.plan(mixed()).getPlansList();
     // Unlike ITEM_UNAVAILABLE, this doesn't hold back everyone else's items.
     assertThat(plans.getFirst().getRefusalReason()).isEqualTo("ITEMS_UNREADABLE");
@@ -210,9 +298,12 @@ class RegionalPlanningTest {
 
   @Test
   void unavailableItemReadDefersOnlyTheItemAndMismatchedFactsFailThePlan() {
-    for (var status : List.of(Status.UNAVAILABLE, Status.DEADLINE_EXCEEDED)) {
+    for (var status :
+        List.of(Status.UNAVAILABLE, Status.DEADLINE_EXCEEDED, Status.RESOURCE_EXHAUSTED)) {
       var planner =
-          parallel((query, limit) -> CompletableFuture.failedFuture(status.asRuntimeException()));
+          parallel((query, limit) -> {
+            throw status.asRuntimeException();
+          });
       var plans = planner.plan(mixed()).getPlansList();
       assertThat(plans.getFirst().getRefusalReason()).isEqualTo("ITEM_UNAVAILABLE");
       assertThat(plans.getFirst().getPresentation().getKind()).isEqualTo("GET");
@@ -221,11 +312,12 @@ class RegionalPlanningTest {
     }
     var planner =
         parallel((query, limit) ->
-            completedFuture(
-                ReadItemFactsResponse.newBuilder()
-                    .setTurn(TURN)
-                    .addFacts(ItemFacts.newBuilder().setCommandId(NORTH.getCommandId()))
-                    .build()));
+            List.of(
+                    ReadItemFactsResponse.newBuilder()
+                        .setTurn(TURN)
+                        .addFacts(ItemFacts.newBuilder().setCommandId(NORTH.getCommandId()))
+                        .build())
+                .iterator());
     assertThatThrownBy(() -> planner.plan(mixed()))
         .isInstanceOf(StatusRuntimeException.class)
         .hasMessageContaining("DATA_LOSS");

@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.List;
@@ -243,6 +244,37 @@ class RegionPlayerCommandsTest {
     assertThat(player.receive(step("south"), replies::add)).isTrue();
     assertThat(replies.poll(2, TimeUnit.SECONDS).commandResult().accepted()).isFalse();
     assertThat(take()).isEqualTo(accepted);
+  }
+
+  @Test
+  void anAbortedTransferCanReopenItsOriginalAddress() throws Exception {
+    var original = open(FIRST_SOCKET, this::save);
+    original.receive(step("north"), replies::add);
+    var pending = notice(applied(take(), 102));
+    connections.stopOutput(FIRST_SOCKET);
+    assertThat(connections.deliver(pending)).isFalse();
+    assertThat(original.served()).isFalse();
+
+    var reopened = open(FIRST_SOCKET, this::save);
+    assertThat(connections.probe(FIRST_SOCKET)).isEqualTo(HolderEvidence.SERVED);
+    reopened.receive(step("east"), replies::add);
+    assertThat(connections.deliver(notice(applied(take(), 103)))).isTrue();
+    assertThat(replies).hasSize(1);
+  }
+
+  @Test
+  void aCompletedTransferReleasesTheOldCallbackWithoutATeardown() {
+    var old = mock(RegionPlayerCommands.class);
+    when(old.address()).thenReturn(FIRST_SOCKET);
+    when(old.served()).thenReturn(true);
+    connections.open(old);
+    connections.stopOutput(FIRST_SOCKET);
+    var successor = open(SECOND_SOCKET, this::save);
+    missing.set(HolderEvidence.REPLACED);
+    connections.stopOutput(FIRST_SOCKET);
+    assertThat(connections.probe(FIRST_SOCKET)).isEqualTo(HolderEvidence.REPLACED);
+    verify(old).stop();
+    assertThat(successor.served()).isTrue();
   }
 
   @Test
@@ -602,6 +634,26 @@ class RegionPlayerCommandsTest {
     assertThat(player.receive(step("north"), replies::add)).isTrue();
     for (int i = 1; i <= 6; i++) assertThat(take().command().getSessionSequence()).isEqualTo(i);
     assertThat(replies).isEmpty();
+  }
+
+  @Test
+  void offReachesTheHolderAfterTheReplyToOnWasLost() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var committed = new AtomicBoolean();
+    when(look.away(any(), any(), org.mockito.ArgumentMatchers.anyBoolean()))
+        .thenAnswer(call -> {
+          boolean value = call.getArgument(2);
+          committed.set(value);
+          if (value) throw new IllegalStateException("lost reply");
+          return true;
+        });
+    player.receive(new TextCommand(TextCommandType.AFK, List.of("ON"), "afk on"), replies::add);
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS))).contains("You can't do that right now.");
+    assertThat(committed).isTrue();
+    player.receive(new TextCommand(TextCommandType.AFK, List.of("OFF"), "afk off"), replies::add);
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS)))
+        .contains("You are no longer marked as away.");
+    assertThat(committed).isFalse();
   }
 
   @Test

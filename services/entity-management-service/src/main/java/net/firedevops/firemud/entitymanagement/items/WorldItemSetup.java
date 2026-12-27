@@ -124,29 +124,49 @@ public final class WorldItemSetup {
       // Another launch must see these definitions before it compares its own.
       dsl.fetch(
           "SELECT pg_advisory_xact_lock(hashtextextended(?,0))", "entity-item-kinds/" + tenant);
+      // The setup receipt distinguishes an empty published version from a new one.
       if (dsl.fetchOptional(
               """
-              SELECT 1 FROM jsonb_to_recordset(?::jsonb) AS n(id uuid,stacks boolean,holds int)
-              JOIN entity_item_kind k ON k.tenant_id=? AND k.kind_id=n.id
-                AND (k.stacks<>n.stacks OR (k.holds>0)<>(n.holds>0)) LIMIT 1
+              SELECT 1 FROM entity_item_setup
+              WHERE tenant_id=? AND game_version_id=? AND game_instance_id<>? LIMIT 1
               """,
-              definitions.toString(),
-              tenant)
-          .isPresent())
-        throw new IllegalArgumentException(
-            "An item kind can't start or stop stacking or holding things");
-      dsl.execute(
-          """
-          INSERT INTO entity_item_kind (tenant_id,kind_id,game_version_id,name,plural,words,stacks,can_carry,holds,worn_where)
-          SELECT ?,id,?,name,plural,words,stacks,portable,holds,nullif(slot,'')
-          FROM jsonb_to_recordset(?::jsonb) AS k(id uuid,name text,plural text,words text[],stacks boolean,portable boolean,holds int,slot text)
-          ORDER BY id ON CONFLICT DO NOTHING
-          """,
-          tenant,
-          version,
-          definitions.toString());
-      if (!ItemStore.kinds(dsl, tenant.toString(), version.toString(), byId.keySet()).equals(byId))
-        throw new IllegalArgumentException("Different definition for existing item kind");
+              tenant,
+              version,
+              instance)
+          .isEmpty()) {
+        if (dsl.fetchOptional(
+                """
+                SELECT 1 FROM jsonb_to_recordset(?::jsonb) AS n(id uuid,stacks boolean,holds int)
+                JOIN entity_item_kind k ON k.tenant_id=? AND k.kind_id=n.id
+                  AND (k.stacks<>n.stacks OR (k.holds>0)<>(n.holds>0)) LIMIT 1
+                """,
+                definitions.toString(),
+                tenant)
+            .isPresent())
+          throw new IllegalArgumentException(
+              "An item kind can't start or stop stacking or holding things");
+        dsl.execute(
+            """
+            INSERT INTO entity_item_kind (tenant_id,kind_id,game_version_id,name,plural,words,stacks,can_carry,holds,worn_where)
+            SELECT ?,id,?,name,plural,words,stacks,portable,holds,nullif(slot,'')
+            FROM jsonb_to_recordset(?::jsonb) AS k(id uuid,name text,plural text,words text[],stacks boolean,portable boolean,holds int,slot text)
+            ORDER BY id ON CONFLICT DO NOTHING
+            """,
+            tenant,
+            version,
+            definitions.toString());
+      }
+      var published =
+          dsl.fetch(
+                  """
+                  SELECT *,worn_where AS slot FROM entity_item_kind
+                  WHERE tenant_id=? AND game_version_id=? ORDER BY kind_id
+                  """,
+                  tenant,
+                  version)
+              .map(ItemReads::kind);
+      if (!published.equals(List.copyOf(byId.values())))
+        throw new IllegalArgumentException("Different item definitions for this game version");
       int inserted =
           dsl.execute(
               """
