@@ -83,9 +83,21 @@ public interface RegionCommands {
       Optional<Long> appliedVersion,
       Optional<Long> room) {}
 
-  /** Discovery is independent of command arrival. Prior is empty only on first use. */
+  /**
+   * Discovery is independent of command arrival. Prior is empty only on first use. Closing means a
+   * successor has already shut the prior owner out, so only a new installation can open the region.
+   */
   @SuppressFBWarnings(value = "EI_EXPOSE_REP", justification = "Immutable protobuf value")
-  record Target(CommandRegion region, long epoch, Optional<RegionOwner> prior, int intervalMs) {}
+  record Target(
+      CommandRegion region,
+      long epoch,
+      Optional<RegionOwner> prior,
+      int intervalMs,
+      boolean closing) {
+    public Target(CommandRegion region, long epoch, Optional<RegionOwner> prior, int intervalMs) {
+      this(region, epoch, prior, intervalMs, false);
+    }
+  }
 
   record Installed(long lastTick, Optional<Sealed> open) {}
 

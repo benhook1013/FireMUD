@@ -12,7 +12,7 @@ class RegionLookRoomTest {
     String query = RegionLookRoom.ROOM_QUERY.toUpperCase(Locale.ROOT);
     assertThat(query.split("\\bAS\\s+MATERIALIZED\\s*\\(").length - 1).isEqualTo(2);
     String[] selects = query.split("\\bSELECT\\b");
-    assertThat(selects).hasSize(4); // WITH prefix followed by the three selects.
+    assertThat(selects).hasSize(5); // WITH prefix, actor (2), room and exits.
     for (int i = 1; i < selects.length; i++) {
       String group = selects[i];
       assertThat(group.split("\\bJOIN\\b").length - 1).as(group).isLessThanOrEqualTo(2);

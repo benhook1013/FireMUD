@@ -6,6 +6,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.common.command.MoveBatchContract;
+import net.firedevops.firemud.common.command.MovePlanChecks;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.PickedMove;
 import net.firedevops.firemud.worldmanagement.v1.MoveAnswer;
@@ -31,13 +32,24 @@ final class RegionMoveLocations {
           ordinal int, actor uuid, account uuid, namespace uuid, scope text, realm uuid, direction text)
       )
       """;
+  // Look each pick up on its own. Otherwise PostgreSQL can read every character in the world and
+  // then match them to the picks, even with fresh statistics. Only the primary key returns this
+  // order, so the range and ORDER BY keep it from preferring the index of a room's occupants.
   private static final String LOCATIONS =
       """
-      CROSS JOIN picked p
-      JOIN character_location l ON l.canonical_tenant_id=w.canonical_tenant_id
-        AND l.canonical_game_instance_id=w.canonical_game_instance_id
-        AND l.playable_state_namespace_id=p.namespace AND l.playable_state_scope=p.scope
-        AND l.character_id=p.actor AND l.canonical_account_id=p.account
+      CROSS JOIN (SELECT * FROM picked ORDER BY actor OFFSET 0) p
+      CROSS JOIN LATERAL (
+        SELECT * FROM character_location
+        WHERE canonical_tenant_id=w.canonical_tenant_id
+          AND playable_state_namespace_id=p.namespace
+          AND canonical_game_instance_id=w.canonical_game_instance_id
+          AND character_id BETWEEN p.actor AND p.actor
+        ORDER BY character_id OFFSET 0 <location-lock>
+      ) l
+      """;
+  private static final String LOCATION_MATCHES =
+      """
+      l.playable_state_scope=p.scope AND l.canonical_account_id=p.account
         AND (p.realm IS NULL OR l.realm_id=p.realm)
       """;
   // Bound PostgreSQL's join search even on the first use of a connection. Each materialized
@@ -57,9 +69,11 @@ final class RegionMoveLocations {
                    w.tenant_id, w.game_instance_id
             FROM active_world w
           """
-          + LOCATIONS
+          + LOCATIONS.replace("<location-lock>", "")
+          + "WHERE "
+          + LOCATION_MATCHES
           + """
-          WHERE w.id=l.world_instance_id AND w.lifecycle_epoch=l.active_lifecycle_epoch
+            AND w.id=l.world_instance_id AND w.lifecycle_epoch=l.active_lifecycle_epoch
             AND l.row_version < 9223372036854775807
           ), sources AS MATERIALIZED (
             SELECT a.*, src.id AS source_id, r.id AS region_id
@@ -87,6 +101,16 @@ final class RegionMoveLocations {
       ROUTES
           .replace("<source-lock>", "FOR SHARE OF src, r")
           .replace("<exit-lock>", "FOR SHARE OF e, dst");
+  // The picks arrive in character order, so every batch locks in the same order.
+  static final String LOCK_ACTORS =
+      PICKED
+          + """
+          SELECT l.character_id
+          FROM (SELECT ?::uuid AS canonical_tenant_id, ?::uuid AS canonical_game_instance_id) w
+          """
+          + LOCATIONS.replace("<location-lock>", "FOR UPDATE")
+          + "WHERE "
+          + LOCATION_MATCHES;
   private static final String STEPS =
       """
       FROM jsonb_to_recordset(?::jsonb) AS s(
@@ -96,6 +120,7 @@ final class RegionMoveLocations {
 
   RegionMoveLocations(DSLContext dsl) {
     this.dsl = dsl;
+    MovePlanChecks.prepareCodecs(JsonNodeFactory.instance.arrayNode()::toString);
   }
 
   static void validate(ReadMoveRoutesRequest request) {
@@ -164,17 +189,7 @@ final class RegionMoveLocations {
               + " canonical_game_instance_id=? FOR SHARE",
           tenant,
           instance);
-      dsl.fetch(
-          PICKED
-              + """
-              SELECT l.character_id
-              FROM (SELECT ?::uuid AS canonical_tenant_id, ?::uuid AS canonical_game_instance_id) w
-              """
-              + LOCATIONS
-              + " ORDER BY l.character_id FOR UPDATE OF l",
-          picks,
-          tenant,
-          instance);
+      dsl.fetch(LOCK_ACTORS, picks, tenant, instance);
     }
     var routes = new HashMap<Integer, MoveRoute>();
     for (var row :

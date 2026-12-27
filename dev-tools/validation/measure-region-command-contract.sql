@@ -59,7 +59,7 @@ BEGIN
             namespace_id,actor_id,open_binding_generation)
         SELECT tenant,instance,region,1,namespace,actor,1 FROM moves JOIN headers USING (batch);
     END IF;
-    PERFORM 1 FROM gs_command_region FOR SHARE;
+    PERFORM 1 FROM gs_command_region FOR KEY SHARE;
     UPDATE gs_command_session s SET places_used=1 FROM moves WHERE s.actor_id=moves.actor;
     UPDATE gs_command_actor a SET last_actor_order=m.actor_order,last_settled_sequence=m.actor_order
         FROM moves m WHERE a.actor_id=m.actor;
@@ -75,7 +75,7 @@ BEGIN
     FROM moves JOIN headers USING (batch);
     COMMIT;
 
-    PERFORM 1 FROM gs_command_region FOR UPDATE;
+    PERFORM 1 FROM gs_command_region FOR NO KEY UPDATE;
     DELETE FROM gs_command_batch WHERE finished_at IS NOT NULL;
     INSERT INTO gs_command_batch (tenant_id,game_instance_id,region_id,region_epoch,tick_id,
         batch_id,executor_fence,owner_count,member_count,world_count,world_manifest,world_digest,sealed_at)
@@ -87,7 +87,7 @@ BEGIN
     UPDATE gs_command_region r SET open_batch_id=h.batch FROM headers h WHERE r.region_id=h.region;
     COMMIT;
 
-    PERFORM 1 FROM gs_command_region FOR UPDATE;
+    PERFORM 1 FROM gs_command_region FOR NO KEY UPDATE;
     WITH finished AS (DELETE FROM gs_region_command WHERE state='IN_BATCH' RETURNING *)
     INSERT INTO gs_command_history (tenant_id,game_instance_id,command_id,subject_id,actor_id,
         region_id,region_epoch,tick_id,batch_id,effect_id,result_version,finished_at,ordinal,
