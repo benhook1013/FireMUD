@@ -122,7 +122,7 @@ export function startPlayPage(): void {
     return step(
       'Connecting…',
       async () => {
-        if (joinFirst) await current.join(chosen);
+        await current.join(chosen, joinFirst);
         const requestId = await current.requestConnectCookie(chosen);
         if (session === current) open(chosen, requestId);
       },
