@@ -1190,10 +1190,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
           capacityRequest) {
-    coordinator(account, jwks, capacityClient, CLOCK)
-        .reportingSteps(steps)
-        .completeOriginalNew(
-            decision, originalLoginJwt, regionInstallation, 120_000L, deadline, capacityRequest);
+    lastResult =
+        coordinator(account, jwks, capacityClient, CLOCK)
+            .reportingSteps(steps)
+            .completeOriginalNew(
+                decision, originalLoginJwt, regionInstallation, 120_000L, deadline, capacityRequest);
   }
 
   /** The issuer owners as ordinary admission composes them, for this admission's own barrier. */
