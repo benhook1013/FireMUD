@@ -24,10 +24,6 @@ Keep the root of `dev-tools/` small. Only canonical human-facing entrypoints and
 
 The `report-worktree-pr-topology.sh` and `maintenance/cloc-report.py pr` entrypoints require GitHub CLI `gh` >= 2.63.0 because they request the `baseRefOid` field. The repository workflow pin is sourced from `config/workflow-tool-versions.env` as `GH_VERSION`.
 
-## FireController
-
-FireController is maintained outside this repository. FireMUD's review policy is in the [PR lifecycle](../design/developer-workflows/pr-lifecycle.md); FireController's own skills cover using it. Controller service changes belong to FireController Worker. Sealed legacy data, captures, migration proof, frozen comparison sites, and installed runtimes remain retained outside this source retirement.
-
 ## Folder map
 
 - `backups/` – local and operator backup helpers; see `backups/README.md` for the script map.

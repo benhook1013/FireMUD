@@ -45,6 +45,8 @@ class CoordinationRedisGateTest {
     coordination.addAll(List.of(info("b", "noeviction"), info("b", "noeviction")));
     cache.add(info("b", "noeviction"));
     assertRefused("reach the same Redis process");
+    assertThat(checkCache("b")).failsWithin(SOON);
+    assertThat(checkCache("a")).failsWithin(SOON);
     assertThat(coordination).isEmpty();
     assertThat(cache).isEmpty();
   }
@@ -52,8 +54,13 @@ class CoordinationRedisGateTest {
   @Test
   void theCacheIsRefusedTheProcessThatCoordinationUses() {
     openBothRoles();
-    // Nothing is known about coordination yet, and the cache does not wait for it.
-    assertThat(checkCache("a")).succeedsWithin(SOON);
+    // A late response after startup must not strand an unchecked cache connection.
+    assertThat(check()).failsWithin(SOON);
+    assertThat(checkCache("a")).failsWithin(SOON);
+    coordination.addAll(List.of(info("a", "noeviction"), info("a", "noeviction")));
+    cache.add(info("a", "noeviction"));
+    assertRefused("reach the same Redis process");
+    assertThat(checkCache("a")).failsWithin(SOON);
 
     coordination.addAll(List.of(info("a", "noeviction"), info("a", "noeviction")));
     cache.add(info("cache", "allkeys-lru"));

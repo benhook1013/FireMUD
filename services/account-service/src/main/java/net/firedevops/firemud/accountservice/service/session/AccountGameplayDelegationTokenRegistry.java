@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.service.session;
 
+import io.grpc.Deadline;
 import java.time.Clock;
 import java.util.Arrays;
 import java.util.Map;
@@ -234,11 +235,18 @@ public final class AccountGameplayDelegationTokenRegistry {
   /** Requires the exact already-active ORIGINAL-NEW projection and its original absolute expiry. */
   public AccountGameplayDelegationRedisClient.ActiveRegistryReadback
       requireExactOriginalNewActiveRecord(Genesis genesis) {
+    return requireExactOriginalNewActiveRecord(genesis, null);
+  }
+
+  public AccountGameplayDelegationRedisClient.ActiveRegistryReadback
+      requireExactOriginalNewActiveRecord(Genesis genesis, Deadline deadline) {
     Objects.requireNonNull(genesis, "Committed Account ORIGINAL-NEW source required");
     requireNoAccountTransaction("ORIGINAL-NEW registry reads must not hold Account SQL locks");
     if (clock.millis() <= 0L) throw unavailable();
-    return coordinationRedis.requireExactOriginalNewActiveRecord(
-        genesis, originalNewAbsoluteExpiry(genesis));
+    long expiry = originalNewAbsoluteExpiry(genesis);
+    return deadline == null
+        ? coordinationRedis.requireExactOriginalNewActiveRecord(genesis, expiry)
+        : coordinationRedis.requireExactOriginalNewActiveRecord(genesis, expiry, deadline);
   }
 
   private long originalNewAbsoluteExpiry(Genesis genesis) {
