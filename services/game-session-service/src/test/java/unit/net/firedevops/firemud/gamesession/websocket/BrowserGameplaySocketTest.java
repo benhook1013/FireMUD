@@ -237,8 +237,8 @@ class BrowserGameplaySocketTest {
     var selected = player.scope.recordId();
     var menu = mock(DirectTextWorldSelectionService.SelectionSnapshot.class);
     player.connection.menu = menu;
-    when(player.selections.resolve(menu, "world"))
-        .thenReturn(Optional.of(player.scope.publicTarget()));
+    var target = player.scope.publicTarget();
+    when(player.selections.resolve(menu, "world")).thenReturn(Optional.of(target));
     when(player.lobbies.realms(any(), any(), eq(player.connection), any(), eq("world")))
         .thenReturn(player.scope)
         .thenThrow(new IllegalStateException("Lost newer REALMS readback"));
