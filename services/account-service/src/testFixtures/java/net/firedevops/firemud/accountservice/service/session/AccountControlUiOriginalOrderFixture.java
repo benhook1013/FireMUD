@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.ByteArrayCodec;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -18,6 +19,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletionStage;
 import net.firedevops.firemud.accountservice.authordraft.AccountDraftTerminalReconciliationService;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository.Settlement;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
@@ -566,7 +568,20 @@ public final class AccountControlUiOriginalOrderFixture implements AutoCloseable
 
   /** Reuse the same physical test-only Account writer without resetting its ACL or credentials. */
   AccountCoordinationPinnedConnectionProvider gameplayConnectionProvider() {
-    return () -> accountClient.connect(ByteArrayCodec.INSTANCE);
+    return new AccountCoordinationPinnedConnectionProvider() {
+      @Override
+      public StatefulRedisConnection<byte[], byte[]> openPinnedConnection() {
+        return accountClient.connect(ByteArrayCodec.INSTANCE);
+      }
+
+      @Override
+      public CompletionStage<StatefulRedisConnection<byte[], byte[]>> openPinnedConnectionAsync(
+          Duration remaining) {
+        return accountClient.connectAsync(
+            ByteArrayCodec.INSTANCE,
+            RedisURI.builder(receivingCoordinationUri).withTimeout(remaining).build());
+      }
+    };
   }
 
   /** The fixture's actual Coordination owner, for composing Account's private listeners. */
