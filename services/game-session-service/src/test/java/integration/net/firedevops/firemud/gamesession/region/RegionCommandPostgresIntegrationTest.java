@@ -1329,12 +1329,15 @@ class RegionCommandPostgresIntegrationTest {
     assertThat(notice.observers()).isEmpty();
   }
 
-  @Test
-  void aTellIsAddressedToTheListenersOwnRegion() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aTellKeepsTheListenersOriginalAddressAcrossRecovery(boolean transfer) {
     var other = OWNER.toBuilder().setRegion(REGION.toBuilder().setRegionId(uuid())).build();
     activate(other);
     var ash = player(OWNER, 4);
-    place(ash, "Ash", 101, 5);
+    place(ash, "Ash", 105, 5);
+    var walker = player(OWNER, 4);
+    place(walker, "Walker", 101, 5);
     var bryn = player(other, 4);
     var p = bryn.getPlayer();
     store.open(
@@ -1347,6 +1350,7 @@ class RegionCommandPostgresIntegrationTest {
         new Placement("Bryn", 900, 5, 1));
     store.save(
         List.of(
+            step(walker),
             action(
                 ash,
                 PlayerAction.newBuilder()
@@ -1355,27 +1359,84 @@ class RegionCommandPostgresIntegrationTest {
                     .setText("hello")
                     .build())));
     var pick = pick(OWNER, 0);
-    assertThat(pick.getActorsCount()).isEqualTo(2);
-    var plan =
-        PlanMovesResponse.newBuilder()
-            .setTurn(pick.getTurn())
-            .addPlans(
-                MovePlan.newBuilder()
-                    .setMove(pick.getMoves(0))
-                    .setCost(1)
-                    .setSpeech(SpeechPlan.newBuilder().addListeners(p.getCharacterId()))
-                    .setPresentation(
-                        RegionalLine.newBuilder()
-                            .setKind("TELL")
-                            .setActor("Ash")
-                            .setTarget("Bryn")))
-            .build();
-    store.finish(OWNER, store.seal(pick, plan).orElseThrow(), Optional.empty());
-    var notice = store.pending(1).iterator().next();
-    assertThat(notice.results().getFirst().address()).contains(address(ash));
-    assertThat(notice.observers())
-        .singleElement()
-        .satisfies(line -> assertThat(line.recipients()).containsExactly(address(bryn)));
+    assertThat(pick.getActorsCount()).isEqualTo(3);
+    var plans = PlanMovesResponse.newBuilder().setTurn(pick.getTurn());
+    for (var move : pick.getMovesList()) {
+      if (!move.hasAction()) plans.addPlans(ROUTE.toBuilder().setMove(move));
+      else
+        plans.addPlans(
+            MovePlan.newBuilder()
+                .setMove(move)
+                .setCost(1)
+                .setSpeech(SpeechPlan.newBuilder().addListeners(p.getCharacterId()))
+                .setPresentation(
+                    RegionalLine.newBuilder().setKind("TELL").setActor("Ash").setTarget("Bryn")));
+    }
+    var sealed = store.seal(pick, plans.build()).orElseThrow();
+    assertThat(sealed.world()).isPresent();
+    if (transfer) {
+      store.closeForTransfer(other, address(bryn));
+      var replacement =
+          next(bryn, 1).toBuilder()
+              .setBindingGeneration("2")
+              .setFrontEndGeneration(2)
+              .setPlayer(p.toBuilder().setSessionId(uuid()))
+              .build();
+      store.open(
+          other,
+          address(replacement),
+          p.getPlayableStateNamespaceId(),
+          p.getCharacterId(),
+          p.getAccountId(),
+          4,
+          new Placement("Bryn", 900, 5, 1));
+    }
+    var recovery = connect();
+    var writer = installNext(recovery, sealed);
+    recovery.finish(writer, sealed, answers(sealed));
+    var notice = recovery.pending(1).iterator().next();
+    assertThat(notice.results())
+        .anySatisfy(result -> assertThat(result.address()).contains(address(ash)));
+    if (transfer) assertThat(notice.observers()).isEmpty();
+    else
+      assertThat(notice.observers())
+          .singleElement()
+          .satisfies(line -> assertThat(line.recipients()).containsExactly(address(bryn)));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"101,99", "102,0"})
+  void crowdLimitUsesEveryoneLeftAfterTwoEarlyRowsDepartAndOneArrives(int initial, int listeners) {
+    var entrant = player(OWNER, 4);
+    place(entrant, "Entrant", 101, 5);
+    var occupants = new ArrayList<ForwardedCommand>();
+    for (int i = 0; i < initial; i++) {
+      var actor = player(OWNER, 4);
+      place(actor, "Local" + i, 102, 5);
+      occupants.add(actor);
+    }
+    // PostgreSQL orders UUIDs by unsigned bytes, the same as their canonical text.
+    occupants.sort(java.util.Comparator.comparing(c -> c.getPlayer().getCharacterId()));
+    store.save(List.of(step(entrant), step(occupants.get(0)), step(occupants.get(1))));
+    var pick = pick(OWNER, 0);
+    assertThat(pick.getMovesCount()).isEqualTo(3);
+    var plans = PlanMovesResponse.newBuilder().setTurn(pick.getTurn());
+    for (var move : pick.getMovesList()) {
+      var route = ROUTE.toBuilder().setMove(move);
+      if (!move.getCommandId().equals(entrant.getCommandId()))
+        route.getRouteBuilder().setFromRoomInstanceId(102).setToRoomInstanceId(103);
+      plans.addPlans(route);
+    }
+    var sealed = store.seal(pick, plans.build()).orElseThrow();
+    store.finish(OWNER, sealed, answers(sealed));
+    var heard =
+        store.pending(10).stream()
+            .flatMap(notice -> notice.observers().stream())
+            .filter(line ->
+                line.line().getActor().equals("Entrant") && line.line().getKind().equals("ARRIVE"))
+            .flatMap(line -> line.recipients().stream())
+            .toList();
+    assertThat(heard).hasSize(listeners).doesNotHaveDuplicates();
   }
 
   /** Work that has run but not committed, so it still holds its locks. */

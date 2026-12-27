@@ -110,7 +110,7 @@ public final class RegionPlayerCommands {
   private boolean missed;
   private Answer observer;
   private BooleanSupplier backedUp = () -> false;
-  private volatile boolean away;
+  private Boolean away = Boolean.FALSE;
   // When the speech allowance is full again. Each line moves it on by one interval.
   private long speechFull = System.nanoTime();
 
@@ -137,8 +137,10 @@ public final class RegionPlayerCommands {
     }
   }
 
-  private boolean markAway(boolean value) {
-    if (away == value) return true;
+  private synchronized boolean markAway(boolean value) {
+    if (Boolean.valueOf(value).equals(away)) return true;
+    // A lost reply can follow a commit. Only a confirmed write restores the cache.
+    away = null;
     try {
       if (!look.away(binding.player(), address(), value)) return false;
     } catch (RuntimeException unavailable) {
