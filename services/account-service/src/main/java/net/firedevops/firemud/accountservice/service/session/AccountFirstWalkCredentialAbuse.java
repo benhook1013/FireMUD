@@ -106,7 +106,11 @@ final class AccountFirstWalkCredentialAbuse implements AutoCloseable {
         AccountCredentialAbusePolicySource.controlled(policy, key), cache, clock);
   }
 
-  /** The operator's store limits; the admission cap is out of a stranger's reach. */
+  /**
+   * Players share four fifths of the database-wide subject ceiling, leaving the last fifth
+   * available to operator admission. All policies still enforce the same physical memory limit;
+   * the reservation is a key-count bound, not a guarantee against allocator or cache pressure.
+   */
   private static AccountCredentialAbusePolicy players(String scope, List<Rule> rules) {
     return new AccountCredentialAbusePolicy(
         scope,
@@ -115,7 +119,7 @@ final class AccountFirstWalkCredentialAbuse implements AutoCloseable {
         POLICY.window(),
         POLICY.timeToLive(),
         POLICY.maximumLiveWindows(),
-        POLICY.maximumActiveSubjects(),
+        POLICY.maximumActiveSubjects() * 4 / 5,
         POLICY.maximumMemoryBytes(),
         POLICY.maximumBucketMemoryBytes(),
         1_000_000,

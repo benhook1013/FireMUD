@@ -85,6 +85,74 @@ class AccountCredentialAbuseRedisIntegrationTest {
   }
 
   @Test
+  void sharedPlayerSubjectCeilingReservesNewOperatorAdmissionUntilTotalCapacity()
+      throws InterruptedException {
+    // Small proportional limits let real scripts exhaust both ceilings in a few operations.
+    // Use the same memory and bucket envelopes for all policies, as in playable-dev.
+    var player = reservePolicy("players", 8);
+    var shared = reservePolicy("shared-entry", 8);
+    var operator = reservePolicy("operator", 10);
+    try (var key = key();
+        var connection = application.connect(ByteArrayCodec.INSTANCE);
+        var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
+      Instant sample = freshWindowSample(inspector, player);
+      var publicPlayers = atSample(player, key, connection, sample);
+      var sharedPlayers = atSample(shared, key, connection, sample);
+      var operators = atSample(operator, key, connection, sample);
+
+      assertThat(failOnce(publicPlayers, source("192.0.2.1"), "first@example.test"))
+          .isEqualTo(Outcome.FAILURE_RECORDED);
+      assertThat(failOnce(sharedPlayers, source("0.0.0.0"), "shared@example.test"))
+          .isEqualTo(Outcome.FAILURE_RECORDED);
+      assertThat(failOnce(publicPlayers, source("192.0.2.2"), "second@example.test"))
+          .isEqualTo(Outcome.FAILURE_RECORDED);
+      assertThat(inspector.sync().dbsize()).isEqualTo(8);
+      assertEnvelope(inspector, player);
+
+      assertThat(publicPlayers.admit(source("192.0.2.3"), "fresh@example.test").outcome())
+          .isEqualTo(Outcome.UNAVAILABLE);
+      assertThat(sharedPlayers.admit(source("0.0.0.0"), "fresh@example.test").outcome())
+          .isEqualTo(Outcome.UNAVAILABLE);
+
+      // A fresh operator reaches the credential-verification boundary, with no
+      // previously retained operator keys. Admission alone is not password proof.
+      assertThat(operators.admit(source("198.51.100.1"), "owner@example.test").outcome())
+          .isEqualTo(Outcome.ADMITTED);
+      assertThat(inspector.sync().dbsize()).isEqualTo(9);
+
+      // The operator itself remains bounded by the original total ceiling.
+      assertThat(failOnce(operators, source("198.51.100.2"), "wrong@example.test"))
+          .isEqualTo(Outcome.UNAVAILABLE);
+      assertThat(inspector.sync().dbsize()).isEqualTo(10);
+      assertThat(operators.admit(source("198.51.100.3"), "new-owner@example.test").outcome())
+          .isEqualTo(Outcome.UNAVAILABLE);
+      assertEnvelope(inspector, operator);
+      assertProbeStayedCurrent(sample, inspector, operator);
+    }
+  }
+
+  private static AccountCredentialAbusePolicy reservePolicy(String scope, long maximumSubjects) {
+    var template = policy(4_096);
+    return new AccountCredentialAbusePolicy(
+        scope,
+        template.validFrom(),
+        template.validUntil(),
+        template.window(),
+        template.timeToLive(),
+        template.maximumLiveWindows(),
+        maximumSubjects,
+        template.maximumMemoryBytes(),
+        template.maximumBucketMemoryBytes(),
+        template.maximumAdmissionsPerWindow(),
+        template.maximumCounter(),
+        template.decisionTimeout(),
+        template.maximumSignalSkew(),
+        template.maximumRetry(),
+        template.unavailableRetry(),
+        template.rules());
+  }
+
+  @Test
   void boundsActualKeysAfterPressureCounterLossAndFullReset() throws InterruptedException {
     var policy = policy(4_096);
     try (var key = key();

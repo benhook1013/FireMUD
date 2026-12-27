@@ -72,7 +72,7 @@ public final class AccountPlayerSignInLimits {
       String address = individualAddress(clientAddress);
       var owner = address == null ? limits.shared() : limits.individual();
       var admission =
-          owner.admit(
+          owner.admitPlayer(
               new CredentialSourceContext(address == null ? SHARED_SOURCE : address, transport),
               name);
       if (admission.outcome() == Outcome.RETRY_LATER) throw retryLater();
