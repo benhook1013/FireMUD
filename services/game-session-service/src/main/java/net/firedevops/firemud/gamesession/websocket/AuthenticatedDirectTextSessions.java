@@ -491,10 +491,10 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     private volatile RegionPlayerCommands player;
     private volatile EndReason endReason = EndReason.DISCONNECTED;
     String ordinaryPlaySelector;
-    private final long openedNanos = nanos.getAsLong();
-    private volatile long lastCommandNanos = openedNanos;
+    private volatile long signedOutSinceNanos = nanos.getAsLong();
+    private volatile long lastCommandNanos = signedOutSinceNanos;
     // When the whole allowance is back. Only guarded by touch().
-    private long allowanceFullNanos = openedNanos;
+    private long allowanceFullNanos = signedOutSinceNanos;
     // LOGINs since the last one that succeeded.
     private final AtomicInteger refusedLogins = new AtomicInteger();
 
@@ -573,6 +573,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
         stopServing();
         if (outcome != null) {
           outcome.close();
+          signedOutSinceNanos = nanos.getAsLong();
           outcome = null;
         }
         menu = null;
@@ -621,6 +622,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
         if (admittedFixture != null) throw new GameplayLogoutUnavailableException();
         requireNoUnresolvedFixtureAttempt();
         var owned = outcome;
+        if (owned != null) signedOutSinceNanos = nanos.getAsLong();
         outcome = null;
         menu = null;
         selectedScope = null;
@@ -745,7 +747,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
       long now = nanos.getAsLong();
       long quiet = now - lastCommandNanos;
       if (outcome != null) return quiet >= SIGNED_IN_QUIET.toNanos();
-      return quiet >= SIGNED_OUT_QUIET.toNanos() || now - openedNanos >= SIGNED_OUT_LIMIT.toNanos();
+      return quiet >= SIGNED_OUT_QUIET.toNanos()
+          || now - signedOutSinceNanos >= SIGNED_OUT_LIMIT.toNanos();
     }
 
     boolean beginCommand() {

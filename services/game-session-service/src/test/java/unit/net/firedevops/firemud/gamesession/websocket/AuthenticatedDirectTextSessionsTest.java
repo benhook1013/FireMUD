@@ -845,6 +845,47 @@ class AuthenticatedDirectTextSessionsTest {
     verify(typing).close(idle);
   }
 
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void onlyLosingAnInstalledLoginStartsANewSignedOutWindow(boolean logout) throws Exception {
+    var now = new AtomicLong();
+    var timed = new AuthenticatedDirectTextSessions(null, null, now::get);
+    var socket = socket();
+    timed.open(socket);
+    var connection = timed.require(socket);
+    connection.login(fixture().owner(), "player@example.test", "secret".toCharArray());
+
+    now.addAndGet(Duration.ofMinutes(11).toNanos());
+    connection.touch();
+    connection.login(fixture().owner(), "other@example.test", "secret".toCharArray());
+    now.addAndGet(Duration.ofMinutes(11).toNanos());
+    timed.closeIdle();
+    assertThat(connection.isLoggedIn()).isTrue();
+
+    var refused = mock(InitialGameplayLoginOwner.class);
+    var rejection = mock(InitialGameplayLoginOwner.Outcome.class);
+    when(rejection.status()).thenReturn(InitialGameplayLoginOwner.Status.CLEANUP_ACCOUNT_NO_TOKEN);
+    when(rejection.failureCode()).thenReturn(Optional.of("AUTH_INVALID_CREDENTIALS"));
+    when(refused.receive(any())).thenReturn(rejection);
+    for (int minute = 0; minute <= 10; minute++) {
+      connection.touch();
+      if (minute == 0 || minute == 9) {
+        if (logout) {
+          connection.logout();
+        } else {
+          assertThatThrownBy(
+                  () -> connection.login(refused, "other@example.test", "bad".toCharArray()))
+              .isInstanceOf(AuthenticatedDirectTextSessions.LoginRejectedException.class);
+        }
+        assertThat(connection.isLoggedIn()).isFalse();
+      }
+      timed.closeIdle();
+      if (minute < 10) verify(socket, never()).close(any());
+      now.addAndGet(Duration.ofMinutes(1).toNanos());
+    }
+    verify(socket).close(new CloseStatus(1001, "idle_timeout"));
+  }
+
   @Test
   void aConnectionThatFloodsCommandsIsRefusedUntilItsOwnAllowanceReturns() throws Exception {
     var now = new AtomicLong();
