@@ -120,6 +120,7 @@ class FirstWalkInstall:
 
     def install(self, last="walk"):
         require(last in STEPS, "Unknown step")
+        self.require_installed_checkout()
         self._finish_update()
         self._finish_restart()
         for name in STEPS[:STEPS.index(last) + 1]:
@@ -195,7 +196,10 @@ class FirstWalkInstall:
         return self.import_images()
 
     def checkout(self):
-        return self.runner(["git", "-C", str(layout.REPO), "rev-parse", "HEAD"], None).strip()
+        head = self.runner(["git", "-C", str(layout.REPO), "rev-parse", "HEAD"], None).strip()
+        dirty = self.runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=no"], None)
+        require(not dirty.strip(), "The checkout has uncommitted changes, so its images have no exact source")
+        return head
 
     def require_installed_checkout(self):
         """This tool compares the installation with the scripts, manifests and counts of its own checkout."""
@@ -208,8 +212,6 @@ class FirstWalkInstall:
         head = self.checkout()
         release = self.options.release and read_release(self.options.release)
         require(not release or release["commit"] == head, "The checkout is not on the commit that the release file names")
-        dirty = self.runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=no"], None)
-        require(not dirty.strip(), "The checkout has uncommitted changes, so its images have no exact source")
         if release:
             local = dict(release["images"])
         else:
@@ -502,6 +504,7 @@ SELECT json_build_object(
 
     def play(self):
         """Let a person on this machine log in and walk by hand until they stop it."""
+        self.require_installed_checkout()
         if self.options.service:
             self.serve()
             return
@@ -566,6 +569,7 @@ SELECT json_build_object(
 
     def restart_services(self):
         """Stop and start every service on the same volumes, then register the new processes."""
+        self.require_installed_checkout()
         self.bind()
         self._finish_update()
         self.journal.attempt("restart")  # Written first: any later command finishes a restart that was cut off.
@@ -621,6 +625,7 @@ SELECT json_build_object(
 
     def reregister(self):
         """After a PC restart every process is new. Storage first, then the services, then World's registration."""
+        self.require_installed_checkout()
         wait_until(self.bind, 300, "the cluster to answer")
         self._finish_update()
         require(self.journal.state("register") == "DONE", "Nothing was registered yet; run install again")

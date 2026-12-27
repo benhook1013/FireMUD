@@ -64,6 +64,12 @@ public class JwtUtil {
   }
 
   public Jws<Claims> parseToken(String token) {
-    return Jwts.parser().verifyWith(Keys.hmacShaKeyFor(key)).build().parseSignedClaims(token);
+    return Jwts.parser()
+        .verifyWith(Keys.hmacShaKeyFor(key))
+        .zip()
+        .clear()
+        .and()
+        .build()
+        .parseSignedClaims(token);
   }
 }

@@ -21,12 +21,15 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionReadClient;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionReadClient.AuthenticatedFinalAdmissionReadback;
@@ -66,6 +69,7 @@ import net.firedevops.firemud.common.security.GameSessionAccountDelegationRegist
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationRegistryRecord.IssuanceBinding;
 import net.firedevops.firemud.common.security.SessionContext;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.slf4j.Logger;
@@ -87,6 +91,7 @@ import tools.jackson.databind.json.JsonMapper;
  */
 public final class AccountOriginalNewBoundGameplayCredentialOwner {
   private static final long MAX_LINEAGE_READ_MILLIS = 2_000L;
+  private static final Semaphore LINEAGE_READ_SLOTS = new Semaphore(4);
   private static final long CHECK_ANSWER_MARGIN_MILLIS = 500L;
   // A timed-out read keeps its slot until connection/transaction cleanup actually finishes.
   private static final Semaphore LINEAGE_FALLBACK_SLOTS = new Semaphore(4);
@@ -609,7 +614,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
    *     or not the exact confirmed one; any other failure is unknown state
    */
   public void requireActiveLineage(OriginalNewLineage lineage) {
-    requireActiveLineage(lineage, Context.current().getDeadline());
+    requireActiveLineage(lineage, Deadline.after(MAX_LINEAGE_READ_MILLIS, TimeUnit.MILLISECONDS));
   }
 
   private void requireActiveLineage(OriginalNewLineage lineage, Deadline deadline) {
@@ -618,35 +623,39 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     Objects.requireNonNull(lineage, "Original lineage is required");
     lineageRemainingMillis(deadline);
     Genesis active =
-        inWritableSerializableTransaction(dsl -> {
-          stopWithCaller(dsl, deadline);
-          Genesis exact =
-              new AccountOriginalNewBoundGameplayIssuanceRepository(dsl)
-                  .readByLease(lineage.originalLeaseId());
-          lineageRemainingMillis(deadline);
-          requireConfirmedLineage(exact, lineage, peer);
-          UUID tenantId = uuid(stringObjectMap(exact.bindingScopeCanonicalBytes()).get("tenantId"));
-          stopWithCaller(dsl, deadline);
-          boolean authorityMatches =
-              AccountGameplayAdmissionCurrentSources.bind(dsl, workloadNamespace)
-                  .currentAuthorityMatches(exact, tenantId);
-          lineageRemainingMillis(deadline);
-          if (!authorityMatches) throw new LineageNotActiveException();
-          stopWithCaller(dsl, deadline);
-          try {
-            new AccountGameplayTokenIdentityFenceRepository(dsl)
-                .requireActiveReadback(originalNewIdentity(exact));
-          } catch (AccountGameplayTokenIdentityFenceRepository.TokenRevokedException revoked) {
-            lineageRemainingMillis(deadline);
-            throw new LineageNotActiveException();
-          }
-          lineageRemainingMillis(deadline);
-          return exact;
-        });
+        inLineageReadTransaction(
+            deadline,
+            dsl -> {
+              stopWithCaller(dsl, deadline);
+              Genesis exact =
+                  new AccountOriginalNewBoundGameplayIssuanceRepository(dsl)
+                      .readByLease(lineage.originalLeaseId());
+              lineageRemainingMillis(deadline);
+              requireConfirmedLineage(exact, lineage, peer);
+              UUID tenantId =
+                  uuid(stringObjectMap(exact.bindingScopeCanonicalBytes()).get("tenantId"));
+              stopWithCaller(dsl, deadline);
+              boolean authorityMatches =
+                  AccountGameplayAdmissionCurrentSources.bind(dsl, workloadNamespace)
+                      .currentAuthorityMatches(exact, tenantId);
+              lineageRemainingMillis(deadline);
+              if (!authorityMatches) throw new LineageNotActiveException();
+              stopWithCaller(dsl, deadline);
+              try {
+                new AccountGameplayTokenIdentityFenceRepository(dsl)
+                    .requireActiveReadback(originalNewIdentity(exact));
+              } catch (AccountGameplayTokenIdentityFenceRepository.TokenRevokedException revoked) {
+                lineageRemainingMillis(deadline);
+                throw new LineageNotActiveException();
+              }
+              lineageRemainingMillis(deadline);
+              return exact;
+            });
     lineageRemainingMillis(deadline);
-    tokenRegistry.requireExactOriginalNewActiveRecord(active);
+    tokenRegistry.requireExactOriginalNewActiveRecord(active, deadline);
     lineageRemainingMillis(deadline);
     requireContinuity(active);
+    lineageRemainingMillis(deadline);
   }
 
   /**
@@ -668,7 +677,15 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
           return new AccountOriginalNewLineageCheckRepository(dsl)
               .check(lineages, peer.uri(), nowMillis);
         });
-    return completeLineageCheck(result, this::requireActiveLineage);
+    return completeLineageCheck(
+        result,
+        (lineage, cutoff) -> {
+          long budget =
+              Math.min(
+                  TimeUnit.MILLISECONDS.toNanos(MAX_LINEAGE_READ_MILLIS),
+                  cutoff.timeRemaining(TimeUnit.NANOSECONDS));
+          requireActiveLineage(lineage, Deadline.after(budget, TimeUnit.NANOSECONDS));
+        });
   }
 
   /** Only proven answers are returned, even when an exact fallback remains blocked. */
@@ -769,6 +786,69 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     }
   }
 
+  // Pool acquisition happens before Spring invokes the transaction callback. Bound the caller's
+  // wait independently and keep a slot until even a late loan has been rolled back and returned.
+  private <T> T inLineageReadTransaction(Deadline deadline, Function<DSLContext, T> read) {
+    try (var work = Context.current().withCancellation()) {
+      var task =
+          new FutureTask<>(
+              work.wrap(() -> {
+                lineageRemainingMillis(deadline);
+                // One authority check can issue several queries. Stop before each dispatch
+                // if cancellation arrived during the preceding query.
+                return inWritableSerializableTransaction(dsl ->
+                    read.apply(
+                        dsl.configuration()
+                            .deriveAppending(
+                                ExecuteListener.onExecuteStart(
+                                    ignored -> lineageRemainingMillis(deadline)))
+                            .dsl()));
+              }));
+      Context.CancellationListener cancel = ignored -> task.cancel(true);
+      work.addListener(cancel, Runnable::run);
+      try {
+        startLineageRead(task);
+        T result = task.get(lineageRemainingMillis(deadline), TimeUnit.MILLISECONDS);
+        lineageRemainingMillis(deadline);
+        return result;
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw unavailable();
+      } catch (CancellationException | TimeoutException stopped) {
+        throw unavailable();
+      } catch (ExecutionException failed) {
+        if (failed.getCause() instanceof Error error) throw error;
+        lineageRemainingMillis(deadline);
+        if (failed.getCause() instanceof LineageNotActiveException inactive) throw inactive;
+        throw unavailable();
+      } finally {
+        work.removeListener(cancel);
+        // Interrupt a blocked pool borrow, including when only the local two-second cap expired.
+        task.cancel(true);
+      }
+    }
+  }
+
+  private static void startLineageRead(FutureTask<?> task) {
+    if (!LINEAGE_READ_SLOTS.tryAcquire()) throw unavailable();
+    try {
+      Thread.ofPlatform()
+          .daemon(true)
+          .inheritInheritableThreadLocals(false)
+          .name("account-lineage-read")
+          .start(() -> {
+            try {
+              task.run();
+            } finally {
+              LINEAGE_READ_SLOTS.release();
+            }
+          });
+    } catch (RuntimeException | Error failed) {
+      LINEAGE_READ_SLOTS.release();
+      throw failed;
+    }
+  }
+
   private void requireConfirmedLineage(
       Genesis exact, OriginalNewLineage lineage, GrpcPeerIdentity peer) {
     if (exact == null
@@ -802,23 +882,42 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
   }
 
   /** A caller that stopped waiting must not leave this read holding a connection on a lock. */
-  static void stopWithCaller(DSLContext dsl) {
-    stopWithCaller(dsl, Context.current().getDeadline());
+  private static void stopWithCaller(DSLContext dsl) {
+    stopWithCaller(dsl, Deadline.after(MAX_LINEAGE_READ_MILLIS, TimeUnit.MILLISECONDS));
   }
 
-  private static void stopWithCaller(DSLContext dsl, Deadline deadline) {
+  // One source stage can run several statements while retaining the Account lock. Preserve
+  // stricter limits and rearm a running PostgreSQL transaction timer only to shorten it.
+  static final String LINEAGE_TIMEOUT_SQL =
+      """
+      SELECT CASE
+        WHEN setting::bigint = 0 THEN set_config(name, millis::text, true)
+        WHEN name = 'statement_timeout' THEN set_config(name, LEAST(setting::bigint, millis)::text, true)
+        WHEN setting::bigint - EXTRACT(EPOCH FROM clock_timestamp() - transaction_timestamp()) * 1000 > millis
+          THEN CASE WHEN set_config(name, '0', true) = '0'
+            THEN set_config(name, millis::text, true)
+          END
+        ELSE setting
+      END
+      FROM pg_settings CROSS JOIN (SELECT ?::bigint AS millis) budget
+      WHERE name IN ('statement_timeout', 'transaction_timeout')
+      """;
+
+  static void stopWithCaller(DSLContext dsl, Deadline deadline) {
     long remainingMillis = lineageRemainingMillis(deadline);
-    dsl.fetch("SELECT set_config('statement_timeout', ?, true)", remainingMillis + "ms");
+    dsl.fetch(LINEAGE_TIMEOUT_SQL, remainingMillis);
     // Cancellation can arrive while the timeout statement itself is in progress.
     lineageRemainingMillis(deadline);
   }
 
-  private static long lineageRemainingMillis(Deadline deadline) {
-    if (Context.current().isCancelled()) throw unavailable();
-    long remainingMillis =
-        deadline == null
-            ? MAX_LINEAGE_READ_MILLIS
-            : Math.min(MAX_LINEAGE_READ_MILLIS, deadline.timeRemaining(TimeUnit.MILLISECONDS));
+  private static long lineageRemainingMillis(Deadline operationDeadline) {
+    var caller = Context.current();
+    if (caller.isCancelled()) throw unavailable();
+    var deadline = caller.getDeadline();
+    long remainingMillis = operationDeadline.timeRemaining(TimeUnit.MILLISECONDS);
+    if (deadline != null) {
+      remainingMillis = Math.min(remainingMillis, deadline.timeRemaining(TimeUnit.MILLISECONDS));
+    }
     if (remainingMillis <= 0L) throw unavailable();
     return remainingMillis;
   }

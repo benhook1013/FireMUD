@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -25,6 +26,8 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.account.v1.IssueDirectTextConnectScopeResponse;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
@@ -119,7 +122,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
       var namespace = identity.playableStateNamespaceId();
       when(open.tenantId()).thenReturn(tenant);
       when(open.playableStateNamespaceId()).thenReturn(namespace);
-      issuerRead().thenReturn(open);
+      doReturn(open).when(issuer).readExistingOpen(eq(issuerOperation), any(), any());
     }
 
     Fixture() {
@@ -1075,6 +1078,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
     int players = 6;
     var running = new AtomicInteger();
     var most = new AtomicInteger();
+    var bothEntered = new CountDownLatch(2);
     try (var together = java.util.concurrent.Executors.newFixedThreadPool(players)) {
       var completed = new java.util.ArrayList<java.util.concurrent.Future<Boolean>>();
       for (int player = 0; player < players; player++) {
@@ -1084,9 +1088,17 @@ class OrdinaryGameplayAdmissionOwnerTest {
                     10_000L,
                     () -> {
                       most.accumulateAndGet(running.incrementAndGet(), Math::max);
-                      java.util.concurrent.locks.LockSupport.parkNanos(20_000_000L);
-                      running.decrementAndGet();
-                      return true;
+                      try {
+                        bothEntered.countDown();
+                        assertThat(bothEntered.await(5, TimeUnit.SECONDS)).isTrue();
+                        return true;
+                      } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(
+                            "Interrupted while waiting for both turns", interrupted);
+                      } finally {
+                        running.decrementAndGet();
+                      }
                     })));
       }
       for (var completion : completed) assertThat(completion.get()).isTrue();

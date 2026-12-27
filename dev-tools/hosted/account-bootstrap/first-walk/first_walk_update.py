@@ -84,6 +84,7 @@ def update(tool, release):
         where = positions(tool.cluster)  # Nobody can move any more, or before the check below: ``play`` is closed.
         tool.cluster.stop(*layout.BACKING)
         tool.cluster.copy_data()
+        tool.journal.mark_update_copy()
         tool.out("update: starting the new version")
         delete(tool.cluster, replaced)
         tool.apply_objects(objects, force=True)  # Also over a setting that somebody changed by hand.
@@ -212,7 +213,10 @@ def put_back(tool):
         tool.cluster.stop(layout.WORLD)
         tool.stop_services()
         tool.cluster.stop(*layout.BACKING)
-        if tool.cluster.has_copy():
+        copied = tool.cluster.has_copy()
+        require(copied or not tool.journal.update_copy_required(),
+                "The required update copy is missing. Keep the services stopped and recover the copy first")
+        if copied:
             before = json.loads((tool.folder / _BEFORE).read_bytes())
             tool.cluster.copy_back()
             delete(tool.cluster, [*before["added"], *before["replaced"]])
@@ -220,7 +224,7 @@ def put_back(tool):
             # The copy was made after the revocation, so the old database says revoked too.
             tool.journal.registration = None
         tool.cluster.start(*layout.BACKING)
-        if tool.cluster.has_copy():
+        if copied:
             mark_restored(tool.cluster)
         tool.start_services()
     tool.journal.finish(STEP, {"putBack": True})

@@ -4,6 +4,7 @@ import java.util.UUID;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.gamesession.region.PostgresRegionCommands;
@@ -64,13 +65,16 @@ public final class RegionalPlay {
   }
 
   public RegionPlayerCommands open(
-      OrdinaryGameplayAdmissionOwner.Admitted admitted, BooleanSupplier current) {
+      OrdinaryGameplayAdmissionOwner.Admitted admitted,
+      BooleanSupplier current,
+      Consumer<Address> opening) {
     return open(
         admitted.binding(),
         admitted.realmId(),
         admitted.requestId(),
         admitted.observedRoom(),
-        current);
+        current,
+        opening);
   }
 
   RegionPlayerCommands open(
@@ -78,7 +82,8 @@ public final class RegionalPlay {
       UUID realm,
       UUID request,
       long room,
-      BooleanSupplier current) {
+      BooleanSupplier current,
+      Consumer<Address> opening) {
     var identity = binding.identity();
     var player =
         PlayerExecutionContext.newBuilder()
@@ -110,6 +115,8 @@ public final class RegionalPlay {
     var address =
         roster.address(owner, identity.sessionId(), binding.bindingGeneration().toString());
     Supplier<RegionOwner> refresh = () -> roster.owner(region, epoch).orElseThrow();
+    // The connection must be able to end this exact binding even if the commit reply is lost.
+    opening.accept(address);
     var resumed =
         commands.open(
             owner,

@@ -4091,6 +4091,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .isEmpty();
     var from = startingLocation.location();
     var initialRead = locationClient.readCurrentPlacedPlayerLocation(placement);
+    var initialRegion = locationClient.readInitialPlayerLocationRegion(placement);
+    assertThat(initialRegion.getObservedRuntimeRoomKey()).isEqualTo(from.roomInstanceId());
+    assertThat(initialRegion.getOperationalRegionUuid()).isEqualTo(regionId.toString());
     assertThat(initialRead.getRoomInstance().getRoomInstanceId())
         .isEqualTo("R-" + from.roomInstanceId());
     assertThat(initialRead.getOperationalRegionUuid()).isEqualTo(regionId.toString());
@@ -4229,6 +4232,11 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     assertThat(currentRead.getRoomInstance().getRoomInstanceId())
         .isEqualTo("R-" + current.roomInstanceId());
     assertThat(currentRead.getLocationVersion()).isEqualTo(current.version());
+    var movedRegion = locationClient.readInitialPlayerLocationRegion(placement);
+    assertThat(movedRegion.getObservedRuntimeRoomKey()).isEqualTo(current.roomInstanceId());
+    assertThat(movedRegion.getOperationalRegionUuid()).isEqualTo(regionId.toString());
+    assertThat(movedRegion.getPlacementResult().toByteArray())
+        .containsExactly(initialRegion.getPlacementResult().toByteArray());
     assertThat(
             CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), command)
                 .applied())

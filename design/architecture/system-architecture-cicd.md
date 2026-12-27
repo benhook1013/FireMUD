@@ -72,6 +72,16 @@ The optional Validation Summary publishes from a trusted default-branch completi
 
 The optional [PR LOC Report](../../.github/workflows/pr-loc-report.yml) is also a trusted default-branch callback after `CI — Validation` completes. It takes the PR number, base, and head from the `ci.yml` run's canonical title and checks GitHub's native PR association, as Validation Summary does, and acts only on an open, same-repository, non-Renovate PR that still has that exact base and head and on a run that was not metadata-only. It rewrites only the marked LOC section of the PR body with `dev-tools/maintenance/cloc-report.py`, which rechecks that the PR is open on the same refs, base, head, and body and skips while CodeRabbit shows a review in progress (status, check run, or processing comment) immediately before the edit. It skips when metadata inside a complete marked section already matches the head and base. GitHub's body update has no atomic precondition, so the edit is best effort. Each source CI run has its own concurrency group, so callbacks for different runs never cancel each other; a rerun attempt of the same run may replace that run's still-pending callback. Its `GITHUB_TOKEN` edit starts no workflow runs, so it never creates metadata-only gate runs. It is not a gate and adds no check to the PR head.
 
+### Required database tests
+
+The [module runner](../../.github/scripts/run-gradle-module-checks.sh) requires fresh integration test results for Game Design, Logging and Social. It clears the module's generated JUnit XML, disables build and configuration caches and forces `integrationTest --rerun`. After a successful full check, it calls the [test result inspector](../../dev-tools/validation/inspect-test-results.sh) with `--strict --require-suite ... --require-case ...`. Missing, duplicate, malformed, empty, skipped, failed or errored required suites or cases fail the check. An old report or a task with no sources cannot pass it.
+
+- Game Design must exercise version asset publication with PostgreSQL and MinIO, including retry after a lost acknowledgement.
+- Logging must run the moderation V1003 and report V1008 UUID migration suites.
+- Social must run the UUID migration cases for every retained table, empty storage and concurrent writers.
+
+These checks supplement Gradle's exit status. They cover the named cases only and establish neither live activation nor support for other capabilities. Ordinary inspector runs are diagnostic only.
+
 ### Pull Request Runtime And Preview Chain
 
 | Workflow | Execution context | Responsibility | What its GitHub run means |

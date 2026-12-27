@@ -73,6 +73,7 @@ public final class RegionPlayerLook {
 
   public enum Pending implements Outcome {
     WAIT,
+    WAIT_INHERITED,
     STEP_UNDER_WAY,
     STOPPED
   }
@@ -118,7 +119,7 @@ public final class RegionPlayerLook {
         dsl.resultQuery(
                 """
                 SELECT r.state, r.last_tick, r.world_work_tick, r.entity_work_tick, a.last_settled_sequence,
-                       prior.sealed, prior.first_step
+                       prior.sealed, prior.first_step, prior.inherited
                 FROM gs_command_region r
                 JOIN gs_command_actor a USING (tenant_id, game_instance_id, region_id, region_epoch)
                 JOIN gs_command_session s ON s.tenant_id = a.tenant_id AND s.game_instance_id = a.game_instance_id
@@ -126,6 +127,8 @@ public final class RegionPlayerLook {
                   AND s.binding_generation = a.open_binding_generation
                 CROSS JOIN LATERAL (
                   SELECT bool_or(c.state = 'IN_BATCH') AS sealed,
+                         bool_or(c.session_id <> s.session_id OR c.binding_generation <> s.binding_generation
+                                 OR c.front_end_generation <> s.front_end_generation) AS inherited,
                          min(c.first_tick) FILTER (WHERE c.state = 'WAITING') AS first_step
                   FROM gs_region_command c
                   WHERE c.tenant_id = a.tenant_id AND c.game_instance_id = a.game_instance_id
@@ -170,7 +173,10 @@ public final class RegionPlayerLook {
     if (first != null) steps.add(new PrecedingStep(Step.WAITING, first));
     LookDecision decision =
         CommandTransitions.look(steps, Math.incrementExact(tick), deadline.isExpired());
-    if (decision == LookDecision.WAIT) return Pending.WAIT;
+    if (decision == LookDecision.WAIT)
+      return Boolean.TRUE.equals(row.get("inherited", Boolean.class))
+          ? Pending.WAIT_INHERITED
+          : Pending.WAIT;
     if (decision == LookDecision.STEP_UNDER_WAY) return Pending.STEP_UNDER_WAY;
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
 
