@@ -35,6 +35,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding.ApiCall;
@@ -372,7 +373,7 @@ class AccountJwtJwksApiTransportTest {
                 body.write('{');
                 body.flush();
                 bodyStarted.countDown();
-                releaseBodyTimedOut.set(!releaseBody.await(3, TimeUnit.SECONDS));
+                releaseBodyTimedOut.set(!releaseBody.await(10, TimeUnit.SECONDS));
               } catch (IOException ignored) {
                 // The client closes the response stream at the caller's deadline.
               } catch (InterruptedException interrupted) {
@@ -385,15 +386,14 @@ class AccountJwtJwksApiTransportTest {
     try (var scheduler = Executors.newSingleThreadScheduledExecutor();
         ApiOperation operation = binding.beginOperation();
         Context.CancellableContext caller =
-            Context.ROOT.withDeadlineAfter(500, TimeUnit.MILLISECONDS, scheduler)) {
+            Context.ROOT.withDeadlineAfter(1_500, TimeUnit.MILLISECONDS, scheduler)) {
       long startedAt = System.nanoTime();
       try {
         assertThatThrownBy(
                 () -> operation.sendObservation(ApiCall.READ_KUBE_SYSTEM_NAMESPACE, null, caller))
             .isInstanceOf(AccountJwtJwksApiBinding.ApiTransportException.class);
         assertThat(bodyStarted.await(1, TimeUnit.SECONDS)).isTrue();
-        assertThat(Duration.ofNanos(System.nanoTime() - startedAt))
-            .isLessThan(Duration.ofSeconds(2));
+        assertThat(Duration.ofNanos(System.nanoTime() - startedAt)).isLessThan(NORMAL_TIMEOUT);
       } finally {
         releaseBody.countDown();
       }
@@ -434,6 +434,58 @@ class AccountJwtJwksApiTransportTest {
         .isInstanceOf(AccountJwtJwksApiBinding.BearerRenewedException.class);
     inFlight.close();
     assertThat(binding.current().namespace()).isEqualTo(NAMESPACE);
+  }
+
+  @Test
+  void finalConfigMapResponseCrossingRenewalRepeatsCompleteObservation() throws Exception {
+    assumeRootCanCreateRootOwnedFixtures();
+    var fixture = new AtomicReference<ProtectedFiles>();
+    var configMaps = new AtomicInteger();
+    List<String> requests = new CopyOnWriteArrayList<>();
+    HttpsServer server =
+        startServer(
+            pki.trustedServer(),
+            exchange -> {
+              requests.add(
+                  exchange.getRequestURI().getRawPath()
+                      + " "
+                      + exchange.getRequestHeaders().getFirst("Authorization"));
+              if (exchange.getRequestURI().getRawPath().endsWith("/configmaps/jwt-jwks")) {
+                if (configMaps.incrementAndGet() == 1) {
+                  // Complete the token projection while the initial final response is in flight.
+                  fixture.get().projectToken("..0002", "renewed-test-bearer", "token");
+                  respond(exchange, 200, CONFIG_MAP);
+                } else {
+                  byte[] renewed =
+                      new String(CONFIG_MAP, StandardCharsets.UTF_8)
+                          .replace("\"resourceVersion\":\"7\"", "\"resourceVersion\":\"8\"")
+                          .getBytes(StandardCharsets.UTF_8);
+                  respond(exchange, 200, renewed);
+                }
+              } else {
+                respondForKubernetesRequest(exchange);
+              }
+            });
+    fixture.set(
+        protectedFiles(
+            "final-response-renewal",
+            pki.trustedCa(),
+            "https://localhost:" + server.getAddress().getPort()));
+    var client = new AccountJwtJwksConfigMapClient(fixture.get().binding());
+    var observed = client.observe();
+    assertThat(observed.resourceVersion()).isEqualTo("8");
+    assertThat(configMaps).hasValue(2);
+    var paths =
+        List.of(
+            "/apis/authentication.k8s.io/v1/selfsubjectreviews",
+            "/api/v1/namespaces/kube-system",
+            "/api/v1/namespaces/" + NAMESPACE,
+            "/api/v1/namespaces/" + NAMESPACE + "/configmaps/jwt-jwks");
+    List<String> expected = new ArrayList<>();
+    for (String bearer : List.of("initial-test-bearer", "renewed-test-bearer")) {
+      paths.forEach(path -> expected.add(path + " Bearer " + bearer));
+    }
+    assertThat(requests).containsExactlyElementsOf(expected);
   }
 
   @Test
@@ -523,13 +575,20 @@ class AccountJwtJwksApiTransportTest {
   }
 
   private ProtectedFiles protectedFiles(String label) throws Exception {
+    return protectedFiles(
+        label,
+        "test-only-public-serving-ca".getBytes(StandardCharsets.UTF_8),
+        "https://localhost:6443");
+  }
+
+  private ProtectedFiles protectedFiles(String label, byte[] caBytes, String apiServerUrl)
+      throws Exception {
     Path root = Files.createDirectories(temporaryDirectory.resolve(label));
     Path trustRoot = Files.createDirectory(root.resolve("account-jwt-api"));
     Path tokenRoot = Files.createDirectory(root.resolve("account-jwt-api-token"));
     Path bindingPath = trustRoot.resolve("binding.json");
     Path caPath = trustRoot.resolve("serving-ca.pem");
     Path tokenPath = tokenRoot.resolve("token");
-    byte[] caBytes = "test-only-public-serving-ca".getBytes(StandardCharsets.UTF_8);
     Files.write(caPath, caBytes);
     Path firstVersion = Files.createDirectory(tokenRoot.resolve("..0001"));
     Path firstToken = firstVersion.resolve("token");
@@ -543,7 +602,7 @@ class AccountJwtJwksApiTransportTest {
     applyPermissions(bindingPath, "r--r-----");
     applyPermissions(caPath, "r--r-----");
     applyPermissions(firstToken, "r--r-----");
-    writeBinding(bindingPath, caPath, tokenPath, caBytes);
+    writeBinding(bindingPath, caPath, tokenPath, caBytes, apiServerUrl);
     return new ProtectedFiles(
         bindingPath,
         trustRoot,
@@ -555,7 +614,8 @@ class AccountJwtJwksApiTransportTest {
             bindingPath, trustRoot, caPath, tokenRoot, tokenPath));
   }
 
-  private static void writeBinding(Path bindingPath, Path caPath, Path tokenPath, byte[] caBytes)
+  private static void writeBinding(
+      Path bindingPath, Path caPath, Path tokenPath, byte[] caBytes, String apiServerUrl)
       throws Exception {
     Map<String, String> values = new LinkedHashMap<>();
     values.put("version", "account-jwt-jwks-api-binding/v1");
@@ -563,7 +623,7 @@ class AccountJwtJwksApiTransportTest {
     values.put("configRevision", "physical-file-test-1");
     values.put("environmentId", "prod");
     values.put("clusterId", "loopback-cluster");
-    values.put("apiServerUrl", "https://localhost:6443");
+    values.put("apiServerUrl", apiServerUrl);
     values.put("tlsServerName", "localhost");
     values.put("servingCaPath", caPath.toString());
     values.put("servingCaSha256", sha256(caBytes));

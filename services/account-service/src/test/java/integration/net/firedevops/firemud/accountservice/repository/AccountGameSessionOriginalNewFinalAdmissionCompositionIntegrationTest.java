@@ -307,8 +307,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               .gs
               .dsl()
               .fetchSingle(
-                  "SELECT state,physical_marker_installed FROM game_session_original_new_capacity_origin"
-                      + " WHERE admission_attempt_id=?",
+                  "SELECT state,physical_marker_installed FROM"
+                      + " game_session_original_new_capacity_origin WHERE admission_attempt_id=?",
                   session.capacityRequest.admissionAttemptId());
       assertThat(origin.get("state", String.class)).isEqualTo("OPEN");
       assertThat(origin.get("physical_marker_installed", Boolean.class)).isFalse();
@@ -759,7 +759,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(read.authoritativeStateDigest()).isEqualTo(execution.candidateDigest());
       var usage =
           session.dsl.fetchSingle(
-              "SELECT held_units,used_units FROM account_tenant_capacity_usage WHERE tenant_uuid=? AND owner_service='game-session-service'",
+              "SELECT held_units,used_units FROM account_tenant_capacity_usage WHERE tenant_uuid=?"
+                  + " AND owner_service='game-session-service'",
               request.identity().tenantId());
       assertThat(usage.get("held_units", Long.class)).isOne();
       assertThat(usage.get("used_units", Long.class)).isZero();
@@ -1200,7 +1201,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(session.complete()).isEqualTo(first);
       var usage =
           session.dsl.fetchSingle(
-              "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid = ? AND owner_service = 'game-session-service'",
+              "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid ="
+                  + " ? AND owner_service = 'game-session-service'",
               result.identity().tenantId());
       assertThat(usage.get("held_units", Long.class)).isZero();
       assertThat(usage.get("used_units", Long.class)).isOne();
@@ -1218,8 +1220,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                 .gs
                 .dsl()
                 .execute(
-                    "UPDATE game_session_admitted_teardown_retry SET next_try_at=LEAST(next_try_at, statement_timestamp())"
-                        + " WHERE transition_id=? AND duty=?",
+                    "UPDATE game_session_admitted_teardown_retry SET next_try_at=LEAST(next_try_at,"
+                        + " statement_timestamp()) WHERE transition_id=? AND duty=?",
                     transition,
                     duty))
         .isOne();
@@ -1247,7 +1249,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         assertThat(session.gs.prepareReturningAdmission("after-recovery").generation())
             .isGreaterThan(session.gs.generation());
         System.out.printf(
-            "Recovered logout intent, 5000 outstanding FINALs (controlled lookup only), %s %.2f ms%n",
+            "Recovered logout intent, 5000 outstanding FINALs (controlled lookup only), %s %.2f"
+                + " ms%n",
             bounded ? "bounded" : "baseline", elapsed / 1e6);
       }
     }
@@ -1296,9 +1299,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(session.gs.isRegionTopologyReadable(first.transitionId())).isTrue();
       assertThat(session.gs.servingIndexImage()).isEmpty();
       assertThat(resumed.resumeUnfinished()).isZero();
+      assertThat(resumed.resumeReceiptDelivery()).isZero();
       assertThat(receipts).hasSize(1);
       dueAgain(session, first.transitionId(), "RECEIPT");
-      assertThat(resumed.resumeUnfinished()).isOne();
+      assertThat(resumed.resumeReceiptDelivery()).isOne();
       assertThat(receipts).hasSize(2);
       assertThat(receipts.get(1)).isEqualTo(receipts.get(0));
       assertThat(session.capacityUnits()).containsExactly(1L, 0L);
@@ -1333,7 +1337,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                       net.firedevops.firemud.gamesession.OperationDeadline.start(
                           CLOCK, CLOCK.millis() + 10_000L));
       dueAgain(session, first.transitionId(), "RECEIPT");
-      assertThat(session.gs.teardown(account, CLOCK, true).resumeUnfinished()).isZero();
+      var receiptOwner = session.gs.teardown(account, CLOCK, true);
+      assertThat(receiptOwner.resumeUnfinished()).isZero();
+      assertThat(session.teardownState(first.transitionId())).isEqualTo("TERMINAL");
+      assertThat(receiptOwner.resumeReceiptDelivery()).isZero();
       assertThat(session.teardownState(first.transitionId())).isEqualTo("RETIRED");
       assertNoRetry(session, first.transitionId());
       assertThat(session.capacityUnits()).containsExactly(1L, 0L);
@@ -1357,7 +1364,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               session
                   .dsl
                   .fetchSingle(
-                      "SELECT count(*) FROM account_tenant_capacity_reservations WHERE state = 'FINALIZED'")
+                      "SELECT count(*) FROM account_tenant_capacity_reservations WHERE state ="
+                          + " 'FINALIZED'")
                   .get(0, Long.class))
           .isOne();
 
@@ -1372,7 +1380,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(session.gs.teardown(account, CLOCK, true).resumeUnfinished()).isZero();
       assertThat(second.physicalSession()).containsExactly(returnedSession);
       var later = Clock.offset(CLOCK, Duration.ofHours(1));
-      assertThat(session.gs.teardown(account, later, true).resumeUnfinished()).isZero();
+      var expiry = session.gs.teardown(account, later, true);
+      assertThat(expiry.resumeUnfinished()).isZero();
+      assertThat(session.teardownState(returned.transitionId())).isEqualTo("TERMINAL");
+      assertThat(expiry.resumeReceiptDelivery()).isZero();
       assertThat(session.teardownState(returned.transitionId())).isEqualTo("RETIRED");
       assertNoRetry(session, returned.transitionId());
       assertThat(session.gs.servingIndexImage()).isEmpty();
@@ -1411,8 +1422,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .isInstanceOf(RuntimeException.class);
 
       var later = Clock.offset(CLOCK, Duration.ofHours(1));
-      assertThat(session.gs.teardown(session.accountRetirement(), later, true).resumeUnfinished())
-          .isZero();
+      var expiry = session.gs.teardown(session.accountRetirement(), later, true);
+      assertThat(expiry.resumeUnfinished()).isZero();
+      assertThat(session.teardownState(session.gs.decisionId())).isEqualTo("TERMINAL");
+      assertThat(expiry.resumeReceiptDelivery()).isZero();
       assertThat(session.teardownState(session.gs.decisionId())).isEqualTo("RETIRED");
       assertThat(session.gs.servingIndexImage()).isEmpty();
       assertThat(session.capacityUnits()).containsExactly(0L, 0L);
@@ -1870,7 +1883,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               .gs
               .dsl()
               .fetchSingle(
-                  "SELECT status, original_new_final_session_sha256 FROM game_session_canonical_binding_transition WHERE transition_id = ?",
+                  "SELECT status, original_new_final_session_sha256 FROM"
+                      + " game_session_canonical_binding_transition WHERE transition_id = ?",
                   session.gs.decisionId());
       assertThat(transition.get("status", String.class)).isEqualTo("PROVISIONAL");
       assertThat(transition.get("original_new_final_session_sha256", String.class)).isNull();
@@ -1879,7 +1893,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                   .gs
                   .dsl()
                   .fetchSingle(
-                      "SELECT status FROM game_session_original_new_capacity_execution WHERE transition_id = ?",
+                      "SELECT status FROM game_session_original_new_capacity_execution WHERE"
+                          + " transition_id = ?",
                       session.gs.decisionId())
                   .get(0, String.class))
           .isEqualTo("AUTHORIZED");
@@ -1889,7 +1904,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(reservation.state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
       var usage =
           session.dsl.fetchSingle(
-              "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid = ? AND owner_service = 'game-session-service'",
+              "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid ="
+                  + " ? AND owner_service = 'game-session-service'",
               reservation.identity().tenantId());
       assertThat(usage.get("held_units", Long.class)).isOne();
       assertThat(usage.get("used_units", Long.class)).isZero();
@@ -1930,7 +1946,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(beforeFence.capacityRearmFence()).isEqualTo(reservation.capacityRearmFence());
       var unresolvedUsage =
           session.dsl.fetchSingle(
-              "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid = ? AND owner_service = 'game-session-service'",
+              "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid ="
+                  + " ? AND owner_service = 'game-session-service'",
               reservation.identity().tenantId());
       assertThat(unresolvedUsage.get("held_units", Long.class)).isOne();
       assertThat(unresolvedUsage.get("used_units", Long.class)).isZero();
@@ -1992,7 +2009,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
       var settledUsage =
           session.dsl.fetchSingle(
-              "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid = ? AND owner_service = 'game-session-service'",
+              "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid ="
+                  + " ? AND owner_service = 'game-session-service'",
               reservation.identity().tenantId());
       assertThat(settledUsage.get("held_units", Long.class)).isZero();
       assertThat(settledUsage.get("used_units", Long.class)).isOne();
@@ -2004,7 +2022,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               session
                   .dsl
                   .fetchSingle(
-                      "SELECT count(*) FROM account_tenant_capacity_recovery_evidence WHERE admission_attempt_id = ?",
+                      "SELECT count(*) FROM account_tenant_capacity_recovery_evidence WHERE"
+                          + " admission_attempt_id = ?",
                       reservation.admissionAttemptId())
                   .get(0, Long.class))
           .isEqualTo(2L);
@@ -2023,9 +2042,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .isOne();
       var committedEvidence =
           session.dsl.fetchSingle(
-              "SELECT canonical_readback, readback_digest FROM account_tenant_capacity_recovery_evidence"
-                  + " WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?"
-                  + " AND admission_attempt_id = ? AND outcome = 'COMMITTED'",
+              "SELECT canonical_readback, readback_digest FROM"
+                  + " account_tenant_capacity_recovery_evidence WHERE tenant_uuid = ? AND"
+                  + " request_id = ? AND admission_id = ? AND admission_attempt_id = ? AND outcome"
+                  + " = 'COMMITTED'",
               reservation.identity().tenantId(),
               reservation.identity().requestId(),
               reservation.identity().admissionId(),
@@ -2062,7 +2082,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                   .gs
                   .dsl()
                   .fetchSingle(
-                      "SELECT status, original_new_final_session_sha256 FROM game_session_canonical_binding_transition WHERE transition_id = ?",
+                      "SELECT status, original_new_final_session_sha256 FROM"
+                          + " game_session_canonical_binding_transition WHERE transition_id = ?",
                       session.gs.decisionId())
                   .get("status", String.class))
           .isEqualTo("PROVISIONAL");
@@ -2874,9 +2895,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       reservation.requireBinding(request);
       var retained =
           session.dsl.fetchSingle(
-              "SELECT reservation_id, reservation_fence, admission_attempt_id, mutation_digest"
-                  + " FROM account_tenant_capacity_reservations WHERE tenant_uuid=? AND request_id=?"
-                  + " AND admission_id=?",
+              "SELECT reservation_id, reservation_fence, admission_attempt_id, mutation_digest FROM"
+                  + " account_tenant_capacity_reservations WHERE tenant_uuid=? AND request_id=? AND"
+                  + " admission_id=?",
               request.identity().tenantId(),
               request.identity().requestId(),
               request.identity().admissionId());
@@ -4490,7 +4511,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private java.util.List<Long> capacityUnits() {
       var usage =
           dsl.fetchSingle(
-              "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid = ? AND owner_service = 'game-session-service'",
+              "SELECT held_units, used_units FROM account_tenant_capacity_usage WHERE tenant_uuid ="
+                  + " ? AND owner_service = 'game-session-service'",
               capacityRequest.identity().tenantId());
       return java.util.List.of(
           usage.get("held_units", Long.class), usage.get("used_units", Long.class));
@@ -4585,7 +4607,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private String teardownState(UUID transitionId) {
       return gs.dsl()
           .fetchSingle(
-              "SELECT state FROM game_session_original_new_admitted_teardown WHERE transition_id = ?",
+              "SELECT state FROM game_session_original_new_admitted_teardown WHERE transition_id ="
+                  + " ?",
               transitionId)
           .get(0, String.class);
     }

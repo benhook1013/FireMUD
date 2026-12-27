@@ -86,6 +86,9 @@ firemud:
           path-pattern: /auth/bootstrap/join
         - method: POST
           path-pattern: /auth/connect-token
+        # This exact handler verifies bootstrap ownership and retained logout retries itself.
+        - method: POST
+          path-pattern: /auth/logout
         - method: POST
           path-pattern: /auth/request-password-reset
         - method: POST
