@@ -18,6 +18,7 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerati
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
 import net.firedevops.firemud.accountservice.repository.AccountCanonicalRuntimeMembershipSnapshotRepository;
 import net.firedevops.firemud.accountservice.repository.AccountConnectIssuanceFenceCaptureRepository;
+import net.firedevops.firemud.accountservice.repository.AccountConnectIssuanceFenceEvidence;
 import net.firedevops.firemud.accountservice.repository.AccountConnectTokenIssuanceRepository;
 import net.firedevops.firemud.accountservice.repository.AccountConnectTokenIssuanceRepository.Envelope;
 import net.firedevops.firemud.accountservice.repository.AccountConnectTokenIssuanceRepository.Operation;
@@ -49,6 +50,10 @@ public final class AccountConnectTokenIssuanceOwner {
   private static final String ISSUER = "firemud-account-service";
   private static final String EVIDENCE_SCHEMA = "connect-token-issuance-evidence/v1";
   private static final String BINDING_SCHEMA = "connect-token-response-binding/v1";
+  private static final String JOIN_REQUIRED = "JOIN_REQUIRED";
+  private static final String JOIN_REQUIRED_MESSAGE =
+      "Join the selected world before discovering characters";
+  private static final String FAILURE_SCHEMA = "connect-token-join-required/v1";
 
   private final AccountRepository accounts;
   private final AccountConnectTokenIssuanceRepository operations;
@@ -99,20 +104,8 @@ public final class AccountConnectTokenIssuanceOwner {
   public ConnectTokenResult issue(
       CanonicalJoinScopeV2 scope, String requestId, Runnable beforeExposure) {
     Objects.requireNonNull(beforeExposure);
-    if (TransactionSynchronizationManager.isActualTransactionActive()
-        || TransactionSynchronizationManager.isSynchronizationActive()) {
-      throw new AuthenticationException(
-          "AUTH_UNAVAILABLE", "Connect-token issuance requires no ambient SQL transaction");
-    }
-    final Lookup request;
-    try {
-      request =
-          ConnectTokenRequestFingerprint.lookup(
-              scope.accountId(), scope.tenantId(), scope.connectScopeId(), requestId);
-    } catch (IllegalArgumentException malformed) {
-      throw new AuthenticationException(
-          "INVALID_ARGUMENT", "One bounded connect request ID is required", malformed);
-    }
+    requireNoAmbientTransaction();
+    Lookup request = lookup(scope, requestId);
     long replayFence = readiness.requireOpenFence();
     try {
       Claimed claimed =
@@ -152,9 +145,174 @@ public final class AccountConnectTokenIssuanceOwner {
     return result;
   }
 
+  /** Authenticate an exact retained refusal before re-evaluating mutable membership. */
+  public void replayJoinRequired(CanonicalJoinScopeV2 scope, String requestId) {
+    requireNoAmbientTransaction();
+    Lookup request = lookup(scope, requestId);
+    try {
+      transaction.executeWithoutResult(status -> {
+        lockAccount(request);
+        operations.findLocked(request).ifPresent(operation -> requireNotFailed(operation, request));
+      });
+    } catch (AuthenticationException outcome) {
+      throw outcome;
+    } catch (RuntimeException unavailable) {
+      throw unavailable(unavailable);
+    }
+  }
+
+  /** Called only after the authenticated caller's JOIN_REQUIRED authority check rolled back. */
+  public AuthenticationException recordJoinRequired(CanonicalJoinScopeV2 scope, String requestId) {
+    requireNoAmbientTransaction();
+    Lookup request = lookup(scope, requestId);
+    try {
+      return Objects.requireNonNull(
+          transaction.execute(status -> {
+            lockAccount(request);
+            Operation operation = operations.claim(request);
+            requireNotFailed(operation, request);
+            if (!"PENDING".equals(operation.status())) {
+              // An overlapping completed issuance cannot be replaced by this earlier observation.
+              throw new IllegalStateException("Connect request already ended");
+            }
+            if (!clock.instant().isBefore(operation.recoveryExpiresAt())) throw expired();
+            IssuanceFence current =
+                sources
+                    .readCurrentIssuerAccountSources(ISSUER, request.accountId())
+                    .issuanceFence();
+            var captured = fences.capture(operation.operationId(), request, current);
+            byte[] evidence = failureEvidence(operation, request, captured);
+            byte[] response = failureResponse();
+            try {
+              var sealed =
+                  cryptography.encrypt(
+                      failureBinding(operation, request, captured, evidence),
+                      response,
+                      operation.recoveryExpiresAt());
+              operations.failJoinRequired(
+                  operation,
+                  new Envelope("account-response-envelope-keyring", sealed.bytes(), evidence),
+                  evidence);
+            } finally {
+              Arrays.fill(response, (byte) 0);
+            }
+            // The transaction commits before the caller throws this canonical outcome.
+            return joinRequired();
+          }));
+    } catch (AuthenticationException outcome) {
+      throw outcome;
+    } catch (RuntimeException unavailable) {
+      throw unavailable(unavailable);
+    }
+  }
+
+  private void requireNotFailed(Operation operation, Lookup request) {
+    if (!"FAILED".equals(operation.status())) return;
+    if (!clock.instant().isBefore(operation.recoveryExpiresAt())) throw expired();
+    if (!JOIN_REQUIRED.equals(operation.failureCode())) {
+      throw new IllegalStateException("Unknown retained connect failure");
+    }
+    var captured = fences.read(operation.operationId(), request).orElseThrow();
+    byte[] evidence = failureEvidence(operation, request, captured);
+    var envelope = operations.envelope(operation);
+    if (!Arrays.equals(envelope.binding(), evidence)) {
+      throw new IllegalStateException("Retained connect refusal binding differs");
+    }
+    byte[] response;
+    try {
+      response =
+          cryptography.decrypt(
+              new EncryptedResponseEnvelope(envelope.ciphertext()),
+              failureBinding(operation, request, captured, evidence),
+              operation.recoveryExpiresAt());
+    } catch (AccountResponseEnvelopeCryptography.ResponseRecoveryExpiredException expired) {
+      throw expired();
+    }
+    try {
+      if (!Arrays.equals(response, failureResponse())) {
+        throw new IllegalStateException("Retained connect refusal differs");
+      }
+    } finally {
+      Arrays.fill(response, (byte) 0);
+    }
+    throw joinRequired();
+  }
+
+  private static Binding failureBinding(
+      Operation operation,
+      Lookup request,
+      AccountConnectIssuanceFenceEvidence captured,
+      byte[] evidence) {
+    // No membership or gameplay token exists. This domain is solely a negative receipt.
+    return new Binding(
+        "connect-token-failure",
+        operation.operationId().toString(),
+        HexFormat.of().parseHex(request.requestDigest().substring("sha256:".length())),
+        ISSUER,
+        operation.operationId().toString(),
+        Optional.empty(),
+        Optional.empty(),
+        Optional.empty(),
+        captured.fence().value(),
+        AccountControlUiAuthority.canonical(Map.of("issuanceFenceCapture", captured.digest())),
+        AccountControlUiAuthority.canonical(Map.of()),
+        evidence);
+  }
+
+  private static byte[] failureEvidence(
+      Operation operation, Lookup request, AccountConnectIssuanceFenceEvidence captured) {
+    return AccountControlUiAuthority.canonical(
+        Map.of(
+            "schema", FAILURE_SCHEMA,
+            "operationId", operation.operationId().toString(),
+            "requestDigest", request.requestDigest(),
+            "issuanceFenceCapture", captured.digest(),
+            "failureCode", JOIN_REQUIRED));
+  }
+
+  private static byte[] failureResponse() {
+    return AccountControlUiAuthority.canonical(
+        Map.of("code", JOIN_REQUIRED, "message", JOIN_REQUIRED_MESSAGE));
+  }
+
+  private static AuthenticationException joinRequired() {
+    return new AuthenticationException(JOIN_REQUIRED, JOIN_REQUIRED_MESSAGE);
+  }
+
+  private static AuthenticationException unavailable(RuntimeException failure) {
+    return new AuthenticationException(
+        "AUTH_UNAVAILABLE", "Connect-token issuance is unavailable; retry", failure);
+  }
+
+  private static Lookup lookup(CanonicalJoinScopeV2 scope, String requestId) {
+    try {
+      return ConnectTokenRequestFingerprint.lookup(
+          scope.accountId(), scope.tenantId(), scope.connectScopeId(), requestId);
+    } catch (IllegalArgumentException malformed) {
+      throw new AuthenticationException(
+          "INVALID_ARGUMENT", "One bounded connect request ID is required", malformed);
+    }
+  }
+
+  private static void requireNoAmbientTransaction() {
+    if (TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isSynchronizationActive()) {
+      throw new AuthenticationException(
+          "AUTH_UNAVAILABLE", "Connect-token issuance requires no ambient SQL transaction");
+    }
+  }
+
+  private void lockAccount(Lookup request) {
+    accounts
+        .findByAccountUuidForUpdate(request.accountId())
+        .orElseThrow(() -> new IllegalStateException("Account is unavailable"));
+  }
+
   private Claimed claim(Lookup request, long replayFence) {
-    Snapshot snapshot = currentAuthority(request);
+    lockAccount(request);
     Operation operation = operations.claim(request);
+    requireNotFailed(operation, request);
+    Snapshot snapshot = currentAuthority(request);
     if (operation.committed()) {
       return new Claimed(operation, snapshot, null, stored(operation, request, replayFence));
     }
@@ -209,8 +367,10 @@ public final class AccountConnectTokenIssuanceOwner {
       long replayFence,
       Claimed claimed,
       Candidate candidate) {
-    Snapshot current = currentAuthority(request);
+    lockAccount(request);
     Operation operation = operations.lock(request);
+    requireNotFailed(operation, request);
+    Snapshot current = currentAuthority(request);
     if (operation.committed()) {
       // Another identical request won; its token is the only one that ever leaves Account.
       return answer(scope, request.requestId(), stored(operation, request, replayFence), true);
@@ -300,9 +460,6 @@ public final class AccountConnectTokenIssuanceOwner {
   }
 
   private Snapshot currentAuthority(Lookup request) {
-    accounts
-        .findByAccountUuidForUpdate(request.accountId())
-        .orElseThrow(() -> new IllegalStateException("Account is unavailable"));
     Snapshot snapshot = memberships.readCurrent(request.accountId(), request.tenantId());
     if (!"ACTIVE".equals(snapshot.membershipLifecycleState())
         || !snapshot.gameplayAdmissionAllowed()) {

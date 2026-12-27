@@ -292,6 +292,62 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
   }
 
   @Test
+  void joinRequiredIsRetainedAcrossExplicitJoinWithoutMintingAndExpiresWithoutReplacement()
+      throws Exception {
+    try (var stack = new Stack(Clock.systemUTC(), false)) {
+      var refusal = stack.issuer.recordJoinRequired(stack.scope, "join-first");
+      assertThat(refusal.getCode()).isEqualTo("JOIN_REQUIRED");
+      assertThat(stack.operations()).isEqualTo(1);
+      var failed =
+          stack.sources.dsl.fetchSingle(
+              "SELECT op.status,op.failure_code,op.token_jti,op.token_hash,e.encrypted_response"
+                  + " FROM connect_token_issuance_operation op JOIN connect_token_response_envelope"
+                  + " e USING (operation_id) WHERE op.account_uuid=?",
+              stack.account.getAccountUuid());
+      assertThat(failed.get("status", String.class)).isEqualTo("FAILED");
+      assertThat(failed.get("failure_code", String.class)).isEqualTo("JOIN_REQUIRED");
+      assertThat(failed.get("token_jti")).isNull();
+      assertThat(failed.get("token_hash")).isNull();
+      assertThat(failed.get("encrypted_response", byte[].class)).isNotEmpty();
+
+      stack.joinAction.run();
+      // A failure replay does not require Gateway to be OPEN or membership to remain absent.
+      assertThatThrownBy(() -> stack.issuer.replayJoinRequired(stack.scope, "join-first"))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              replay -> {
+                assertThat(replay.getCode()).isEqualTo(refusal.getCode());
+                assertThat(replay.getMessage()).isEqualTo(refusal.getMessage());
+              });
+      stack.readiness("OPEN", FENCE);
+      assertRefused(stack, "join-first", "JOIN_REQUIRED");
+      assertThat(stack.operations()).isEqualTo(1);
+      var fresh = stack.issuer.issue(stack.scope, "after-join-new-request");
+      assertThat(fresh.connectToken()).isNotBlank();
+      assertThat(stack.operations()).isEqualTo(2);
+
+      var expired = stack.issuer(Clock.fixed(Instant.now().plusSeconds(61), ZoneOffset.UTC));
+      assertThatThrownBy(() -> expired.replayJoinRequired(stack.scope, "join-first"))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              failure -> assertThat(failure.getCode()).isEqualTo("RESPONSE_RECOVERY_EXPIRED"));
+      assertThat(stack.operations()).isEqualTo(2);
+    }
+  }
+
+  @Test
+  void failedJoinRefusalPersistenceRollsBackItsNewReceipt() throws Exception {
+    try (var stack = new Stack(Clock.systemUTC(), false)) {
+      var expired = stack.issuer(Clock.fixed(Instant.now().plusSeconds(61), ZoneOffset.UTC));
+      assertThatThrownBy(() -> expired.recordJoinRequired(stack.scope, "expired-seal"))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              failure -> assertThat(failure.getCode()).isEqualTo("RESPONSE_RECOVERY_EXPIRED"));
+      assertThat(stack.operations()).isZero();
+    }
+  }
+
+  @Test
   void answerEndsWithTheToken() throws Exception {
     try (var stack = new Stack(Clock.systemUTC())) {
       stack.readiness("OPEN", FENCE);
@@ -392,10 +448,15 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
     private final AccountConnectTokenIssuanceRepository tokens;
     private final AccountResponseEnvelopeCryptography cryptography;
     private final CanonicalJoinScopeV2 scope;
+    private final Runnable joinAction;
     private final AccountConnectTokenIssuanceOwner issuer;
     private final AccountGameplayAuthenticateReceiver receiver;
 
     private Stack(Clock clock) throws Exception {
+      this(clock, true);
+    }
+
+    private Stack(Clock clock, boolean joinImmediately) throws Exception {
       original =
           new AccountControlUiOriginalOrderFixture(
               postgres.getJdbcUrl(),
@@ -438,7 +499,9 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
               roles,
               outbox);
       scope = scope();
-      join(generations, outbox, fresh, pairs, members, roles, billing, tenantEvents);
+      joinAction =
+          prepareJoin(generations, outbox, fresh, pairs, members, roles, billing, tenantEvents);
+      if (joinImmediately) joinAction.run();
       cryptography =
           new AccountResponseEnvelopeCryptography(
               new AccountResponseEnvelopeKeyring(keyring().toString()));
@@ -478,7 +541,7 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
           clock);
     }
 
-    private void join(
+    private Runnable prepareJoin(
         AccountAuthorityGenerationRepository generations,
         AccountAuthorityOutboxRepository outbox,
         FreshTenantIdentityAssociationRepository fresh,
@@ -553,11 +616,16 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
                 TenantProvenanceKind.FRESH_GAME_DESIGN,
                 creation.operationId(),
                 creation.evidenceDigest()));
-        joins.insertCanonicalIntent(request, scope, "browser-test");
-        joins.bindCanonicalPolicyEvidence(
-            request, scope, "browser-test", demo.allowPublicJoin(), demo.entitlementVersion());
-        return terminal.commitCanonicalFirstJoin(scope, request, "browser-test");
+        return null;
       });
+      return () ->
+          sources.tx(() -> {
+            sources.accounts.findByAccountUuidForUpdate(account.getAccountUuid()).orElseThrow();
+            joins.insertCanonicalIntent(request, scope, "browser-test");
+            joins.bindCanonicalPolicyEvidence(
+                request, scope, "browser-test", demo.allowPublicJoin(), demo.entitlementVersion());
+            return terminal.commitCanonicalFirstJoin(scope, request, "browser-test");
+          });
     }
 
     /** Signed like Account's own scope, so the connect token has its real size. */

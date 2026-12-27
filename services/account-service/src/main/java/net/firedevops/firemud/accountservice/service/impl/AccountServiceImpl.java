@@ -1363,14 +1363,23 @@ public class AccountServiceImpl implements AccountService {
       throw new AuthenticationException(
           "AUTH_UNAVAILABLE", "Canonical gameplay connect-token authority is unavailable");
     }
+    issuer.replayJoinRequired(scope, request.requestId());
     PublishedRealmEvidence published = readCanonicalScopePublishedTarget(consumers, scope);
     if (published.isRunOwnedFixture()) {
       throw new AuthenticationException(
           "REALM_UNAVAILABLE", "Browser connections do not support this realm");
     }
     BootstrapCharacterAuthority prepared = prepareBootstrapCharacterAuthority(consumers, scope);
-    requireBootstrapCharacterAuthority(
-        consumers, scope, prepared, observeBootstrapCharacterSource(consumers, prepared));
+    try {
+      requireBootstrapCharacterAuthority(
+          consumers, scope, prepared, observeBootstrapCharacterSource(consumers, prepared));
+    } catch (AuthenticationException refusal) {
+      if (!"JOIN_REQUIRED".equals(refusal.getCode())) throw refusal;
+      // The membership-authority transaction has rolled back; persist the exact negative outcome
+      // in the issuer's separate transaction before returning it to the authenticated caller.
+      requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
+      throw issuer.recordJoinRequired(scope, request.requestId());
+    }
     requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
     ConnectTokenResult issued =
         issuer.issue(

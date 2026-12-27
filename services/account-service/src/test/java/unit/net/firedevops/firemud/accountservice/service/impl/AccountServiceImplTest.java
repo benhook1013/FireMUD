@@ -4202,6 +4202,45 @@ class AccountServiceImplTest {
   }
 
   @Test
+  void issueConnectTokenRetainsJoinRefusalAfterAuthorityRollbackAndReplaysBeforeMembership() {
+    var f = canonicalJoinFixture();
+    var issuer =
+        org.mockito.Mockito.mock(
+            net.firedevops.firemud.accountservice.service.session.AccountConnectTokenIssuanceOwner
+                .class);
+    var retained =
+        new AuthenticationException(
+            "JOIN_REQUIRED", "Join the selected world before discovering characters");
+    when(issuer.recordJoinRequired(f.scope, f.requestId)).thenReturn(retained);
+    service.setConnectTokenIssuanceOwner(issuer);
+    var request = new ConnectTokenRequest(f.scope.connectScopeId(), f.requestId);
+
+    assertSame(
+        retained,
+        assertThrows(
+            AuthenticationException.class, () -> service.issueConnectToken(f.bootstrap, request)));
+    var order = org.mockito.Mockito.inOrder(transactionManager, issuer);
+    order.verify(transactionManager).rollback(org.mockito.ArgumentMatchers.any());
+    order.verify(issuer).recordJoinRequired(f.scope, f.requestId);
+    org.mockito.Mockito.verify(issuer, org.mockito.Mockito.never())
+        .issue(
+            org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.any(Runnable.class));
+
+    f.joined.set(true);
+    org.mockito.Mockito.doThrow(retained).when(issuer).replayJoinRequired(f.scope, f.requestId);
+    org.mockito.Mockito.clearInvocations(f.targets, f.sources);
+    assertSame(
+        retained,
+        assertThrows(
+            AuthenticationException.class, () -> service.issueConnectToken(f.bootstrap, request)));
+    verifyNoInteractions(f.targets, f.sources);
+    org.mockito.Mockito.verify(issuer, org.mockito.Mockito.times(1))
+        .recordJoinRequired(f.scope, f.requestId);
+  }
+
+  @Test
   void issueConnectTokenValidatesCanonicalScopeThenRefusesWithoutAnInstalledIssuer() {
     var f = canonicalJoinFixture();
     assertEquals(
