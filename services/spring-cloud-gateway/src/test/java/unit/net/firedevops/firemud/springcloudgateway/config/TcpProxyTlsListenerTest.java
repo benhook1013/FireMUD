@@ -35,6 +35,8 @@ import net.firedevops.firemud.springcloudgateway.health.TcpProxyTlsListenerHealt
 import net.firedevops.firemud.test.TlsTestSupport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.springframework.context.support.GenericApplicationContext;
@@ -66,6 +68,21 @@ class TcpProxyTlsListenerTest {
     } catch (Exception ex) {
       throw new ExceptionInInitializerError(ex);
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"on", "yes", "1", "TRUE", " false "})
+  void rejectsNonliteralFirstWalkEnabledBeforeStarting(String value) {
+    assertThat(
+            catchThrowable(() ->
+                new TcpProxyTlsListener(
+                    new GatewayTcpProxyListenerProperties(),
+                    mock(TcpProxyTrustPolicy.class),
+                    mock(HttpHandler.class),
+                    false,
+                    value)))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("firemud.first-walk.enabled must be true or false");
   }
 
   @Test

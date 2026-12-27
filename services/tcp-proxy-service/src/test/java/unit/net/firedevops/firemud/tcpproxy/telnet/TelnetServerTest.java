@@ -485,7 +485,8 @@ class TelnetServerTest {
     var timedOut = new AtomicInteger();
     var released = new AtomicInteger();
     channel.closeFuture().addListener(ignored -> released.incrementAndGet());
-    channel.pipeline()
+    channel
+        .pipeline()
         .addLast(new TelnetServer.EdgeOpeningDeadline())
         .addLast(new HAProxyMessageDecoder())
         .addLast(

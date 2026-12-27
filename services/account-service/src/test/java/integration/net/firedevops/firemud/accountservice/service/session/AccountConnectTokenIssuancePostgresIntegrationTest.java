@@ -78,6 +78,8 @@ import net.firedevops.firemud.common.security.JwtUtil;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -450,6 +452,147 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void currentReadinessMustStillAuthorizeFreshAndStoredResponses(boolean replay) throws Exception {
+    try (var stack = new Stack(Clock.systemUTC())) {
+      stack.readiness("OPEN", FENCE);
+      var original = replay ? stack.issuer.issue(stack.scope, "crossed-fence", stack.bearer) : null;
+      var reads = new AtomicInteger();
+      var gate =
+          new AccountConnectTokenReplayReadiness(() -> {
+            reads.incrementAndGet();
+            return stack.client.connect(ByteArrayCodec.INSTANCE);
+          });
+      var observed = stack.issuer(Clock.systemUTC(), 30_000L, gate);
+      assertThatThrownBy(() ->
+              observed.issue(
+                  stack.scope,
+                  "crossed-fence",
+                  stack.bearer,
+                  () -> {
+                    assertThat(
+                            org.springframework.transaction.support
+                                .TransactionSynchronizationManager.isActualTransactionActive())
+                        .isFalse();
+                    assertThat(stack.operations()).isEqualTo(1);
+                    stack.readiness("OPEN", FENCE + 1);
+                  }))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              failure ->
+                  assertThat(failure.getCode()).isEqualTo("CONNECT_REPLAY_PROTECTION_UNAVAILABLE"));
+      assertThat(reads.get()).isEqualTo(2);
+      assertThat(stack.operations()).isEqualTo(1);
+      // The advanced opening cannot get a replacement under the same request identity.
+      assertRefused(stack, "crossed-fence", "RESPONSE_RECOVERY_EXPIRED");
+      assertThat(stack.operations()).isEqualTo(1);
+      if (original != null) {
+        stack.assertTokenNotStoredInTheClear(original.connectToken());
+      }
+    }
+  }
+
+  @Test
+  void joinRequiredIsRetainedAcrossExplicitJoinWithoutMintingAndExpiresWithoutReplacement()
+      throws Exception {
+    try (var stack = new Stack(Clock.systemUTC(), false)) {
+      var refusal = stack.issuer.recordJoinRequired(stack.scope, "join-first", stack.bearer);
+      assertThat(refusal.getCode()).isEqualTo("JOIN_REQUIRED");
+      assertThat(stack.operations()).isEqualTo(1);
+      var failed =
+          stack.sources.dsl.fetchSingle(
+              "SELECT op.status,op.failure_code,op.token_jti,op.token_hash,e.encrypted_response"
+                  + " FROM connect_token_issuance_operation op JOIN connect_token_response_envelope"
+                  + " e USING (operation_id) WHERE op.account_uuid=?",
+              stack.account.getAccountUuid());
+      assertThat(failed.get("status", String.class)).isEqualTo("FAILED");
+      assertThat(failed.get("failure_code", String.class)).isEqualTo("JOIN_REQUIRED");
+      assertThat(failed.get("token_jti")).isNull();
+      assertThat(failed.get("token_hash")).isNull();
+      assertThat(failed.get("encrypted_response", byte[].class)).isNotEmpty();
+
+      String otherSignIn = stack.signIn();
+      assertThatThrownBy(
+              () -> stack.issuer.replayJoinRequired(stack.scope, "join-first", otherSignIn))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              failure -> assertThat(failure.getCode()).isEqualTo("IDEMPOTENCY_CONFLICT"));
+      assertThatThrownBy(
+              () -> stack.issuer.recordJoinRequired(stack.scope, "join-first", otherSignIn))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              failure -> assertThat(failure.getCode()).isEqualTo("IDEMPOTENCY_CONFLICT"));
+      assertThat(stack.operations()).isEqualTo(1);
+      // Even a direct SQL update cannot rebind a terminal refusal to a different sign-in.
+      assertThatThrownBy(() ->
+              stack.sources.tx(() -> {
+                stack.sources.dsl.execute(
+                    "UPDATE connect_token_issuance_operation SET bootstrap_token_hash=?"
+                        + " WHERE account_uuid=? AND request_id='join-first'",
+                    SessionServiceImpl.tokenHash(otherSignIn),
+                    stack.account.getAccountUuid());
+                return null;
+              }))
+          .hasMessageContaining("Connect bootstrap sign-in is immutable");
+
+      stack.joinAction.run();
+      // A failure replay does not require Gateway to be OPEN or membership to remain absent.
+      assertThatThrownBy(
+              () -> stack.issuer.replayJoinRequired(stack.scope, "join-first", stack.bearer))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              replay -> {
+                assertThat(replay.getCode()).isEqualTo(refusal.getCode());
+                assertThat(replay.getMessage()).isEqualTo(refusal.getMessage());
+              });
+      stack.readiness("OPEN", FENCE);
+      assertRefused(stack, "join-first", "JOIN_REQUIRED");
+      assertThat(stack.operations()).isEqualTo(1);
+      var fresh = stack.issuer.issue(stack.scope, "after-join-new-request", stack.bearer);
+      assertThat(fresh.connectToken()).isNotBlank();
+      assertThat(stack.operations()).isEqualTo(2);
+      assertThatThrownBy(() ->
+              stack.sources.tx(() -> {
+                stack.sources.dsl.execute(
+                    "UPDATE connect_token_issuance_operation SET browser_accept_until="
+                        + "browser_accept_until+interval '1 hour'"
+                        + " WHERE account_uuid=? AND request_id='after-join-new-request'",
+                    stack.account.getAccountUuid());
+                return null;
+              }))
+          .hasMessageContaining("Connect browser acceptance deadline is immutable");
+
+      var expired = stack.issuer(Clock.fixed(Instant.now().plusSeconds(61), ZoneOffset.UTC));
+      assertThatThrownBy(() -> expired.replayJoinRequired(stack.scope, "join-first", stack.bearer))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              failure -> assertThat(failure.getCode()).isEqualTo("RESPONSE_RECOVERY_EXPIRED"));
+      assertThat(stack.operations()).isEqualTo(2);
+      // A pending logout fence denies even the same exact retained failure before cookie expiry.
+      stack.logout.logout(stack.bearer, UUID.randomUUID());
+      assertThatThrownBy(
+              () -> stack.issuer.replayJoinRequired(stack.scope, "join-first", stack.bearer))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              failure -> assertThat(failure.getCode()).isEqualTo("CONNECT_CONTEXT_INVALID"));
+      assertThat(stack.operations()).isEqualTo(2);
+    }
+  }
+
+  @Test
+  void failedJoinRefusalPersistenceRollsBackItsNewReceipt() throws Exception {
+    try (var stack = new Stack(Clock.systemUTC(), false)) {
+      var expired = stack.issuer(Clock.fixed(Instant.now().plusSeconds(61), ZoneOffset.UTC));
+      assertThatThrownBy(
+              () -> expired.recordJoinRequired(stack.scope, "expired-seal", stack.bearer))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              failure -> assertThat(failure.getCode()).isEqualTo("RESPONSE_RECOVERY_EXPIRED"));
+      assertThat(stack.operations()).isZero();
+    }
+  }
+
   @Test
   void answerEndsWithTheToken() throws Exception {
     try (var stack = new Stack(Clock.systemUTC())) {
@@ -563,10 +706,15 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
     private final AccountConnectTokenIssuanceRepository tokens;
     private final AccountResponseEnvelopeCryptography cryptography;
     private final CanonicalJoinScopeV2 scope;
+    private final Runnable joinAction;
     private final AccountConnectTokenIssuanceOwner issuer;
     private final AccountGameplayAuthenticateReceiver receiver;
 
     private Stack(Clock clock) throws Exception {
+      this(clock, true);
+    }
+
+    private Stack(Clock clock, boolean joinImmediately) throws Exception {
       original =
           new AccountControlUiOriginalOrderFixture(
               postgres.getJdbcUrl(),
@@ -620,7 +768,9 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
               roles,
               outbox);
       scope = scope();
-      join(generations, outbox, fresh, pairs, members, roles, billing, tenantEvents);
+      joinAction =
+          prepareJoin(generations, outbox, fresh, pairs, members, roles, billing, tenantEvents);
+      if (joinImmediately) joinAction.run();
       cryptography =
           new AccountResponseEnvelopeCryptography(
               new AccountResponseEnvelopeKeyring(keyring().toString()));
@@ -653,6 +803,14 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
     }
 
     private AccountConnectTokenIssuanceOwner issuer(Clock clock, long lifetimeMs) {
+      return issuer(
+          clock,
+          lifetimeMs,
+          new AccountConnectTokenReplayReadiness(() -> client.connect(ByteArrayCodec.INSTANCE)));
+    }
+
+    private AccountConnectTokenIssuanceOwner issuer(
+        Clock clock, long lifetimeMs, AccountConnectTokenReplayReadiness readiness) {
       return new AccountConnectTokenIssuanceOwner(
           callers,
           sources.accounts,
@@ -662,13 +820,13 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
           memberships,
           original.signerFixture.signer,
           cryptography,
-          new AccountConnectTokenReplayReadiness(() -> client.connect(ByteArrayCodec.INSTANCE)),
+          readiness,
           sources.manager,
           lifetimeMs,
           clock);
     }
 
-    private void join(
+    private Runnable prepareJoin(
         AccountAuthorityGenerationRepository generations,
         AccountAuthorityOutboxRepository outbox,
         FreshTenantIdentityAssociationRepository fresh,
@@ -743,11 +901,16 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
                 TenantProvenanceKind.FRESH_GAME_DESIGN,
                 creation.operationId(),
                 creation.evidenceDigest()));
-        joins.insertCanonicalIntent(request, scope, "browser-test");
-        joins.bindCanonicalPolicyEvidence(
-            request, scope, "browser-test", demo.allowPublicJoin(), demo.entitlementVersion());
-        return terminal.commitCanonicalFirstJoin(scope, request, "browser-test");
+        return null;
       });
+      return () ->
+          sources.tx(() -> {
+            sources.accounts.findByAccountUuidForUpdate(account.getAccountUuid()).orElseThrow();
+            joins.insertCanonicalIntent(request, scope, "browser-test");
+            joins.bindCanonicalPolicyEvidence(
+                request, scope, "browser-test", demo.allowPublicJoin(), demo.entitlementVersion());
+            return terminal.commitCanonicalFirstJoin(scope, request, "browser-test");
+          });
     }
 
     /** Signed like Account's own scope, so the connect token has its real size. */

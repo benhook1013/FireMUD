@@ -30,11 +30,11 @@ import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
-import org.springframework.core.io.ClassPathResource;
+import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.SimpleTransactionStatus;
@@ -81,7 +81,8 @@ class AccountBrowserLogoutRecoveryTest {
   void configuredInterceptorAllowsExactRetainedExpiredRetryAndOwnerProvenAbsence()
       throws Exception {
     var sources =
-        new YamlPropertySourceLoader().load("account", new ClassPathResource("application.yml"));
+        new YamlPropertySourceLoader()
+            .load("account", new FileSystemResource("src/main/resources/application.yml"));
     var props =
         new Binder(ConfigurationPropertySources.from(sources))
             .bind("firemud.auth.http", Bindable.of(HttpAuthProperties.class))
