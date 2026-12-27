@@ -154,6 +154,7 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
          --world-content "$content" --characters "$first" "$second"
      run_first_walk "$release" public --origin https://dev.preview.firedevops.net:8443
      ```
+
 7. Run `playtest_server.py adopt <commit>`, then `systemctl enable --now firemud-playtest firemud-playtest-web`.
 8. Try the entrance while it is closed: `kubectl apply -f certificate.yaml`, wait for the certificate, then `systemctl enable --now firemud-playtest-tick.timer`. When its first run has written `/var/lib/firemud-playtest/entrance.pem`, run `systemctl enable --now haproxy`. Forward ports 8443 and 32016 through SSH, point `dev.preview.firedevops.net` at `127.0.0.1` in your own `hosts` file, and play in the browser and over Telnet. Then check:
    - `sshd -T` shows `passwordauthentication no`.
