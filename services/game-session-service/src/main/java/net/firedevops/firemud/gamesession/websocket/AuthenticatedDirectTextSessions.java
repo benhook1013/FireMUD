@@ -441,21 +441,21 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     }
 
     /**
-     * Ends the durable admission before LOGOUT releases this connection's local state. Returns
-     * false when no owner can prove that the admission was closed, and then changes nothing.
+     * Transfers logout custody to the durable admission owner before releasing local state. An
+     * unknown or absent admission retains local custody; CLOSING is not proof of character release.
      */
-    boolean endOrdinaryAdmission() {
+    AdmittedGameplayTeardown.Outcome endOrdinaryAdmission() {
       if (!command.isHeldByCurrentThread()) throw unavailable();
       var owner = teardown();
       var transition = possiblyAdmittedTransition();
-      if (owner == null
-          || transition.isEmpty()
-          || owner.end(transition.orElseThrow()) == AdmittedGameplayTeardown.Outcome.NOT_ADMITTED)
-        return false;
+      if (owner == null || transition.isEmpty())
+        return AdmittedGameplayTeardown.Outcome.NOT_ADMITTED;
+      var result = Objects.requireNonNull(owner.end(transition.orElseThrow()));
+      if (result == AdmittedGameplayTeardown.Outcome.NOT_ADMITTED) return result;
       ordinaryAttempt = null;
       admittedOrdinary = null;
       ordinaryPlaySelector = null;
-      return true;
+      return result;
     }
 
     private Optional<UUID> possiblyAdmittedTransition() {

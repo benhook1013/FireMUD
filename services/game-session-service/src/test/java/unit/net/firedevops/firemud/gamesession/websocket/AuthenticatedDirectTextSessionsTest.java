@@ -743,8 +743,12 @@ class AuthenticatedDirectTextSessionsTest {
     verify(first.cleanup()).abandonAndRetire(first.original());
   }
 
-  @Test
-  void ordinaryLogoutAndClosedConnectionEndTheDurableAdmission() throws Exception {
+  @ParameterizedTest
+  @EnumSource(
+      value = AdmittedGameplayTeardown.Outcome.class,
+      names = {"CLOSING", "ENDED"})
+  void ordinaryLogoutAndClosedConnectionEndTheDurableAdmission(
+      AdmittedGameplayTeardown.Outcome outcome) throws Exception {
     var teardown = mock(AdmittedGameplayTeardown.class);
     var beans = new StaticListableBeanFactory(Map.of("teardown", teardown));
     var ending =
@@ -773,14 +777,26 @@ class AuthenticatedDirectTextSessionsTest {
     when(teardown.end(transition))
         .thenReturn(AdmittedGameplayTeardown.Outcome.NOT_ADMITTED)
         .thenThrow(new IllegalStateException("Controlled lost reply"))
-        .thenReturn(AdmittedGameplayTeardown.Outcome.CLOSING);
+        .thenReturn(outcome);
     assertThat(receiver.receive(socket, logout).commandResult().errorCode())
         .isEqualTo("ADMISSION_UNAVAILABLE");
     assertThat(receiver.receive(socket, logout).commandResult().accepted()).isFalse();
     assertThat(connection.ordinaryAttempt).isSameAs(attempt);
     verify(fixture.cleanup(), never()).abandonAndRetire(fixture.original());
-    assertThat(receiver.receive(socket, logout).commandResult().accepted()).isTrue();
+    var loggedOut = receiver.receive(socket, logout);
+    assertThat(loggedOut.commandResult().accepted()).isTrue();
+    assertThat(loggedOut.outputs())
+        .extracting(output -> output.text())
+        .containsExactly(
+            outcome == AdmittedGameplayTeardown.Outcome.CLOSING
+                ? "Logged out of this connection. Character cleanup is pending; PLAY may be unavailable until it completes."
+                : "Logged out of this connection");
     assertThat(connection.ordinaryAttempt).isNull();
+    var repeated = receiver.receive(socket, logout);
+    assertThat(repeated.commandResult().accepted()).isTrue();
+    assertThat(repeated.outputs())
+        .extracting(output -> output.text())
+        .containsExactly("Logged out of this connection");
     verify(fixture.cleanup()).abandonAndRetire(fixture.original());
     ending.close(socket, CloseStatus.NORMAL);
     verify(teardown, org.mockito.Mockito.after(100).times(3)).end(transition);
