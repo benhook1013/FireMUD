@@ -12,7 +12,6 @@ TimeoutStartSec=30min
 User=firemud
 SupplementaryGroups=docker
 Environment=HOME=/var/lib/firemud-playtest/home PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0
-Environment=GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=*
 ExecStart=/usr/bin/python3 /opt/firemud-playtest/playtest_server.py open
 Restart=always
 RestartSec=30

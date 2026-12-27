@@ -48,6 +48,7 @@ _KEEP_LOCAL, _KEEP_REMOTE = 7, 14
 _STAMP = re.compile(r"\d{8}T\d{6}Z")
 _SEALED = re.compile(rf"firemud-playtest-({_STAMP.pattern})\.tar\.age")
 _SIGNATURE = ".sig"
+_BACKING = ("postgres", "redis", "redis-cache")
 
 # What the install tool's exit codes mean for `update`.
 UPDATED, FIXABLE, NEEDS_NEW_WORLD, ROLLED_BACK = 0, 1, 10, 20
@@ -125,6 +126,17 @@ def read_release(text):
     return release
 
 
+def image_id(reference):
+    found = run(["docker", "image", "inspect", "--format", "{{.Id}}", reference], check=False,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    identifier = found.stdout.strip()
+    return identifier if not found.returncode and re.fullmatch(r"sha256:[0-9a-f]{64}", identifier) else None
+
+
+def installer_tag(name, commit):
+    return f"firemud-playable-dev-{name}:{commit}"
+
+
 class Server:
     def __init__(self, config, *, now=time.time):
         self.root = Path(config["root"])
@@ -170,7 +182,7 @@ class Server:
             "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(self.root / "home"), "LANG": "C.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
             # The checkout belongs to root, and Git refuses another user's checkout otherwise.
-            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*",
+            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": str(Path(checkout).resolve()),
             "GIT_OPTIONAL_LOCKS": "0",
         }
         command = [self.python, Path(checkout) / TOOL, arguments[0], "--folder", self.folder, *arguments[1:]]
@@ -292,7 +304,7 @@ class Server:
             return
         # A restart of the box in the middle leaves this mark, and the next tick then stops for a person.
         self.save(waiting=commit, changing="update")
-        run(["systemctl", "stop", GAME_UNIT])
+        self.stop_game()
         code = self.tool(target / "checkout", "update", "--release", target / "release.json").returncode
         # The tool can also fail after the new version went in, so its own record decides which one runs.
         installed = self.installed_version(target / "checkout")
@@ -320,8 +332,16 @@ class Server:
         else:
             self.save(blocked="needs-a-person")
             raise Stopped(f"The update ended with {code}; the game stays closed until a person has looked")
-        self.start_services()
+        try:
+            self.start_services()
+        finally:
+            self.remember_backing(commit)
         self.discard_old_releases()
+
+    def stop_game(self):
+        run(["systemctl", "stop", GAME_UNIT])
+        # Every connection observed before this point has ended.
+        self.save(busySince=None)
 
     def start_services(self):
         """`starting` is saved with the end of a change and stays until this has worked, so the next tick tries again."""
@@ -343,10 +363,29 @@ class Server:
         shown = output(["systemctl", "show", "--property", "ActiveState,ExecMainStatus", GAME_UNIT]).splitlines()
         if {"ActiveState=failed", f"ExecMainStatus={LOST_DATA}"} <= set(shown):
             self.stop_for_restore()
+        return "ActiveState=active" in shown
 
     def stop_for_restore(self):
         self.save(blocked="needs-restore")
         raise Stopped("Coordination Redis has lost data, so nobody can play; restore the last good backup")
+
+    def remember_backing(self, commit):
+        """The installer also tags three backing images outside release.json. Record their IDs at installation."""
+        ids = {name: image_id(installer_tag(name, commit)) for name in _BACKING}
+        write_atomic(self.releases / commit / "backing-images.json", json.dumps(ids), 0o644)
+
+    def discard_tags(self, target):
+        release = read_release((target / "release.json").read_text(encoding="utf-8"))
+        require(release["commit"] == target.name, "The retired release names another commit")
+        ids = {name: image_id(reference) for name, reference in release["images"].items()}
+        saved = target / "backing-images.json"
+        if saved.exists():
+            backing = json.loads(saved.read_text(encoding="utf-8"))
+            ids.update({name: backing.get(name) for name in _BACKING})
+        for name, expected in ids.items():
+            alias = installer_tag(name, target.name)
+            if expected and image_id(alias) == expected:
+                run(["docker", "image", "rm", alias], stdout=subprocess.DEVNULL)
 
     def discard_old_releases(self):
         """Keep what is installed and what is waiting. Only images that a release here named are removed."""
@@ -364,6 +403,8 @@ class Server:
             else:
                 old.append((target, images))
         for target, images in old:
+            if images:
+                self.discard_tags(target)
             for reference in images - kept:
                 run(["docker", "image", "rm", reference], check=False, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL)
@@ -436,7 +477,7 @@ class Server:
         folder.mkdir(mode=0o700)
         os.chown(folder, self.uid, self.gid)
         self.save(changing="backup", backupTried=self.now())
-        run(["systemctl", "stop", GAME_UNIT])
+        self.stop_game()
         code = self.tool(self.current / "checkout", "backup", "--to", folder).returncode
         self.save(changing=None, starting="game")
         try:
@@ -481,10 +522,20 @@ class Server:
             remote = {item["Name"]: item["Size"] for item in listed}
             require(all(remote.get(file) == (self.backups / file).stat().st_size for file in files),
                     "The uploaded backup isn't complete")
-            self.save(backup=_SEALED.fullmatch(name)[1])
-            # Old ones go only after a newer one has arrived, and only files with this exact kind of name.
-            for old in outdated(remote, _KEEP_REMOTE):
-                run(["rclone", "deletefile", f"{self.remote}/{old}"])
+            self.save(backup=_SEALED.fullmatch(name)[1], trimRemote=True)
+
+    def trim_remote(self):
+        """A verified upload can happen while the game is closed. Deletion waits for a healthy tick."""
+        if not self.state.get("trimRemote") or not self.notice_lost_data():
+            return
+        listed = json.loads(output(["rclone", "lsjson", "--files-only", self.remote]))
+        remote = {item["Name"] for item in listed}
+        pairs = [name for name in remote if _SEALED.fullmatch(name) and f"{name}{_SIGNATURE}" in remote]
+        require(f"firemud-playtest-{self.state['backup']}.tar.age" in pairs, "The latest remote backup is missing")
+        for old in outdated(pairs, _KEEP_REMOTE):
+            for file in (old, f"{old}{_SIGNATURE}"):
+                run(["rclone", "deletefile", f"{self.remote}/{file}"])
+        self.save(trimRemote=None)
 
     def stamp(self):
         return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(self.now()))
@@ -508,6 +559,8 @@ class Server:
             self.attempt(step, failures)
             if any(self.state.get(mark) for mark in ("changing", "blocked", "starting")):
                 break
+        if not failures:
+            self.trim_remote()
         self.publish_status()
         require(not failures, "; ".join(failures))
 
@@ -522,8 +575,11 @@ class Server:
         """After the first installation by hand: this is the version that is installed."""
         require(_COMMIT.fullmatch(commit) and (self.releases / commit / "release.json").exists(),
                 "Prepare that release first")
+        replacing = self.state.get("commit") and self.state["commit"] != commit
+        self.remember_backing(commit)
         self.use(commit)
-        self.save(commit=commit, updatedAt=self.stamp())
+        self.save(commit=commit, updatedAt=self.stamp(), waiting=None, busySince=None,
+                  starting="game-and-page" if replacing else self.state.get("starting"))
 
     def retry(self):
         """After a cut-off update the tool may already have the new version, while `current` is still the old one."""
@@ -532,6 +588,7 @@ class Server:
         if installed != commit:
             require(installed and (self.releases / installed / "release.json").exists(),
                     "The installed version isn't certain; look at the install tool's `status` first")
+            self.remember_backing(installed)
             self.use(installed)
             self.save(commit=installed, updatedAt=self.stamp(), waiting=None, starting="game-and-page")
         # An update that ended without a clear result has stopped the game's service, so start it in any case.
@@ -546,9 +603,11 @@ class Server:
         require(self.current.resolve().name == self.state.get("commit"), "The installed version isn't certain")
         checkout = self.current.resolve() / "checkout"
         os.chdir(checkout)
-        os.execv(self.python, [self.python, str(checkout / TOOL), "play", "--folder", str(self.folder), "--service",
-                               "--telnet-port", str(TELNET_PORT), "--telnet-proxy-port", str(TELNET_PROXY_PORT),
-                               "--gateway-port", str(GATEWAY_PORT)])
+        environment = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory",
+                       "GIT_CONFIG_VALUE_0": str(checkout)}
+        os.execve(self.python, [self.python, str(checkout / TOOL), "play", "--folder", str(self.folder), "--service",
+                                "--telnet-port", str(TELNET_PORT), "--telnet-proxy-port", str(TELNET_PROXY_PORT),
+                                "--gateway-port", str(GATEWAY_PORT)], environment)
 
 
 def main(argv=None):

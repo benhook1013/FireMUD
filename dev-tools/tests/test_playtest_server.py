@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -80,6 +81,7 @@ class Tick(unittest.TestCase):
         self.game = "ActiveState=active\nExecMainStatus=0"
         self.secret, self.edge = self.make_certificate(), "".join(self.make_certificate(days=90))
         self.signed, self.built_from = True, None
+        self.tags = {}
         self.in_the_journal, self.goes_in = self.commits[0], None
         os.umask(0o077)  # As in firemud-playtest-tick.service.
         real = playtest.run
@@ -92,6 +94,7 @@ class Tick(unittest.TestCase):
         self.server = self.new_server()
         self.publish(self.commits[0])
         self.server.prepare(*self.server.fetch_release())
+        self.tag_images(self.commits[0])
         self.server.adopt(self.commits[0])
         (self.root / "entrance.pem").write_text("".join(self.secret), encoding="ascii")
         (self.root / "world/telnet-edge").mkdir()
@@ -113,6 +116,13 @@ class Tick(unittest.TestCase):
     def publish(self, commit):
         self.published = {"release.json": release_text(commit), "web-client": WEB + "\n"}
 
+    def tag_images(self, commit):
+        for name in playtest.IMAGES | {"postgres", "redis", "redis-cache"}:
+            identifier = "sha256:" + hashlib.sha256(name.encode()).hexdigest()
+            self.tags[f"firemud-playable-dev-{name}:{commit}"] = identifier
+            if name in playtest.IMAGES:
+                self.tags[f"{playtest.REGISTRY}/{name}@{DIGEST}"] = identifier
+
     def certificate_digest(self):
         return hashlib.sha256(("".join(self.secret) + self.edge * 2).encode()).hexdigest()
 
@@ -133,7 +143,12 @@ class Tick(unittest.TestCase):
         elif name == "docker":
             if command[1] == "cp":
                 Path(command[-1]).write_text(self.published[command[-2].rsplit("/", 1)[1]], encoding="utf-8")
-            if command[1:3] == ["image", "inspect"]:
+            if command[1:3] == ["image", "rm"]:
+                self.tags.pop(command[-1], None)
+            elif command[1:3] == ["image", "inspect"] and "{{.Id}}" in command:
+                text = self.tags.get(command[-1], "")
+                return subprocess.CompletedProcess(command, int(not text), text, "")
+            elif command[1:3] == ["image", "inspect"]:
                 text = (f"{playtest.REGISTRY}/firemud-playable-release@{DIGEST}" if command[-1] == playtest.POINTER
                         else self.built_from or json.loads(self.published["release.json"])["commit"])
             else:
@@ -171,6 +186,8 @@ class Tick(unittest.TestCase):
         if arguments[0] == "backup":
             (Path(arguments[2]) / "world.sql").write_text("world", encoding="utf-8")
         code = self.codes.get(arguments[0], 0)
+        if arguments[0] == "update":
+            self.tag_images(Path(checkout).parent.resolve().name)
         if arguments[0] == "update" and (code == 0 if self.goes_in is None else self.goes_in):
             self.in_the_journal = Path(checkout).parent.resolve().name
         return subprocess.CompletedProcess(arguments, code)
@@ -273,9 +290,30 @@ class Tick(unittest.TestCase):
             self.clock += 12 * 3600
             self.server = self.new_server()
         self.assertNotIn(self.stop, self.calls)
+        self.server.save(takenTime=self.clock)
         with mock.patch.object(playtest.Server, "seal"):
             self.server.tick()
         self.assertEqual((self.commits[1],) * 2, self.installed())
+        self.calls.clear()
+        self.publish(self.commits[2])
+        self.server = self.new_server()
+        self.server.tick()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.server.state["busySince"], self.clock)
+
+    def test_a_backup_ends_the_wait_for_the_old_connections(self):
+        self.players = 1
+        self.server.save(busySince=self.clock)
+        self.clock += 25 * 3600
+        with mock.patch.object(playtest.Server, "seal"):
+            self.server.tick()
+        self.assertIn(self.stop, self.calls)
+        self.calls.clear()
+        self.publish(self.commits[1])
+        self.server = self.new_server()
+        self.server.tick()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.server.state["busySince"], self.clock)
 
     def test_a_version_that_needs_a_new_world_leaves_the_old_one_open_and_backed_up(self):
         self.publish(self.commits[1])
@@ -295,11 +333,41 @@ class Tick(unittest.TestCase):
         self.server.prepare(*self.server.fetch_release())
         self.in_the_journal = self.commits[2]
         self.server.adopt(self.commits[2])
+        self.calls.clear()
+        self.server = self.new_server()
         self.server.retry()
+        self.assertEqual(self.calls, [self.start, f"systemctl restart {playtest.WEB_UNIT}"])
         self.codes["update"] = 0
         self.server.tick()
         self.assertEqual((self.commits[2],) * 2, self.installed())
         self.assertEqual("ok", self.status()["state"])
+
+    def test_only_the_retired_releases_own_tags_are_removed(self):
+        old, middle, new = self.commits
+        moved = {f"firemud-playable-dev-{name}:{old}" for name in ("redis", "account-service", "unrelated")}
+        for tag in moved:
+            self.tags[tag] = "sha256:" + "f" * 64
+        for commit in (middle, new):
+            self.publish(commit)
+            self.server.tick()
+            self.assertEqual({tag for tag in self.tags if tag.startswith("firemud-playable-dev-") and not tag.endswith(commit)},
+                             moved)
+            self.assertEqual(sum(tag.endswith(commit) for tag in self.tags), len(playtest.IMAGES) + 3)
+
+    def test_a_rollback_keeps_the_running_tags_and_never_removes_waiting_tags(self):
+        old, middle, _ = self.commits
+        self.publish(middle)
+        self.players = 1
+        self.server.tick()
+        self.tag_images(middle)
+        before = set(self.tags)
+        self.server.discard_old_releases()
+        self.assertEqual(before, set(self.tags))
+        self.players = 0
+        self.codes["update"] = 20
+        self.server.tick()
+        self.assertEqual(self.installed(), (old, old))
+        self.assertEqual(set(self.tags), {tag for tag in before if not tag.endswith(middle)})
 
     def test_skips_a_version_that_failed_but_tries_the_next(self):
         self.publish(self.commits[1])
@@ -419,6 +487,28 @@ class Tick(unittest.TestCase):
                 self.assertEqual("ok", self.status()["state"])
                 self.server.save(takenTime=0)
 
+    def test_uploads_continue_but_every_remote_pair_stays_until_healthy(self):
+        self.remote = {f"firemud-playtest-202601{day:02}T000000Z.tar.age{end}": 1
+                       for day in range(1, 15) for end in ("", ".sig")}
+        self.game = "ActiveState=failed\nExecMainStatus=40"
+        for day in (15, 16):
+            self.leave_sealed(f"202601{day}T000000Z")
+            with self.assertRaisesRegex(playtest.Stopped, "restore"):
+                self.new_server().tick()
+            self.assertEqual(len(self.remote), 2 * day)
+        self.game = "ActiveState=active\nExecMainStatus=0"
+        self.new_server().retry()
+        self.game = "ActiveState=inactive\nExecMainStatus=0"
+        self.new_server().tick()
+        self.assertEqual(len(self.remote), 32)
+        self.game = "ActiveState=active\nExecMainStatus=0"
+        unsigned = "firemud-playtest-20260117T000000Z.tar.age"
+        self.remote[unsigned] = 1
+        self.new_server().tick()
+        self.assertEqual(len(self.remote), 2 * playtest._KEEP_REMOTE + 1)
+        self.assertIn(unsigned, self.remote)
+        self.assertIn("firemud-playtest-20260116T000000Z.tar.age.sig", self.remote)
+
     def test_the_service_and_the_server_agree_on_the_exit_code_for_lost_data(self):
         unit = (SERVER / "firemud-playtest.service").read_text(encoding="utf-8")
         self.assertIn(f"\nRestartPreventExitStatus={playtest.LOST_DATA}\n", unit)
@@ -451,8 +541,24 @@ class Tick(unittest.TestCase):
                 mode, needed = path.lstat().st_mode & 0o777, 0o555 if path.is_dir() else 0o444
                 self.assertEqual((needed, 0), (mode & needed, mode & 0o022), path)
 
+    def test_installer_can_sync_both_directories_without_writing_to_the_parent(self):
+        guide = (SERVER.parent / "README.md").read_text(encoding="utf-8")
+        mode = re.search(r"install -d -m ([0-7]+) -o root -g firemud \$root/backups", guide)
+        self.assertIsNotNone(mode)
+        self.assertEqual(int(mode[1], 8), 0o750)
+        parent = self.server.backups
+        child = parent / "20270115T080000Z"
+        child.mkdir(mode=0o700)
+        # Give the current process only the group bits that the guide gives the installer on the host.
+        parent.chmod((int(mode[1], 8) & 0o070) << 3)
+        try:
+            playtest.sync(child)
+            playtest.sync(parent)
+        finally:
+            parent.chmod(0o700)
+
     def test_the_game_opens_only_when_nothing_was_cut_off(self):
-        with mock.patch.object(playtest.os, "execv") as opened, mock.patch.object(playtest.os, "chdir"):
+        with mock.patch.object(playtest.os, "execve") as opened, mock.patch.object(playtest.os, "chdir"):
             for mark in ({"changing": "update"}, {"changing": None, "blocked": "needs-a-person"},
                          {"blocked": None, "commit": self.commits[1]}):
                 self.server.save(**mark)
@@ -462,6 +568,13 @@ class Tick(unittest.TestCase):
             self.server.save(commit=self.commits[0])
             self.server.open()
             opened.assert_called_once()
+            env = opened.call_args.args[-1]
+            checkout = self.server.current.resolve() / "checkout"
+            self.assertEqual((env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_KEY_0"], env["GIT_CONFIG_VALUE_0"]),
+                             ("1", "safe.directory", str(checkout)))
+            result = subprocess.run(["git", "-C", str(checkout), "status", "--porcelain"], check=True, capture_output=True,
+                                    env={**env, "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+            self.assertEqual(result.stdout, b"")
 
     def test_hands_over_a_renewed_certificate_once_even_while_somebody_plays(self):
         self.secret, self.players = self.make_certificate(), 1
@@ -595,6 +708,11 @@ class Echo(BaseHTTPRequestHandler):
     def answer(self):
         body = json.dumps({"from": self.server.name, "headers": {k.lower(): v for k, v in self.headers.items()}}).encode()
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.server.name == "game" and self.path == "/ws/game/connect-token/revoke":
+            self.server.revocation = json.loads(body)
+            self.send_response(204)
+            self.end_headers()
+            return
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -622,6 +740,8 @@ class HAProxy(unittest.TestCase):
         for name in ("game", "page"):
             server = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
             server.name = name
+            if name == "game":
+                self.game = server
             threading.Thread(target=server.serve_forever, daemon=True).start()
             self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
@@ -704,6 +824,26 @@ class HAProxy(unittest.TestCase):
 
 @needs("haproxy")
 class Entrance(HAProxy):
+    def test_the_page_can_finish_both_parts_of_logout(self):
+        origin = "https://dev.preview.firedevops.net:8443"
+        revoke = "/ws/game/connect-token/revoke"
+        headers = {"Origin": origin, "X-CSRF-Token": "proof", "X-Forwarded-For": "10.1.2.3",
+                   "X-Forwarded-Proto": "http", "Forwarded": "for=10.1.2.3", "X-Tenant-Id": "t"}
+        status, first = self.ask("POST", "/api/account/auth/logout",
+                                 {**headers, "Authorization": "Bearer t", "Idempotency-Key": "request"})
+        self.assertEqual((status, first["from"], first["headers"]["authorization"]), (200, "game", "Bearer t"))
+        self.assertEqual(first["headers"]["idempotency-key"], "request")
+        self.assertNotIn("x-csrf-token", first["headers"])
+        self.assertEqual(self.ask("POST", revoke, headers)[0], 204)
+        second = self.game.revocation
+        self.assertEqual((second["headers"]["cookie"], second["headers"]["origin"]), ("Firemud-Connect-Token=t", origin))
+        self.assertEqual({key: value for key, value in second["headers"].items() if key.startswith("x-") or key == "forwarded"},
+                         {"x-csrf-token": "proof", "x-forwarded-for": "127.0.0.1", "x-forwarded-proto": "https"})
+        self.assertEqual(self.ask("POST", revoke, {**headers, "x-csrf-token": "second"})[0], 400)
+        for method, path in (("GET", revoke), ("PUT", revoke), ("POST", revoke + "/"), ("POST", revoke + "?x")):
+            with self.subTest(method=method, path=path):
+                self.assertEqual(self.ask(method, path, headers)[0], 404)
+
     def test_only_the_players_paths_get_through(self):
         account = "/api/account/auth"
         for method, path, owner in (
