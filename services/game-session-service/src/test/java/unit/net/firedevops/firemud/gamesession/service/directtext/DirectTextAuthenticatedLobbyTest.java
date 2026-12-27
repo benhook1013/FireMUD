@@ -400,7 +400,7 @@ class DirectTextAuthenticatedLobbyTest {
   void joinNeverActsOnAnotherScopeThanTheSelectedOne() {
     var f = new Fixture();
     assertThatThrownBy(() -> f.owner.join(f.original, f.result, f.custody, UUID.randomUUID()))
-        .isInstanceOf(IllegalStateException.class);
+        .isInstanceOf(DirectTextAuthenticatedLobbyOwner.SelectedScopeMismatchException.class);
     verifyNoInteractions(f.account);
     assertThat(f.events).containsExactly("FREEZE", "ROLLBACK");
     assertThat(f.retained.get().state()).isEqualTo(State.NEVER_DISPATCHED);

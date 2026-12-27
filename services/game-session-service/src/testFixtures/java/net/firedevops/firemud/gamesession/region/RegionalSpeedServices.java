@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.region;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.ServerServiceDefinition;
 import io.grpc.TlsServerCredentials;
 import java.nio.file.Files;
@@ -110,9 +111,8 @@ public final class RegionalSpeedServices implements AutoCloseable {
         redis.execInContainer("redis-cli", "PEXPIRE", keys.getFirst(), "0").getStdout().trim());
   }
 
-  public static void populate(
-      PostgreSQLContainer<?> pg, int count, int worlds, Optional<AdmittedPlayer> admission)
-      throws Exception {
+  /** The slow part of {@link #populate}. A caller with a short lease runs it before the lease. */
+  public static void migrate(PostgreSQLContainer<?> pg) {
     Flyway.configure()
         .dataSource(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword())
         .schemas("world_management_service")
@@ -126,6 +126,12 @@ public final class RegionalSpeedServices implements AutoCloseable {
                     .normalize())
         .load()
         .migrate();
+  }
+
+  public static void populate(
+      PostgreSQLContainer<?> pg, int count, int worlds, Optional<AdmittedPlayer> admission)
+      throws Exception {
+    migrate(pg);
     try (var connection = pg.createConnection("");
         var sql = connection.createStatement()) {
       sql.execute("create schema speed");
@@ -236,7 +242,7 @@ public final class RegionalSpeedServices implements AutoCloseable {
           new RegionPlanningRpc(
               NS,
               access::requireCaller,
-              new MovePlanner(routes, NS, 80, region -> 1000),
+              new MovePlanner(routes, NS, region -> 1000),
               reads::resolve);
       endpoints.setGameLogicService(
           start(LOGIC, access.bind(logic.bindService()), GrpcRequestBytePolicy.ordinary()));
@@ -270,6 +276,9 @@ public final class RegionalSpeedServices implements AutoCloseable {
     return "127.0.0.1:" + listener.getPort();
   }
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "The schedulers under test make their calls through this live object")
   public RegionCalls calls() {
     return calls;
   }

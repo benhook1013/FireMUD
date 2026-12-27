@@ -4,6 +4,7 @@ import io.lettuce.core.resource.ClientResources;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import net.firedevops.firemud.common.redis.CacheRedis;
+import org.jspecify.annotations.Nullable;
 import org.springframework.boot.data.redis.health.DataRedisHealthIndicator;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -21,12 +22,17 @@ import org.springframework.data.redis.core.StringRedisTemplate;
  */
 @Configuration(proxyBeanMethods = false)
 public class CacheRedisConfiguration {
+  /** In a service that has both roles, refuses the process that Coordination Redis uses. */
   @Bean(defaultCandidate = false)
   @CacheRedis
   LettuceConnectionFactory cacheRedisConnectionFactory(
-      RedisProperties properties, ClientResources resources) {
+      RedisProperties properties,
+      ClientResources resources,
+      @Nullable CoordinationRedisGate coordination) {
     return RedisRoleClients.connectionFactory(
-        "FIREMUD_REDIS_CACHE", properties.getCache(), resources);
+        "FIREMUD_REDIS_CACHE",
+        properties.getCache(),
+        coordination == null ? resources : coordination.cacheResources());
   }
 
   @Bean(defaultCandidate = false)

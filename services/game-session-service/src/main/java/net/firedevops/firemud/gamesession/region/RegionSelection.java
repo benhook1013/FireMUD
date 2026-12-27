@@ -96,7 +96,7 @@ final class RegionSelection {
             DUE
                 + """
                 select r.* from gs_command_region r join due using(tenant_id,game_instance_id,region_id)
-                order by tenant_id,game_instance_id,region_id for update of r skip locked
+                order by tenant_id,game_instance_id,region_id for no key update of r skip locked
                 """,
             json(turns.stream().map(Due::new).toList()))) {
       var t = requested.get(region(row));
@@ -126,7 +126,8 @@ final class RegionSelection {
     }
     if (locked.isEmpty()) return Map.copyOf(result);
     var eligible = new HashMap<CommandRegion, List<Record>>();
-    // A fresh READ COMMITTED snapshot after all locks sees intake that won the boundary.
+    // Intake can still be saving here. What it commits after this READ COMMITTED snapshot stays
+    // waiting for the next tick.
     for (var r : tx.fetch(ELIGIBLE, json(locked.values().stream().map(Due::new).toList())))
       eligible.computeIfAbsent(region(r), k -> new ArrayList<>()).add(r);
     var idle = new ArrayList<Due>();

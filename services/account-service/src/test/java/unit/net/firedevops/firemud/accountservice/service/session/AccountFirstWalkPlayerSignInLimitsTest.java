@@ -3,11 +3,20 @@ package net.firedevops.firemud.accountservice.service.session;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
+import io.grpc.Context;
+import io.grpc.Status;
+import io.grpc.protobuf.StatusProto;
+import io.grpc.stub.StreamObserver;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.Map;
+import net.firedevops.firemud.account.AuthenticationErrorCodes;
+import net.firedevops.firemud.account.v1.BrowserSignInRefusal;
+import net.firedevops.firemud.account.v1.IssuePlayerBootstrapRequest;
+import net.firedevops.firemud.account.v1.IssuePlayerBootstrapResponse;
+import net.firedevops.firemud.accountservice.service.AccountService;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbusePolicy;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbusePolicy.Signals;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbusePolicySource;
@@ -18,11 +27,16 @@ import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuse
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseSubjectKeys.DigestKey;
 import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
+import net.firedevops.firemud.accountservice.service.impl.AccountBrowserSignInGrpcService;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.shared.v1.ErrorDetail;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mockito;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 
 /** The playtest's own limits over counters in memory; the Redis scripts have their own tests. */
@@ -53,6 +67,80 @@ final class AccountFirstWalkPlayerSignInLimitsTest {
     assertThat(right(HOME, OWNER)).isEqualTo("signed in");
     wrong(HOME, OWNER);
     assertThat(right(HOME, OWNER)).isEqualTo("signed in");
+  }
+
+  @Test
+  void failuresAcrossFiveAddressesDoNotBlockAFreshAddress() {
+    for (int i = 1; i <= 5; i++) wrong("192.0.2." + i, OWNER);
+
+    assertThat(right("192.0.2.6", OWNER)).isEqualTo("signed in");
+    assertThat(checks).isEqualTo(6);
+
+    for (int i = 0; i < 5; i++) wrong(HOME, "other@example.test");
+    assertThat(right(HOME, "other@example.test")).isEqualTo("AUTH_RETRY_LATER");
+    assertThat(checks).isEqualTo(11);
+  }
+
+  @Test
+  void browserAbuseDependencyFailureUsesUnavailableTransportWithStructuredCode() throws Exception {
+    counters.available = false;
+    var accounts = Mockito.mock(AccountService.class);
+    var service = new AccountBrowserSignInGrpcService(accounts, limits);
+    @SuppressWarnings("unchecked")
+    StreamObserver<IssuePlayerBootstrapResponse> observer = Mockito.mock(StreamObserver.class);
+
+    asGateway(service, observer);
+
+    var failure = ArgumentCaptor.forClass(Throwable.class);
+    Mockito.verify(observer).onError(failure.capture());
+    Mockito.verifyNoMoreInteractions(observer);
+    Mockito.verifyNoInteractions(accounts);
+    assertThat(Status.fromThrowable(failure.getValue()).getCode())
+        .isEqualTo(Status.Code.UNAVAILABLE);
+    var status = StatusProto.fromThrowable(failure.getValue());
+    assertThat(status.getDetailsCount()).isEqualTo(1);
+    var detail = status.getDetails(0).unpack(ErrorDetail.class);
+    assertThat(detail.getCode()).isEqualTo(AuthenticationErrorCodes.ABUSE_CONTROL_UNAVAILABLE);
+    assertThat(detail.getMessage()).isEqualTo("Authentication is unavailable");
+  }
+
+  @Test
+  void browserWrongPasswordRemainsATypedOrdinaryRefusal() {
+    var accounts = Mockito.mock(AccountService.class);
+    Mockito.when(accounts.issuePlayerBootstrap(OWNER, "wrong-password"))
+        .thenThrow(
+            new AuthenticationException(AuthenticationErrorCodes.INVALID_CREDENTIALS, "Denied"));
+    var service = new AccountBrowserSignInGrpcService(accounts, limits);
+    @SuppressWarnings("unchecked")
+    StreamObserver<IssuePlayerBootstrapResponse> observer = Mockito.mock(StreamObserver.class);
+
+    asGateway(service, observer);
+
+    Mockito.verify(observer)
+        .onNext(
+            IssuePlayerBootstrapResponse.newBuilder()
+                .setRefusal(BrowserSignInRefusal.BROWSER_SIGN_IN_REFUSAL_INVALID_CREDENTIALS)
+                .build());
+    Mockito.verify(observer).onCompleted();
+    Mockito.verifyNoMoreInteractions(observer);
+  }
+
+  private static void asGateway(
+      AccountBrowserSignInGrpcService service,
+      StreamObserver<IssuePlayerBootstrapResponse> observer) {
+    var peer =
+        GrpcPeerIdentity.parseUri("spiffe://firemud/ns/playable-dev/sa/spring-cloud-gateway")
+            .orElseThrow();
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
+        .run(() ->
+            service.issuePlayerBootstrap(
+                IssuePlayerBootstrapRequest.newBuilder()
+                    .addAccountIdentifier(OWNER)
+                    .addSecret("wrong-password")
+                    .addCanonicalClientAddress(HOME)
+                    .build(),
+                observer));
   }
 
   @Test

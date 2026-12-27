@@ -179,6 +179,52 @@ class RegionRosterIntegrationTest {
     }
   }
 
+  @Test
+  void aRestartedServerFindsARegionWhoseTakeoverDiedHalfway() throws Exception {
+    var schema = "halfway";
+    var source =
+        new DriverManagerDataSource(
+            PG.getJdbcUrl() + "&currentSchema=" + schema, PG.getUsername(), PG.getPassword());
+    try (var c = source.getConnection();
+        var sql = c.createStatement()) {
+      sql.execute("create schema " + schema);
+      sql.execute(RegionalSpeedServices.commandSchema(schema));
+    }
+    var db = DSL.using(source, SQLDialect.POSTGRES);
+    var before = new RegionRoster(db, "pod-before", 250);
+    before.assigned(REGION, SEVEN.getRegionEpoch());
+    var store =
+        new PostgresRegionCommands(db, "pod-before", before::targets, Duration.ofSeconds(5));
+    var owner = SEVEN.toBuilder().setOwnerCount(1).build();
+    store.install(store.targets().iterator().next(), owner, "1".repeat(64));
+    assertThat(store.activate(owner, Map.of())).isTrue();
+
+    var taken = store.targets().iterator().next();
+    var next = owner.toBuilder().setOwnerCount(2).setExecutorFence("next").build();
+    try (var intake = source.getConnection();
+        var sql = intake.createStatement()) {
+      intake.setAutoCommit(false);
+      sql.execute("select from gs_command_region for key share");
+      assertThatThrownBy(() -> store.install(taken, next, "2".repeat(64)))
+          .isInstanceOf(RuntimeException.class);
+      intake.rollback();
+    }
+    assertThat(db.fetchValue("select state from gs_command_region")).isEqualTo("CLOSING");
+
+    var after = new RegionRoster(db, "pod-after", 250);
+    assertThat(after.targets())
+        .singleElement()
+        .satisfies(found -> {
+          assertThat(found.region()).isEqualTo(REGION);
+          assertThat(found.prior()).contains(owner);
+        });
+    var recovery =
+        new PostgresRegionCommands(db, "pod-after", after::targets, Duration.ofSeconds(5));
+    var third = next.toBuilder().setExecutorFence("third").build();
+    recovery.install(recovery.targets().iterator().next(), third, "3".repeat(64));
+    assertThat(recovery.activate(third, Map.of())).isTrue();
+  }
+
   private static Notice notice(Address address) {
     return new Notice(
         UUID.randomUUID().toString(),

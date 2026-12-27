@@ -492,6 +492,31 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
       browserPost(filter, "192.0.2.10", "203.0.113.6", name, PASSWORD, 429, "AUTH_RETRY_LATER");
       browserPost(filter, "192.0.2.11", "192.0.2.10", name, PASSWORD, 200, player.id());
 
+      // Distributed guessing of a fresh name must not block its owner's fresh address.
+      String distributed = "distributed@example.test";
+      var distributedPlayer =
+          running
+              .getBean(AccountService.class)
+              .createAccount(new CreateAccountRequest("distributed", distributed, PASSWORD));
+      for (int i = 1; i <= 5; i++) {
+        browserPost(
+            filter,
+            "198.51.100." + i,
+            "203.0.113.7",
+            distributed,
+            "wrong-password",
+            401,
+            "AUTH_INVALID_CREDENTIALS");
+      }
+      browserPost(
+          filter,
+          "198.51.100.6",
+          "203.0.113.7",
+          distributed,
+          PASSWORD,
+          200,
+          distributedPlayer.id());
+
       // Private peers still share the same count per name.
       for (int i = 1; i <= 5; i++) {
         browserPost(

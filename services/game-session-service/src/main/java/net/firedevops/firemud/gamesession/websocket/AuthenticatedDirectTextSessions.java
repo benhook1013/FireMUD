@@ -71,6 +71,10 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
   private final Map<String, Connection> current = new ConcurrentHashMap<>();
   private final Set<Thread> ending = ConcurrentHashMap.newKeySet();
   private final Object lifecycleMonitor = new Object();
+  private final Duration teardownWait;
+  // Retained until the next lifecycle; PreDestroy must not grant a fresh shutdown budget.
+  private java.util.List<Thread> closingWorkers = java.util.List.of();
+  private long shutdownDeadline;
   private final ObjectProvider<AdmittedGameplayTeardown> teardowns;
   private final ObjectProvider<AdmittedSessions> admissions;
   private boolean shuttingDown;
@@ -119,15 +123,23 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
 
   /** Without a durable teardown owner, a LOGOUT of an ordinary admission stays refused. */
   AuthenticatedDirectTextSessions() {
-    this(null, null);
+    this(null, null, TEARDOWN_WAIT);
   }
 
   @Autowired
   public AuthenticatedDirectTextSessions(
       ObjectProvider<AdmittedGameplayTeardown> teardowns,
       ObjectProvider<AdmittedSessions> admissions) {
+    this(teardowns, admissions, TEARDOWN_WAIT);
+  }
+
+  AuthenticatedDirectTextSessions(
+      ObjectProvider<AdmittedGameplayTeardown> teardowns,
+      ObjectProvider<AdmittedSessions> admissions,
+      Duration teardownWait) {
     this.teardowns = teardowns;
     this.admissions = admissions;
+    this.teardownWait = teardownWait;
   }
 
   private AdmittedGameplayTeardown teardown() {
@@ -137,6 +149,10 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
   @Override
   public void start() {
     synchronized (lifecycleMonitor) {
+      if (closingWorkers.stream().anyMatch(Thread::isAlive) || !ending.isEmpty()) {
+        throw unavailable();
+      }
+      closingWorkers = java.util.List.of();
       shuttingDown = false;
       running = true;
     }
@@ -148,20 +164,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
    */
   @Override
   public void stop() {
-    running = false;
     closeAll();
-    long deadline = System.nanoTime() + TEARDOWN_WAIT.toNanos();
-    for (var teardown : ending) {
-      try {
-        if (!teardown.join(Duration.ofNanos(Math.max(0, deadline - System.nanoTime())))) {
-          LOG.warn("Game Session stops before every teardown finished; its sweep resumes them");
-          return;
-        }
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
-        return;
-      }
-    }
   }
 
   @Override
@@ -171,14 +174,53 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
 
   @PreDestroy
   public void closeAll() {
-    java.util.List<Connection> connections;
+    long deadline = System.nanoTime() + teardownWait.toNanos();
+    java.util.List<Thread> closing;
     synchronized (lifecycleMonitor) {
-      connections = java.util.List.copyOf(current.values());
-      connections.forEach(Connection::requireExternalLifecycle);
-      shuttingDown = true;
-      current.clear();
+      if (!shuttingDown) {
+        var connections = java.util.List.copyOf(current.values());
+        connections.forEach(Connection::requireExternalLifecycle);
+        shuttingDown = true;
+        running = false;
+        shutdownDeadline = deadline;
+        current.clear();
+        // No caller performing the stop can block in a transport close or the drain of a
+        // borrower. Keep the actual close owners alive even after the bounded wait expires.
+        closingWorkers =
+            connections.stream()
+                .map(connection ->
+                    Thread.ofVirtual()
+                        .name("authenticated-direct-text-close")
+                        .unstarted(() -> connection.close(GENERATION_CLOSED)))
+                .toList();
+        closingWorkers.forEach(Thread::start);
+      }
+      closing = closingWorkers;
+      deadline = shutdownDeadline;
     }
-    connections.forEach(connection -> connection.close(GENERATION_CLOSED));
+    try {
+      for (var worker : closing) {
+        if (!awaitUntil(worker, deadline)) {
+          LOG.warn(
+              "Game Session stops before every connection closed; its sweep resumes unresolved"
+                  + " admissions");
+          return;
+        }
+      }
+      // Every closing connection has now registered (and started) its admission teardown.
+      for (var teardown : ending) {
+        if (!awaitUntil(teardown, deadline)) {
+          LOG.warn("Game Session stops before every teardown finished; its sweep resumes them");
+          return;
+        }
+      }
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private static boolean awaitUntil(Thread worker, long deadline) throws InterruptedException {
+    return worker.join(Duration.ofNanos(Math.max(0, deadline - System.nanoTime())));
   }
 
   public void open(WebSocketSession socket) {
@@ -329,6 +371,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
     OrdinaryGameplayAdmissionOwner.Admitted admittedOrdinary;
     private AdmittedSessions.Session served;
+    private OrdinaryGameplayAdmissionOwner.Admitted servedAdmission;
     private volatile RegionPlayerCommands player;
     private volatile EndReason endReason = EndReason.DISCONNECTED;
     String ordinaryPlaySelector;
@@ -397,6 +440,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
           // This is only local expiry: the fresh login is non-admitting and the fresh
           // gameplay owner must reconcile any older durable operation before admission.
         }
+        stopServing();
         if (outcome != null) {
           outcome.close();
           outcome = null;
@@ -592,19 +636,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       var owner = admissions == null ? null : admissions.getIfAvailable();
       if (regional != null && owner == null) throw unavailable();
       if (owner != null && served == null) {
-        served =
-            owner.serve(
-                admitted,
-                reason -> {
-                  endReason =
-                      switch (reason) {
-                        case ENDED_BY_ACCOUNT -> EndReason.ENDED_BY_ACCOUNT;
-                        case UNCONFIRMED -> EndReason.UNCONFIRMED;
-                        case CONTINUITY_OVER -> EndReason.CONTINUITY_OVER;
-                        case NOT_SERVED -> throw unavailable();
-                      };
-                  AuthenticatedDirectTextSessions.this.close(socket, ADMISSION_ENDED);
-                });
+        served = owner.serve(admitted, reason -> closeEndedAdmission(admitted, reason));
+        servedAdmission = admitted;
       }
       if (regional != null && player == null) player = regional.open(admitted, this::isCurrent);
       admittedOrdinary = admitted;
@@ -615,9 +648,44 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       return currentPlayer == null ? "" : ". " + currentPlayer.pace();
     }
 
+    private void closeEndedAdmission(
+        OrdinaryGameplayAdmissionOwner.Admitted ended, AdmittedSessions.EndReason reason) {
+      var endedFor =
+          switch (reason) {
+            case ENDED_BY_ACCOUNT -> EndReason.ENDED_BY_ACCOUNT;
+            case UNCONFIRMED -> EndReason.UNCONFIRMED;
+            case CONTINUITY_OVER -> EndReason.CONTINUITY_OVER;
+            case NOT_SERVED -> throw unavailable();
+          };
+      // The callback may have been queued before LOGOUT or an expired attempt
+      // was replaced by a new LOGIN. Fence this decision against both actions
+      // before claiming closure, not in a separate check followed by close().
+      command.lock();
+      try {
+        lifetime.writeLock().lock();
+        try {
+          // Serving starts before the player opens, so an end in between must also close.
+          if (servedAdmission != ended || !isCurrent() || !closing.compareAndSet(false, true)) {
+            return;
+          }
+          endReason = endedFor;
+        } finally {
+          lifetime.writeLock().unlock();
+        }
+      } finally {
+        command.unlock();
+      }
+      try {
+        finishClose(ADMISSION_ENDED);
+      } finally {
+        current.remove(ingress.transport().transportSessionId(), this);
+      }
+    }
+
     private void stopServing() {
       if (served != null) served.close();
       served = null;
+      servedAdmission = null;
     }
 
     /**
@@ -730,17 +798,22 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         if (interrupted) Thread.currentThread().interrupt();
         return;
       }
+      finishClose(status);
+    }
+
+    private void finishClose(CloseStatus status) {
       closingThread = Thread.currentThread();
       live.set(false);
       var presentation = credentials;
       if (presentation != null) presentation.close();
       Optional<UUID> admitted = Optional.empty();
       RegionPlayerCommands endingPlayer = null;
+      InitialGameplayLoginOwner.Outcome owned = null;
       try {
         drainPredecessor();
         lifetime.writeLock().lock();
         try {
-          if (outcome != null) outcome.close();
+          owned = outcome;
           outcome = null;
           menu = null;
           selectedScope = null;
@@ -762,15 +835,22 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         } finally {
           lifetime.writeLock().unlock();
         }
-        try {
-          if (socket.isOpen()) socket.close(status);
-        } catch (IOException ignored) {
-          // Custody was already revoked and drained before the best-effort transport close.
-        }
       } finally {
         try {
-          if (endingPlayer != null) regional.end(endingPlayer.address(), endReason);
-          else admitted.ifPresent(AuthenticatedDirectTextSessions.this::endClosedAdmission);
+          // The admitted teardown starts after local custody drains, before a possibly
+          // blocked transport close. LOGIN retirement cannot delay either.
+          try {
+            if (endingPlayer != null) regional.end(endingPlayer.address(), endReason);
+            else admitted.ifPresent(AuthenticatedDirectTextSessions.this::endClosedAdmission);
+          } finally {
+            try {
+              if (socket.isOpen()) socket.close(status);
+            } catch (IOException ignored) {
+              // Transport close is best effort after admission teardown has started.
+            } finally {
+              if (owned != null) owned.close();
+            }
+          }
         } finally {
           drained.countDown();
         }

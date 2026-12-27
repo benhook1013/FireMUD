@@ -1,7 +1,9 @@
 package net.firedevops.firemud.accountservice.service.impl;
 
+import com.google.protobuf.Any;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Status;
+import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.StreamObserver;
 import java.net.InetAddress;
 import java.util.Objects;
@@ -18,6 +20,7 @@ import net.firedevops.firemud.accountservice.service.exception.AuthenticationExc
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.SourceContext;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.shared.v1.ErrorDetail;
 
 /** Only Gateway can attest the HTTP source of a player bootstrap. */
 public final class AccountBrowserSignInGrpcService
@@ -68,6 +71,22 @@ public final class AccountBrowserSignInGrpcService
                       .setExpiresAt(issued.expiresAt()))
               .build();
     } catch (AuthenticationException denial) {
+      if (AuthenticationErrorCodes.ABUSE_CONTROL_UNAVAILABLE.equals(denial.getCode())) {
+        String message = "Authentication is unavailable";
+        observer.onError(
+            StatusProto.toStatusRuntimeException(
+                com.google.rpc.Status.newBuilder()
+                    .setCode(Status.Code.UNAVAILABLE.value())
+                    .setMessage(message)
+                    .addDetails(
+                        Any.pack(
+                            ErrorDetail.newBuilder()
+                                .setCode(AuthenticationErrorCodes.ABUSE_CONTROL_UNAVAILABLE)
+                                .setMessage(message)
+                                .build()))
+                    .build()));
+        return;
+      }
       var refusal =
           switch (denial.getCode()) {
             case AuthenticationErrorCodes.INVALID_CREDENTIALS ->
@@ -76,8 +95,6 @@ public final class AccountBrowserSignInGrpcService
                 BrowserSignInRefusal.BROWSER_SIGN_IN_REFUSAL_ACCOUNT_LOCKED;
             case AuthenticationErrorCodes.RETRY_LATER ->
                 BrowserSignInRefusal.BROWSER_SIGN_IN_REFUSAL_RETRY_LATER;
-            case AuthenticationErrorCodes.ABUSE_CONTROL_UNAVAILABLE ->
-                BrowserSignInRefusal.BROWSER_SIGN_IN_REFUSAL_ABUSE_CONTROL_UNAVAILABLE;
             default -> BrowserSignInRefusal.BROWSER_SIGN_IN_REFUSAL_UNSPECIFIED;
           };
       if (refusal == BrowserSignInRefusal.BROWSER_SIGN_IN_REFUSAL_UNSPECIFIED) {

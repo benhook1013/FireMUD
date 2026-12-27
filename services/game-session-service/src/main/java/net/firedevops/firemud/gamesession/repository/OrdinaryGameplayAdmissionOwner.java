@@ -326,6 +326,8 @@ public final class OrdinaryGameplayAdmissionOwner {
         inTurn(
             completionWaitMillis(attempt),
             () -> {
+              // The connection may have closed while this waited for its turn.
+              requireBound(attempt, scope, joinRequestId, login, current);
               finishUnresolvedFinal(attempt, login);
               return null;
             });
@@ -391,7 +393,9 @@ public final class OrdinaryGameplayAdmissionOwner {
     }
     requireIssuerOpen(attempt.target, actual, original.continuityExpiresAtMillis());
     // Retained Game Session state cannot show an Account revocation, so ask Account every time.
+    long askedAt = System.nanoTime();
     leases.requireActiveOriginalNewLineage(original.lineage());
+    admitted.confirmedAtNanos = askedAt;
     if (clock.millis() >= original.continuityExpiresAtMillis()) throw unavailable();
     requireBound(attempt, scope, joinRequestId, login, current);
     return new VerifiedAdmission(actual.identity(), original);
@@ -682,6 +686,7 @@ public final class OrdinaryGameplayAdmissionOwner {
   public static final class Admitted {
     private final Attempt attempt;
     private final CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result;
+    private volatile long confirmedAtNanos;
 
     private Admitted(
         Attempt attempt,
@@ -713,6 +718,10 @@ public final class OrdinaryGameplayAdmissionOwner {
 
     long continuityExpiresAtMillis() {
       return result.continuityExpiresAtMillis();
+    }
+
+    long confirmedAtNanos() {
+      return confirmedAtNanos;
     }
   }
 

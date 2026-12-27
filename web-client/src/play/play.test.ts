@@ -557,9 +557,9 @@ it.each(['/logout', '/ws/game/connect-token/revoke'])(
 );
 
 it('clears only the cookie after playing long past sign-in expiry', async () => {
-  const socket = await play();
   vi.useFakeTimers();
   try {
+    const socket = await play();
     await vi.advanceTimersByTimeAsync(600_000);
     find('sign-out').click();
     await vi.advanceTimersByTimeAsync(1);
@@ -573,9 +573,9 @@ it('clears only the cookie after playing long past sign-in expiry', async () => 
 });
 
 it('waits for a late cookie after a recent expiry, including the clock skew', async () => {
-  await play();
   vi.useFakeTimers();
   try {
+    await play();
     await vi.advanceTimersByTimeAsync(305_000);
     find('sign-out').click();
     await vi.advanceTimersByTimeAsync(28_000);
@@ -584,6 +584,45 @@ it('waits for a late cookie after a recent expiry, including the clock skew', as
     expect(status()).toBe('Logging out…');
     await vi.advanceTimersByTimeAsync(2100);
     expect(status()).toBe('Logged out.');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('does not skip the Account logout when the wall clock jumps', async () => {
+  vi.useFakeTimers();
+  try {
+    await play();
+    vi.setSystemTime(Date.now() + 600_000);
+    find('sign-out').click();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls.filter((c) => c.path === '/logout')).toHaveLength(1);
+    expect(status()).toBe('Logged out.');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('recovers a never-recorded logout through the owner-proven expired outcome', async () => {
+  vi.useFakeTimers();
+  try {
+    await play();
+    answers['/logout'] = { lostReply: true };
+    find('sign-out').click();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(status()).toBe('Could not confirm logout. Try again.');
+    answers['/logout'] = { ended: true, expiredWithoutIntent: true };
+    find('sign-out').click();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(status()).toBe('Logged out.');
+    expect(find('sign-in').hidden).toBe(false);
+    const attempts = calls.filter((c) => c.path === '/logout');
+    expect(attempts).toHaveLength(2);
+    const headers = attempts.map((c) => new Headers(c.init.headers));
+    expect(headers[0].get('Idempotency-Key')).toBe(
+      headers[1].get('Idempotency-Key')
+    );
+    expect(headers[1].get('Authorization')).toBe('Bearer signed-in');
   } finally {
     vi.useRealTimers();
   }
