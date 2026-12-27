@@ -131,6 +131,11 @@ DECLARE
     unreleased CONSTANT TEXT := $t$(issuer_obligation.status = 'REQUIRED' OR (issuer_obligation.status = 'ACKNOWLEDGED' AND gs_admitted_teardown_id(transition.transition_id) IS NOT NULL))$t$;
 BEGIN
     FOR edit IN SELECT * FROM (VALUES
+        -- Selection holds SHARE on the exact binding through its commit. Its closing marker
+        -- must not commit first; an already-selected batch remains available for settlement.
+        ('guard_gs_original_new_admitted_logout_intent()',
+            $o$FOR SHARE OF admission_transition, active_binding$o$,
+            $r$FOR SHARE OF admission_transition FOR NO KEY UPDATE OF active_binding$r$, 1),
         ('require_first_new_issuer_release_source()', $o$transition.status = 'ABORTED'$o$, ended, 1),
         ('require_first_new_issuer_release_source()', cleanup, cleanup_or_logout, 1),
         ('require_first_new_issuer_release_source()', $o$issuer_obligation.status = 'REQUIRED'$o$, unreleased, 1),
