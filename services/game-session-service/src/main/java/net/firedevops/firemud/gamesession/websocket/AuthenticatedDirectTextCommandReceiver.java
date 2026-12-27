@@ -341,9 +341,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
     } catch (AuthenticatedDirectTextSessions.FixtureAdmissionRecoveryRequiredException pending) {
       return failure("ADMISSION_RECOVERY_REQUIRED", pending.getMessage());
     } catch (AuthenticatedDirectTextSessions.GameplayReloginUnavailableException unavailable) {
-      return failure(
-          "LOGIN_UNAVAILABLE",
-          "Canonical gameplay reauthentication requires its actual termination owner");
+      return failure("LOGIN_UNAVAILABLE", unavailable.getMessage());
     } catch (AuthenticatedDirectTextSessions.GameplayLogoutUnavailableException unavailable) {
       return failure("LOGOUT_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
     } catch (AuthenticatedDirectTextSessions.LoginRequiredException missingLogin) {

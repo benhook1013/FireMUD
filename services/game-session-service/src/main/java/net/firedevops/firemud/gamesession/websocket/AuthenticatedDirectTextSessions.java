@@ -285,6 +285,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         login(
             owner,
             ordinary,
+            true,
             () ->
                 InitialGameplayLoginCredentialPresentation.fromAuthenticatedIngress(
                     ingress, email, ownedSecret));
@@ -299,12 +300,14 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       login(
           owner,
           ordinary,
+          false,
           () -> InitialGameplayLoginCredentialPresentation.fromConnectToken(ingress));
     }
 
     private void login(
         InitialGameplayLoginOwner owner,
         OrdinaryGameplayAdmissionOwner ordinary,
+        boolean mayReplaceInstalledLogin,
         Supplier<InitialGameplayLoginCredentialPresentation> presentation) {
       if (!lifetime.writeLock().tryLock()) throw unavailable();
       try {
@@ -313,6 +316,11 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         if (pendingBrowserJoin != null || admittedFixture != null)
           throw new GameplayReloginUnavailableException();
         requireNoUnresolvedFixtureAttempt();
+        // A connect token is exchanged once. A repeated bare browser LOGIN cannot replace
+        // a valid installed result, so refuse before destroying custody or selection.
+        if (!mayReplaceInstalledLogin && outcome != null) {
+          throw new GameplayReloginUnavailableException("Already logged in on this connection");
+        }
         if (ordinaryAttempt != null || admittedOrdinary != null) {
           if (!command.isHeldByCurrentThread()
               || ordinary == null
@@ -761,7 +769,11 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     private static final long serialVersionUID = 1L;
 
     private GameplayReloginUnavailableException() {
-      super("Canonical gameplay reauthentication requires its actual termination owner");
+      this("Canonical gameplay reauthentication requires its actual termination owner");
+    }
+
+    private GameplayReloginUnavailableException(String message) {
+      super(message);
     }
   }
 

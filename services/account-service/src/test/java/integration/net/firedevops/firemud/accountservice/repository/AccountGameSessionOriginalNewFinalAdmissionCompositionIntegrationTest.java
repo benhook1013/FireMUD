@@ -1327,7 +1327,24 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(session.capacityUnits()).containsExactly(2L, 0L);
 
       // Account settles the retained receipt, once, from its own authenticated FINAL readback.
-      session.restartCapacityServerWithRetirement();
+      // Model crossing the original reconciliation cutoff between the claim and evidence write.
+      // The completed FINAL read itself was made using the real clock before recovery began.
+      var identity = session.capacityRequest.identity();
+      var cutoff =
+          session
+              .dsl
+              .fetchSingle(
+                  "SELECT reconcile_deadline FROM account_tenant_capacity_reservations"
+                      + " WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?",
+                  identity.tenantId(),
+                  identity.requestId(),
+                  identity.admissionId())
+              .get(0, java.time.OffsetDateTime.class)
+              .toInstant();
+      var recoveryClock = org.mockito.Mockito.mock(Clock.class);
+      org.mockito.Mockito.when(recoveryClock.instant())
+          .thenReturn(cutoff.minusMillis(1), cutoff.minusMillis(1), cutoff);
+      session.restartCapacityServerWithRetirement(recoveryClock);
       net.firedevops.firemud.gamesession.repository.CanonicalGameplayAdmittedTeardownOwner
               .ReceiptDelivery
           account =
@@ -1346,6 +1363,20 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(session.capacityUnits()).containsExactly(1L, 0L);
       // A lost acknowledgement redelivers the same receipt; a different one for it conflicts.
       account.deliver(receipts.getFirst());
+      var evidence =
+          session.dsl.fetchSingle(
+              "SELECT recovery_attempt_number, outcome, observed_at"
+                  + " FROM account_tenant_capacity_recovery_evidence"
+                  + " WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?"
+                  + " AND admission_attempt_id = ?",
+              identity.tenantId(),
+              identity.requestId(),
+              identity.admissionId(),
+              session.capacityRequest.admissionAttemptId());
+      assertThat(evidence.get("recovery_attempt_number", Integer.class)).isOne();
+      assertThat(evidence.get("outcome", String.class)).isEqualTo("COMMITTED");
+      assertThat(evidence.get("observed_at", java.time.OffsetDateTime.class).toInstant())
+          .isEqualTo(cutoff);
       var original = receipts.getFirst();
       assertThatThrownBy(() ->
               account.deliver(
@@ -4506,10 +4537,14 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
     /** The production composition, whose FINAL read needs the already started reverse server. */
     private void restartCapacityServerWithRetirement() throws Exception {
+      restartCapacityServerWithRetirement(CLOCK);
+    }
+
+    private void restartCapacityServerWithRetirement(Clock recoveryClock) throws Exception {
       stopCapacityServer();
       var recovery =
           new net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker(
-              capacityOwner, dsl, capacityRead, CLOCK);
+              capacityOwner, dsl, capacityRead, recoveryClock);
       capacityServer =
           new net.firedevops.firemud.accountservice.service.impl.AccountTenantCapacityGrpcService(
                   capacityOwner,
