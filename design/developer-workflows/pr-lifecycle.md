@@ -14,7 +14,7 @@ FireMUD's own PR rules. FireController's `firecontroller-reviews` skill covers h
 - [CI/CD](../architecture/system-architecture-cicd.md#pull-request-runtime-and-preview-chain) owns CI coverage for stacked bases, required gate names, preview limits, what each workflow result proves, and when a retarget or metadata edit [needs fresh proof](../architecture/system-architecture-cicd.md#required-gate-preservation).
 - Use `dev-tools/validation/report-worktree-pr-topology.sh` for branch, worktree, and PR inventory (`--pr <number>` for one stack, `--json` for machine output, `--include-renovate` to include Renovate PRs).
 
-For CI, use FireController and go directly to GitHub only for failed job logs. Report FireController faults and missing access with `health_issue_report` (kind `controller_fault`).
+For CI, use FireController and go directly to GitHub only for failed job logs or the read-only exact full-run and comparison verification required by [validation and runtime proof](./validation-and-runtime-proof.md#stacked-pr-quick-checks), including successful runs. Report FireController faults and missing access with `health_issue_report` (kind `controller_fault`).
 
 ## Renovate
 
