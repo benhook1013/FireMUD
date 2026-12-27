@@ -625,7 +625,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
           return exact;
         });
     lineageCallerRemainingMillis(operationDeadline);
-    tokenRegistry.requireExactOriginalNewActiveRecord(active);
+    tokenRegistry.requireExactOriginalNewActiveRecord(active, operationDeadline);
     lineageCallerRemainingMillis(operationDeadline);
     requireContinuity(active);
     lineageCallerRemainingMillis(operationDeadline);
