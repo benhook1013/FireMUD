@@ -367,7 +367,7 @@ class UpdateTest(unittest.TestCase):
 
     def test_older_world_is_refused_before_stopping_services_or_copying_data(self):
         for service, version in ((layout.ACCOUNT, 1064), (layout.GAME_DESIGN, 1040), (layout.GAME_DESIGN, 1041),
-                                 (layout.WORLD, 1082), (layout.WORLD, 1083)):
+                                 (layout.GAME_DESIGN, 1042), (layout.WORLD, 1082), (layout.WORLD, 1083)):
             with self.subTest(service=service, version=version):
                 added = {**ROW, (version,): ROW[(1,)]}
 

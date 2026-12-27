@@ -7,9 +7,12 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
 import net.firedevops.firemud.common.authoring.WorldHelpTopics;
+import net.firedevops.firemud.common.authoring.WorldThings;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence;
+import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionBinding;
 import net.firedevops.firemud.common.publication.RealmEntryPolicy;
 import net.firedevops.firemud.gamedesign.draft.DraftCommitCoordinatorRepository;
 import net.firedevops.firemud.gamedesign.repository.VersionRepository;
@@ -235,6 +238,36 @@ public final class RealmPolicyPublicationRepository {
   /** Read from the published selection's own commit, which publication sealed. */
   public Optional<WorldHelpTopics> readPublishedHelpTopics(
       UUID canonicalTenantId, UUID canonicalVersionId) {
+    return readPublished(
+        canonicalTenantId,
+        canonicalVersionId,
+        (commits, selection, binding) -> {
+          var topics = commits.readTopics(binding);
+          if (!topics.digest().equals(selection.helpTopicsDigest())) {
+            throw new IllegalStateException("PUBLISHED_HELP_TOPICS_CHANGED");
+          }
+          return topics;
+        });
+  }
+
+  /** The selection names the commit, and the commit names its things by digest. */
+  public Optional<WorldThings> readPublishedThings(
+      UUID canonicalTenantId, UUID canonicalVersionId) {
+    return readPublished(
+        canonicalTenantId,
+        canonicalVersionId,
+        (commits, selection, binding) -> commits.readThings(binding));
+  }
+
+  private interface PartRead<T> {
+    T read(
+        DraftCommitCoordinatorRepository commits,
+        AuthoredDraftPublishSelectionBinding selection,
+        DraftCommitBinding binding);
+  }
+
+  private <T> Optional<T> readPublished(
+      UUID canonicalTenantId, UUID canonicalVersionId, PartRead<T> part) {
     return readPublishedSet(canonicalTenantId, canonicalVersionId)
         .map(published -> {
           var selection =
@@ -244,17 +277,12 @@ public final class RealmPolicyPublicationRepository {
                   .selection();
           var selected = selection.selectedCommit();
           var commits = new DraftCommitCoordinatorRepository(dsl);
-          var topics =
-              commits
-                  .read(selected.target(), selected.requestId())
-                  .map(DraftCommitCoordinatorRepository.CommitSnapshot::binding)
-                  .filter(selected::names)
-                  .map(commits::readTopics)
-                  .orElseThrow(() -> new IllegalStateException("PUBLISHED_COMMIT_UNAVAILABLE"));
-          if (!topics.digest().equals(selection.helpTopicsDigest())) {
-            throw new IllegalStateException("PUBLISHED_HELP_TOPICS_CHANGED");
-          }
-          return topics;
+          return commits
+              .read(selected.target(), selected.requestId())
+              .map(DraftCommitCoordinatorRepository.CommitSnapshot::binding)
+              .filter(selected::names)
+              .map(binding -> part.read(commits, selection, binding))
+              .orElseThrow(() -> new IllegalStateException("PUBLISHED_COMMIT_UNAVAILABLE"));
         });
   }
 

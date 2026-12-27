@@ -320,6 +320,10 @@ public final class GrpcRequestBytePolicy {
                 LAUNCH_TUPLE_REQUEST_BYTES),
             new MethodBound(
                 net.firedevops.firemud.worldmanagement.v1
+                    .WorldCanonicalInstancePreparationServiceGrpc.getReadPreparedRoomsMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
                     .WorldStartSessionExecutionTerminalReadServiceGrpc
                     .getReadWorldStartSessionExecutionTerminalMethod(),
                 net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminal
@@ -408,6 +412,10 @@ public final class GrpcRequestBytePolicy {
             new MethodBound(
                 net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc
                     .getReadPublishedHelpTopicsMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc
+                    .getReadPublishedThingsMethod(),
                 AUTHORING_SELECTOR_BYTES),
             new MethodBound(
                 net.firedevops.firemud.gamedesign.v1

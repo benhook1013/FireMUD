@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 import net.firedevops.firemud.common.authoring.WorldContent.Direction;
 import net.firedevops.firemud.common.authoring.WorldContent.InvalidWorldContentException;
@@ -39,6 +41,14 @@ class WorldContentTest {
     assertThat(WorldContent.parse(planned)).isEqualTo(WorldContentFixture.twoRooms());
   }
 
+  /** The install tool works this out by itself, and its own test expects the same value. */
+  @Test
+  void theInstallToolsExampleWorldHasTheDigestThatToolExpects() throws Exception {
+    var example = Path.of("../../dev-tools/hosted/account-bootstrap/first-walk/example-world.json");
+    assertThat(WorldContent.parse(Files.readAllBytes(example)).manifest().sourceDigest())
+        .isEqualTo("sha256:d35a5f3138ec9579656edac8e3158a1a658653e7805237df7e46be5c31ac604c");
+  }
+
   /** Each refusal names the key and the rule. None repeats the text of the world. */
   @ParameterizedTest
   @CsvSource(
@@ -63,6 +73,73 @@ class WorldContentTest {
   void refusesByKeyAndRuleWithoutRepeatingTheText(String from, String to, String rule) {
     assertThat(SOURCE).contains(from);
     assertRefused(SOURCE.replace(from, to), rule);
+  }
+
+  @Test
+  void readsWhatStartsWhereAndKeepsItOutOfTheHeader() {
+    var content = WorldContentFixture.twoRoomsWithThings();
+    var things = content.things();
+
+    assertThat(things.things().keySet()).containsExactly("bag", "cloak", "coin", "lamp");
+    assertThat(things.things().get("coin").plural()).isEqualTo("copper coins");
+    assertThat(things.things().get("coin").starts()).isEqualTo(Map.of("hall", 10));
+    assertThat(things.things().get("bag").holds()).isEqualTo(5);
+    assertThat(WorldContent.parse(content.canonicalJson())).isEqualTo(content);
+    assertThat(WorldThings.fromStored(things.canonicalBytes()).digest()).isEqualTo(things.digest());
+
+    var header = content.manifest();
+    assertThat(header.canonicalJson()).contains(things.digest()).doesNotContain("lamp");
+    assertThat(WorldManifest.parse(header.canonicalJson())).isEqualTo(header);
+    assertThat(header).isNotEqualTo(WorldContentFixture.twoRooms().manifest());
+    var spaced =
+        (new String(things.canonicalBytes(), StandardCharsets.UTF_8) + " ")
+            .getBytes(StandardCharsets.UTF_8);
+    assertThatThrownBy(() -> WorldThings.fromStored(spaced))
+        .hasMessage("Stored things are not canonical");
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      quoteCharacter = '`',
+      value = {
+        "{\"hall\": 10}|{\"attic\": 10}|thing coin: starts in an unknown room",
+        "{\"hall\": 10}|{\"hall\": 0}|thing coin: starts in hall must be a number from 1 to 1000000",
+        "{\"hall\": 10}|{\"hall\": 1.5}|thing coin: starts in hall must be a number from 1 to 1000000",
+        "\"stacks\": true|\"stacks\": true, \"holds\": 2|thing coin: a thing that stacks can't hold things or be worn",
+        "\"stacks\": true|\"stacks\": true, \"worn\": \"back\"|thing coin: a thing that stacks can't hold things or be worn",
+        "\"plural\": \"copper coins\",||thing coin: a thing that stacks needs a plural",
+        "\"holds\": 5|\"holds\": 201|thing bag: holds must be a number from 1 to 200",
+        "\"holds\": 5|\"holds\": 5, \"room\": \"hall\"|thing bag: a thing fixed in a room is not supported yet",
+        "\"holds\": 5|\"holds\": 5, \"carry\": false|the file is not JSON with unique names",
+        "\"holds\": 5|\"holds\": 5, \"weight\": 2|thing bag: holds an unknown field",
+        "[\"lamp\"]|[]|thing lamp: names must list 1 to 20 words",
+        "a brass lamp|a brass l\u00e4mp|thing lamp: name uses a character outside plain ASCII",
+        "\"lamp\": {|\"Lamp\": {|things: keys use lower-case letters, digits and single hyphens",
+      })
+  void refusesAThingByKeyAndRuleWithoutRepeatingItsText(String from, String to, String rule) {
+    String source = WorldContentFixture.twoRoomsWithThingsJson();
+    assertThat(source).contains(from);
+    assertRefused(source.replace(from, to == null ? "" : to), rule);
+  }
+
+  @Test
+  void refusesMoreThingsThanARoomOrALaunchCanTake() {
+    String source = WorldContentFixture.twoRoomsWithThingsJson();
+    assertRefused(
+        source.replace("\"carry\": true, \"starts\": {\"hall\": 1}", "\"starts\": {}"),
+        "thing lamp: carry must be true");
+    // The coins are one stack, and the other three things are already there.
+    assertThat(
+            WorldContent.parse(source.replaceFirst("\\{\"hall\": 1\\}", "{\"hall\": 197}"))
+                .things()
+                .things()
+                .get("lamp")
+                .starts())
+        .containsEntry("hall", 197);
+    assertRefused(
+        source.replaceFirst("\\{\"hall\": 1\\}", "{\"hall\": 198}"),
+        "room hall: more than 200 things start here");
   }
 
   @Test
@@ -100,7 +177,7 @@ class WorldContentTest {
     assertThat(WorldManifest.parse(header.canonicalJson())).isEqualTo(header);
     // Independent canonical JSON encoding of this fixture, including all cross-part destinations.
     assertThat(DevOperatorAction.sha256(header.canonicalJson().getBytes(StandardCharsets.UTF_8)))
-        .isEqualTo("sha256:73921b5c29076eb96cf07ea40182c3e03b018701f97ec8b34d21211918433d01");
+        .isEqualTo("sha256:f911a5e44f63496398eae076c089170718cd0101827c43ac8611328608845299");
     var keys = new java.util.HashSet<String>();
     var refs = new java.util.ArrayList<WorldManifest.Part>();
     WorldManifest.split(

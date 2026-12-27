@@ -42,6 +42,53 @@ public final class WorldContentFixture {
     """;
   }
 
+  /** What starts in the hall: a lamp, ten coins, a bag that holds five things and a cloak. */
+  private static final String THINGS =
+      """
+      {
+        "lamp": {"name": "a brass lamp", "names": ["lamp"], "carry": true, "starts": {"ROOM": 1}},
+        "coin": {
+          "name": "a copper coin",
+          "plural": "copper coins",
+          "names": ["coin"],
+          "carry": true,
+          "stacks": true,
+          "starts": {"ROOM": 10}
+        },
+        "bag": {
+          "name": "a canvas bag",
+          "names": ["bag"],
+          "carry": true,
+          "holds": 5,
+          "starts": {"ROOM": 1}
+        },
+        "cloak": {
+          "name": "a wool cloak",
+          "names": ["cloak"],
+          "carry": true,
+          "worn": "back",
+          "starts": {"ROOM": 1}
+        }
+      }
+      """;
+
+  public static WorldContent twoRoomsWithThings() {
+    return WorldContent.parse(twoRoomsWithThingsJson());
+  }
+
+  public static String twoRoomsWithThingsJson() {
+    return twoRoomsJson()
+        .replaceFirst("\\{", "{\"things\": " + THINGS.replace("ROOM", "hall") + ",");
+  }
+
+  /** The regional world with the same things in its first room. */
+  public static WorldContent regionalWithThings(int count) {
+    return WorldContent.parse(
+        regional(count)
+            .canonicalJson()
+            .replaceFirst("\\{", "{\"things\": " + THINGS.replace("ROOM", "r-0") + ","));
+  }
+
   /** A grid of this many rooms, with as much of this text as a world that size may hold. */
   public static WorldContent largest(int count, String text) {
     int width = 4;

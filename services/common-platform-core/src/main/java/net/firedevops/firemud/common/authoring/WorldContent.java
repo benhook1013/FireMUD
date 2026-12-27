@@ -17,8 +17,9 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * One world as its writers author it: zones, rooms, the ways between them, the starting room and
- * the HELP topics. A key names the same place in every version of a game and is never reused.
+ * One world as its writers author it: zones, rooms, the ways between them, the starting room, the
+ * things that lie there and the HELP topics. A key names the same place in every version of a game
+ * and is never reused.
  *
  * <p>The text may be private, so a refusal names an entry's key and the broken rule and never
  * repeats a name, a description or any other text.
@@ -163,6 +164,7 @@ public final class WorldContent {
   private final Map<String, String> zones;
   private final Map<String, Room> rooms;
   private final Map<String, Topic> topics;
+  private final WorldThings things;
   private final String canonicalJson;
 
   private WorldContent(
@@ -170,7 +172,9 @@ public final class WorldContent {
       Map<String, String> zones,
       Map<String, Room> rooms,
       Map<String, Topic> topics,
-      Map<String, Region> regions) {
+      Map<String, Region> regions,
+      WorldThings things) {
+    this.things = things;
     this.start = start;
     this.zones = java.util.Collections.unmodifiableMap(zones);
     this.rooms = java.util.Collections.unmodifiableMap(rooms);
@@ -274,7 +278,7 @@ public final class WorldContent {
             "things",
             "people",
             "defaults"));
-    for (var later : List.of("things", "people", "defaults")) {
+    for (var later : List.of("people", "defaults")) {
       if (root.has(later) && !(root.get(later).isObject() && root.get(later).isEmpty())) {
         throw invalid(later + ": not supported yet, so it must be empty");
       }
@@ -294,7 +298,12 @@ public final class WorldContent {
     }
     requireConnected(start.asText(), rooms);
     return new WorldContent(
-        start.asText(), zones, rooms, topics(root), regions(root, zones.keySet()));
+        start.asText(),
+        zones,
+        rooms,
+        topics(root),
+        regions(root, zones.keySet()),
+        WorldThings.parse(root, rooms::containsKey));
   }
 
   public String start() {
@@ -314,6 +323,11 @@ public final class WorldContent {
   /** Every HELP topic by key, in key order. */
   public Map<String, Topic> topics() {
     return topics;
+  }
+
+  /** Every kind of thing, with where it starts. */
+  public WorldThings things() {
+    return things;
   }
 
   /** The one encoding of this content. It leaves out what the engine does not use yet. */
@@ -355,6 +369,7 @@ public final class WorldContent {
     object.put("zones", zones);
     object.put("rooms", roomObjects);
     object.put("topics", WorldHelpTopics.objects(topics));
+    if (!things.things().isEmpty()) object.put("things", things.objects());
     var declared = new TreeMap<String, Region>();
     regions.forEach((key, region) -> {
       if (!region.name().isEmpty()) declared.put(key, region);
@@ -456,7 +471,7 @@ public final class WorldContent {
     if (!words.add(word)) throw invalid(where + ": " + word + " names two topics");
   }
 
-  private static List<Map.Entry<String, JsonNode>> entries(JsonNode root, String part, int most) {
+  static List<Map.Entry<String, JsonNode>> entries(JsonNode root, String part, int most) {
     object(root.get(part), part);
     var entries = List.copyOf(root.get(part).properties());
     if (entries.size() > most) throw invalid(part + ": more than " + most + " entries");
@@ -497,12 +512,12 @@ public final class WorldContent {
     return text;
   }
 
-  private static void object(JsonNode node, String where) {
+  static void object(JsonNode node, String where) {
     if (node == null || !node.isObject()) throw invalid(where + ": must be an object");
   }
 
   /** An unknown name could itself be game text, so it is not repeated. */
-  private static void onlyFields(JsonNode node, String where, Set<String> known) {
+  static void onlyFields(JsonNode node, String where, Set<String> known) {
     for (var field : node.properties()) {
       if (!known.contains(field.getKey())) throw invalid(where + ": holds an unknown field");
     }

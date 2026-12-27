@@ -6,6 +6,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.common.authoring.WorldHelpTopics;
+import net.firedevops.firemud.common.authoring.WorldThings;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.AbstractReloadingBlockingGrpcClient;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
@@ -126,6 +127,28 @@ public final class GameDesignPublishedRealmPolicyClient
     } catch (IllegalArgumentException invalid) {
       throw new InvalidResponseException(
           "Game Design published HELP topics response is invalid", invalid);
+    }
+  }
+
+  /** Reads what a published version starts with. Game Design checks it against the commit. */
+  public WorldThings readPublishedThings(UUID canonicalTenantId, UUID canonicalVersionId) {
+    var request =
+        new PublishedRealmEntryPolicyReadGrpcCodec.ListRequest(
+            workloadNamespace, UUID.randomUUID(), canonicalTenantId, canonicalVersionId);
+    var currentStub = stub();
+    if (currentStub == null) {
+      throw new UninitializedClientException(
+          "Game Design published realm policy client is not initialized");
+    }
+    var response =
+        currentStub
+            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+            .readPublishedThings(PublishedRealmEntryPolicyReadGrpcCodec.toThingsRequest(request));
+    try {
+      return PublishedRealmEntryPolicyReadGrpcCodec.fromResponse(request, response);
+    } catch (IllegalArgumentException invalid) {
+      throw new InvalidResponseException(
+          "Game Design published things response is invalid", invalid);
     }
   }
 

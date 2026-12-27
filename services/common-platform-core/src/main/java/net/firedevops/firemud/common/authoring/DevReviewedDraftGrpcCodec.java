@@ -71,6 +71,7 @@ public final class DevReviewedDraftGrpcCodec {
       var manifest = binding.world().orElseThrow(DevReviewedDraftGrpcCodec::invalid);
       boolean first =
           manifest.topicsDigest().equals(digest)
+              || manifest.thingsDigest().equals(digest)
               || manifest.parts().getFirst().digest().equals(digest);
       return new Upload(
           binding.commitId(),
@@ -148,6 +149,9 @@ public final class DevReviewedDraftGrpcCodec {
       if (wire.getDigest().equals(manifest.topicsDigest())) {
         if (bytes.length != manifest.topicsBytes()) throw invalid();
         WorldHelpTopics.fromStored(bytes);
+      } else if (wire.getDigest().equals(manifest.thingsDigest())) {
+        if (bytes.length != manifest.thingsBytes()) throw invalid();
+        WorldThings.fromStored(bytes);
       } else {
         manifest.parts().getFirst().verify(bytes);
       }

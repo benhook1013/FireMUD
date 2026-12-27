@@ -924,6 +924,36 @@ class RegionItemsPostgresIntegrationTest {
     assertThat(answers.getLast().hasApplied()).isTrue();
   }
 
+  /** As much as a content file may place. The launch waits ten seconds for it. */
+  @Test
+  void theLargestWorldIsSetUpWellWithinTheLaunchsWait() {
+    var most = new ArrayList<ItemKind>();
+    var placed = new ArrayList<Placement>();
+    var next = UUID.randomUUID();
+    for (int i = 0; i < 500; i++) {
+      var kind =
+          kinds.getFirst().toBuilder()
+              .setKindId(UUID.randomUUID().toString())
+              .setGameVersionId(next.toString())
+              .setStacks(false)
+              .setHolds(0)
+              .setWornWhere("")
+              .build();
+      most.add(kind);
+      placed.add(new Placement(1000 + i, UUID.fromString(kind.getKindId()), 20));
+    }
+    var world = UUID.randomUUID();
+    long started = System.nanoTime();
+    setup.install(tenant, world, next, most, placed);
+    long first = System.nanoTime();
+    setup.install(tenant, world, next, most.reversed(), placed.reversed());
+    long repeated = System.nanoTime();
+    System.out.printf(
+        "ITEM_SETUP things=500 placed=10000 ms=%d repeatMs=%d%n",
+        (first - started) / 1_000_000, (repeated - first) / 1_000_000);
+    assertThat(Duration.ofNanos(first - started)).isLessThan(Duration.ofSeconds(5));
+  }
+
   @Test
   void aKindCannotStartStacking() {
     var next = UUID.randomUUID();

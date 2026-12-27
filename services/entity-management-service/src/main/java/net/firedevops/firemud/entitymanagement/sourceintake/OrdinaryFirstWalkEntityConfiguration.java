@@ -24,6 +24,7 @@ import net.firedevops.firemud.entitymanagement.config.OrdinaryDevPreseededAssign
 import net.firedevops.firemud.entitymanagement.items.ItemHistory;
 import net.firedevops.firemud.entitymanagement.items.RegionItemRepository;
 import net.firedevops.firemud.entitymanagement.items.RegionItemsRpc;
+import net.firedevops.firemud.entitymanagement.items.WorldItemSetup;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
 import org.jooq.DSLContext;
 import org.springframework.beans.factory.annotation.Value;
@@ -105,7 +106,8 @@ class OrdinaryFirstWalkEntityConfiguration {
               TlsServerCredentials.ClientAuth.REQUIRE,
               policy,
               policy.transportMaximumBytes());
-      for (var service : RegionItemsRpc.bind(dsl, items)) {
+      for (var service :
+          RegionItemsRpc.bind(dsl, items, new WorldItemSetup(dsl, transactions, groundLimit))) {
         factory.addService(
             ServerInterceptors.interceptForward(
                 service, workload.tracing(), workload.logging(), workload.metrics()));

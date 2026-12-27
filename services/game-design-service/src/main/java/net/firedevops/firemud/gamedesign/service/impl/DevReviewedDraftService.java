@@ -75,21 +75,20 @@ final class DevReviewedDraftService {
     outsideSql();
     var wire = DevReviewedDraftGrpcCodec.toWorldRequest(request);
     var upload = DevReviewedDraftGrpcCodec.stagedBinding(wire);
-    if (upload.header().isPresent()
-        && upload
-            .header()
-            .orElseThrow()
-            .world()
-            .orElseThrow()
-            .topicsDigest()
-            .equals(wire.getDigest())) {
-      var binding = upload.header().orElseThrow();
-      write.executeWithoutResult(
-          ignored -> coordinator.stageTopics(binding, wire.getCanonicalPart().toByteArray()));
+    var binding = upload.header();
+    if (binding.isPresent() && ownsPart(binding.orElseThrow(), wire.getDigest())) {
+      write.executeWithoutResult(ignored ->
+          coordinator.stagePart(
+              binding.orElseThrow(), wire.getDigest(), wire.getCanonicalPart().toByteArray()));
     } else {
       commits.stage(wire, upload);
     }
     return DevReviewedDraftGrpcCodec.proposalReceipt(upload.commitId(), wire.getDigest());
+  }
+
+  private static boolean ownsPart(DraftCommitBinding binding, String digest) {
+    var world = binding.world().orElseThrow();
+    return digest.equals(world.topicsDigest()) || digest.equals(world.thingsDigest());
   }
 
   /** Locks and reads the exact current Draft; retains nothing. */
@@ -122,6 +121,7 @@ final class DevReviewedDraftService {
         throw new IllegalArgumentException("Commit differs from the exact reviewed proposal");
       }
       coordinator.readTopics(binding);
+      coordinator.readThings(binding);
       sources.claimReviewed(binding, base);
     });
     commits.commit(request.original(), creatorCredential);

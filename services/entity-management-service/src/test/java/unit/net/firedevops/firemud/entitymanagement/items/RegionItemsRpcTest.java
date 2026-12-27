@@ -23,6 +23,7 @@ import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsResponse;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionResponse;
+import net.firedevops.firemud.entitymanagement.v1.SetUpWorldItemsRequest;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import org.jooq.DSLContext;
@@ -42,6 +43,7 @@ class RegionItemsRpcTest {
             new IdentitySpec("other", "spiffe://firemud/ns/dev/sa/game-session-service", false));
     var repository = mock(RegionItemRepository.class);
     var sql = mock(DSLContext.class);
+    var setup = mock(WorldItemSetup.class);
     var facts = ReadItemFactsRequest.getDefaultInstance();
     var carried = ReadCarriedRequest.getDefaultInstance();
     var apply = ApplyItemBatchRequest.getDefaultInstance();
@@ -60,7 +62,7 @@ class RegionItemsRpcTest {
                     .trustManager(pki.caCertificate())
                     .clientAuth(ClientAuth.REQUIRE)
                     .build());
-    RegionItemsRpc.bind(sql, repository).forEach(builder::addService);
+    RegionItemsRpc.bind(sql, repository, setup).forEach(builder::addService);
     var server = builder.build().start();
     try {
       for (var alias : new String[] {"other", "logic", "session"}) {
@@ -80,7 +82,11 @@ class RegionItemsRpcTest {
           if ("session".equals(alias)) {
             stub.applyItemBatch(apply);
             stub.settleRegion(settle);
+            stub.setUpWorldItems(SetUpWorldItemsRequest.getDefaultInstance());
           } else {
+            refused(
+                () -> stub.setUpWorldItems(SetUpWorldItemsRequest.getDefaultInstance()),
+                Status.Code.PERMISSION_DENIED);
             refused(() -> stub.applyItemBatch(apply), Status.Code.PERMISSION_DENIED);
             refused(() -> stub.settleRegion(settle), Status.Code.PERMISSION_DENIED);
           }

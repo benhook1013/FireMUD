@@ -44,6 +44,8 @@ public record WorldManifest(
     int exits,
     String topicsDigest,
     int topicsBytes,
+    String thingsDigest,
+    int thingsBytes,
     String sourceDigest) {
   public static final int MAX_PART_BYTES = 256 * 1024;
   public static final int MAX_HEADER_BYTES = 32 * 1024;
@@ -129,7 +131,10 @@ public record WorldManifest(
         || !topicsDigest.matches("sha256:[0-9a-f]{64}")
         || !sourceDigest.matches("sha256:[0-9a-f]{64}")
         || topicsBytes < 1
-        || topicsBytes > MAX_PART_BYTES) throw invalid("world header exceeds its limits");
+        || topicsBytes > MAX_PART_BYTES
+        || !thingsDigest.matches("sha256:[0-9a-f]{64}")
+        || thingsBytes < 1
+        || thingsBytes > MAX_PART_BYTES) throw invalid("world header exceeds its limits");
     var seenRegions = new HashSet<String>();
     var zones = new HashSet<String>();
     Part previous = null;
@@ -209,6 +214,8 @@ public record WorldManifest(
             content.rooms().values().stream().mapToInt(room -> room.exits().size()).sum(),
             topics.digest(),
             topics.canonicalBytes().length,
+            content.things().digest(),
+            content.things().canonicalBytes().length,
             DevOperatorAction.sha256(content.canonicalJson().getBytes(StandardCharsets.UTF_8)));
     if (canonical(result).length > MAX_HEADER_BYTES) throw invalid("world header is too large");
     return result;

@@ -23,6 +23,8 @@ import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionResponse;
 import net.firedevops.firemud.entitymanagement.v1.RegionLookServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.SetUpWorldItemsRequest;
+import net.firedevops.firemud.entitymanagement.v1.SetUpWorldItemsResponse;
 import org.jooq.DSLContext;
 
 /** Bound only on the private regional listener. The caller grant covers the exact handler. */
@@ -30,14 +32,21 @@ public final class RegionItemsRpc extends RegionItemsServiceGrpc.RegionItemsServ
   private final PrivateMethodAccess access;
   private final RegionItemRepository items;
   private final DSLContext dsl;
+  private final WorldItemSetup setup;
 
-  private RegionItemsRpc(PrivateMethodAccess access, RegionItemRepository items, DSLContext dsl) {
+  private RegionItemsRpc(
+      PrivateMethodAccess access,
+      RegionItemRepository items,
+      DSLContext dsl,
+      WorldItemSetup setup) {
     this.access = access;
     this.items = items;
     this.dsl = dsl;
+    this.setup = setup;
   }
 
-  public static List<ServerServiceDefinition> bind(DSLContext dsl, RegionItemRepository items) {
+  public static List<ServerServiceDefinition> bind(
+      DSLContext dsl, RegionItemRepository items, WorldItemSetup setup) {
     var access =
         new PrivateMethodAccess(
             Map.of(
@@ -49,10 +58,11 @@ public final class RegionItemsRpc extends RegionItemsServiceGrpc.RegionItemsServ
                 PrivateMethodAccess.workload(FirstWalkWorkload.NAMESPACE, "game-session-service"),
                     Set.of(
                         RegionItemsServiceGrpc.getApplyItemBatchMethod().getFullMethodName(),
+                        RegionItemsServiceGrpc.getSetUpWorldItemsMethod().getFullMethodName(),
                         RegionItemsServiceGrpc.getSettleRegionMethod().getFullMethodName())));
     var look = new RegionLookRpc(access::requireCaller, new RegionLookEntities(dsl));
     return access.bind(
-        List.of(look.bindService(), new RegionItemsRpc(access, items, dsl).bindService()));
+        List.of(look.bindService(), new RegionItemsRpc(access, items, dsl, setup).bindService()));
   }
 
   @Override
@@ -79,6 +89,18 @@ public final class RegionItemsRpc extends RegionItemsServiceGrpc.RegionItemsServ
           if (!request.getUnknownFields().asMap().isEmpty())
             throw Status.INVALID_ARGUMENT.asRuntimeException();
           return items.apply(request.getBatch());
+        });
+  }
+
+  @Override
+  public void setUpWorldItems(
+      SetUpWorldItemsRequest request, StreamObserver<SetUpWorldItemsResponse> reply) {
+    handle(
+        RegionItemsServiceGrpc.getSetUpWorldItemsMethod(),
+        reply,
+        () -> {
+          setup.install(request);
+          return SetUpWorldItemsResponse.getDefaultInstance();
         });
   }
 

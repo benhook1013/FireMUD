@@ -99,6 +99,8 @@ def source_digest(content):
     selected = {key: content[key] for key in _PARTS}
     selected["rooms"] = {key: {field: room[field] for field in ("zone", "name", "description", "exits")}
                          for key, room in content["rooms"].items()}
+    if content.get("things"):
+        selected["things"] = {key: _thing(thing) for key, thing in content["things"].items()}
     if content.get("regions"):
         regions = {key: {"name": region["name"], "zones": sorted(region["zones"])}
                    for key, region in content["regions"].items()}
@@ -107,6 +109,13 @@ def source_digest(content):
             regions["region"]["zones"] = sorted([*regions["region"]["zones"], *remaining])
         selected["regions"] = regions
     return digest(json.dumps(selected, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _thing(thing):
+    """Like WorldThings: the plural falls back to the name, and what doesn't apply is left out."""
+    kept = {field: thing[field] for field in ("stacks", "holds", "worn", "starts") if thing.get(field)}
+    return {"name": thing["name"], "plural": thing.get("plural", thing["name"]), "names": thing["names"],
+            "carry": True, **kept}
 
 
 def require_prepared(draft, raw):

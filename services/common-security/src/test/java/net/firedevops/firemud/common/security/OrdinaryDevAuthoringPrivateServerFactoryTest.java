@@ -269,6 +269,7 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
       case WORLD_FIRST_WALK_LAUNCH ->
           List.of(
               WorldCanonicalInstancePreparationServiceGrpc.getPrepareCanonicalWorldInstanceMethod(),
+              WorldCanonicalInstancePreparationServiceGrpc.getReadPreparedRoomsMethod(),
               WorldStartSessionExecutionTerminalReadServiceGrpc
                   .getReadWorldStartSessionExecutionTerminalMethod(),
               WorldStartSessionExecutionTerminalReadServiceGrpc
@@ -296,6 +297,7 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               PublishedRealmEntryPolicyServiceGrpc.getResolvePublishedRealmEntryPolicyMethod(),
               PublishedRealmEntryPolicyServiceGrpc.getListPublishedRealmEntryPoliciesMethod(),
               PublishedRealmEntryPolicyServiceGrpc.getReadPublishedHelpTopicsMethod(),
+              PublishedRealmEntryPolicyServiceGrpc.getReadPublishedThingsMethod(),
               GameDesignStartSessionTemplateAssociationReadServiceGrpc
                   .getReadStartSessionTemplateAssociationMethod(),
               GameDesignStartSessionLaunchDescriptorServiceGrpc

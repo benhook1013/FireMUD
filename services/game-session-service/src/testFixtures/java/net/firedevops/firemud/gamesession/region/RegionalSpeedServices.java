@@ -274,10 +274,14 @@ public final class RegionalSpeedServices implements AutoCloseable {
                   entities.configuration().connectionProvider())
               .dataSource();
       var itemDb = DSL.using(new TransactionAwareDataSourceProxy(itemSource), SQLDialect.POSTGRES);
-      var repository =
-          new RegionItemRepository(itemDb, new DataSourceTransactionManager(itemSource), 100, 200);
+      var itemTransactions = new DataSourceTransactionManager(itemSource);
+      var repository = new RegionItemRepository(itemDb, itemTransactions, 100, 200);
+      var setup = new WorldItemSetup(itemDb, itemTransactions, 200);
       endpoints.setEntityManagementService(
-          start(ENTITY, RegionItemsRpc.bind(itemDb, repository), GrpcRequestBytePolicy.ordinary()));
+          start(
+              ENTITY,
+              RegionItemsRpc.bind(itemDb, repository, setup),
+              GrpcRequestBytePolicy.ordinary()));
 
       var tls = pki.clientProperties(scratch, pki.identity("planner"));
       var routes =

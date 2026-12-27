@@ -24,6 +24,7 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
 import net.firedevops.firemud.common.authoring.WorldHelpTopics;
+import net.firedevops.firemud.common.authoring.WorldThings;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
 import org.jooq.DSLContext;
@@ -56,29 +57,56 @@ public class DraftCommitCoordinatorRepository {
 
   private final DSLContext dsl;
 
-  public void stageTopics(DraftCommitBinding binding, byte[] canonical) {
+  /** Keeps one reviewed part of this commit that belongs to Game Design. */
+  public void stagePart(DraftCommitBinding binding, String digest, byte[] canonical) {
     var world = binding.world().orElseThrow();
-    if (world.topicsBytes() != canonical.length
-        || !WorldHelpTopics.fromStored(canonical).digest().equals(world.topicsDigest()))
-      throw new IllegalArgumentException("HELP part differs from reviewed digest");
+    if (digest.equals(world.topicsDigest())) {
+      insertPart("game_design_help_part", digest, canonical);
+      readTopics(binding);
+    } else if (digest.equals(world.thingsDigest())) {
+      insertPart("game_design_things_part", digest, canonical);
+      readThings(binding);
+    } else {
+      throw new IllegalArgumentException("The reviewed commit names no such part");
+    }
+  }
+
+  private void insertPart(String table, String digest, byte[] canonical) {
     dsl.execute(
-        "INSERT INTO game_design_help_part(digest,content) VALUES (?,?) ON CONFLICT DO NOTHING",
-        world.topicsDigest(),
+        "INSERT INTO " + table + "(digest,content) VALUES (?,?) ON CONFLICT DO NOTHING",
+        digest,
         canonical);
-    readTopics(binding);
   }
 
   public WorldHelpTopics readTopics(DraftCommitBinding binding) {
     if (binding.world().isEmpty()) return WorldHelpTopics.empty();
     var world = binding.world().orElseThrow();
-    byte[] bytes =
-        dsl.fetchSingle(
-                "SELECT content FROM game_design_help_part WHERE digest=?", world.topicsDigest())
-            .get(0, byte[].class);
-    var result = WorldHelpTopics.fromStored(bytes);
-    if (!result.digest().equals(world.topicsDigest()) || bytes.length != world.topicsBytes())
+    var result =
+        WorldHelpTopics.fromStored(
+            readPart("game_design_help_part", world.topicsDigest(), world.topicsBytes()));
+    if (!result.digest().equals(world.topicsDigest()))
       throw new IllegalStateException("HELP part differs from reviewed digest");
     return result;
+  }
+
+  public WorldThings readThings(DraftCommitBinding binding) {
+    if (binding.world().isEmpty()) return WorldThings.empty();
+    var world = binding.world().orElseThrow();
+    var result =
+        WorldThings.fromStored(
+            readPart("game_design_things_part", world.thingsDigest(), world.thingsBytes()));
+    if (!result.digest().equals(world.thingsDigest()))
+      throw new IllegalStateException("Things part differs from reviewed digest");
+    return result;
+  }
+
+  private byte[] readPart(String table, String digest, int length) {
+    byte[] bytes =
+        dsl.fetchSingle("SELECT content FROM " + table + " WHERE digest=?", digest)
+            .get(0, byte[].class);
+    if (bytes.length != length)
+      throw new IllegalStateException("Reviewed part differs from its declared size");
+    return bytes;
   }
 
   private final GameDesignDraftTerminalOutcomeRepository terminalOutcomes;
