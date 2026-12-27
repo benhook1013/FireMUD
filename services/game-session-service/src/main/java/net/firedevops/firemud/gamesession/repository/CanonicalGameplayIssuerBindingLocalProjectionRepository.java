@@ -1565,6 +1565,7 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
   }
 
   private static void lockInventoryClock(DSLContext transaction) {
+    CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
     Record row =
         transaction.fetchOne(
             "SELECT inventory_revision FROM "
