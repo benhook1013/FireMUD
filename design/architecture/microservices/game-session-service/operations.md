@@ -131,7 +131,7 @@ A region's first start can be cut off at any step: after its preparation row, af
 
 These states stay refused, because they mean that Redis lost data or holds something else:
 
-- PostgreSQL has recorded the baseline of an unfinished start (`REDIS_INITIALIZED`), and Redis no longer has it.
+- PostgreSQL has recorded the baseline of an unfinished start through the writer's `REDIS_INITIALIZED` phase or a later preparation's `STARTED` observation, and Redis no longer has it.
 - The baseline belongs to an operation that PostgreSQL does not know for this region, or a tick has changed it.
 - The region has an owner row and Redis has no timeline.
 

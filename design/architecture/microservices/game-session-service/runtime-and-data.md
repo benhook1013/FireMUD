@@ -496,7 +496,7 @@ A late write of an earlier start loses in every order:
 - Before the new write, its lease blocks the new start until it runs out. The earlier process can't use that lease, because its row is `SUPERSEDED`.
 - After its own cut-off, Redis refuses it by its own `TIME`.
 
-An empty Redis allows a start only while PostgreSQL has never recorded a baseline for this region. Once any start in the line reached `REDIS_INITIALIZED`, a missing baseline is lost data and stays refused.
+An empty Redis allows a start only while PostgreSQL has never recorded a baseline for this region. The writer records it at `REDIS_INITIALIZED`. A later start also records it when its preparation commits with `timeline_preimage_state = STARTED`, even if the writer lost its reply. Either record survives supersession. A missing recorded baseline is lost data and stays refused.
 
 ### Finishing an account's first `OPEN`
 

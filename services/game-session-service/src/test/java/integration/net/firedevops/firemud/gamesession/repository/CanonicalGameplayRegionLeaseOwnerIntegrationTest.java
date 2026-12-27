@@ -2423,17 +2423,37 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   }
 
   @Test
-  void recordedBaselineThatIsMissingStaysRefusedThroughLaterStarts() throws Exception {
+  void emptyRedisAllowsRecoveryWhenNeitherStartWroteABaseline() throws Exception {
     try (FirstStarts starts = FirstStarts.open()) {
-      starts.begin(starts.world, StartCutOff.RECORDED);
-      starts.endLease();
-      byte[] baseline = starts.redis.admin().dump(starts.metaKey);
-      starts.redis.admin().del(starts.metaKey);
-      starts.assertRefusedUnchanged(starts.world);
-
-      starts.redis.admin().restore(starts.metaKey, 0, baseline);
+      starts.begin(starts.world, StartCutOff.CLAIM);
       var second = starts.begin(starts.world, StartCutOff.ROW);
-      starts.redis.admin().del(starts.metaKey);
+
+      var third = starts.play(starts.world);
+
+      assertThat(starts.phase(second)).isEqualTo("SUPERSEDED");
+      starts.assertInstalled(third);
+    }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.EnumSource(
+      value = StartCutOff.class,
+      names = {"REDIS_WRITE", "RECORDED"})
+  void recordedBaselineThatIsMissingStaysRefusedThroughLaterStarts(StartCutOff cutOff)
+      throws Exception {
+    try (FirstStarts starts = FirstStarts.open()) {
+      starts.begin(starts.world, cutOff);
+      starts.endLease();
+      if (cutOff == StartCutOff.RECORDED) {
+        byte[] baseline = starts.redis.admin().dump(starts.metaKey);
+        starts.redis.admin().del(starts.metaKey);
+        starts.assertRefusedUnchanged(starts.world);
+        starts.redis.admin().restore(starts.metaKey, 0, baseline);
+      }
+
+      // The second row records the baseline even when the first writer could not.
+      var second = starts.begin(starts.world, StartCutOff.ROW);
+      assertThat(starts.redis.admin().del(starts.metaKey)).isEqualTo(1L);
       starts.assertRefusedUnchanged(starts.world);
       assertThatThrownBy(() ->
               starts
@@ -2442,6 +2462,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           .isInstanceOf(IllegalStateException.class);
       assertThat(starts.phase(second)).isEqualTo("PREPARED");
       assertThat(starts.redis.admin().type(starts.metaKey)).isEqualTo("none");
+      assertThat(starts.redis.admin().type(starts.leaseKey)).isEqualTo("none");
+      assertThat(starts.status.find(starts.source)).isEmpty();
     }
   }
 
