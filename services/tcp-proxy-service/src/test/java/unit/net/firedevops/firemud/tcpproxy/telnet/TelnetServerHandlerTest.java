@@ -2620,7 +2620,7 @@ class TelnetServerHandlerTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"stalled", "success", "failure"})
+  @ValueSource(strings = {"stalled", "both stalled", "success", "failure"})
   void aFinalDisconnectBelowTheWatermarkCannotRetainAConnection(String completion) {
     var stallLocal = new AtomicBoolean();
     var local = new AtomicReference<ChannelPromise>();
@@ -2651,9 +2651,8 @@ class TelnetServerHandlerTest {
         new EmbeddedChannel(hold, undirectedHandler(new CompletableFuture<>()));
     channel.freezeTime();
     channel.outboundMessages().clear();
-    // Stall a local write just before the first-command cutoff. Otherwise its own
-    // unread-output deadline wins long before the final DISCONNECT is attempted.
-    long beforeCutoff = TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis() - 1;
+    // Half the HELP write budget remains when the final DISCONNECT is queued.
+    long beforeCutoff = TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis() / 2;
     channel.advanceTimeBy(
         TelnetServerHandler.FIRST_COMMAND_TIMEOUT.toMillis() - beforeCutoff, MILLISECONDS);
     channel.runScheduledPendingTasks();
@@ -2667,15 +2666,20 @@ class TelnetServerHandlerTest {
     assertTrue(channel.isOpen());
     assertTrue(channel.isWritable());
 
-    if ("stalled".equals(completion)) {
-      channel.advanceTimeBy(
-          TelnetServerHandler.DISCONNECT_WRITE_TIMEOUT.toMillis() - 1, MILLISECONDS);
+    boolean bothStalled = "both stalled".equals(completion);
+    if (!bothStalled) local.get().setSuccess();
+    if (bothStalled || "stalled".equals(completion)) {
+      // Queuing DISCONNECT cannot extend the deadline of an earlier pending answer.
+      long remaining =
+          bothStalled
+              ? TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis() - beforeCutoff
+              : TelnetServerHandler.DISCONNECT_WRITE_TIMEOUT.toMillis();
+      channel.advanceTimeBy(remaining - 1, MILLISECONDS);
       channel.runScheduledPendingTasks();
       assertTrue(channel.isOpen());
       channel.advanceTimeBy(1, MILLISECONDS);
       channel.runScheduledPendingTasks();
     } else {
-      local.get().setSuccess();
       if ("success".equals(completion)) {
         disconnect.get().setSuccess();
       } else {
