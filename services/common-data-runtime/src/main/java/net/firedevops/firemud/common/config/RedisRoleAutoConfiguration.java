@@ -40,17 +40,16 @@ public class RedisRoleAutoConfiguration {
     }
     var coordination = RedisRoleEndpoint.of(properties.getCoord());
     var cache = RedisRoleEndpoint.of(properties.getCache());
-    if (!coordination.sameProcessAs(cache)) {
-      return;
-    }
-    if (!properties.isEphemeralTestSharedEndpoint()) {
+    if (properties.isEphemeralTestSharedEndpoint()) {
+      LOGGER.warn(
+          "Coordination Redis ({}) and Cache/Rate-Limit Redis ({}) may share a process because firemud.redis.ephemeral-test-shared-endpoint is set. This run proves nothing about Redis role isolation.",
+          coordination,
+          cache);
+    } else if (coordination.sameProcessAs(cache)) {
       throw new IllegalStateException(
           "Coordination Redis (%s) and Cache/Rate-Limit Redis (%s) are the same endpoint. Point FIREMUD_REDIS_COORD_* and FIREMUD_REDIS_CACHE_* at separate Redis processes."
               .formatted(coordination, cache));
     }
-    LOGGER.warn(
-        "Coordination and Cache/Rate-Limit Redis share {} because firemud.redis.ephemeral-test-shared-endpoint is set. This run proves nothing about Redis role isolation.",
-        coordination);
   }
 
   @Bean

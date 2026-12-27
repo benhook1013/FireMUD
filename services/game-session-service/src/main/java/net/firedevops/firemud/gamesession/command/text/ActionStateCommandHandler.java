@@ -1,6 +1,5 @@
 package net.firedevops.firemud.gamesession.command.text;
 
-import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -9,7 +8,6 @@ import net.firedevops.firemud.gamesession.client.GameLogicClient;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.service.SessionContext;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -21,20 +19,13 @@ public class ActionStateCommandHandler {
       """;
 
   private final GameLogicClient gameLogicClient;
-  private final Clock clock;
 
-  @Autowired
   public ActionStateCommandHandler(GameLogicClient gameLogicClient) {
-    this(gameLogicClient, Clock.systemUTC());
-  }
-
-  ActionStateCommandHandler(GameLogicClient gameLogicClient, Clock clock) {
     this.gameLogicClient = gameLogicClient;
-    this.clock = clock;
   }
 
   public ActionStateCommandHandlingResult handle(
-      SessionContext context, TextCommand command, String effectId) {
+      SessionContext context, TextCommand command, String effectId, Instant dispatchedAt) {
     if (context == null || !context.hasGameplayIdentity()) {
       return failure("NOT_PLAYING", "You are not in the game.");
     }
@@ -47,6 +38,7 @@ public class ActionStateCommandHandler {
         BLOCK_DURATION,
         BLOCK_EFFECT_PAYLOAD,
         effectId,
+        dispatchedAt,
         "You brace for the next blow.");
   }
 
@@ -56,6 +48,7 @@ public class ActionStateCommandHandler {
       Duration duration,
       String effectPayload,
       String effectId,
+      Instant dispatchedAt,
       String successMessage) {
     if (context == null || !context.hasGameplayIdentity()) {
       return failure("NOT_PLAYING", "You are not in the game.");
@@ -69,7 +62,7 @@ public class ActionStateCommandHandler {
         || effectPayload.isBlank()) {
       return failure("INVALID_ARGUMENT", "Invalid action-state declaration.");
     }
-    Instant expiresAt = clock.instant().plus(duration);
+    Instant expiresAt = dispatchedAt.plus(duration);
     ApplyActorConditionResponse response =
         gameLogicClient.applyActorCondition(
             context,
