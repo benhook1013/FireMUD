@@ -4,6 +4,7 @@ import io.grpc.Channel;
 import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.stub.AbstractStub;
+import java.util.Iterator;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -23,7 +24,7 @@ import net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc;
 
 record PlanningReads(
     BiFunction<ReadMoveRoutesRequest, Deadline, Future<ReadMoveRoutesResponse>> routes,
-    BiFunction<ReadItemFactsRequest, Deadline, Future<ReadItemFactsResponse>> items,
+    BiFunction<ReadItemFactsRequest, Deadline, Iterator<ReadItemFactsResponse>> items,
     BiFunction<ReadCarriedRequest, Deadline, Future<ReadCarriedResponse>> carried) {
 
   static PlanningReads connect(Channel world, Channel entity, String namespace) {
@@ -33,9 +34,11 @@ record PlanningReads(
         pin(RegionMovesServiceGrpc.newFutureStub(world), prefix + "world-management-service");
     var things =
         pin(RegionItemsServiceGrpc.newFutureStub(entity), prefix + "entity-management-service");
+    var facts =
+        pin(RegionItemsServiceGrpc.newBlockingStub(entity), prefix + "entity-management-service");
     return new PlanningReads(
         (query, limit) -> moves.withDeadline(limit).readMoveRoutes(query),
-        (query, limit) -> things.withDeadline(limit).readItemFacts(query),
+        (query, limit) -> facts.withDeadline(limit).readItemFacts(query),
         (query, limit) -> things.withDeadline(limit).readCarried(query));
   }
 
