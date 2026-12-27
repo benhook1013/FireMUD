@@ -12,6 +12,7 @@ import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
+import net.firedevops.firemud.common.authoring.WorldHelpTopics;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -172,6 +173,11 @@ public final class AuthoredDraftPublishSelectionBinding {
 
   public DraftCommitBinding selectedCommit() {
     return selectedCommit;
+  }
+
+  /** Names the published HELP topics, which their owner returns on request. */
+  public String helpTopicsDigest() {
+    return WorldHelpTopics.of(selectedCommit).digest();
   }
 
   public UUID fenceRequestId() {

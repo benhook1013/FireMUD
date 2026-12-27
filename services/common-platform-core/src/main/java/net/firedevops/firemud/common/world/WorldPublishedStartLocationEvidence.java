@@ -104,6 +104,25 @@ public record WorldPublishedStartLocationEvidence(
         });
   }
 
+  /** Checks World's complete original bytes against the selection and each other. */
+  public static WorldPublishedStartLocationEvidence fromOwnerBytes(
+      Request request,
+      byte[] selectorReceiptBytes,
+      byte[] originalAccountBindingBytes,
+      byte[] appliedResultBytes) {
+    return new WorldPublishedStartLocationEvidence(
+        request, selectorReceiptBytes, originalAccountBindingBytes, appliedResultBytes);
+  }
+
+  /** The original start-location receipt, which names the Account binding, draft and graph. */
+  public WorldDraftStartLocationEvidence selectorReceipt() {
+    return WorldDraftStartLocationEvidence.fromStored(selectorReceiptBytes);
+  }
+
+  public String appliedResultDigest() {
+    return prefixedSha256(appliedResultBytes);
+  }
+
   @Override
   public byte[] selectorReceiptBytes() {
     return selectorReceiptBytes.clone();
@@ -498,6 +517,11 @@ public record WorldPublishedStartLocationEvidence(
         throw new IllegalArgumentException(name + " is required");
     }
 
+    /** Names the complete affected set by its digest. */
+    public String worldAffectedTuplesDigest() {
+      return OwnedAffectedTuple.digest(worldAffectedTuples);
+    }
+
     private static void requireSha256(String value, String name) {
       if (value == null || !value.matches("[0-9a-f]{64}")) {
         throw new IllegalArgumentException(name + " must be 64 lowercase hexadecimal digits");
@@ -523,9 +547,52 @@ public record WorldPublishedStartLocationEvidence(
       if (scopeType.isEmpty() != scopeId.isEmpty()) {
         throw new IllegalArgumentException("scopeType and scopeId must both be present or absent");
       }
+      if ((aggregateType + aggregateId + scopeType + scopeId).matches("(?s).*[\\t\\n].*")) {
+        throw new IllegalArgumentException("World affected tuple contains a separator");
+      }
       if (expectedEpoch == null || !expectedEpoch.matches("0|[1-9][0-9]*")) {
         throw new IllegalArgumentException("expectedEpoch must be canonical non-negative decimal");
       }
+    }
+
+    /** The digest of every World unit that this commit affects. */
+    public static String digest(DraftCommitBinding commit) {
+      return digest(
+          commit.affectedUnits(DraftCommitBinding.Owner.WORLD_MANAGEMENT).stream()
+              .map(unit ->
+                  new OwnedAffectedTuple(
+                      unit.owner().name(),
+                      unit.aggregateType(),
+                      unit.aggregateId(),
+                      unit.scopeType(),
+                      unit.scopeId(),
+                      unit.expectedEpoch()))
+              .toList());
+    }
+
+    /**
+     * One line per tuple in order, its fields separated by tabs. SQL calculates the same digest, so
+     * neither separator may be in a field.
+     */
+    static String digest(List<OwnedAffectedTuple> tuples) {
+      Objects.requireNonNull(tuples, "worldAffectedTuples");
+      List<String> lines =
+          tuples.stream()
+              .map(tuple ->
+                  String.join(
+                      "\t",
+                      tuple.owner,
+                      tuple.aggregateType,
+                      tuple.aggregateId,
+                      tuple.scopeType,
+                      tuple.scopeId,
+                      tuple.expectedEpoch))
+              .sorted()
+              .toList();
+      if (lines.stream().distinct().count() != lines.size()) {
+        throw new IllegalArgumentException("duplicate World affected tuple");
+      }
+      return prefixedSha256(String.join("\n", lines).getBytes(StandardCharsets.UTF_8));
     }
 
     private static void requireTupleText(String value, String name) {

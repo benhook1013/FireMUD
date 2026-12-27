@@ -188,8 +188,7 @@ class OrdinaryFirstWalkPlayConfiguration {
 
   @Bean
   OrdinaryGameplayHelpTopics firstWalkHelpTopics(OrdinaryFirstWalkPlayerSources players) {
-    return new OrdinaryGameplayHelpTopics(
-        target -> players.published().readCurrent(target).policySetEvidence());
+    return players.helpTopics();
   }
 
   @Bean

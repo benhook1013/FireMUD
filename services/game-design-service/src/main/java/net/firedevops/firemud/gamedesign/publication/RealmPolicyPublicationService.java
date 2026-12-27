@@ -4,6 +4,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
+import net.firedevops.firemud.common.authoring.WorldHelpTopics;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -38,6 +39,14 @@ public final class RealmPolicyPublicationService {
     requireIndependentRead();
     return read.execute(
         status -> repository.readPublishedSet(canonicalTenantId, canonicalVersionId));
+  }
+
+  /** The HELP topics of a published version, which its selection names by digest. */
+  public Optional<WorldHelpTopics> readPublishedHelpTopics(
+      UUID canonicalTenantId, UUID canonicalVersionId) {
+    requireIndependentRead();
+    return read.execute(
+        status -> repository.readPublishedHelpTopics(canonicalTenantId, canonicalVersionId));
   }
 
   /** Internal complete-target read for owner composition, never caller-provided numeric aliases. */
