@@ -108,7 +108,7 @@ public final class AccountPlayerSignInLimits {
     try {
       String name = EmailCanonicalization.normalize(candidate);
       if (name.length() <= MAX_CANDIDATE
-          && !AccountCredentialAbuseSubjectKeys.hasUnsupportedCandidateControl(name)) {
+          && !AccountCredentialAbuseSubjectKeys.hasUnsupportedCandidateEncoding(candidate)) {
         return name;
       }
     } catch (IllegalArgumentException malformed) {

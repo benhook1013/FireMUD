@@ -1,7 +1,9 @@
 package net.firedevops.firemud.accountservice.service.auth;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import jakarta.validation.Validation;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -9,16 +11,57 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import net.firedevops.firemud.accountservice.dto.CreateAccountRequest;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Backend;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Buckets;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.CredentialSourceContext;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Outcome;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Transport;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import org.junit.jupiter.api.Test;
 
 class AccountCredentialAbuseServiceTest {
   private static final Instant NOW = Instant.parse("2026-01-01T00:00:00Z");
   private static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC);
+
+  @Test
+  void registeredLegacyControlNamesReachTheOriginalCheckWithAndWithoutSharedAttempts() {
+    var backend = new FakeBackend();
+    try (var key = key();
+        var validators = Validation.buildDefaultValidatorFactory()) {
+      var owner = service(key, backend);
+      var enabled =
+          new AccountPlayerSignInLimits(
+              () -> new AccountPlayerSignInLimits.Attempts(owner, owner), Duration.ZERO);
+      var disabled = AccountPlayerSignInLimits.concurrencyOnly();
+      for (String username : List.of("Legacy\nName", "Legacy\rName", "Legacy\r\nName")) {
+        var registration = new CreateAccountRequest(username, "legacy@example.test", "password");
+        assertThat(validators.getValidator().validate(registration)).isEmpty();
+        for (var limits : List.of(disabled, enabled)) {
+          // The gate only derives the attempt subject; Account's credential
+          // callback still receives the original exact username for lookup.
+          assertThat(
+                  limits.signIn(
+                      null, Transport.HTTP, registration.username(), registration::username))
+              .isEqualTo(username);
+        }
+      }
+      assertThat(backend.buckets).hasSize(3);
+      assertThat(backend.buckets.stream().map(b -> b.candidate().redisKey()).distinct().count())
+          .isEqualTo(3);
+      for (String impossible : List.of("Legacy\0Name", "\0Legacy", "Legacy\ud800Name")) {
+        for (var limits : List.of(disabled, enabled)) {
+          assertThatThrownBy(
+                  () -> limits.signIn(null, Transport.HTTP, impossible, () -> "must not run"))
+              .isInstanceOfSatisfying(
+                  AuthenticationException.class,
+                  refusal -> assertThat(refusal.getCode()).isEqualTo("AUTH_INVALID_CREDENTIALS"));
+        }
+      }
+      assertThat(backend.buckets).hasSize(3);
+      assertThat(backend.failures).isZero();
+    }
+  }
 
   @Test
   void localPermitRecheckRejectsConsumedForeignAndExpiredAdmissionsWithoutBackendWork() {
