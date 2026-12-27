@@ -385,7 +385,7 @@ Account answers ACTIVE only when all of the following hold:
 - the durable token-identity fence is ACTIVE
 - Coordination Redis holds the exact ACTIVE registry record
 
-A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Account shares one two-second limit across the SQL reads and the Coordination Redis connection, identity check, registry read and expiry check. An earlier caller deadline or cancellation cuts the wait short. Any failure refuses entry or fails the recheck. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
+A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Account shares one two-second limit across borrowing the SQL connection, the entire SQL transaction and the Coordination Redis connection, identity check, registry read and expiry check. At most four lineage reads per Account process can borrow or hold SQL connections at once. Excess reads fail immediately. A cancelled read keeps its slot until the database work and connection cleanup finish. An earlier caller deadline or cancellation cuts the wait short. Any failure refuses entry or fails the recheck. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
 
 ### Operator Authorization References
 

@@ -1708,6 +1708,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(CLOCK.millis()).isGreaterThanOrEqualTo(resumed.get());
       assertThat(session.transitionStatus()).isEqualTo("COMMITTED");
       assertThat(session.capacityUnits()).containsExactly(1L, 0L);
+      assertThat(session.gs.lastLineage()).isEqualTo(lineage(session.genesis()));
     }
   }
 
