@@ -83,6 +83,36 @@ class ReusingPinnedRedisClientIntegrationTest {
   }
 
   @Test
+  void aReusedConnectionExpiresCommandsAtTheNewCallersTimeout() throws Exception {
+    try (var watcher = client.connect(ByteArrayCodec.INSTANCE)) {
+      watcher.sync().del(KEY);
+      var shorter = RedisURI.builder(uri).withTimeout(Duration.ofMillis(500)).build();
+      try (var first = client.connect(ByteArrayCodec.INSTANCE, shorter)) {
+        assertThat(first.sync().ping()).isEqualTo("PONG");
+      }
+      long connections = received(watcher);
+
+      var longer = RedisURI.builder(uri).withTimeout(Duration.ofSeconds(3)).build();
+      try (var next = client.connectAsync(ByteArrayCodec.INSTANCE, longer).get()) {
+        assertThat(received(watcher)).isEqualTo(connections);
+        // Redis waits one second for this empty list. The preceding physical 500 ms
+        // expiry would fail before Redis can return its normal empty response.
+        next.async().blpop(1, KEY).get(4, TimeUnit.SECONDS);
+        assertThat(next.sync().ping()).isEqualTo("PONG");
+      }
+
+      try (var next = client.connect(ByteArrayCodec.INSTANCE, shorter)) {
+        assertThat(received(watcher)).isEqualTo(connections);
+        // A subsequent short caller must not inherit the longer physical expiry either.
+        assertThat(next.async().blpop(1, KEY).toCompletableFuture())
+            .failsWithin(Duration.ofSeconds(2))
+            .withThrowableOfType(ExecutionException.class)
+            .withCauseInstanceOf(io.lettuce.core.RedisCommandTimeoutException.class);
+      }
+    }
+  }
+
+  @Test
   void aConnectionWithAnOutstandingCommandIsClosedForReal() throws Exception {
     var watcher = client.connect(ByteArrayCodec.INSTANCE);
     var first = client.connect(ByteArrayCodec.INSTANCE);
