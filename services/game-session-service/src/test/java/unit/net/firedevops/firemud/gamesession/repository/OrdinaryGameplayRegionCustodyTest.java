@@ -156,13 +156,12 @@ class OrdinaryGameplayRegionCustodyTest {
         .when(owner)
         .renewRegionGrant(original);
     when(owner.isRegionGrantLive(original, Long.MAX_VALUE))
-        .thenAnswer(
-            ignored -> {
-              oldRenewal.set(Thread.currentThread());
-              oldReadEntered.countDown();
-              assertThat(finishOldRead.await(5, TimeUnit.SECONDS)).isTrue();
-              return false;
-            });
+        .thenAnswer(ignored -> {
+          oldRenewal.set(Thread.currentThread());
+          oldReadEntered.countDown();
+          assertThat(finishOldRead.await(5, TimeUnit.SECONDS)).isTrue();
+          return false;
+        });
     when(owner.isRegionGrantLive(original, deadline)).thenReturn(false);
     when(owner.isRegionGrantLive(replacement, deadline)).thenReturn(false);
 

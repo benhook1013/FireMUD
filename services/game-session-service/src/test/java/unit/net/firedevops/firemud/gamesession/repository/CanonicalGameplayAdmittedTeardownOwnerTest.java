@@ -37,8 +37,10 @@ class CanonicalGameplayAdmittedTeardownOwnerTest {
     Work unrelatedTerminal = work(State.TERMINAL);
     var receipt = mock(FinalizedCapacityTerminalReceipt.class);
     var delivery = mock(CanonicalGameplayAdmittedTeardownOwner.ReceiptDelivery.class);
-    var busy = new IllegalStateException(
-        new CanonicalGameplayIssuerPartitionBusyException("Another mutation owns this partition"));
+    var busy =
+        new IllegalStateException(
+            new CanonicalGameplayIssuerPartitionBusyException(
+                "Another mutation owns this partition"));
 
     try (var teardownOwners = mockConstruction(CanonicalGameplayAdmittedTeardownRepository.class);
         var physicalOwners = mockConstruction(CanonicalGameplayAdmittedTeardownRedisOwner.class);
@@ -47,7 +49,8 @@ class CanonicalGameplayAdmittedTeardownOwnerTest {
         var releaseRedisOwners =
             mockConstruction(CanonicalGameplayIssuerBindingLocalReleaseRedisOwner.class);
         var retirementOwners =
-            mockConstruction(CanonicalGameplayIssuerBindingLocalRetirementOperationRepository.class);
+            mockConstruction(
+                CanonicalGameplayIssuerBindingLocalRetirementOperationRepository.class);
         var retirementRedisOwners =
             mockConstruction(CanonicalGameplayIssuerBindingLocalRetirementRedisOwner.class)) {
       var owner =
@@ -56,7 +59,9 @@ class CanonicalGameplayAdmittedTeardownOwnerTest {
               mock(RedisClient.class),
               RedisScriptCatalog.fromContributions(List.of()),
               mock(CanonicalGameplayTenantGameplayTagRepository.class),
-              mock(CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource.class),
+              mock(
+                  CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource
+                      .class),
               delivery,
               Clock.systemUTC());
       var teardowns = teardownOwners.constructed().getFirst();

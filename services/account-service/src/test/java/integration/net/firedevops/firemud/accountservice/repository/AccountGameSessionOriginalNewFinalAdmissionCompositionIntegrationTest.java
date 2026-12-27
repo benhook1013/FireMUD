@@ -1065,8 +1065,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         locked.fetch("SELECT account_uuid FROM accounts FOR UPDATE");
         int blocker = locked.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
         var read =
-            caller.submit(
-                () -> catchThrowable(() -> session.client.requireActiveOriginalNewLineage(lineage)));
+            caller.submit(() ->
+                catchThrowable(() -> session.client.requireActiveOriginalNewLineage(lineage)));
         org.awaitility.Awaitility.await()
             .pollDelay(Duration.ZERO)
             .pollInterval(Duration.ofMillis(10))

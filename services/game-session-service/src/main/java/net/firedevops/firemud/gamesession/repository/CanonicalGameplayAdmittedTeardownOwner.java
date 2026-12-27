@@ -111,10 +111,12 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
     if (work.state() == State.SETTLING) {
       physical.retireRegionBinding(work);
       physical.retireAccountMember(work);
-      issuerStep(deliverReceipt, () -> {
-        var release = releases.prepareOrResume(transitionId);
-        releases.completeWithReadback(release, releaseRedis.releaseAndRead(release));
-      });
+      issuerStep(
+          deliverReceipt,
+          () -> {
+            var release = releases.prepareOrResume(transitionId);
+            releases.completeWithReadback(release, releaseRedis.releaseAndRead(release));
+          });
       issuerStep(
           deliverReceipt,
           () -> retirementRedis.retireAndRead(retirements.prepareOrResume(transitionId)));
