@@ -111,9 +111,8 @@ public final class RegionalSpeedServices implements AutoCloseable {
         redis.execInContainer("redis-cli", "PEXPIRE", keys.getFirst(), "0").getStdout().trim());
   }
 
-  public static void populate(
-      PostgreSQLContainer<?> pg, int count, int worlds, Optional<AdmittedPlayer> admission)
-      throws Exception {
+  /** The slow part of {@link #populate}. A caller with a short lease runs it before the lease. */
+  public static void migrate(PostgreSQLContainer<?> pg) {
     Flyway.configure()
         .dataSource(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword())
         .schemas("world_management_service")
@@ -127,6 +126,12 @@ public final class RegionalSpeedServices implements AutoCloseable {
                     .normalize())
         .load()
         .migrate();
+  }
+
+  public static void populate(
+      PostgreSQLContainer<?> pg, int count, int worlds, Optional<AdmittedPlayer> admission)
+      throws Exception {
+    migrate(pg);
     try (var connection = pg.createConnection("");
         var sql = connection.createStatement()) {
       sql.execute("create schema speed");

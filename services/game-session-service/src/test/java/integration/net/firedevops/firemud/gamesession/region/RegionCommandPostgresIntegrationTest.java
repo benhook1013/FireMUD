@@ -74,7 +74,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
-@Testcontainers(disabledWithoutDocker = true)
+@Testcontainers(disabledWithoutDocker = false)
 @SuppressWarnings("resource")
 class RegionCommandPostgresIntegrationTest {
   @Container
@@ -252,24 +252,33 @@ class RegionCommandPostgresIntegrationTest {
     return db.fetchSingle(sql).get(0, Integer.class);
   }
 
-  private List<Integer> counts(int n, long tick) {
+  // Count transaction setup too. Limits allow small changes but reject extra trips per player.
+  private record MoveWork(int save, int pick, int seal, int finish) {
+    MoveWork {
+      assertThat(save).as("save statements").isBetween(1, 16);
+      assertThat(pick).as("pick statements").isBetween(1, 6);
+      assertThat(seal).as("seal statements").isBetween(1, 12);
+      assertThat(finish).as("finish statements").isBetween(1, 16);
+    }
+  }
+
+  private MoveWork counts(int n, long tick) {
     var inputs = IntStream.range(0, n).mapToObj(i -> step(player(OWNER, 1))).toList();
     SQL.set(0);
     assertThat(store.save(inputs)).allMatch(r -> r.orElseThrow().decision() == Admission.ACCEPT);
-    int intake = SQL.get();
+    int intake = SQL.getAndSet(0);
     var request = pick(OWNER, tick);
     assertThat(request.getMovesCount()).isEqualTo(n);
-    SQL.set(0);
+    int picking = SQL.getAndSet(0);
     var batch = seal(request, false);
-    int sealing = SQL.get();
-    SQL.set(0);
+    int sealing = SQL.getAndSet(0);
     assertThat(store.finish(OWNER, batch, answers(batch))).hasSize(n);
-    int finishing = SQL.get();
+    var work = new MoveWork(intake, picking, sealing, SQL.get());
     assertThat(store.pending(10)).hasSize(1);
     var notice = store.pending(1).iterator().next();
     assertThat(notice.results()).hasSize(n).allMatch(r -> r.room().orElseThrow() == 102);
     store.acknowledgeNotices(List.of(notice.id()));
-    return List.of(intake, sealing, finishing);
+    return work;
   }
 
   @Test
@@ -1794,9 +1803,17 @@ class RegionCommandPostgresIntegrationTest {
       one.setPassword(POOL.getPassword());
       one.setMaximumPoolSize(1);
       var single = DSL.using(one, SQLDialect.POSTGRES);
+      // Only count store calls, excluding the statistics probes on this same connection.
+      var statements = new AtomicInteger();
+      var measured =
+          DSL.using(
+              single
+                  .configuration()
+                  .deriveAppending(
+                      ExecuteListener.onExecuteStart(c -> statements.incrementAndGet())));
       store =
           new PostgresRegionCommands(
-              single, "commands", () -> List.of(target(OWNER)), Duration.ofSeconds(5));
+              measured, "commands", () -> List.of(target(OWNER)), Duration.ofSeconds(5));
       autovacuum(false);
       player(OWNER, 1);
       if (!fresh) db.execute("analyze " + CROWDED);
@@ -1808,19 +1825,26 @@ class RegionCommandPostgresIntegrationTest {
         var read = new java.util.LinkedHashMap<String, Long>();
         var inputs = IntStream.range(0, 50).mapToObj(i -> step(player(OWNER, 4))).toList();
         read.put("play", rowsRead(single));
-        assertThat(store.save(inputs)).hasSize(50);
+        statements.set(0);
+        assertThat(store.save(inputs))
+            .hasSize(50)
+            .allMatch(r -> r.orElseThrow().decision() == Admission.ACCEPT);
+        int intake = statements.getAndSet(0);
         read.put("save", rowsRead(single));
         var request = pick(OWNER, tick);
         assertThat(request.getMovesCount()).isEqualTo(50);
+        int picking = statements.getAndSet(0);
         read.put("pick", rowsRead(single));
         var batch = seal(request, false);
+        int sealing = statements.getAndSet(0);
         read.put("seal", rowsRead(single));
         assertThat(store.finish(OWNER, batch, answers(batch))).hasSize(50);
+        var work = new MoveWork(intake, picking, sealing, statements.get());
         read.put("finish", rowsRead(single));
         if (tick == 0 || tick == 11)
           System.out.printf(
-              "Rows read by 50 steps among 20000, %d other worlds, fresh=%s, tick %d: %s%n",
-              otherWorlds, fresh, tick, read);
+              "Rows read by 50 steps among 20000, %d other worlds, fresh=%s, tick %d: %s, %s%n",
+              otherWorlds, fresh, tick, read, work);
         assertThat(read).allSatisfy((phase, rows) -> assertThat(rows).as(phase).isLessThan(2000));
       }
     } finally {

@@ -530,6 +530,9 @@ public final class RegionMovePostgresProof {
     int reads = statements.getAndSet(0);
     assertThat(moves.apply(single).getStored().getAnswers(0).getAppliedVersion()).isOne();
     int writes = statements.getAndSet(0);
+    // Equal counts alone would let both batch sizes acquire the same expensive extra work.
+    assertThat(reads).as("World route statements").isBetween(1, 4);
+    assertThat(writes).as("World apply statements").isBetween(1, 12);
     var group = batch(owner, 3, 55, 200, "NORTH");
     assertThat(statements.getAndSet(0)).isEqualTo(reads);
     long start = System.nanoTime();
