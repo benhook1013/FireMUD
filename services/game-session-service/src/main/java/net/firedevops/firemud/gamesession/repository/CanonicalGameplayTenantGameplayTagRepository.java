@@ -99,6 +99,7 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
     requireNonNil(transitionId, "transitionId");
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
+      CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
       CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
       BindingTarget source = retainedCapacityTarget(transaction, transitionId, true, false);
       requireTenantClaim(transaction, source.tenantId());
@@ -188,6 +189,7 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
     requireNonNil(settlementId, "settlementId");
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
+      CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
       CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
       if (!settlementId.equals(
           transaction.fetchValue("SELECT gs_settled_admission_id(?)", transitionId))) {

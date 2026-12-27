@@ -744,8 +744,10 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
           @Override
           public void recordEnd(org.jooq.ExecuteContext ctx) {
-            if (ctx.record() != null && ctx.record().field("content") != null)
-              reads.add(DevOperatorAction.sha256(ctx.record().get("content", byte[].class)));
+            var record = ctx.record();
+            if (record != null && record.field("content") != null) {
+              reads.add(DevOperatorAction.sha256(record.get("content", byte[].class)));
+            }
           }
         };
     var dsl = org.jooq.impl.DSL.using(database.dsl().configuration().deriveAppending(listener));
@@ -776,31 +778,29 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       try (var connection =
               DriverManager.getConnection(
                   postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+          var columnQuery = connection.createStatement();
+          var valueQuery = connection.createStatement();
           var columns =
-              connection
-                  .createStatement()
-                  .executeQuery(
-                      "SELECT format('%I.%I', table_schema, table_name) AS place, table_name,"
-                          + " quote_ident(column_name) AS value, data_type FROM"
-                          + " information_schema.columns JOIN information_schema.tables USING"
-                          + " (table_schema, table_name) WHERE table_type = 'BASE TABLE' AND"
-                          + " data_type IN ('text', 'character varying', 'bytea', 'json', 'jsonb')"
-                          + " AND table_schema NOT IN ('pg_catalog', 'information_schema') AND"
-                          + " table_name NOT LIKE '%_runtime_family_catalog_epoch'")) {
+              columnQuery.executeQuery(
+                  "SELECT format('%I.%I', table_schema, table_name) AS place, table_name,"
+                      + " quote_ident(column_name) AS value, data_type FROM"
+                      + " information_schema.columns JOIN information_schema.tables USING"
+                      + " (table_schema, table_name) WHERE table_type = 'BASE TABLE' AND data_type"
+                      + " IN ('text', 'character varying', 'bytea', 'json', 'jsonb') AND"
+                      + " table_schema NOT IN ('pg_catalog', 'information_schema') AND table_name"
+                      + " NOT LIKE '%_runtime_family_catalog_epoch'")) {
         while (columns.next()) {
           boolean bytes = "bytea".equals(columns.getString("data_type"));
           String value = columns.getString("value") + (bytes ? "" : "::text");
           // One value never holds the world, and a copy split over many values still shows a
           // room's own text. Encoded copies would need far more than one value may hold.
           try (var held =
-              connection
-                  .createStatement()
-                  .executeQuery(
-                      "SELECT max(octet_length(%1$s)), count(*) FILTER (WHERE position(%2$s in %1$s) > 0) FROM %3$s"
-                          .formatted(
-                              value,
-                              bytes ? "'Meadows '::bytea" : "'Meadows '",
-                              columns.getString("place")))) {
+              valueQuery.executeQuery(
+                  "SELECT max(octet_length(%1$s)), count(*) FILTER (WHERE position(%2$s in %1$s) > 0) FROM %3$s"
+                      .formatted(
+                          value,
+                          bytes ? "'Meadows '::bytea" : "'Meadows '",
+                          columns.getString("place")))) {
             held.next();
             String table = columns.getString("table_name");
             if (held.getLong(2) > 0) tables.add(table);
@@ -926,7 +926,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             walk.countTheCoins();
             walk.playFromAnotherConnection(ashAgain);
             ashAgain.type("LOGOUT");
-            ashAgain.reads("Logged out");
+            ashAgain.reads(
+                "Logged out of this connection. Character cleanup is pending; PLAY may be unavailable until it completes.");
             OrdinaryFirstWalkTelnet.returnThroughProxy(
                 temporary, accounts.get(0).email(), PASSWORD, world, bryn);
             OrdinaryFirstWalkThings.requireNothingLostOrMade(launch.entity.dsl());
