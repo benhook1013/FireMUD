@@ -1034,6 +1034,32 @@ class CanonicalGameplayOriginalNewCapacityRetentionOwnerIntegrationTest
     var execution = controlledCapacity;
     var physical = physicalImage();
     byte[] observed = admin.get(ascii(sessionKey));
+    // A selected movement holds these SHARE locks through its batch transaction. The closing
+    // marker must not commit while that transaction may still create a new durable selection.
+    try (var holder =
+        java.sql.DriverManager.getConnection(
+            databaseSettings().url(),
+            databaseSettings().username(),
+            databaseSettings().password())) {
+      holder.setSchema(fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class));
+      holder.setAutoCommit(false);
+      org.jooq
+          .impl
+          .DSL
+          .using(holder, org.jooq.SQLDialect.POSTGRES)
+          .fetchSingle(
+              "SELECT t.transition_id FROM game_session_canonical_binding_transition t"
+                  + " JOIN game_session_canonical_gameplay_binding_inventory b"
+                  + " ON b.transition_id = t.transition_id"
+                  + " WHERE t.transition_id = ? FOR SHARE OF t, b",
+              execution.transitionId());
+      assertThatThrownBy(() -> intents.prepare(logout, admitted, execution, observed))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> assertThat(failure.sqlState()).isEqualTo("55P03"));
+      assertThat(intents.find(execution.digest())).isEmpty();
+      holder.rollback();
+    }
     var retained = intents.prepare(logout, admitted, execution, observed);
     assertThat(retained.originalFinalSessionSha256())
         .isEqualTo(admitted.finalReceipt().orElseThrow().finalSessionSha256());
