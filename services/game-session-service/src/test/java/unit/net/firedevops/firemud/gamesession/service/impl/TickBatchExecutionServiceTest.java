@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -32,6 +33,7 @@ import net.firedevops.firemud.gamesession.repository.RuntimeRegionStatusReposito
 import net.firedevops.firemud.gamesession.repository.TickBatchRepository;
 import net.firedevops.firemud.gamesession.repository.TickEffectRepository;
 import net.firedevops.firemud.gamesession.service.DurableGameplayCommandExecutionService;
+import net.firedevops.firemud.gamesession.service.DurableGameplayCommandExecutionService.DurableGameplayCommandExecutionResult;
 import net.firedevops.firemud.gamesession.service.DurableRemoteFollowupExecutionService;
 import net.firedevops.firemud.gamesession.service.RemoteFollowupDrainService;
 import org.junit.jupiter.api.BeforeEach;
@@ -424,8 +426,7 @@ class TickBatchExecutionServiceTest {
     when(tickBatchRepository.findByTenantIdAndGameInstanceIdAndStatusOrderByCompletedAtAsc(
             1L, 2L, "DRAINED"))
         .thenReturn(List.of(batch));
-    when(tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc("tb-stale", "DRAINED"))
-        .thenReturn(List.of(effect));
+    when(tickEffectRepository.lockUnfinishedByTickBatchId("tb-stale")).thenReturn(List.of(effect));
     when(gameplayCommandRepository.findByTenantIdAndGameInstanceIdAndCommandIdIn(
             1L, 2L, List.of("cmd-1")))
         .thenReturn(List.of(command));
@@ -441,6 +442,105 @@ class TickBatchExecutionServiceTest {
   }
 
   @Test
+  void failedDropFinalizationKeepsOriginalDispatchUntilReconciledAndAllowsLaterWork() {
+    TickBatch batch = drainedBatch("tb-dispatch", "fence-a");
+    batch.setExpectedEffectCount(2);
+    TickEffect drop = drainedEffect("tb-dispatch", "cmd-drop");
+    drop.setStatus(TickEffect.ENTITY_DISPATCHED);
+    Instant dispatch = Instant.parse("2026-04-24T00:00:00.123456Z");
+    drop.setCompletedAt(dispatch);
+    TickEffect other = drainedEffect("tb-dispatch", "cmd-other");
+    GameplayCommand command = gameplayCommand("cmd-drop");
+    command.setExecutionOutcome("DRAINED");
+    GameplayCommand otherCommand = gameplayCommand("cmd-other");
+    when(tickBatchRepository.findByTenantIdAndGameInstanceIdAndStatusOrderByCompletedAtAsc(
+            1L, 2L, "DRAINED"))
+        .thenReturn(List.of(batch));
+    when(tickEffectRepository.findByTickBatchId("tb-dispatch")).thenReturn(List.of(drop, other));
+    when(tickEffectRepository.findUnfinishedByTickBatchId("tb-dispatch"))
+        .thenAnswer(call ->
+            List.of(drop, other).stream()
+                .filter(row -> row.entityDispatched() || "DRAINED".equals(row.getStatus()))
+                .toList());
+    when(gameplayCommandRepository.findByTenantIdAndGameInstanceIdAndCommandId(1L, 2L, "cmd-drop"))
+        .thenReturn(Optional.of(command));
+    when(gameplayCommandRepository.findByTenantIdAndGameInstanceIdAndCommandId(1L, 2L, "cmd-other"))
+        .thenReturn(Optional.of(otherCommand));
+    var applied =
+        Optional.of(
+            new DurableGameplayCommandExecutionResult("APPLIED", "APPLIED", "APPLIED", null, null));
+    var pending =
+        Optional.of(
+            new DurableGameplayCommandExecutionResult(
+                TickEffect.ENTITY_DISPATCHED,
+                "DRAINED",
+                "PENDING",
+                "ENTITY_RECONCILIATION_REQUIRED",
+                "Session replaced"));
+    when(durableGameplayCommandExecutionService.execute(drop, command))
+        .thenReturn(applied)
+        .thenReturn(pending)
+        .thenReturn(applied);
+    when(durableGameplayCommandExecutionService.execute(other, otherCommand)).thenReturn(applied);
+    doThrow(new IllegalStateException("Ledger unavailable"))
+        .doAnswer(call -> {
+          drop.setStatus("APPLIED");
+          return null;
+        })
+        .when(tickEffectRepository)
+        .finishEntityDispatch(eq(drop), eq("APPLIED"), any(), any(), any());
+
+    assertThrows(
+        IllegalStateException.class, () -> service.executeDurableEffects(1L, 2L, activeLease));
+    service.executeDurableEffects(1L, 2L, activeLease);
+    assertEquals("DRAINED", batch.getStatus());
+    assertEquals("DRAINED", command.getExecutionOutcome());
+    assertEquals("PENDING", command.getGameplayResult());
+    assertEquals(TickEffect.ENTITY_DISPATCHED, drop.getStatus());
+    assertEquals(dispatch, drop.getCompletedAt());
+    assertEquals("APPLIED", other.getStatus());
+    verify(gameplayCommandRepository, never()).save(command);
+    verify(tickEffectRepository, never()).save(drop);
+
+    service.executeDurableEffects(1L, 2L, activeLease);
+    assertEquals("APPLIED", batch.getStatus());
+    assertEquals("APPLIED", command.getGameplayResult());
+    verify(durableGameplayCommandExecutionService).execute(other, otherCommand);
+  }
+
+  @Test
+  void staleOwnerOnlyRequeuesUndispatchedWorkAndBulkUpdatesCannotReplaceTheAnchor() {
+    TickBatch batch = drainedBatch("tb-mixed", "stale");
+    TickEffect uncertain = drainedEffect("tb-mixed", "cmd-drop");
+    Instant dispatch = Instant.parse("2026-04-24T00:00:00Z");
+    uncertain.setStatus(TickEffect.ENTITY_DISPATCHED);
+    uncertain.setCompletedAt(dispatch);
+    TickEffect other = drainedEffect("tb-mixed", "cmd-retry");
+    GameplayCommand retry = gameplayCommand("cmd-retry");
+    when(tickBatchRepository.findByTenantIdAndGameInstanceIdAndStatusOrderByCompletedAtAsc(
+            1L, 2L, "DRAINED"))
+        .thenReturn(List.of(batch));
+    when(tickEffectRepository.lockUnfinishedByTickBatchId("tb-mixed"))
+        .thenReturn(List.of(uncertain, other));
+    when(tickEffectRepository.findByTickBatchId("tb-mixed")).thenReturn(List.of(uncertain, other));
+    when(gameplayCommandRepository.findByTenantIdAndGameInstanceIdAndCommandIdIn(
+            1L, 2L, List.of("cmd-retry")))
+        .thenReturn(List.of(retry));
+
+    service.executeDurableEffects(1L, 2L, activeLease);
+    assertEquals("RETRY_QUEUED", retry.getExecutionOutcome());
+    assertEquals("ABANDONED", other.getStatus());
+    verify(tickEffectRepository).saveAll(List.of(other));
+    verify(tickBatchRepository, never()).save(batch);
+    assertThrows(
+        IllegalStateException.class,
+        () -> service.markBatchIncompatibleReplay(batch, List.of(), "unavailable"));
+    assertEquals("DRAINED", batch.getStatus());
+    assertEquals(TickEffect.ENTITY_DISPATCHED, uncertain.getStatus());
+    assertEquals(dispatch, uncertain.getCompletedAt());
+  }
+
+  @Test
   void executeDurableEffectsKeepsRemoteRetryEffectNonTerminal() {
     TickBatch batch = drainedBatch("tb-remote-retry", "fence-a");
     batch.setBatchSource("REMOTE_FOLLOWUP_DRAIN");
@@ -448,7 +548,7 @@ class TickBatchExecutionServiceTest {
     when(tickBatchRepository.findByTenantIdAndGameInstanceIdAndStatusOrderByCompletedAtAsc(
             1L, 2L, "DRAINED"))
         .thenReturn(List.of(batch));
-    when(tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc("tb-remote-retry", "DRAINED"))
+    when(tickEffectRepository.findUnfinishedByTickBatchId("tb-remote-retry"))
         .thenAnswer(
             invocation -> "DRAINED".equals(effect.getStatus()) ? List.of(effect) : List.of());
     when(durableRemoteFollowupExecutionService.execute(effect))
@@ -473,8 +573,7 @@ class TickBatchExecutionServiceTest {
     when(tickBatchRepository.findByTenantIdAndGameInstanceIdAndStatusOrderByCompletedAtAsc(
             1L, 2L, "DRAINED"))
         .thenReturn(List.of(batch));
-    when(tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc(
-            "tb-no-durable-route", "DRAINED"))
+    when(tickEffectRepository.findUnfinishedByTickBatchId("tb-no-durable-route"))
         .thenAnswer(
             invocation -> "DRAINED".equals(effect.getStatus()) ? List.of(effect) : List.of());
     when(gameplayCommandRepository.findByTenantIdAndGameInstanceIdAndCommandId(1L, 2L, "cmd-look"))
@@ -521,13 +620,14 @@ class TickBatchExecutionServiceTest {
             Optional.of(staleOwnership),
             Optional.of(currentOwnership),
             Optional.of(currentOwnership));
-    when(tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc(
-            "tb-stale-mid-batch", "DRAINED"))
+    when(tickEffectRepository.lockUnfinishedByTickBatchId("tb-stale-mid-batch"))
+        .thenReturn(List.of(staleEffect));
+    when(tickEffectRepository.findUnfinishedByTickBatchId("tb-stale-mid-batch"))
         .thenAnswer(invocation ->
             List.of(appliedEffect, staleEffect).stream()
                 .filter(effect -> "DRAINED".equals(effect.getStatus()))
                 .toList());
-    when(tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc("tb-subsequent", "DRAINED"))
+    when(tickEffectRepository.findUnfinishedByTickBatchId("tb-subsequent"))
         .thenAnswer(invocation ->
             List.of(subsequentEffect).stream()
                 .filter(effect -> "DRAINED".equals(effect.getStatus()))
@@ -583,7 +683,7 @@ class TickBatchExecutionServiceTest {
     when(tickBatchRepository.findByTenantIdAndGameInstanceIdAndStatusOrderByCompletedAtAsc(
             1L, 2L, "DRAINED"))
         .thenReturn(List.of(batch));
-    when(tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc("tb-current", "DRAINED"))
+    when(tickEffectRepository.findUnfinishedByTickBatchId("tb-current"))
         .thenReturn(List.of(effect), List.of());
     when(gameplayCommandRepository.findByTenantIdAndGameInstanceIdAndCommandId(1L, 2L, "cmd-1"))
         .thenReturn(Optional.of(command));
@@ -612,8 +712,7 @@ class TickBatchExecutionServiceTest {
     when(tickBatchRepository.findByTenantIdAndGameInstanceIdAndStatusOrderByCompletedAtAsc(
             1L, 2L, "DRAINED"))
         .thenReturn(List.of(batch));
-    when(tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc(
-            "tb-script-pin-fence", "DRAINED"))
+    when(tickEffectRepository.findUnfinishedByTickBatchId("tb-script-pin-fence"))
         .thenReturn(List.of(effect), List.of());
     when(gameplayCommandRepository.findByTenantIdAndGameInstanceIdAndCommandId(
             1L, 2L, "cmd-script-pin-fence"))
@@ -646,7 +745,7 @@ class TickBatchExecutionServiceTest {
             1L, 2L, "DRAINED"))
         .thenReturn(List.of(batch));
     when(tickEffectRepository.findByTickBatchId("tb-cross-scope")).thenReturn(List.of(effect));
-    when(tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc("tb-cross-scope", "DRAINED"))
+    when(tickEffectRepository.findUnfinishedByTickBatchId("tb-cross-scope"))
         .thenAnswer(
             invocation -> "DRAINED".equals(effect.getStatus()) ? List.of(effect) : List.of());
     when(gameplayCommandRepository.findByTenantIdAndGameInstanceIdAndCommandId(
@@ -694,8 +793,7 @@ class TickBatchExecutionServiceTest {
         .thenReturn(List.of(batch));
     when(tickEffectRepository.findByTickBatchId("tb-remote-partial"))
         .thenReturn(List.of(appliedEffect, remainingEffect));
-    when(tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc(
-            "tb-remote-partial", "DRAINED"))
+    when(tickEffectRepository.findUnfinishedByTickBatchId("tb-remote-partial"))
         .thenAnswer(invocation ->
             List.of(appliedEffect, remainingEffect).stream()
                 .filter(effect -> "DRAINED".equals(effect.getStatus()))
@@ -829,8 +927,7 @@ class TickBatchExecutionServiceTest {
     TickEffect effect = remoteDrainedEffect("tb-remote-effect-failure", "followup-1");
     when(tickEffectRepository.findByTickBatchId("tb-remote-effect-failure"))
         .thenReturn(List.of(effect));
-    when(tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc(
-            "tb-remote-effect-failure", "DRAINED"))
+    when(tickEffectRepository.findUnfinishedByTickBatchId("tb-remote-effect-failure"))
         .thenReturn(List.of(effect));
     when(tickBatchRepository.findByTenantIdAndGameInstanceIdAndStatusOrderByCompletedAtAsc(
             1L, 2L, "DRAINED"))
@@ -877,7 +974,7 @@ class TickBatchExecutionServiceTest {
     remaining.setStatus("DRAINED");
     GameplayCommand retryCommand = gameplayCommand("cmd-retry");
     retryCommand.setCommandText("north");
-    when(tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc("tb-partial", "DRAINED"))
+    when(tickEffectRepository.lockUnfinishedByTickBatchId("tb-partial"))
         .thenReturn(List.of(remaining));
     when(gameplayCommandRepository.findByTenantIdAndGameInstanceIdAndCommandIdIn(
             1L, 2L, List.of("cmd-retry")))

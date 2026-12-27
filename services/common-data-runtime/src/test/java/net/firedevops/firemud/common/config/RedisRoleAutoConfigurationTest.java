@@ -199,8 +199,26 @@ class RedisRoleAutoConfigurationTest {
         .run(context -> {
           assertThat(context).hasNotFailed();
           assertThat(output)
-              .contains("Redis share localhost:6379")
+              .contains(
+                  "Coordination Redis (localhost:6379) and Cache/Rate-Limit Redis (localhost:6379)")
               .contains("proves nothing about Redis role isolation");
+        });
+  }
+
+  @Test
+  void aSharingExceptionAlsoWarnsForDistinctForwardedPorts(CapturedOutput output) {
+    service
+        .withPropertyValues(
+            "firemud.redis.coord.url=redis://:private-coord@localhost:6379",
+            "firemud.redis.cache.url=redis://:private-cache@localhost:6380",
+            "firemud.redis.ephemeral-test-shared-endpoint=true")
+        .run(context -> {
+          assertThat(context).hasNotFailed();
+          assertThat(output)
+              .contains(
+                  "Coordination Redis (localhost:6379) and Cache/Rate-Limit Redis (localhost:6380)")
+              .contains("proves nothing about Redis role isolation")
+              .doesNotContain("private-coord", "private-cache");
         });
   }
 

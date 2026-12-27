@@ -1198,6 +1198,16 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       AccountPublicJwksCache jwks,
       net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
       Clock coordinatorClock) {
+    return coordinator(inventoryDsl, account, jwks, capacityClient, coordinatorClock, coordination);
+  }
+
+  private CanonicalGameplayOriginalNewFinalAdmissionCoordinator coordinator(
+      DSLContext inventoryDsl,
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      AccountTenantCapacityClient capacityClient,
+      Clock coordinatorClock,
+      RedisClient finalClient) {
     // Recreate the coordinator and its SQL/INITIAL/issuer/final owners on every invocation.
     var issuerSource = binding.currentIssuerSource();
     var issuer =
@@ -1213,8 +1223,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         issuer,
         region,
         new CanonicalGameplayOriginalNewBoundCredentialVerifier(jwks, CLOCK),
-        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-            coordination, scripts, CLOCK, tags),
+        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(finalClient, scripts, CLOCK, tags),
         coordinatorClock,
         capacityClient,
         new CanonicalGameplayOriginalNewCapacityExecutionOwner(
@@ -1293,10 +1302,16 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
       net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
           capacityRequest) {
-    coordinator(account, jwks, capacityClient, CLOCK)
-        .reportingSteps(steps)
-        .completeOriginalNew(
-            decision, originalLoginJwt, regionInstallation, 120_000L, deadline, capacityRequest);
+    lastResult =
+        coordinator(account, jwks, capacityClient, CLOCK)
+            .reportingSteps(steps)
+            .completeOriginalNew(
+                decision,
+                originalLoginJwt,
+                regionInstallation,
+                120_000L,
+                deadline,
+                capacityRequest);
   }
 
   /** The issuer owners as ordinary admission composes them, for this admission's own barrier. */
@@ -1367,6 +1382,89 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                 target.closedValue().playableStateNamespaceId());
       }
       repository.completeCutoff(cutoffOperationId);
+    }
+  }
+
+  /** Hold the exact FINAL command after its last local dispatch check, without sending it. */
+  public void completeCapturingFinal(
+      java.util.function.Consumer<DelayedFinal> captured,
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      String originalLoginJwt,
+      long deadline,
+      AccountTenantCapacityClient capacityClient,
+      TenantCapacityAdmission.Request capacityRequest) {
+    var clientDelegate = org.mockito.AdditionalAnswers.delegatesTo(coordination);
+    var interceptingClient =
+        org.mockito.Mockito.mock(
+            RedisClient.class,
+            invocation -> {
+              if ("connect".equals(invocation.getMethod().getName())
+                  && invocation.getArguments().length == 1
+                  && invocation.getArgument(0) == ByteArrayCodec.INSTANCE) {
+                return captureFinalConnection(captured);
+              }
+              return clientDelegate.answer(invocation);
+            });
+    coordinator(binding.dsl(), account, jwks, capacityClient, CLOCK, interceptingClient)
+        .completeOriginalNew(
+            decision, originalLoginJwt, regionInstallation, 120_000L, deadline, capacityRequest);
+  }
+
+  @SuppressWarnings("unchecked")
+  private StatefulRedisConnection<byte[], byte[]> captureFinalConnection(
+      java.util.function.Consumer<DelayedFinal> captured) {
+    var connection = coordination.connect(ByteArrayCodec.INSTANCE);
+    var commands = org.mockito.AdditionalAnswers.delegatesTo(connection.async());
+    var recordingCommands =
+        (io.lettuce.core.api.async.RedisAsyncCommands<byte[], byte[]>)
+            org.mockito.Mockito.mock(
+                io.lettuce.core.api.async.RedisAsyncCommands.class,
+                invocation -> {
+                  if ("evalsha".equals(invocation.getMethod().getName())) {
+                    Object[] raw = invocation.getRawArguments();
+                    byte[][] args = (byte[][]) raw[3];
+                    if ("FINAL".equals(new String(args[17], StandardCharsets.US_ASCII))) {
+                      captured.accept(new DelayedFinal((String) raw[0], (byte[][]) raw[2], args));
+                      throw new IllegalStateException("Controlled hold of exact FINAL dispatch");
+                    }
+                  }
+                  return commands.answer(invocation);
+                });
+    var connectionDelegate = org.mockito.AdditionalAnswers.delegatesTo(connection);
+    return (StatefulRedisConnection<byte[], byte[]>)
+        org.mockito.Mockito.mock(
+            StatefulRedisConnection.class,
+            invocation ->
+                "async".equals(invocation.getMethod().getName())
+                    ? recordingCommands
+                    : connectionDelegate.answer(invocation));
+  }
+
+  /** Exact captured bytes survive caller cleanup; delivery uses the same real Coordination role. */
+  public final class DelayedFinal implements AutoCloseable {
+    private final String sha;
+    private final byte[][] keys;
+    private final byte[][] args;
+
+    private DelayedFinal(String sha, byte[][] keys, byte[][] args) {
+      this.sha = sha;
+      this.keys = java.util.Arrays.stream(keys).map(byte[]::clone).toArray(byte[][]::new);
+      this.args = java.util.Arrays.stream(args).map(byte[]::clone).toArray(byte[][]::new);
+    }
+
+    public long dispatch() {
+      try (var connection = coordination.connect(ByteArrayCodec.INSTANCE)) {
+        return connection
+            .sync()
+            .<Long>evalsha(sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args);
+      }
+    }
+
+    @Override
+    public void close() {
+      for (byte[] key : keys) java.util.Arrays.fill(key, (byte) 0);
+      for (byte[] arg : args) java.util.Arrays.fill(arg, (byte) 0);
     }
   }
 

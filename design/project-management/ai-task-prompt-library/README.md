@@ -2,11 +2,11 @@
 
 This directory contains reusable FireMUD review prompts for work that is broader than ordinary pull-request review.
 
-The library is intentionally not a post-change checklist. Pull-request review owns change-level design, implementation, and proof review. Do not add a routine step that asks which library prompt should run after each change.
+Only the user starts a round. They can request the whole review or individual prompts again over time to keep the docs aligned with each other and the implementation. Never start a round automatically after a PR.
 
 Use these prompts for:
 
-- the deliberate whole-system review after the main target-state design is complete;
+- a whole-system review after the main design is complete;
 - a manually commissioned review of one service or one broad system concern;
 - release or traffic-opening evidence checks; and
 - occasional engineering-maintenance reviews that look for patterns accumulated across many changes.
@@ -15,7 +15,7 @@ Use these prompts for:
 
 Every system or engineering review uses the [shared review contract](./system-review-prompts/00-shared-review-contract.md). The caller supplies the review scope and any permissions that differ from its read-only default. Broad system prompts numbered `10` through `12` and `21` through `27` are workstream specifications rather than single-worker tasks. They also use the [orchestrated review workstream contract](./system-review-prompts/02-orchestrated-review-workstream-contract.md): the invoking main thread owns decomposition, delegated evidence collection, synthesis, and the final completion decision.
 
-The [orchestration guide](./system-review-prompts/01-review-orchestration.md) coordinates the one-time whole-system pass and explains how to combine findings. It does not create a recurring review process.
+The [orchestration guide](./system-review-prompts/01-review-orchestration.md) explains how to run a round and combine findings.
 
 Review working notes and coverage tables are ephemeral unless the human explicitly requests a retained artifact. Accepted outcomes go to their existing owner:
 

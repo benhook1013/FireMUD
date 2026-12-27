@@ -371,7 +371,53 @@ final class AdmittedSessionsTest {
     asked.clear();
     answer = lineages -> new LineageCheck(new HashSet<>(lineages), Set.of());
     sessions.recheck();
-    assertThat(asked).extracting(List::size).containsExactly(500, 500, 201);
+    // The remaining 701 fresh checks finish before the failed 500 are retried.
+    assertThat(asked).extracting(List::size).containsExactly(500, 201, 500);
+  }
+
+  @Test
+  void repeatedFailureOfOnePeriodicBatchLeavesOtherChecksAndNoticesProgressing() {
+    var players = new ArrayList<Player>();
+    for (int i = 0; i < 502; i++) players.add(new Player());
+    sessions.recheck();
+    asked.clear();
+
+    pass(AdmittedSessions.RECHECK_AFTER);
+    var failing = new HashSet<OriginalNewLineage>();
+    answer =
+        lineages -> {
+          if (failing.isEmpty()) failing.addAll(lineages);
+          if (lineages.stream().anyMatch(failing::contains)) {
+            throw new IllegalStateException("Controlled batch failure");
+          }
+          return new LineageCheck(new HashSet<>(lineages), Set.of());
+        };
+    sessions.recheck();
+    assertThat(asked).hasSize(1);
+    assertThat(failing).hasSize(500);
+    var untouched = players.stream().filter(player -> !failing.contains(player.lineage)).toList();
+    var failed =
+        players.stream()
+            .filter(player -> failing.contains(player.lineage))
+            .findFirst()
+            .orElseThrow();
+
+    pass(Duration.ofSeconds(5));
+    sessions.recheck();
+    assertThat(asked).extracting(List::size).containsExactly(500, 2, 500);
+    assertThat(asked.get(1))
+        .containsExactlyInAnyOrder(untouched.getFirst().lineage, untouched.getLast().lineage);
+    assertThat(asked.get(2)).containsExactlyInAnyOrderElementsOf(failing);
+
+    // A fresh notice about a failed session still takes priority over the retry queue.
+    sessions.notice(change("account/" + failed.account));
+    sessions.recheck();
+    assertThat(asked).hasSize(4);
+    assertThat(asked.getLast()).containsExactly(failed.lineage);
+
+    pass(Duration.ofSeconds(20));
+    assertThat(sessions.current(failed.session)).isEqualTo(new Ended(EndReason.UNCONFIRMED));
+    for (var player : untouched) player.assertServed();
   }
 
   @Test
