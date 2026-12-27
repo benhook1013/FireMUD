@@ -113,7 +113,15 @@ def source_digest(content):
 
 def _thing(thing):
     """Like WorldThings: the plural falls back to the name, and what doesn't apply is left out."""
-    kept = {field: thing[field] for field in ("stacks", "holds", "worn", "starts") if thing.get(field)}
+    # WorldContent canonicalizes numbers before checking the counts. Never round a fraction.
+    def count(value):
+        return int(value) if isinstance(value, float) and value.is_integer() else value
+
+    kept = {field: thing[field] for field in ("stacks", "worn") if thing.get(field)}
+    if thing.get("holds"):
+        kept["holds"] = count(thing["holds"])
+    if thing.get("starts"):
+        kept["starts"] = {room: count(amount) for room, amount in thing["starts"].items()}
     return {"name": thing["name"], "plural": thing.get("plural", thing["name"]), "names": thing["names"],
             "carry": True, **kept}
 

@@ -1864,6 +1864,15 @@ class InstallOrderTest(unittest.TestCase):
 
 
 class InstallRefusalTest(unittest.TestCase):
+    def test_item_counts_have_the_same_digest_as_the_prepared_world(self):
+        raw = (layout.REPO / "services/common-platform-core/src/test/resources/first-walk-things.json").read_bytes()
+        expected = "sha256:bc002b73c84c4ba53697966bee2aa99b010b46a7d45ec52df561125ad70d8f34"
+        draft = wire.canonical({"world": {"sourceDigest": expected}})
+        world_content.require_prepared(draft, raw)
+        world_content.require_prepared(draft, raw.replace(b"1.0", b"1").replace(b"5e0", b"5"))
+        with self.assertRaisesRegex(RuntimeError, "not the world"):
+            world_content.require_prepared(draft, raw.replace(b"1.0", b"1.5"))
+
     def test_only_the_world_in_the_content_file_is_committed(self):
         raw = world_content.EXAMPLE.read_bytes()
         # WorldContentTest expects the same value from the owner's own code.

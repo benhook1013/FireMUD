@@ -76,6 +76,21 @@ class WorldContentTest {
   }
 
   @Test
+  void wholeItemCountsAndSearchableAliasesSurvivePreparation() throws Exception {
+    var source = Files.readString(Path.of("src/test/resources/first-walk-things.json"));
+    var world = WorldContent.parse(source);
+    assertThat(world.manifest().sourceDigest())
+        .isEqualTo("sha256:bc002b73c84c4ba53697966bee2aa99b010b46a7d45ec52df561125ad70d8f34");
+    assertThat(WorldContent.parse(source.replace("1.0", "1").replace("5e0", "5"))).isEqualTo(world);
+    assertThat(world.things().things().get("tile").names()).containsExactly("tile");
+    String tile = source.replace("[\"tile\"]", "[\"A\"]");
+    assertRefused(tile, "thing tile: name, plural or names must supply a searchable word");
+    var plural = tile.replace("\"name\": \"A\"", "\"name\": \"A\", \"plural\": \"tiles\"");
+    assertThat(WorldContent.parse(plural).things().things().get("tile").plural())
+        .isEqualTo("tiles");
+  }
+
+  @Test
   void readsWhatStartsWhereAndKeepsItOutOfTheHeader() {
     var content = WorldContentFixture.twoRoomsWithThings();
     var things = content.things();

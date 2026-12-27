@@ -14,6 +14,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Predicate;
+import net.firedevops.firemud.common.command.RegionalWords;
 import net.firedevops.firemud.common.gamedesign.CommandSource;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import tools.jackson.databind.JsonNode;
@@ -134,6 +135,8 @@ public final class WorldThings {
       throw invalid(where + ": names must list 1 to " + MAX_NAMES + " words");
     var names = new ArrayList<String>();
     for (var word : words) names.add(label(word, where + ": names"));
+    if (RegionalWords.words(name + " " + plural + " " + String.join(" ", names)).isEmpty())
+      throw invalid(where + ": name, plural or names must supply a searchable word");
     int holds = node.has("holds") ? number(node.get("holds"), where + ": holds", MAX_HOLDS) : 0;
     String worn = node.has("worn") ? label(node.get("worn"), where + ": worn") : "";
     if (stacks && (holds > 0 || !worn.isEmpty()))
