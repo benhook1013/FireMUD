@@ -40,7 +40,7 @@ ALTER TABLE world_canonical_instance_association ADD PRIMARY KEY (canonical_game
 ALTER TABLE region_instance ADD PRIMARY KEY (id);
 CREATE INDEX speed_region_scope ON region_instance(tenant_id,game_instance_id);
 ALTER TABLE room_instance ADD PRIMARY KEY (id), ADD UNIQUE (tenant_id,game_instance_id,room_instance_row_id);
-CREATE INDEX speed_room_scope ON room_instance(tenant_id,game_instance_id);
+CREATE INDEX idx_room_instance_tenant_game ON room_instance(tenant_id,game_instance_id);
 CREATE TABLE room_instance_exit AS
 SELECT id,tenant_id,game_instance_id,id from_room_instance_record_id,
        CASE WHEN id%2=1 THEN id+1 ELSE id-1 END to_room_instance_record_id,
