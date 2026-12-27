@@ -467,7 +467,7 @@ class RetainedActorIdentityIntegrationTest {
         .containsExactly(
             "1", "1000", "1001", "1002", "1003", "1004", "1005", "1006", "1007", "1008", "1009",
             "1010", "1011", "1012", "1014", "1015", "1016", "1017", "1018", "1019", "1020", "1021",
-            "1022", "1023", "1024", "1025", "1026", "1027", "1028");
+            "1022", "1023", "1024", "1025", "1026", "1027", "1028", "1029");
     assertThat(flyway.info().applied())
         .filteredOn(migration -> migration.getVersion() != null)
         .extracting(migration -> migration.getScript())
@@ -500,9 +500,10 @@ class RetainedActorIdentityIntegrationTest {
             "V1025__entity_owner_runtime_family_catalog.sql",
             "V1026__entity_catalog_snapshot_exact_frames.sql",
             "V1027__preseeded_fixture_assignment_provenance.sql",
-            "V1028__ordinary_dev_assignment_grant.sql");
+            "V1028__ordinary_dev_assignment_grant.sql",
+            "V1029__entity_mutation_request_digest.sql");
     assertThat(flyway.info().current().getVersion())
-        .isEqualTo(MigrationVersion.fromVersion("1028"));
+        .isEqualTo(MigrationVersion.fromVersion("1029"));
     assertThat(flyway.info().applied())
         .extracting(migration -> migration.getState())
         .doesNotContain(MigrationState.OUT_OF_ORDER);

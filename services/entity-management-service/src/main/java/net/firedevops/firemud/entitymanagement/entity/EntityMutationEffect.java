@@ -9,6 +9,7 @@ public class EntityMutationEffect {
   private Long tenantId;
   private String effectId;
   private String operationName;
+  private String requestDigest;
   private String responseType;
   private byte[] responsePayload;
   private String status;
