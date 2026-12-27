@@ -403,6 +403,69 @@ class AccountJwtJwksApiTransportTest {
   }
 
   @Test
+  void observationCancellationAbortsStalledHeadersAndBody() throws Exception {
+    for (boolean sendHeaders : List.of(false, true)) {
+      CountDownLatch stalled = new CountDownLatch(1);
+      CountDownLatch release = new CountDownLatch(1);
+      CountDownLatch releaseObserved = new CountDownLatch(1);
+      AtomicInteger requests = new AtomicInteger();
+      List<Integer> connections = new CopyOnWriteArrayList<>();
+      HttpsServer server =
+          startServer(
+              pki.trustedServer(),
+              exchange -> {
+                connections.add(exchange.getRemoteAddress().getPort());
+                if (requests.incrementAndGet() != 1) {
+                  respond(exchange, 200, KUBE_SYSTEM_NAMESPACE);
+                  return;
+                }
+                try {
+                  if (sendHeaders) {
+                    exchange.sendResponseHeaders(200, 0);
+                    exchange.getResponseBody().write('{');
+                    exchange.getResponseBody().flush();
+                  }
+                  stalled.countDown();
+                  if (release.await(12, TimeUnit.SECONDS)) {
+                    releaseObserved.countDown();
+                  }
+                } catch (IOException ignored) {
+                  // Cancellation can close the transport before the handler resumes.
+                } catch (InterruptedException interrupted) {
+                  Thread.currentThread().interrupt();
+                } finally {
+                  exchange.close();
+                }
+              });
+      var binding = transportBinding(server, pki.trustedCa(), Duration.ofSeconds(8));
+      try (var executor = Executors.newSingleThreadExecutor();
+          var operation = binding.beginOperation();
+          var caller = Context.ROOT.withCancellation()) {
+        try {
+          var pending =
+              executor.submit(() ->
+                  assertThatThrownBy(() ->
+                          operation.sendObservation(
+                              ApiCall.READ_KUBE_SYSTEM_NAMESPACE, null, caller))
+                      .isInstanceOf(AccountJwtJwksApiBinding.ApiTransportException.class));
+          assertThat(stalled.await(5, TimeUnit.SECONDS)).isTrue();
+          caller.cancel(null);
+          pending.get(2, TimeUnit.SECONDS);
+        } finally {
+          release.countDown();
+        }
+        assertThat(releaseObserved.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(
+                operation
+                    .sendObservation(ApiCall.READ_KUBE_SYSTEM_NAMESPACE, null, Context.ROOT)
+                    .statusCode())
+            .isEqualTo(200);
+        assertThat(connections).hasSize(2).doesNotHaveDuplicates();
+      }
+    }
+  }
+
+  @Test
   void oversizedHttpsResponseIsRejectedWithoutAcceptingPartialBytes() throws Exception {
     AtomicInteger handlerCalls = new AtomicInteger();
     byte[] oversized = new byte[1024 * 1024 + 1];

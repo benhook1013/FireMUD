@@ -224,7 +224,7 @@ Hosted production adopts PostgreSQL physical backup with WAL archiving and point
 ## Kubernetes Production
 
 - Velero backs up Deployments, StatefulSets, ConfigMaps, and Secrets but not volume snapshots.
-- `restore-cluster.sh` is a restore-bootstrap step only unless it explicitly documents the full restore-safe-mode, coordination-recovery, and post-restore-hardening flow for the target environment.
+- [The Kubernetes bootstrap helper](../../dev-tools/restores/README.md#kubernetes-bootstrap) restores only ConfigMaps into a target under a zero-pod quota. It leaves the quarantine in place. Workload release follows [ADR 0015](decisions/adr-0015-online-backup-and-environment-wide-cold-start-recovery.md#restore-safe-quarantine).
 - Manual restore still requires restore-safe mode, environment-wide cold-start recovery, post-restore hardening, external credential validation, and smoke verification before traffic may reopen.
 - A restore into a new cluster, namespace boundary, control-plane boundary, or replacement host must first run the fresh-boundary restore bootstrap defined in `system-architecture-deployment-runbook.md`. Restored snapshot-era Secrets are not authoritative trust material for the new boundary; they must be replaced, rotated, reissued, or explicitly re-bound before traffic reopen.
 - Post-restore hardening must refresh the environment secret-compliance record and immutable evidence payload before quarantine is lifted, so later promotion and DR-readiness checks do not rely on pre-restore credential evidence.

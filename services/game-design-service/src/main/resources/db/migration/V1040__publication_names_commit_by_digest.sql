@@ -12,6 +12,23 @@ CREATE FUNCTION draft_commit_world_affected_digest(binding_json TEXT) RETURNS TE
 $$;
 REVOKE ALL ON FUNCTION draft_commit_world_affected_digest(TEXT) FROM PUBLIC;
 
+-- Match WorldHelpTopics.of: the first authored template in revision order, or empty topics.
+-- JSON preserves the stored canonical bytes. JSONB would reorder keys and add whitespace.
+CREATE FUNCTION draft_commit_help_topics_digest(binding_json TEXT) RETURNS TEXT LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE revision JSON; mutation JSON; topics JSON;
+BEGIN
+    FOR revision IN SELECT value FROM json_array_elements(binding_json::JSON->'revisions') LOOP
+        CONTINUE WHEN revision->>'owner' IS DISTINCT FROM 'GAME_DESIGN_CONTROL_PLANE';
+        mutation := (revision->>'payload')::JSON;
+        CONTINUE WHEN mutation->>'revisionKind' IS DISTINCT FROM 'TEMPLATE_CONFIG';
+        topics := (mutation->>'configJson')::JSON->'content'->'topics';
+        EXIT WHEN topics IS NOT NULL;
+    END LOOP;
+    RETURN 'sha256:' || encode(sha256(convert_to('{"topics":' || coalesce(topics::TEXT, '{}') || '}', 'UTF8')), 'hex');
+END;
+$$;
+REVOKE ALL ON FUNCTION draft_commit_help_topics_digest(TEXT) FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION enforce_gd_authored_draft_publish_selection()
  RETURNS trigger
  LANGUAGE plpgsql
@@ -114,7 +131,9 @@ BEGIN
         OR commit_record.input_digest <> NEW.selected_commit_digest
         OR NEW.selection_json::jsonb ->> 'worldAffectedTuplesDigest' IS DISTINCT FROM
             draft_commit_world_affected_digest(commit_record.binding_json)
-        OR coalesce(NEW.selection_json::jsonb ->> 'helpTopicsDigest', '') !~ '^sha256:[0-9a-f]{64}$' THEN
+        OR coalesce(NEW.selection_json::jsonb ->> 'helpTopicsDigest', '') !~ '^sha256:[0-9a-f]{64}$'
+        OR NEW.selection_json::jsonb ->> 'helpTopicsDigest' IS DISTINCT FROM
+            draft_commit_help_topics_digest(commit_record.binding_json) THEN
         RAISE EXCEPTION 'Selected authored Draft commit is missing or differs from exact durable binding'
             USING ERRCODE = 'check_violation';
     END IF;
@@ -253,8 +272,11 @@ BEGIN
         payload := convert_to('game-design-realm-policy-source-capture/v1', 'UTF8');
         expected := int4send(octet_length(payload)) || payload
             || int4send(octet_length(NEW.operation_bytes)) || NEW.operation_bytes;
-        -- The capture keeps the policies and the commit's digest, not the snapshot's copy of the whole commit.
-        payload := substring(NEW.capture_bytes FROM octet_length(expected) + 5);
+        -- Frame PublishedRealmPolicySource in canonical key order, using only the immutable snapshot.
+        payload := convert_to('{"bindingDigest":' || (snapshot.snapshot_json::JSON->'bindingDigest')::TEXT
+            || ',"policies":' || (snapshot.snapshot_json::JSON->'policies')::TEXT
+            || ',"schema":"game-design-published-realm-policy-source/v1","sourceEpoch":'
+            || (snapshot.snapshot_json::JSON->'sourceEpoch')::TEXT || '}', 'UTF8');
         expected := expected || int4send(octet_length(payload)) || payload;
         IF expected IS DISTINCT FROM NEW.capture_bytes
             OR NOT (convert_from(payload, 'UTF8') IS JSON OBJECT WITH UNIQUE KEYS)

@@ -280,7 +280,11 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
   void aLaunchThatEndedPartwayIsRefusedForGoodAndTheWorldCanBeLaunchedAgain(StuckStep stuck)
       throws Exception {
     var channels = new LossyChannels();
-    try (var launch = new Composition(temporary, channels, SHORT_ATTEMPT)) {
+    Optional<WorldContent> content =
+        stuck == StuckStep.ITEMS_PLACED_BUT_ACTIVATION_NEVER_RETAINED
+            ? Optional.of(WorldContentFixture.regionalWithThings(100))
+            : Optional.empty();
+    try (var launch = new Composition(temporary, channels, SHORT_ATTEMPT, content)) {
       if (stuck.reaches) channels.loseFirstReplyOf(stuck.method);
       else channels.refuseCallsOf(stuck.method);
       assertThatThrownBy(() -> launch.owner().launch(launch.claim, launch.request))
@@ -304,6 +308,17 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       assertThat(launch.sweepAccountUntilSettled()).isEqualTo("NOT_APPLIED");
       launch.assertNothingProtected();
       assertThat(launch.activeWorldInstances()).isZero();
+      UUID refusedInstance = null;
+      if (content.isPresent()) {
+        refusedInstance =
+            launch
+                .world
+                .dsl()
+                .fetchSingle(
+                    "SELECT canonical_game_instance_id FROM world_canonical_instance_preparation")
+                .get(0, UUID.class);
+        assertStartingItems(launch, refusedInstance);
+      }
       launch.restartGameSession();
       assertThatThrownBy(() -> launch.owner().continueRetained(stopped))
           .isInstanceOf(RuntimeException.class);
@@ -313,6 +328,13 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       launch.authorizeAgain();
       var result = launch.owner().launch(launch.claim, launch.request);
       assertThat(result.operatorOperationId()).isNotEqualTo(stopped.operatorOperationId());
+      if (refusedInstance != null) {
+        assertThat(result.gameInstanceId()).isNotEqualTo(refusedInstance);
+        assertStartingItems(launch, refusedInstance);
+        assertStartingItems(launch, result.gameInstanceId());
+        assertThat(count(launch.entity, "entity_item_setup")).isEqualTo(2L);
+        assertThat(count(launch.entity, "entity_item")).isEqualTo(8L);
+      }
       assertThat(launch.activeWorldInstances()).isEqualTo(1L);
       assertThat(launch.currentTarget().canonicalGameInstanceId())
           .isEqualTo(result.gameInstanceId());
@@ -406,7 +428,47 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       // Asking Entity again placed nothing twice: a lamp, a stack of coins, a bag and a cloak.
       assertThat(count(launch.entity, "entity_item_setup")).isOne();
       assertThat(count(launch.entity, "entity_item")).isEqualTo(4L);
+      assertStartingItems(launch, result.gameInstanceId());
     }
+  }
+
+  private static void assertStartingItems(Composition launch, UUID instance) {
+    UUID tenant = launch.request.canonicalTenantId();
+    var start =
+        launch
+            .world
+            .dsl()
+            .fetchSingle(
+                """
+                SELECT runtime_room_instance_id FROM world_canonical_instance_topology_identity
+                WHERE canonical_game_instance_id=? AND family='ROOM' AND template_id=?
+                """,
+                instance,
+                WorldManifest.placeId(tenant, "room", "r-0"))
+            .get(0, Long.class);
+    var items =
+        launch
+            .entity
+            .dsl()
+            .fetch(
+                """
+                SELECT kind_id, quantity FROM entity_item
+                WHERE tenant_id=? AND game_instance_id=? AND room_instance_id=?
+                """,
+                tenant,
+                instance,
+                start);
+    assertThat(items.intoMap(0, 1))
+        .isEqualTo(
+            Map.of(
+                WorldThings.kindId(tenant, "lamp"),
+                1,
+                WorldThings.kindId(tenant, "coin"),
+                10,
+                WorldThings.kindId(tenant, "bag"),
+                1,
+                WorldThings.kindId(tenant, "cloak"),
+                1));
   }
 
   /**
@@ -728,6 +790,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           .containsEntry("room_instance", (long) rooms)
           .containsEntry("room_instance_exit", (long) manifest.exits());
       long places = (long) rooms + manifest.exits() + manifest.zones();
+      assertThat(reads.get("world_draft_part_place"))
+          .as("Read only this upload's rooms, destinations, exits and cleanup rows")
+          .isLessThanOrEqualTo(10L * (rooms + manifest.exits()));
       assertThat(reads.get("room")).isGreaterThanOrEqualTo((long) rooms);
       assertThat(reads.values().stream().mapToLong(Long::longValue).sum())
           .as("World heap and index rows read for %s places: %s", places, reads)
@@ -850,7 +915,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             assertThat(player.type("LOOK")).contains(SECOND_ROOM);
             assertThat(player.type("LOGOUT")).startsWith("OK");
           }
-          browser.logOut();
+          browser.logOut(cookie);
         }
         try (var telnet = playing(cluster, account, world, null)) {
           assertThat(telnet.type("LOOK")).contains(SECOND_ROOM);

@@ -83,6 +83,11 @@ public class ActorConditionMutationServiceImpl implements ActorConditionMutation
     condition.setSourceType(normalizedSourceType);
     condition.setSourceId(normalizedSourceId);
     Instant now = clock.instant();
+    if ("ACTION_STATE".equals(normalizedSourceType)
+        && expiresAt != null
+        && !expiresAt.isAfter(now)) {
+      throw new IllegalArgumentException("Action state expired before application");
+    }
     condition.setStartedAt(now);
     condition.setExpiresAt(expiresAt);
     condition.setEffectPayloadJson(blankToNull(effectPayloadJson));

@@ -2161,13 +2161,12 @@ class TickStagingServiceTest {
             savedBatches.isEmpty()
                 ? List.of()
                 : List.of(savedBatches.get(savedBatches.size() - 1)));
-    when(tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc(anyString(), eq("DRAINED")))
+    when(tickEffectRepository.findUnfinishedByTickBatchId(anyString()))
         .thenAnswer(invocation ->
             savedEffects.stream()
                 .filter(effect ->
                     invocation.getArgument(0, String.class).equals(effect.getTickBatchId()))
-                .filter(
-                    effect -> invocation.getArgument(1, String.class).equals(effect.getStatus()))
+                .filter(effect -> "DRAINED".equals(effect.getStatus()) || effect.entityDispatched())
                 .toList());
     when(durableRemoteFollowupExecutionService.execute(any()))
         .thenAnswer(invocation -> {

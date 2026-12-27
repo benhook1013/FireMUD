@@ -353,6 +353,47 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
+  void entityDispatchSurvivesOuterRollbackAndResumesInOrderAtDatabasePrecision() {
+    try (Fixture f = fixture(null)) {
+      f.dsl.execute(
+          """
+          INSERT INTO tick_effect(effect_id,tick_batch_id,command_id,effect_type,target_aggregate,status,staged_at,effect_key,completed_at)
+          SELECT id,'dispatch-batch',id,'GAMEPLAY_COMMAND','actor','DRAINED',timestamp '2000-01-01',id,timestamp '2000-01-01'
+          FROM (VALUES ('first'),('second'),('third')) AS ids(id) ORDER BY id
+          """);
+      var repository = new TickEffectRepository(f.dsl, f.manager);
+      var before = repository.findUnfinishedByTickBatchId("dispatch-batch");
+      var effect = before.get(1);
+      var dispatchedAt =
+          new TransactionTemplate(f.manager)
+              .execute(status -> {
+                var stamp = repository.beginEntityDispatch(effect);
+                status.setRollbackOnly();
+                return stamp;
+              });
+
+      var resumed = repository.findUnfinishedByTickBatchId("dispatch-batch");
+      assertThat(resumed)
+          .extracting(row -> row.getEffectId())
+          .containsExactly("first", "second", "third");
+      var original = resumed.get(1);
+      assertThat(original.entityDispatched()).isTrue();
+      assertThat(original.getCompletedAt())
+          .isEqualTo(dispatchedAt)
+          .isAfter(effect.getCompletedAt());
+      assertThat(dispatchedAt).isEqualTo(dispatchedAt.truncatedTo(ChronoUnit.MICROS));
+      assertThatThrownBy(() -> repository.beginEntityDispatch(effect))
+          .isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() -> repository.saveAll(List.of(effect)))
+          .isInstanceOf(IllegalStateException.class);
+      repository.finishEntityDispatch(original, "APPLIED", Instant.now(), null, null);
+      assertThat(repository.findUnfinishedByTickBatchId("dispatch-batch"))
+          .extracting(row -> row.getEffectId())
+          .containsExactly("first", "third");
+    }
+  }
+
+  @Test
   void actualConfiguredHistoryIsBoundWithoutHardcodedHistoryAlias() {
     for (String history :
         List.of("flyway_schema_history_public", "flyway_schema_history_custom_gs")) {

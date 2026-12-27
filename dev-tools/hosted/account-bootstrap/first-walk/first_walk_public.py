@@ -66,8 +66,9 @@ class PublicAddress:
 
 
 def require_origin(origin):
-    require(_ORIGIN.fullmatch(origin) and int(origin.partition(":")[2].partition(":")[2] or 443) < 65536,
-            "The origin must look like https://play.example.org, in lower case and without a path")
+    require(_ORIGIN.fullmatch(origin) and not origin.endswith(":443")
+            and int(origin.partition(":")[2].partition(":")[2] or 443) < 65536,
+            "The origin must look like https://play.example.org, in lower case and without a path or default port")
 
 
 def _replace(path, content):

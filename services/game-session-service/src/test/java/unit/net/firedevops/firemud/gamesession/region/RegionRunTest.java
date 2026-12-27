@@ -60,6 +60,7 @@ import net.firedevops.firemud.worldmanagement.v1.SettleRegionRequest;
 import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
@@ -383,8 +384,9 @@ final class RegionRunTest {
   }
 
   @ParameterizedTest
-  @ValueSource(ints = {100, 250})
-  void finishAtTheOldCadenceWithoutAdmittingAnOldEpochAfterRecovery(int newInterval) {
+  @CsvSource({"100,false", "250,false", "250,true"})
+  void finishAtTheOldCadenceWithoutAdmittingAnOldEpochAfterRecovery(
+      int newInterval, boolean priorFinishes) {
     var before = start(REGION);
     stop = Stop.SEAL;
     assertThatThrownBy(() -> tick(before)).isInstanceOf(Crash.class);
@@ -392,17 +394,39 @@ final class RegionRunTest {
     var nextSettings = new RegionSettings(newInterval, 80, 60000, 4, 1, 2, 2, 3, 256, 64, 4);
     var nextServices =
         new RegionRun.Services(db, recovery, leases, sessions, calls, nextSettings, time::get);
-    var recovering =
-        new RegionRun(new Target(REGION, 1, Optional.of(installed), 250), nextServices, time.get());
+    var discovered = new Target(REGION, 1, Optional.of(installed), 250, false, true);
+    var recovering = new RegionRun(discovered, nextServices, time.get());
+    if (priorFinishes) {
+      stored = answers(open.world().orElseThrow(), false);
+      finish(installed, Optional.of(stored));
+    }
     recovering.run();
     assertThat(open).isNull();
-    assertThat(outcome).isEqualTo("never");
+    assertThat(outcome).isEqualTo(priorFinishes ? "applied" : "never");
     doAnswer(i -> List.of(new Target(REGION, 2, Optional.of(installed), newInterval)))
         .when(recovery)
         .targets();
     recovering.run();
     assertThat(recovering.lost()).isTrue();
     verify(recovery, never()).activate(eq(installed), any());
+    verify(lease, never()).activated(installed);
+  }
+
+  @Test
+  void takeoverRechecksTheAssignmentWhenActivationHasToWait() {
+    start(REGION);
+    var run = new RegionRun(new Target(REGION, 1, Optional.of(installed), 250), services, 0);
+    run.run();
+    when(recovery.activate(eq(installed), any())).thenReturn(false, true);
+    run.run();
+    assertThat(run.phase).isEqualTo(Phase.HOLDERS);
+    doAnswer(i -> List.of(new Target(REGION, 2, Optional.of(installed), 250)))
+        .when(recovery)
+        .targets();
+    time.set(run.retryAt);
+    run.run();
+    assertThat(run.lost()).isTrue();
+    verify(recovery).activate(eq(installed), any());
     verify(lease, never()).activated(installed);
   }
 
@@ -447,10 +471,13 @@ final class RegionRunTest {
   @Test
   void swappedWorldAnswersLeaveTheBatchOpen() {
     count = 2;
+    var run = start(REGION);
+    when(lease.renew()).thenReturn(false);
     doAnswer(
             i -> {
               ApplyMoveBatchRequest request = i.getArgument(0);
               var evidence = answers(request.getBatch(), false);
+              run.renew();
               return ApplyMoveBatchResponse.newBuilder()
                   .setStored(
                       evidence.toBuilder()
@@ -460,11 +487,53 @@ final class RegionRunTest {
             })
         .when(calls)
         .apply(any(), any(), anyBoolean());
-    var run = start(REGION);
     tick(run);
+    verify(recovery).stall(installed, "unproven apply");
+    assertThat(run.lost()).isTrue();
     assertThat(run.phase).isEqualTo(Phase.STALL);
     assertThat(open).isNotNull();
     assertThat(outcome).isNull();
+  }
+
+  @Test
+  void lostLeaseAndFailedStallRetryOnlyTheOwnerCheckedWrite() {
+    var run = start(REGION);
+    doAnswer(
+            i -> {
+              run.retire();
+              return ApplyMoveBatchResponse.getDefaultInstance();
+            })
+        .when(calls)
+        .apply(any(), any(), anyBoolean());
+    doThrow(sql("55P03")).doNothing().when(recovery).stall(any(), anyString());
+    tick(run);
+    verify(recovery).stall(installed, "unproven apply");
+    assertThat(run.lost()).isTrue();
+    assertThat(run.retryAt).isEqualTo(TimeUnit.MILLISECONDS.toNanos(250));
+    assertThat(run.retryingStall(new Target(REGION, 1, Optional.of(installed), 250, false, true)))
+        .isTrue();
+    time.set(run.retryAt);
+    run.run();
+    verify(recovery, times(2)).stall(installed, "unproven apply");
+    assertThat(run.dispatchable()).isFalse();
+    verify(calls).apply(any(), any(), anyBoolean());
+    assertThat(open).isNotNull();
+    assertThat(outcome).isNull();
+  }
+
+  @Test
+  void contradictorySettlementIsRecordedBeforeTheNextPulse() {
+    var first = start(REGION);
+    stop = Stop.SEAL;
+    assertThatThrownBy(() -> tick(first)).isInstanceOf(Crash.class);
+    var next =
+        new RegionRun(new Target(REGION, 1, Optional.of(installed), 250, false, true), services, 0);
+    doAnswer(i -> SettleRegionResponse.getDefaultInstance()).when(calls).settle(any(), any());
+    next.run();
+    verify(recovery).stall(installed, "unproven settlement");
+    verify(recovery, never()).finish(any(), any(), any());
+    assertThat(open).isNotNull();
+    assertThat(next.lost()).isTrue();
   }
 
   @Test
@@ -686,8 +755,8 @@ final class RegionRunTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"55P03", "40P01", "23514", "pool", "pool 08001"})
-  void aSealThatCannotHaveCommittedRepeatsTheSamePickUnderTheSameOwner(String sqlState) {
+  @ValueSource(strings = {"55P03", "40P01", "40001", "57014", "pool", "pool 08001"})
+  void aTransientSealRollbackRepeatsTheSamePickUnderTheSameOwner(String sqlState) {
     var failed = new AtomicInteger();
     doAnswer(
             call -> {
@@ -709,6 +778,26 @@ final class RegionRunTest {
     var picked = ArgumentCaptor.forClass(PlanMovesRequest.class);
     verify(db, times(2)).seal(picked.capture(), any());
     assertThat(picked.getAllValues()).containsOnly(picked.getValue());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"23514", "22003", "P0001", "42P01"})
+  void aPersistentSealViolationStallsWithoutReplanningOrFinishing(String sqlState) {
+    doThrow(sql(sqlState)).when(db).seal(any(), any());
+    var run = start(REGION);
+    tick(run);
+    for (int i = 0; i < 4; i++) {
+      time.addAndGet(TimeUnit.SECONDS.toNanos(5));
+      run.run();
+    }
+    verify(recovery).stall(installed, "SEAL SQLSTATE " + sqlState);
+    verify(calls).plan(any(), any());
+    verify(db).seal(any(), any());
+    verify(calls, never()).apply(any(), any(), anyBoolean());
+    assertThat(run.lost()).isTrue();
+    assertThat(lastTick).isEqualTo(-1);
+    assertThat(open).isNull();
+    assertThat(outcome).isNull();
   }
 
   @ParameterizedTest

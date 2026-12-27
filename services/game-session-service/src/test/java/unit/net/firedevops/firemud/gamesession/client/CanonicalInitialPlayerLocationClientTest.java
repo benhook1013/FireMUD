@@ -428,6 +428,84 @@ class CanonicalInitialPlayerLocationClientTest {
     verify(stub).readCurrentPlacedPlayerLocation(request);
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({
+    "true, 5", "true, 60", "true, -1",
+    "false, 5", "false, 60", "false, -1"
+  })
+  void placementAndReadApplyTheEffectiveDeadlineOnTheActualCall(
+      boolean place, long callerDeadlineSeconds) throws Exception {
+    var request = request();
+    var applied = appliedResponse(request);
+    var channel = mock(ManagedChannel.class);
+    @SuppressWarnings("unchecked")
+    ClientCall<CanonicalInitialPlayerLocationRequest, CanonicalInitialPlayerLocationResponse> call =
+        mock(ClientCall.class);
+    var ssl = mock(javax.net.ssl.SSLSession.class);
+    var certificate = mock(X509Certificate.class);
+    when(ssl.getPeerCertificates()).thenReturn(new java.security.cert.Certificate[] {certificate});
+    when(certificate.getSubjectAlternativeNames())
+        .thenReturn(List.of(List.of(6, EXPECTED_WORLD_PEER)));
+    when(call.getAttributes())
+        .thenReturn(
+            Attributes.newBuilder().set(io.grpc.Grpc.TRANSPORT_ATTR_SSL_SESSION, ssl).build());
+    doAnswer(
+            invocation -> {
+              ClientCall.Listener<CanonicalInitialPlayerLocationResponse> listener =
+                  invocation.getArgument(0);
+              listener.onMessage(applied);
+              listener.onClose(Status.OK, new Metadata());
+              return null;
+            })
+        .when(call)
+        .start(any(), any());
+    var method =
+        place
+            ? CanonicalInitialPlayerLocationServiceGrpc.getPlaceInitialPlayerMethod()
+            : CanonicalInitialPlayerLocationServiceGrpc.getReadInitialPlayerLocationMethod();
+    when(channel.newCall(org.mockito.ArgumentMatchers.eq(method), any())).thenReturn(call);
+    when(channels.buildChannel(anyString(), anyInt(), any(), anyBoolean())).thenReturn(channel);
+    var client = newClient();
+    client.init();
+
+    Deadline callerDeadline = Deadline.after(callerDeadlineSeconds, TimeUnit.SECONDS);
+    if (callerDeadlineSeconds < 0L) {
+      assertThatThrownBy(
+              () -> {
+                if (place) {
+                  client.placeInitialPlayer(request, callerDeadline);
+                } else {
+                  client.readInitialPlayerLocation(request, callerDeadline);
+                }
+              })
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      verify(channel, never()).newCall(any(), any());
+      return;
+    }
+    Deadline earliest = Deadline.after(20L, TimeUnit.SECONDS);
+    var result =
+        place
+            ? client.placeInitialPlayer(request, callerDeadline)
+            : client.readInitialPlayerLocation(request, callerDeadline);
+    Deadline latest = Deadline.after(20L, TimeUnit.SECONDS);
+    assertThat(result).isEqualTo(applied);
+
+    var optionsCaptor = org.mockito.ArgumentCaptor.forClass(CallOptions.class);
+    verify(channel).newCall(org.mockito.ArgumentMatchers.eq(method), optionsCaptor.capture());
+    var actual = optionsCaptor.getValue().getDeadline();
+    assertThat(actual).isNotNull();
+    if (callerDeadlineSeconds < 20L) {
+      assertThat(actual.compareTo(callerDeadline)).isZero();
+    } else {
+      assertThat(actual.compareTo(earliest)).isGreaterThanOrEqualTo(0);
+      assertThat(actual.compareTo(latest)).isLessThanOrEqualTo(0);
+    }
+  }
+
   @Test
   void deadlineBoundPlacementAndItsReadDoNotWaitForStalledTlsReload() throws Exception {
     var request = request();
