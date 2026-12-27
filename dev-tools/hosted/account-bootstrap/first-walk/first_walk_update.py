@@ -62,6 +62,7 @@ def update(tool, release):
                             " coordination records apart from their caches. It can't be updated: make a new"
                             " installation. Nothing was changed")
     tool.out(f"update: checking {release['commit']}")
+    tool.require_whole_coordination()
     images = tool.import_images()
     try:
         objects = tool.objects(images)
