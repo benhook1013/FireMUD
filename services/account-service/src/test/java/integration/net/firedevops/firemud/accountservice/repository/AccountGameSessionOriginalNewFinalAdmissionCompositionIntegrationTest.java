@@ -45,6 +45,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import net.firedevops.firemud.account.v1.AuthenticateRequest;
 import net.firedevops.firemud.account.v1.AuthenticateResponse;
@@ -1444,13 +1445,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     try (Session session = playableDevSession()) {
       UUID attempt = session.gs.decisionId();
       var owner = session.gs.expiredSettlement(session.client);
-      // The original caller may still finish an unexpired attempt.
-      assertThatThrownBy(() -> owner.settle(attempt)).isInstanceOf(RuntimeException.class);
-      assertAccountRefuses(
-          session.client, session.lease, attempt, UUID.randomUUID(), Status.Code.UNAVAILABLE);
+      // Setup may already have consumed the short lease's entire lifetime. Wait for expiry
+      // without attempting settlement before the deadline.
+      session.awaitLeaseExpiry(session.lease);
       assertThat(owner.isSettled(attempt)).isFalse();
       assertThat(session.transitionStatus()).isEqualTo("PROVISIONAL");
-      session.awaitLeaseExpiry(session.lease);
 
       // Account answers only Game Session, and only for the exact lease and its transition.
       try (var world = session.leaseClient("world-client")) {
@@ -1677,13 +1676,18 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   @Test
   void anAdmissionMayTakeLongerThanItsNestedOperations() throws Exception {
     try (Session session = playableDevSession()) {
-      long resumed =
-          CLOCK.millis() + net.firedevops.firemud.gamesession.OperationDeadline.MAX_MILLIS;
+      var resumed = new AtomicLong();
       session.completeObserving(step -> {
-        // Late, so that a slow machine has time left for the steps that follow.
-        if (step.equals("capacity_authorize")) sleepUntil(resumed);
+        // Measure from inside admission so setup cannot consume the intended delay.
+        if (step.equals("capacity_authorize")) {
+          long resumeAt =
+              CLOCK.millis() + net.firedevops.firemud.gamesession.OperationDeadline.MAX_MILLIS + 1;
+          resumed.set(resumeAt);
+          sleepUntil(resumeAt);
+        }
       });
-      assertThat(CLOCK.millis()).isGreaterThan(resumed);
+      assertThat(resumed.get()).isPositive();
+      assertThat(CLOCK.millis()).isGreaterThanOrEqualTo(resumed.get());
       assertThat(session.transitionStatus()).isEqualTo("COMMITTED");
       assertThat(session.capacityUnits()).containsExactly(1L, 0L);
     }

@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.repository;
 
 import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.Status;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -592,40 +593,42 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
    *     or not the exact confirmed one; any other failure is unknown state
    */
   public void requireActiveLineage(OriginalNewLineage lineage) {
+    Deadline operationDeadline = Deadline.after(MAX_LINEAGE_READ_MILLIS, TimeUnit.MILLISECONDS);
     GrpcPeerIdentity peer = requireGameSessionCaller();
     requireNoAmbientSql();
     Objects.requireNonNull(lineage, "Original lineage is required");
-    lineageCallerRemainingMillis();
+    lineageCallerRemainingMillis(operationDeadline);
     Genesis active =
         inWritableSerializableTransaction(dsl -> {
-          stopWithCaller(dsl);
+          stopWithCaller(dsl, operationDeadline);
           Genesis exact =
               new AccountOriginalNewBoundGameplayIssuanceRepository(dsl)
                   .readByLease(lineage.originalLeaseId());
-          lineageCallerRemainingMillis();
+          lineageCallerRemainingMillis(operationDeadline);
           requireConfirmedLineage(exact, lineage, peer);
           UUID tenantId = uuid(stringObjectMap(exact.bindingScopeCanonicalBytes()).get("tenantId"));
-          stopWithCaller(dsl);
+          stopWithCaller(dsl, operationDeadline);
           boolean authorityMatches =
               AccountGameplayAdmissionCurrentSources.bind(dsl, workloadNamespace)
                   .currentAuthorityMatches(exact, tenantId);
-          lineageCallerRemainingMillis();
+          lineageCallerRemainingMillis(operationDeadline);
           if (!authorityMatches) throw new LineageNotActiveException();
-          stopWithCaller(dsl);
+          stopWithCaller(dsl, operationDeadline);
           try {
             new AccountGameplayTokenIdentityFenceRepository(dsl)
                 .requireActiveReadback(originalNewIdentity(exact));
           } catch (AccountGameplayTokenIdentityFenceRepository.TokenRevokedException revoked) {
-            lineageCallerRemainingMillis();
+            lineageCallerRemainingMillis(operationDeadline);
             throw new LineageNotActiveException();
           }
-          lineageCallerRemainingMillis();
+          lineageCallerRemainingMillis(operationDeadline);
           return exact;
         });
-    lineageCallerRemainingMillis();
-    tokenRegistry.requireExactOriginalNewActiveRecord(active);
-    lineageCallerRemainingMillis();
+    lineageCallerRemainingMillis(operationDeadline);
+    tokenRegistry.requireExactOriginalNewActiveRecord(active, operationDeadline);
+    lineageCallerRemainingMillis(operationDeadline);
     requireContinuity(active);
+    lineageCallerRemainingMillis(operationDeadline);
   }
 
   private void requireConfirmedLineage(
@@ -661,21 +664,21 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
   }
 
   /** Refresh only this lineage read's SQL timeout before entering another source stage. */
-  static void stopWithCaller(DSLContext dsl) {
-    long remainingMillis = lineageCallerRemainingMillis();
+  static void stopWithCaller(DSLContext dsl, Deadline operationDeadline) {
+    long remainingMillis = lineageCallerRemainingMillis(operationDeadline);
     dsl.fetch("SELECT set_config('statement_timeout', ?, true)", remainingMillis + "ms");
     // Cancellation can arrive while the timeout statement itself is in progress.
-    lineageCallerRemainingMillis();
+    lineageCallerRemainingMillis(operationDeadline);
   }
 
-  private static long lineageCallerRemainingMillis() {
+  private static long lineageCallerRemainingMillis(Deadline operationDeadline) {
     var caller = Context.current();
     if (caller.isCancelled()) throw unavailable();
     var deadline = caller.getDeadline();
-    long remainingMillis =
-        deadline == null
-            ? MAX_LINEAGE_READ_MILLIS
-            : Math.min(MAX_LINEAGE_READ_MILLIS, deadline.timeRemaining(TimeUnit.MILLISECONDS));
+    long remainingMillis = operationDeadline.timeRemaining(TimeUnit.MILLISECONDS);
+    if (deadline != null) {
+      remainingMillis = Math.min(remainingMillis, deadline.timeRemaining(TimeUnit.MILLISECONDS));
+    }
     if (remainingMillis <= 0L) throw unavailable();
     return remainingMillis;
   }
