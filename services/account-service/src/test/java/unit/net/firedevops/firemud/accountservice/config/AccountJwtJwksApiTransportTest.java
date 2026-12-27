@@ -407,6 +407,7 @@ class AccountJwtJwksApiTransportTest {
     for (boolean sendHeaders : List.of(false, true)) {
       CountDownLatch stalled = new CountDownLatch(1);
       CountDownLatch release = new CountDownLatch(1);
+      CountDownLatch releaseObserved = new CountDownLatch(1);
       AtomicInteger requests = new AtomicInteger();
       List<Integer> connections = new CopyOnWriteArrayList<>();
       HttpsServer server =
@@ -425,7 +426,9 @@ class AccountJwtJwksApiTransportTest {
                     exchange.getResponseBody().flush();
                   }
                   stalled.countDown();
-                  release.await(12, TimeUnit.SECONDS);
+                  if (release.await(12, TimeUnit.SECONDS)) {
+                    releaseObserved.countDown();
+                  }
                 } catch (IOException ignored) {
                   // Cancellation can close the transport before the handler resumes.
                 } catch (InterruptedException interrupted) {
@@ -451,6 +454,7 @@ class AccountJwtJwksApiTransportTest {
         } finally {
           release.countDown();
         }
+        assertThat(releaseObserved.await(2, TimeUnit.SECONDS)).isTrue();
         assertThat(
                 operation
                     .sendObservation(ApiCall.READ_KUBE_SYSTEM_NAMESPACE, null, Context.ROOT)
