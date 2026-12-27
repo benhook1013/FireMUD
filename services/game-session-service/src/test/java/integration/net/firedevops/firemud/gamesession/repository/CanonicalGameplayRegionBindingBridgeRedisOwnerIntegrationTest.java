@@ -11,6 +11,7 @@ import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.codec.ByteArrayCodec;
@@ -42,6 +43,7 @@ import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeRefer
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.client.CanonicalPreseededActorRuntimeReferenceClient;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
+import net.firedevops.firemud.gamesession.service.CanonicalGameplayAdmittedRegionBindingRetireRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionBindingBridgeRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
@@ -517,6 +519,71 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
                   SESSION_ID.toString(),
                   java.math.BigInteger.ONE))
           .isInstanceOf(IllegalStateException.class);
+    }
+  }
+
+  @Test
+  void retirementRequiresCanonicalNonNilSuccessorEvenAtAHigherGeneration() throws Exception {
+    try (RedisFixture redis = RedisFixture.open()) {
+      var descriptor =
+          new CanonicalGameplayAdmittedRegionBindingRetireRedisScriptContribution()
+              .descriptors()
+              .iterator()
+              .next();
+      String sha;
+      try (var input = getClass().getClassLoader().getResourceAsStream(descriptor.resourcePath())) {
+        if (input == null) throw new IllegalStateException("Retirement resource is absent");
+        sha = redis.admin().scriptLoad(input.readAllBytes());
+      }
+      byte[] key =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.sessionBinding(
+                  TENANT_ID, GAME_INSTANCE_ID, REGION_ID, 12L));
+      byte[][] keys = {key};
+      byte[] old = ascii(SESSION_ID.toString());
+      byte[] generation = ascii("1");
+      for (String malformed :
+          List.of(
+              "00000000-0000-0000-0000-000000000000",
+              "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
+              "a-aaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")) {
+        byte[] invalid = ascii(malformed);
+        redis
+            .admin()
+            .hset(
+                key,
+                java.util.Map.of(
+                    ascii("session_id"), invalid, ascii("binding_generation"), ascii("2")));
+        assertThat(
+                redis.admin().<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, old, generation))
+            .isZero();
+        assertThat(redis.admin().hget(key, ascii("session_id"))).containsExactly(invalid);
+        assertThat(redis.admin().hget(key, ascii("binding_generation")))
+            .containsExactly(ascii("2"));
+        assertThat(redis.admin().pttl(key)).isEqualTo(-1L);
+        assertThat(
+                redis
+                    .admin()
+                    .<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, invalid, ascii("2")))
+            .isEqualTo(-1L);
+        assertThat(redis.admin().hget(key, ascii("session_id"))).containsExactly(invalid);
+      }
+      byte[] successor = ascii("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+      redis.admin().hset(key, ascii("session_id"), successor);
+      assertThat(redis.admin().<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, old, generation))
+          .isEqualTo(2L);
+      assertThat(redis.admin().hget(key, ascii("session_id"))).containsExactly(successor);
+      redis
+          .admin()
+          .hset(
+              key,
+              java.util.Map.of(ascii("session_id"), old, ascii("binding_generation"), generation));
+      assertThat(redis.admin().<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, old, generation))
+          .isEqualTo(1L);
+      assertThat(redis.admin().type(key)).isEqualTo("none");
+      assertThat(redis.admin().<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, old, generation))
+          .isEqualTo(2L);
+      assertThat(redis.admin().type(key)).isEqualTo("none");
     }
   }
 

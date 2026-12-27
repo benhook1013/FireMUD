@@ -17,6 +17,8 @@ service AccountService {
   rpc ReadTenantCapacityAdmissionOutcome(CommitTenantCapacityAdmissionRequest) returns (CommitTenantCapacityAdmissionResponse);
   // Private Game Session read of the exact retained reservation.
   rpc ReadTenantCapacityAdmissionReservation(CommitTenantCapacityAdmissionRequest) returns (CommitTenantCapacityAdmissionResponse);
+  // Private Game Session delivery of one terminal receipt; retires its finalized used units once.
+  rpc RetireFinalizedTenantCapacity(RetireFinalizedTenantCapacityRequest) returns (RetireFinalizedTenantCapacityResponse);
   rpc Ping(PingRequest) returns (PingResponse);
   rpc CreateAccount(CreateAccountRequest) returns (CreateAccountResponse);
   rpc Authenticate(AuthenticateRequest) returns (AuthenticateResponse);

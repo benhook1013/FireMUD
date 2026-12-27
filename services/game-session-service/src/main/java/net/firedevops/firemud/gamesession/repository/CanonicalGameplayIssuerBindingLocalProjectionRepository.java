@@ -20,6 +20,7 @@ import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdenti
 import net.firedevops.firemud.gamesession.binding.CanonicalIssuerPartitionReservation;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.jooq.impl.DSL;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** Read-only SQL owner for a current, complete one-partition view of ordinary local issuer work. */
@@ -86,7 +87,7 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
           var source =
               CanonicalGameplayBindingInventoryRepository.readIssuerCleanupSourceInTransaction(
                   transaction, target.request().transitionId(), true);
-          if (!source.neverAdmitted())
+          if (!source.neverAdmitted() && !source.isSettledExpiry())
             throw unavailable("Capacity cleanup requires a negative terminal");
           Record release =
               transaction.fetchOne(
@@ -102,16 +103,18 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
                 CanonicalGameplayIssuerOriginalMemberSource.ordinary(target));
             return false;
           }
-          Record existing =
-              transaction.fetchOne(
-                  "SELECT mutation_kind FROM game_session_canonical_issuer_partition_mutation"
-                      + " WHERE owner_operation_id = ? AND mutation_kind IN ('ADD_CAPACITY', 'ADD_BINDING')",
-                  target.operationId());
-          if (existing == null) return false;
-          if (!"ADD_CAPACITY".equals(existing.get("mutation_kind", String.class))) {
+          var issued =
+              transaction
+                  .fetch(
+                      "SELECT mutation_kind FROM game_session_canonical_issuer_partition_mutation"
+                          + " WHERE owner_operation_id = ? AND mutation_kind IN ('ADD_CAPACITY', 'ADD_BINDING')",
+                      target.operationId())
+                  .getValues("mutation_kind", String.class);
+          // A settled attempt finishes whichever ADD it last issued; it can never issue another.
+          if (source.neverAdmitted() && issued.contains("ADD_BINDING")) {
             throw unavailable("Never-admitted cleanup cannot adopt an issued binding mutation");
           }
-          return true;
+          return !issued.isEmpty();
         });
     if (!reconcileAdd) return java.util.Optional.empty();
     return java.util.Optional.of(
@@ -620,8 +623,9 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
     List<byte[]> bindingRefs = operations.stream().map(row -> bytes(row, "binding_ref")).toList();
     Map<UUID, Record> reservations =
         readSourceRows(transaction, RESERVATION, "reservation_id", reservationIds);
-    Map<UUID, Record> transitions =
-        readSourceRows(transaction, TRANSITION, "transition_id", transitionIds);
+    // Read lifecycle witnesses with their transitions in one statement. All of these rows
+    // are protected by the inventory clock already held by this partition read.
+    Map<UUID, Record> transitions = readTransitionSources(transaction, transitionIds);
     Map<UUID, Record> obligations =
         readSourceRows(transaction, ISSUER_OBLIGATION, "transition_id", transitionIds);
     Map<ByteBuffer, Record> inventory = new HashMap<>();
@@ -642,6 +646,32 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
           != null) throw unavailable("Duplicate local issuer mutation source rows");
     }
     return new PartitionSources(reservations, inventory, transitions, obligations, mutations);
+  }
+
+  private static Map<UUID, Record> readTransitionSources(
+      DSLContext transaction, List<UUID> identities) {
+    Map<UUID, Record> rows = new HashMap<>();
+    for (Record row :
+        transaction
+            .select(
+                DSL.asterisk(),
+                DSL.field(
+                        "CASE WHEN original_new_abandonment_id IS NOT NULL THEN true "
+                            + "ELSE gs_settled_admission_unbound(transition_id) END",
+                        Boolean.class)
+                    .as("negative_terminal"),
+                DSL.field(
+                        "CASE WHEN status = 'COMMITTED' THEN gs_admitted_teardown_id(transition_id)"
+                            + " IS NOT NULL ELSE false END",
+                        Boolean.class)
+                    .as("admitted_teardown"))
+            .from(DSL.table(TRANSITION))
+            .where(DSL.field("transition_id", UUID.class).in(identities))
+            .fetch()) {
+      if (rows.put(uuid(row, "transition_id"), row) != null)
+        throw unavailable("Duplicate local issuer transition source rows");
+    }
+    return rows;
   }
 
   private static Map<UUID, Record> readSourceRows(
@@ -926,7 +956,9 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
           "The issuer operation's frozen candidate differs from the current V29 source");
     }
 
-    boolean negative = transitionRow.get("original_new_abandonment_id", UUID.class) != null;
+    boolean negative = Boolean.TRUE.equals(transitionRow.get("negative_terminal", Boolean.class));
+    boolean admittedTeardown =
+        Boolean.TRUE.equals(transitionRow.get("admitted_teardown", Boolean.class));
     boolean bindingPresent;
     boolean counted;
     UUID projectedOperationId = uuid(operationRow, "operation_id");
@@ -974,10 +1006,10 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
       if (!cleanup.neverAdmitted()) throw unavailable("Exact negative terminal is unavailable");
       bindingPresent = false;
       counted = true;
-    } else if ("ABORTED".equals(transitionStatus)
+    } else if ((("ABORTED".equals(transitionStatus) && "REQUIRED".equals(issuerStatus))
+            || (admittedTeardown && "ACKNOWLEDGED".equals(issuerStatus)))
         && "TERMINAL_UNRESOLVED".equals(candidateLifecycle)
         && "RELEASE_PENDING".equals(reservationLifecycle)
-        && "REQUIRED".equals(issuerStatus)
         && releaseOperationId == null) {
       CanonicalGameplayIssuerBindingLocalReleaseOperationRepository.readProjection(
           transaction,
@@ -991,7 +1023,7 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
           null);
       bindingPresent = true;
       counted = true;
-    } else if ("ABORTED".equals(transitionStatus)
+    } else if (("ABORTED".equals(transitionStatus) || admittedTeardown)
         && "TERMINAL_UNRESOLVED".equals(candidateLifecycle)
         && "RELEASED".equals(reservationLifecycle)
         && "RELEASED".equals(issuerStatus)
@@ -1288,7 +1320,8 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
                 + " OR inventory.binding_ref IS NULL OR inventory.lifecycle <> 'TERMINAL_UNRESOLVED'"
                 + " OR inventory.inventory_revision <> retirement.release_completion_inventory_revision"
                 + " OR inventory.transition_id <> retirement.transition_id"
-                + " OR transition.transition_id IS NULL OR transition.status <> 'ABORTED'"
+                + " OR transition.transition_id IS NULL OR (transition.status <> 'ABORTED'"
+                + " AND gs_admitted_teardown_id(transition.transition_id) IS NULL)"
                 + " OR transition.inventory_revision <> retirement.release_completion_inventory_revision"
                 + " OR transition.candidate_binding_ref <> retirement.binding_ref"
                 + " OR transition.issuer_reservation_id <> retirement.reservation_id"
@@ -1532,6 +1565,7 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
   }
 
   private static void lockInventoryClock(DSLContext transaction) {
+    CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
     Record row =
         transaction.fetchOne(
             "SELECT inventory_revision FROM "

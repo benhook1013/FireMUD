@@ -65,6 +65,97 @@ class CanonicalGameplayIssuerRetirementMutationLineageIntegrationTest
     return REDIS;
   }
 
+  @Test
+  void blockedReleaseAndRetirementPreparationReleaseTheirClockWaitAndCanResume() throws Exception {
+    try (var fixture = sourceFixture(false);
+        var holder =
+            java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+      fixture.publishOriginalWithControlledAccountLease();
+      assertThat(fixture.recordOriginalAccountAbort().isAccountAborted()).isTrue();
+      holder.setSchema(fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class));
+      holder.setAutoCommit(false);
+
+      var clockReads = new java.util.concurrent.atomic.AtomicInteger();
+      var clockToBlock = new java.util.concurrent.atomic.AtomicInteger(3);
+      var listener =
+          new org.jooq.impl.DefaultExecuteListener() {
+            @Override
+            public void executeStart(org.jooq.ExecuteContext context) {
+              String sql = context.sql();
+              if (sql == null
+                  || !sql.contains(
+                      "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock")
+                  || !sql.contains("FOR UPDATE")
+                  || clockReads.incrementAndGet() != clockToBlock.get()) return;
+              // Preparation resolves two source reads first; projection owns a separate
+              // transaction and acquires the clock on its first read.
+              DSL.using(holder, SQLDialect.POSTGRES)
+                  .execute(
+                      "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
+                          + " WHERE singleton_id = 1 FOR UPDATE");
+              // Independent upper bound: a regression fails the test rather than hanging it.
+              try (var statement = context.connection().createStatement()) {
+                statement.execute("SET LOCAL statement_timeout = '7s'");
+              } catch (java.sql.SQLException unavailable) {
+                throw new IllegalStateException("Could not set the test safety limit", unavailable);
+              }
+            }
+          };
+      var observed =
+          DSL.using(
+              fixture
+                  .dsl()
+                  .configuration()
+                  .derive(new org.jooq.impl.DefaultExecuteListenerProvider(listener)));
+      var releaseOwner =
+          new CanonicalGameplayIssuerBindingLocalReleaseOperationRepository(
+              observed, fixture.currentIssuerSource());
+      assertThatThrownBy(() -> releaseOwner.prepareOrResume(fixture.transitionId()))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> assertThat(failure.sqlState()).isEqualTo("55P03"));
+      assertThat(clockReads.get()).isEqualTo(3);
+      holder.rollback();
+      // The original intent remains retryable, with no new state written by the failed call.
+      var release = fixture.prepareIssuerRelease();
+      // Release preparation's transaction-local limit cannot protect this separate projection.
+      clockReads.set(0);
+      clockToBlock.set(1);
+      var projection =
+          new CanonicalGameplayIssuerBindingLocalProjectionRepository(
+              observed, fixture.currentIssuerSource());
+      assertThatThrownBy(() -> projection.readPreparedPartitionWork(release.originalSource()))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> assertThat(failure.sqlState()).isEqualTo("55P03"));
+      assertThat(clockReads.get()).isEqualTo(1);
+      holder.rollback();
+      clockToBlock.set(0);
+      var releaseReadback = fixture.projectIssuerRelease(release);
+      assertThat(releaseOwner.completeWithReadback(release, releaseReadback).status())
+          .isEqualTo(CanonicalGameplayIssuerBindingLocalReleaseOperation.Status.RELEASED);
+
+      clockReads.set(0);
+      clockToBlock.set(3);
+      var retirementOwner =
+          new CanonicalGameplayIssuerBindingLocalRetirementOperationRepository(
+              observed, fixture.currentIssuerSource());
+      assertThatThrownBy(() -> retirementOwner.prepareOrResume(fixture.transitionId()))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> assertThat(failure.sqlState()).isEqualTo("55P03"));
+      assertThat(clockReads.get()).isEqualTo(3);
+      holder.rollback();
+      assertThat(
+              fixture.retireIssuerCapacityOutcome(
+                  fixture.prepareIssuerRetirement(fixture.transitionId())))
+          .isPositive();
+      assertThat(fixture.dsl().fetchSingle("SHOW lock_timeout").get(0, String.class))
+          .isEqualTo("0");
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void rejectsWrongBootstrapAtPreparationAndCommitAndRetainsGenuineRetirement(

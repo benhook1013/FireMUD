@@ -39,6 +39,8 @@ import net.firedevops.firemud.account.v1.PingRequest;
 import net.firedevops.firemud.account.v1.PingResponse;
 import net.firedevops.firemud.account.v1.RequestEmailLoginOtpRequest;
 import net.firedevops.firemud.account.v1.RequestEmailLoginOtpResponse;
+import net.firedevops.firemud.account.v1.RetireFinalizedTenantCapacityRequest;
+import net.firedevops.firemud.account.v1.RetireFinalizedTenantCapacityResponse;
 import net.firedevops.firemud.account.v1.RetireInitialGameplayLoginRequest;
 import net.firedevops.firemud.account.v1.RetireInitialGameplayLoginResponse;
 import net.firedevops.firemud.account.v1.UpdateProfileRequest;
@@ -51,6 +53,8 @@ import net.firedevops.firemud.accountservice.dto.DirectTextJoinTarget;
 import net.firedevops.firemud.accountservice.dto.JoinPublicProductionRequest;
 import net.firedevops.firemud.accountservice.dto.PasswordResetRequest;
 import net.firedevops.firemud.accountservice.entity.ProfilePresenceVisibilityPolicy;
+import net.firedevops.firemud.accountservice.security.AccountTenantCapacityWorkloadGuard;
+import net.firedevops.firemud.accountservice.service.AccountFinalizedCapacityRetirementOwner;
 import net.firedevops.firemud.accountservice.service.AccountService;
 import net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner;
 import net.firedevops.firemud.accountservice.service.PingService;
@@ -106,12 +110,17 @@ public class AccountGrpcService extends AccountServiceGrpc.AccountServiceImplBas
 
   /** Tenant capacity shares the existing AccountService registration. */
   @Autowired
-  void tenantCapacityReceiver(ObjectProvider<AccountTenantCapacityOwner> owner) {
+  void tenantCapacityReceiver(
+      ObjectProvider<AccountTenantCapacityOwner> owner,
+      ObjectProvider<AccountFinalizedCapacityRetirementOwner> retirements) {
     var available = owner.getIfAvailable();
     tenantCapacity =
         available == null
             ? null
-            : new AccountTenantCapacityGrpcService(available, workloadNamespace);
+            : new AccountTenantCapacityGrpcService(
+                available,
+                new AccountTenantCapacityWorkloadGuard(workloadNamespace),
+                retirements.getIfAvailable());
   }
 
   AccountTenantCapacityGrpcService tenantCapacityDelegate() {
@@ -149,6 +158,17 @@ public class AccountGrpcService extends AccountServiceGrpc.AccountServiceImplBas
       return;
     }
     tenantCapacity.readTenantCapacityAdmissionReservation(request, observer);
+  }
+
+  @Override
+  public void retireFinalizedTenantCapacity(
+      RetireFinalizedTenantCapacityRequest request,
+      StreamObserver<RetireFinalizedTenantCapacityResponse> observer) {
+    if (tenantCapacity == null) {
+      observer.onError(tenantCapacityNotComposed().asRuntimeException());
+      return;
+    }
+    tenantCapacity.retireFinalizedTenantCapacity(request, observer);
   }
 
   static Status tenantCapacityNotComposed() {

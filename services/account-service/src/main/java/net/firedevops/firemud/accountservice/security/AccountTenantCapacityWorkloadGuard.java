@@ -24,6 +24,8 @@ public final class AccountTenantCapacityWorkloadGuard implements ServerIntercept
       Context.key("tenant-capacity-denial-reader");
   private final Context.Key<String> admissionReservationReader =
       Context.key("tenant-capacity-reservation-reader");
+  private final Context.Key<String> finalizedCapacityRetirer =
+      Context.key("tenant-capacity-finalized-retirer");
   private final String gameSession;
   private final Set<String> allowed;
 
@@ -52,6 +54,12 @@ public final class AccountTenantCapacityWorkloadGuard implements ServerIntercept
 
   public String requireAdmissionReservationReader() {
     String value = admissionReservationReader.get();
+    if (!gameSession.equals(value) || ambient()) throw Status.UNAUTHENTICATED.asRuntimeException();
+    return value;
+  }
+
+  public String requireFinalizedCapacityRetirer() {
+    String value = finalizedCapacityRetirer.get();
     if (!gameSession.equals(value) || ambient()) throw Status.UNAUTHENTICATED.asRuntimeException();
     return value;
   }
@@ -85,6 +93,13 @@ public final class AccountTenantCapacityWorkloadGuard implements ServerIntercept
         && gameSession.equals(workload)) {
       return Contexts.interceptCall(
           Context.current().withValue(admissionReservationReader, workload), call, headers, next);
+    }
+    if (AccountServiceGrpc.getRetireFinalizedTenantCapacityMethod()
+            .getFullMethodName()
+            .equals(method)
+        && gameSession.equals(workload)) {
+      return Contexts.interceptCall(
+          Context.current().withValue(finalizedCapacityRetirer, workload), call, headers, next);
     }
     return deny(call, Failure.PERMISSION_DENIED);
   }

@@ -86,6 +86,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private static final long TEST_CAPACITY_EVIDENCE_BYTES_PER_RECORD = 1_048_576L;
   private final GenericContainer<?> redis =
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
+  private final String namespace;
   private final AtomicInteger finalReadCalls = new AtomicInteger();
   private final Set<UUID> requestIds = ConcurrentHashMap.newKeySet();
   private final Object secondAdmissionMonitor = new Object();
@@ -100,6 +101,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private volatile RedisScriptCatalog scripts;
   private CanonicalGameplayControlledInitialObservationFixture attestor;
   private CanonicalGameplayAccountInitialBarrierInitializerRepository initialRepository;
+  private CanonicalGameplayRegionLeaseOwner regionLeases;
   private CanonicalGameplayRegionBindingBridgeOwner region;
   private CanonicalGameplayRegionLeaseOwner.Installation regionInstallation;
   private CanonicalGameplayOriginalNewCandidateRedisOwner.Installation candidateInstallation;
@@ -112,9 +114,10 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       DriverManagerDataSource accountDataSource,
       Candidate candidate,
       CanonicalGameplayLoginResult initialLogin,
-      Path directory)
+      Path directory,
+      String namespace)
       throws Exception {
-    var fixture = new CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture();
+    var fixture = new CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture(namespace);
     try {
       fixture.prepare(accountDataSource, candidate, initialLogin, directory);
       return fixture;
@@ -128,7 +131,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     }
   }
 
-  private CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture() {}
+  private CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture(String namespace) {
+    this.namespace = namespace;
+  }
 
   private void prepare(
       DriverManagerDataSource accountDataSource,
@@ -157,6 +162,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                 .addCommand(CommandType.ACL, CommandKeyword.WHOAMI)
                 .addCommand(CommandType.SCRIPT, CommandKeyword.LOAD)
                 .addCommand(CommandType.EVALSHA)
+                .addCommand(CommandType.EVALSHA_RO)
+                .addCommand(CommandType.DEL)
+                .addCommand(CommandType.SREM)
                 .addCommand(CommandType.TYPE)
                 .addCommand(CommandType.PTTL)
                 .addCommand(CommandType.GET)
@@ -178,8 +186,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     coordination.setOptions(ClientOptions.builder().autoReconnect(false).build());
     binding =
         new CanonicalGameplayAdmissionAbortCompositionFixture(
-            accountDataSource, candidate, coordination);
-    tags = new CanonicalGameplayTenantGameplayTagRepository(binding.dsl(), "test", 1);
+            accountDataSource, candidate, coordination, namespace);
+    tags = new CanonicalGameplayTenantGameplayTagRepository(binding.dsl(), namespace, 1);
     scripts =
         RedisScriptCatalog.fromContributions(
             List.of(
@@ -195,9 +203,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     sources =
         new CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources(
             binding.dsl(), binding.originalPreparedDecisionWithControlledAccountLease(), directory);
-    region =
-        new CanonicalGameplayRegionBindingBridgeOwner(
-            composeRegionLeaseOwner("actual-final-composition"), sources.entity);
+    regionLeases = composeRegionLeaseOwner("actual-final-composition");
+    region = new CanonicalGameplayRegionBindingBridgeOwner(regionLeases, sources.entity);
     attestor = new CanonicalGameplayControlledInitialObservationFixture();
     initialRepository =
         new CanonicalGameplayAccountInitialBarrierInitializerRepository(binding.dsl());
@@ -268,10 +275,12 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                 CanonicalGameplayAdmissionDecisionReadGrpcCodec.MAX_REQUEST_WIRE_BYTES,
                 net.firedevops.firemud.common.account.capacity
                     .OriginalNewCapacityExecutionReadGrpcCodec.MAX_REQUEST_BYTES));
-    var decisionGuard = new CanonicalGameplayAdmissionDecisionReadWorkloadGuard("test");
+    var decisionGuard = new CanonicalGameplayAdmissionDecisionReadWorkloadGuard(namespace);
     var actualDecisionReceiver =
         new CanonicalGameplayAdmissionDecisionReadGrpcService(
-            new CanonicalGameplayBindingInventoryRepository(binding.dsl()), decisionGuard, "test");
+            new CanonicalGameplayBindingInventoryRepository(binding.dsl()),
+            decisionGuard,
+            namespace);
     // Only the upstream published-target purpose is controlled. Exact lease-bound provisional
     // reads delegate unchanged to the actual production receiver/repository.
     var controlledPublishedSource =
@@ -355,20 +364,20 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     factory.addService(
         ServerInterceptors.interceptForward(
             controlledPublishedSource, new GrpcPeerIdentityInterceptor()));
-    var finalGuard = new CanonicalGameplayOriginalNewFinalAdmissionReadWorkloadGuard("test");
+    var finalGuard = new CanonicalGameplayOriginalNewFinalAdmissionReadWorkloadGuard(namespace);
     factory.addService(
         ServerInterceptors.interceptForward(
             new CanonicalGameplayOriginalNewFinalAdmissionReadGrpcService(
                 new CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
-                    binding.dsl(), coordination, tags, "test", CLOCK),
+                    binding.dsl(), coordination, tags, namespace, CLOCK),
                 finalGuard,
-                "test"),
+                namespace),
             new GrpcPeerIdentityInterceptor(),
             finalGuard,
             new FinalReadCounter()));
     var capacityGuard =
         new net.firedevops.firemud.gamesession.security
-            .CanonicalGameplayOriginalNewCapacityExecutionReadWorkloadGuard("test");
+            .CanonicalGameplayOriginalNewCapacityExecutionReadWorkloadGuard(namespace);
     factory.addService(
         ServerInterceptors.interceptForward(
             new net.firedevops.firemud.gamesession.service.impl
@@ -376,7 +385,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                 new CanonicalGameplayOriginalNewCapacityExecutionOwner(
                     binding.dsl(), coordination, scripts, CLOCK, tags),
                 capacityGuard,
-                "test"),
+                namespace),
             new GrpcPeerIdentityInterceptor(),
             capacityGuard));
     server = factory.createServer().start();
@@ -389,7 +398,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     return new net.firedevops.firemud.common.world.CanonicalGameplayRosterOwnerReadEvidence.Request(
         requestId,
         candidate().accountId(),
-        "test",
+        namespace,
         target.canonicalTenantId(),
         target.worldSlug(),
         target.realmId(),
@@ -410,7 +419,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var target = target();
     var holdRequest =
         new net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.Request(
-            "test",
+            namespace,
             target.canonicalTenantId(),
             target.worldSlug(),
             target.realmId(),
@@ -487,9 +496,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
               selector) {
     var target = target();
     var launch =
-        new CanonicalGameInstanceLaunchAssociationRepository(binding.dsl(), "test")
+        new CanonicalGameInstanceLaunchAssociationRepository(binding.dsl(), namespace)
             .readForInitialAdmission(
-                "test",
+                namespace,
                 target.canonicalTenantId(),
                 target.realmId(),
                 target.canonicalGameInstanceId())
@@ -506,7 +515,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                 .fetchSingle(
                     "SELECT complete_policy_set_evidence FROM game_session_canonical_realm_catalog "
                         + "WHERE target_namespace = ? AND canonical_tenant_id = ? AND realm_id = ?",
-                    "test",
+                    namespace,
                     target.canonicalTenantId(),
                     target.realmId())
                 .get(0, byte[].class),
@@ -566,7 +575,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         new net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence.Request(
             1,
             selector.requestUuid(),
-            "test",
+            namespace,
             target.canonicalTenantId(),
             target.worldSlug(),
             target.canonicalGameInstanceId(),
@@ -668,10 +677,159 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         throw new IllegalStateException("Second admission has already been prepared");
       }
       secondAdmissionClaimed = true;
-      var admission = new SecondAdmission();
+      var admission = new SecondAdmission(SECOND_ADMISSION_SEED, false);
       requestIds.add(admission.requestId());
       return admission;
     }
+  }
+
+  /** A new PLAY of the original character, refused while its earlier binding still occupies it. */
+  public SecondAdmission prepareReturningAdmission(String seed) {
+    var admission = new SecondAdmission(seed, true);
+    requestIds.add(admission.requestId());
+    return admission;
+  }
+
+  /** A separately composed owner stands for a restarted process: it shares no memory. */
+  public CanonicalGameplayAdmittedTeardownOwner teardown(
+      CanonicalGameplayAdmittedTeardownOwner.ReceiptDelivery account,
+      Clock clock,
+      boolean withRegionRetirement) {
+    var contributions =
+        new java.util.ArrayList<
+            net.firedevops.firemud.common.redis.contracts.RedisScriptContribution>(
+            List.of(
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayOriginalNewAdmittedLogoutRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayIssuerBindingLocalRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayIssuerBindingLocalReleaseRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayIssuerBindingLocalRetirementRedisScriptContribution()));
+    if (withRegionRetirement) {
+      contributions.add(
+          new net.firedevops.firemud.gamesession.service
+              .CanonicalGameplayAdmittedRegionBindingRetireRedisScriptContribution());
+    }
+    return new CanonicalGameplayAdmittedTeardownOwner(
+        binding.dsl(),
+        coordination,
+        RedisScriptCatalog.fromContributions(contributions),
+        tags,
+        binding.currentIssuerSource(),
+        account,
+        clock);
+  }
+
+  /** The region executor outlives a lost PLAY attempt, as ordinary region custody keeps it. */
+  public void renewRegion() {
+    new CanonicalGameplayRegionLeaseRedisOwner(coordination, scripts)
+        .renew(regionInstallation.grant, Duration.ofSeconds(30));
+  }
+
+  /** The owner of expired attempts, composed as a restarted process composes it. */
+  public ExpiredSettlement expiredSettlement(
+      net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient account) {
+    return expiredSettlement(account, () -> {});
+  }
+
+  /** {@code beforeAccount} runs after Game Session decided and before Account is called. */
+  public ExpiredSettlement expiredSettlement(
+      net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient account,
+      Runnable beforeAccount) {
+    var finals = teardown(receipt -> {}, CLOCK, true);
+    return new ExpiredSettlement(
+        new ExpiredGameplayAdmissionSettlementOwner(
+            namespace,
+            binding.dsl(),
+            coordination,
+            RedisScriptCatalog.fromContributions(
+                List.of(
+                    new net.firedevops.firemud.gamesession.service
+                        .CanonicalGameplayOriginalNewCandidateClosureRedisScriptContribution(),
+                    new net.firedevops.firemud.gamesession.service
+                        .CanonicalGameplayOriginalNewAdmittedLogoutRedisScriptContribution(),
+                    new net.firedevops.firemud.gamesession.service
+                        .CanonicalGameplayAdmittedRegionBindingRetireRedisScriptContribution(),
+                    new net.firedevops.firemud.gamesession.service
+                        .CanonicalGameplayIssuerBindingLocalRedisScriptContribution(),
+                    new net.firedevops.firemud.gamesession.service
+                        .CanonicalGameplayIssuerBindingLocalReleaseRedisScriptContribution(),
+                    new net.firedevops.firemud.gamesession.service
+                        .CanonicalGameplayIssuerBindingLocalRetirementRedisScriptContribution())),
+            tags,
+            binding.currentIssuerSource(),
+            finals::resolveFinal,
+            (lease, transitionId, settlementId) -> {
+              beforeAccount.run();
+              account.settleExpired(lease, transitionId, settlementId);
+            }));
+  }
+
+  /** Names the package-private owner for the Account composition. */
+  public static final class ExpiredSettlement {
+    private final ExpiredGameplayAdmissionSettlementOwner owner;
+
+    private ExpiredSettlement(ExpiredGameplayAdmissionSettlementOwner owner) {
+      this.owner = owner;
+    }
+
+    public void settle(UUID transitionId) {
+      owner.settle(transitionId);
+    }
+
+    public void settleExpired(Candidate candidate) {
+      owner.settleExpired(
+          candidate.tenantId(), candidate.playableStateNamespaceId(), candidate.characterId());
+    }
+
+    public void sweep() {
+      owner.sweep(new UUID(0, 0));
+    }
+
+    public boolean isSettled(UUID transitionId) {
+      return owner.isSettled(transitionId);
+    }
+  }
+
+  /** Whether a region handoff can still read this committed admission as retained topology. */
+  public boolean isRegionTopologyReadable(UUID transitionId) {
+    return new CanonicalGameplayBindingInventoryRepository(binding.dsl())
+            .readRegionTransferOriginal(transitionId, null)
+            .committedSource()
+        != null;
+  }
+
+  /** Whether a region handoff can still read this settled attempt as retained topology. */
+  public boolean isSettledRegionTopologyReadable(UUID transitionId) {
+    var inventory = new CanonicalGameplayBindingInventoryRepository(binding.dsl());
+    var pinned = inventory.readRegionTransferOriginal(transitionId, null).topologyCandidate();
+    return inventory
+        .readRegionTransferAbortedSource(pinned.candidate())
+        .candidate()
+        .equals(pinned.candidate());
+  }
+
+  /** The current Account members and region bindings, for exact index assertions. */
+  public Set<String> servingIndexImage() {
+    var commands = administration.sync();
+    Set<String> image = new java.util.TreeSet<>();
+    for (byte[] key : commands.keys("session:game:index:account:*")) {
+      String index = new String(key, StandardCharsets.US_ASCII);
+      commands
+          .smembers(key)
+          .forEach(member -> image.add(index + "=" + new String(member, StandardCharsets.UTF_8)));
+    }
+    for (byte[] key : commands.keys("tick:*:session-binding:*")) {
+      image.add(
+          new String(key, StandardCharsets.US_ASCII)
+              + "="
+              + new String(commands.hget(key, ascii("session_id")), StandardCharsets.US_ASCII));
+    }
+    return image;
   }
 
   public final class SecondAdmission {
@@ -683,12 +841,18 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     private CanonicalGameplayOriginalNewCandidateRedisOwner.Installation
         secondCandidateInstallation;
 
-    private SecondAdmission() {
+    private final String seed;
+
+    private SecondAdmission(String seed, boolean sameCharacter) {
+      this.seed = seed;
       // Request and transition IDs must be high-entropy UUIDv4 values; name-based (v3) seed IDs
       // are refused by the admission contract, so they stay random here.
-      binding.prepareOtherControllerNew(
-          SECOND_ADMISSION_SEED, UUID.randomUUID(), UUID.randomUUID());
-      operation = binding.otherOperation(SECOND_ADMISSION_SEED);
+      if (sameCharacter) {
+        binding.prepareReturningControllerNew(seed, UUID.randomUUID(), UUID.randomUUID());
+      } else {
+        binding.prepareOtherControllerNew(seed, UUID.randomUUID(), UUID.randomUUID());
+      }
+      operation = binding.otherOperation(seed);
       var other = operation.request().candidate();
       candidate =
           new Candidate(
@@ -708,7 +872,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
               other.issuerIndexPartitionCount(),
               other.issuerIndexPartitionCapacity());
       worldRequest = sources.registerSecondPlacement(other.characterId());
-      binding.projectOtherControllerNew(SECOND_ADMISSION_SEED);
+      binding.projectOtherControllerNew(seed);
     }
 
     public UUID requestId() {
@@ -717,6 +881,10 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
 
     public UUID decisionId() {
       return operation.request().transitionId();
+    }
+
+    public AccountGameplayAdmissionLeaseEvidence lease() {
+      return secondDecision.leaseEvidence();
     }
 
     public BigInteger generation() {
@@ -732,7 +900,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       secondCandidateInstallation = installCandidateAndRepairAccountMember(secondDecision);
       new CanonicalGameplayIssuerBindingLocalAcknowledgementRepository(
               binding.dsl(), binding.currentIssuerSource())
-          .acknowledge(binding.projectOtherControllerNew(SECOND_ADMISSION_SEED));
+          .acknowledge(binding.projectOtherControllerNew(seed));
       secondRegionInstallation =
           region.installForTransition(regionInstallation, decisionId(), worldRequest);
       region.bridge(secondRegionInstallation);
@@ -905,6 +1073,16 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       AccountPublicJwksCache jwks,
       net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
       Clock coordinatorClock) {
+    return coordinator(inventoryDsl, account, jwks, capacityClient, coordinatorClock, coordination);
+  }
+
+  private CanonicalGameplayOriginalNewFinalAdmissionCoordinator coordinator(
+      DSLContext inventoryDsl,
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      AccountTenantCapacityClient capacityClient,
+      Clock coordinatorClock,
+      RedisClient finalClient) {
     // Recreate the coordinator and its SQL/INITIAL/issuer/final owners on every invocation.
     var issuerSource = binding.currentIssuerSource();
     var issuer =
@@ -920,8 +1098,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         issuer,
         region,
         new CanonicalGameplayOriginalNewBoundCredentialVerifier(jwks, CLOCK),
-        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-            coordination, scripts, CLOCK, tags),
+        new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(finalClient, scripts, CLOCK, tags),
         coordinatorClock,
         capacityClient,
         new CanonicalGameplayOriginalNewCapacityExecutionOwner(
@@ -965,6 +1142,128 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         injected.get()
             ? "Controlled loss of original admission SQL commit reply"
             : "Original admission SQL commit fault was not reached");
+  }
+
+  /** The caller is lost after FINAL's execution was authorized and before Redis ever saw FINAL. */
+  public void completeWithCallerLostBeforeFinalRan(
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      String originalLoginJwt,
+      long deadline,
+      net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
+          capacityRequest) {
+    completeObserving(
+        step -> {
+          if ("capacity_authorize".equals(step)) {
+            throw new IllegalStateException("Controlled loss of the caller before FINAL");
+          }
+        },
+        account,
+        jwks,
+        originalLoginJwt,
+        deadline,
+        capacityClient,
+        capacityRequest);
+  }
+
+  /** Lets a test hold or lose FINAL's caller after an exact completed step. */
+  public void completeObserving(
+      java.util.function.Consumer<String> steps,
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      String originalLoginJwt,
+      long deadline,
+      net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
+          capacityRequest) {
+    coordinator(account, jwks, capacityClient, CLOCK)
+        .reportingSteps(steps)
+        .completeOriginalNew(
+            decision, originalLoginJwt, regionInstallation, 120_000L, deadline, capacityRequest);
+  }
+
+  /** Hold the exact FINAL command after its last local dispatch check, without sending it. */
+  public void completeCapturingFinal(
+      java.util.function.Consumer<DelayedFinal> captured,
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      String originalLoginJwt,
+      long deadline,
+      AccountTenantCapacityClient capacityClient,
+      TenantCapacityAdmission.Request capacityRequest) {
+    var clientDelegate = org.mockito.AdditionalAnswers.delegatesTo(coordination);
+    var interceptingClient =
+        org.mockito.Mockito.mock(
+            RedisClient.class,
+            invocation -> {
+              if ("connect".equals(invocation.getMethod().getName())
+                  && invocation.getArguments().length == 1
+                  && invocation.getArgument(0) == ByteArrayCodec.INSTANCE) {
+                return captureFinalConnection(captured);
+              }
+              return clientDelegate.answer(invocation);
+            });
+    coordinator(binding.dsl(), account, jwks, capacityClient, CLOCK, interceptingClient)
+        .completeOriginalNew(
+            decision, originalLoginJwt, regionInstallation, 120_000L, deadline, capacityRequest);
+  }
+
+  @SuppressWarnings("unchecked")
+  private StatefulRedisConnection<byte[], byte[]> captureFinalConnection(
+      java.util.function.Consumer<DelayedFinal> captured) {
+    var connection = coordination.connect(ByteArrayCodec.INSTANCE);
+    var commands = org.mockito.AdditionalAnswers.delegatesTo(connection.async());
+    var recordingCommands =
+        (io.lettuce.core.api.async.RedisAsyncCommands<byte[], byte[]>)
+            org.mockito.Mockito.mock(
+                io.lettuce.core.api.async.RedisAsyncCommands.class,
+                invocation -> {
+                  if ("evalsha".equals(invocation.getMethod().getName())) {
+                    Object[] raw = invocation.getRawArguments();
+                    byte[][] args = (byte[][]) raw[3];
+                    if ("FINAL".equals(new String(args[17], StandardCharsets.US_ASCII))) {
+                      captured.accept(new DelayedFinal((String) raw[0], (byte[][]) raw[2], args));
+                      throw new IllegalStateException("Controlled hold of exact FINAL dispatch");
+                    }
+                  }
+                  return commands.answer(invocation);
+                });
+    var connectionDelegate = org.mockito.AdditionalAnswers.delegatesTo(connection);
+    return (StatefulRedisConnection<byte[], byte[]>)
+        org.mockito.Mockito.mock(
+            StatefulRedisConnection.class,
+            invocation ->
+                "async".equals(invocation.getMethod().getName())
+                    ? recordingCommands
+                    : connectionDelegate.answer(invocation));
+  }
+
+  /** Exact captured bytes survive caller cleanup; delivery uses the same real Coordination role. */
+  public final class DelayedFinal implements AutoCloseable {
+    private final String sha;
+    private final byte[][] keys;
+    private final byte[][] args;
+
+    private DelayedFinal(String sha, byte[][] keys, byte[][] args) {
+      this.sha = sha;
+      this.keys = java.util.Arrays.stream(keys).map(byte[]::clone).toArray(byte[][]::new);
+      this.args = java.util.Arrays.stream(args).map(byte[]::clone).toArray(byte[][]::new);
+    }
+
+    public long dispatch() {
+      try (var connection = coordination.connect(ByteArrayCodec.INSTANCE)) {
+        return connection
+            .sync()
+            .<Long>evalsha(sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args);
+      }
+    }
+
+    @Override
+    public void close() {
+      for (byte[] key : keys) java.util.Arrays.fill(key, (byte) 0);
+      for (byte[] arg : args) java.util.Arrays.fill(arg, (byte) 0);
+    }
   }
 
   /** Performs the real Account fence acquisition, retaining any exact physical pre-intent FINAL. */
@@ -1067,7 +1366,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       originReceiver(Clock clock) {
     return new net.firedevops.firemud.gamesession.service.impl
         .CanonicalGameplayCapacityOriginRecoveryReceiver(
-        originExecutionOwner(clock), "test", clock);
+        originExecutionOwner(clock), namespace, clock);
   }
 
   public java.util.Map<String, Object> originBudgetImage() {

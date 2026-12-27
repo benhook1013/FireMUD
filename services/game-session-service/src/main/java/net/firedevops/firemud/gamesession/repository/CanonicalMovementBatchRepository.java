@@ -562,6 +562,12 @@ final class CanonicalMovementBatchRepository {
             plan.playableStateScope(),
             plan.characterId())
         == null) throw unavailable();
+    // A separate statement, so it also sees a logout that committed while the locks above were
+    // awaited. A later logout waits for these locks and then sees the selected batch.
+    if (tx.fetchOne(
+            "SELECT 1 FROM game_session_original_new_admitted_logout_intent WHERE transition_id = ?",
+            command.transitionId())
+        != null) throw unavailable();
   }
 
   private static void requireRoot(

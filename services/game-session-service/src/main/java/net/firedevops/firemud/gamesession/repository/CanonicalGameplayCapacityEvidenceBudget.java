@@ -16,6 +16,15 @@ import org.jooq.Record;
 import org.jooq.exception.DataAccessException;
 
 final class CanonicalGameplayCapacityEvidenceBudget {
+  /** Closes the charge of an attempt that both owners settled after expiry; not a denial. */
+  static final String SETTLED = "ADMISSION_SETTLED";
+
+  /**
+   * Every finished admission keeps its charge, so this is how many times players can enter the
+   * disposable first-walk world in all. A budget can't be changed later.
+   */
+  private static final int FIRST_WALK_ADMISSIONS = 4096;
+
   private CanonicalGameplayCapacityEvidenceBudget() {}
 
   /**
@@ -311,7 +320,8 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     UUID denialId = charge.get("account_denial_id", UUID.class);
     if (denialId == null) return null;
     String kind = charge.get("account_denial_kind", String.class);
-    if (kind == null) throw unavailable();
+    // A settled attempt closed its charge without any Account capacity decision to report.
+    if (kind == null || SETTLED.equals(kind)) throw unavailable();
     return new Refusal(Failure.valueOf(kind), denialId);
   }
 

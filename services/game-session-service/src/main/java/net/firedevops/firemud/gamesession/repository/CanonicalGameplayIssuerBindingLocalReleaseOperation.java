@@ -101,10 +101,7 @@ public final class CanonicalGameplayIssuerBindingLocalReleaseOperation {
 
     if ((originalOperation instanceof CanonicalGameplayIssuerOriginalMemberSource.InstalledBootstrap
             && !abortSource.neverAdmitted())
-        || !abortSource.isAccountAborted()
-        || abortSource.transition().status()
-            != net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot
-                .Status.ABORTED
+        || !abortSource.hasTerminalDecision()
         || (abortSource.candidate().lifecycle()
                 != net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingInventoryEntry
                     .Lifecycle.TERMINAL_UNRESOLVED

@@ -24,6 +24,7 @@ import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
+import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
@@ -299,12 +300,19 @@ public final class AuthenticatedDirectTextCommandReceiver {
                   ? failure("FEATURE_UNAVAILABLE", "Canonical gameplay command owner unavailable")
                   : lookInstalledFixture(connection, command);
           case LOGOUT -> {
+            var teardown = AdmittedGameplayTeardown.Outcome.NOT_ADMITTED;
             if (connection.ordinaryAttempt != null || connection.admittedOrdinary != null) {
-              yield failure(
-                  "ADMISSION_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
+              teardown = connection.endOrdinaryAdmission();
+              if (teardown == AdmittedGameplayTeardown.Outcome.NOT_ADMITTED) {
+                yield failure(
+                    "ADMISSION_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
+              }
             }
             connection.logout();
-            yield success("Logged out");
+            yield success(
+                teardown == AdmittedGameplayTeardown.Outcome.CLOSING
+                    ? "Logged out of this connection. Character cleanup is pending; PLAY may be unavailable until it completes."
+                    : "Logged out of this connection");
           }
           default -> failure("FEATURE_UNAVAILABLE", "Command unavailable");
         };

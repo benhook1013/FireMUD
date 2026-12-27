@@ -32,6 +32,8 @@ import net.firedevops.firemud.account.v1.AccountServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc.AccountServiceBlockingStub;
 import net.firedevops.firemud.account.v1.CommitTenantCapacityAdmissionRequest;
 import net.firedevops.firemud.account.v1.CommitTenantCapacityAdmissionResponse;
+import net.firedevops.firemud.common.account.capacity.FinalizedCapacityRetirementGrpcCodec;
+import net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Result;
@@ -365,6 +367,31 @@ public final class AccountTenantCapacityClient
       return attemptId.equals(request.admissionAttemptId())
           && mutationDigest.equals(request.mutationDigest());
     }
+  }
+
+  /**
+   * Delivers one retained terminal receipt. Any failure leaves the outcome unknown, so the caller
+   * redelivers the same receipt; only the exact acknowledgement settles it.
+   */
+  public void retireFinalized(
+      FinalizedCapacityTerminalReceipt receipt, OperationDeadline deadline) {
+    var operation = deadline.withLimit(Context.current().getDeadline());
+    invoke(
+        receipt.execution().request(),
+        operation,
+        (stub, attempt) -> {
+          var response =
+              stub.retireFinalizedTenantCapacity(
+                  FinalizedCapacityRetirementGrpcCodec.toRequest(receipt));
+          try {
+            FinalizedCapacityRetirementGrpcCodec.requireResponse(receipt, response);
+          } catch (IllegalArgumentException inexactResponse) {
+            throw Status.UNKNOWN
+                .withDescription("Account capacity retirement was not proven")
+                .asRuntimeException();
+          }
+          return receipt;
+        });
   }
 
   /** Reads eligible retained custody with the original bounded Account call. */

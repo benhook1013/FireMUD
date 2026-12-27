@@ -101,7 +101,7 @@
   ],
   "resetSensitivity": "CLUSTER",
   "lossClass": "EMPTY_REDIS_COLD_START_OR_RESET",
-  "tailLossBehavior": "The manually composed owner only invokes OBSERVE with EVALSHA_RO. A live serving value, missing or changed logout marker, or contradictory indexes cannot prove a logout fence. Exact observation is read-only and preserves a valid newer character pointer. The script also contains a held DISPATCH branch that replaces the exact original serving value and removes its local index entries. This descriptor supplies no dispatch or terminal settlement authority. Loss of the marker remains indeterminate and must not recreate it.",
+  "tailLossBehavior": "The admitted teardown owner invokes DISPATCH once its durable logout intent exists, then OBSERVE with EVALSHA_RO. A live serving value, missing or changed logout marker, or contradictory indexes cannot prove a logout fence. Exact observation is read-only and preserves a valid newer character pointer. DISPATCH replaces only the exact original serving value and removes its local index entries. This descriptor supplies no terminal settlement authority. Loss of the marker remains indeterminate and must not recreate it.",
   "compatibilityLevel": "REQUIRES_CLUSTER_RESET",
   "supportedCoexistence": [
     {

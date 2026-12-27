@@ -99,6 +99,7 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
     requireNonNil(transitionId, "transitionId");
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
+      CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
       CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
       BindingTarget source = retainedCapacityTarget(transaction, transitionId, true, false);
       requireTenantClaim(transaction, source.tenantId());
@@ -180,6 +181,25 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
       if (!retained.isAccountAborted()) throw conflict("Exact retained Account abort required");
     }
     return loadBindingTarget(transaction, transitionId, null, aborted, lock, retainedCommit);
+  }
+
+  /** Topology-only lookup for closing the candidate of one settled expired attempt. */
+  Assignment assignmentForSettledAdmission(UUID transitionId, UUID settlementId) {
+    requireNonNil(transitionId, "transitionId");
+    requireNonNil(settlementId, "settlementId");
+    return dsl.transactionResult(configuration -> {
+      DSLContext transaction = DSL.using(configuration);
+      CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
+      CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
+      if (!settlementId.equals(
+          transaction.fetchValue("SELECT gs_settled_admission_id(?)", transitionId))) {
+        throw conflict("Exact settled expired attempt required");
+      }
+      BindingTarget source = loadBindingTarget(transaction, transitionId, null, true);
+      requireTenantClaim(transaction, source.tenantId());
+      return resolveMapping(
+          transaction, source, allocationVersion, tagFor(source.tenantId(), allocationVersion));
+    });
   }
 
   /** Reads the exact claim and immutable allocation without changing the region-lock order. */
@@ -533,7 +553,7 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
             .contains(transitionState)
         || (!retiredCommit
             && !(retainedAbort
-                    ? Set.of("TERMINAL_UNRESOLVED")
+                    ? Set.of("TERMINAL_UNRESOLVED", "TERMINAL")
                     : negative
                         ? Set.of("CANDIDATE_PREPARED", "TERMINAL_UNRESOLVED", "TERMINAL")
                         : INVENTORY_STATES)

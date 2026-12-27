@@ -208,6 +208,9 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     return fixture;
   }
 
+  // A composition of ordinary first-walk owners seeds the same sources for playable-dev.
+  String namespace = TEST_NAMESPACE;
+
   @TempDir Path temporaryDirectory;
   private final Set<String> runOwnedSchemas = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
@@ -2824,6 +2827,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         dataSource,
         dsl,
         manager,
+        namespace,
         temporaryDirectory,
         redisClient,
         currentScope,
@@ -3445,6 +3449,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       long allocationCount, long fenceCount, LeaseAllocationRow allocation, LeaseFenceRow fence) {}
 
   static final class Fixture {
+    private final String namespace;
     private final String schema;
     final DriverManagerDataSource dataSource;
     private final DSLContext dsl;
@@ -3488,12 +3493,14 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         DriverManagerDataSource dataSource,
         DSLContext dsl,
         DataSourceTransactionManager manager,
+        String namespace,
         Path temporaryDirectory,
         AccountGameplayDelegationRedisClient redisClient,
         boolean currentScope,
         boolean capacityBootstrap,
         boolean canonicalRoleBirth)
         throws Exception {
+      this.namespace = namespace;
       this.capacityBootstrap = capacityBootstrap;
       this.schema = schema;
       this.dataSource = dataSource;
@@ -3508,7 +3515,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       this.sourceEvidence =
           new AccountAuthoritySourceEvidenceRepository(dsl, generations, authorityOutbox);
       this.accounts = new AccountRepository(dsl, sourceEvidence);
-      this.freshTenants = new FreshTenantIdentityAssociationRepository(dsl, TEST_NAMESPACE);
+      this.freshTenants = new FreshTenantIdentityAssociationRepository(dsl, namespace);
       this.membershipPairs = new AccountMembershipPairAuthorityRepository(dsl);
       this.memberships =
           new AccountTenantMembershipRepository(dsl, accounts, freshTenants, membershipPairs);
@@ -3521,8 +3528,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           new AccountDemoTenantEntitlementRepository(
               dsl, freshTenants, generations, tenantEntitlementOutbox, tenantAuthorityEvents);
       var retainedAssociations = mock(ApprovedLegacyTenantAssociationRepository.class);
-      var retainedResolver =
-          new AccountTenantIdentityResolver(retainedAssociations, TEST_NAMESPACE);
+      var retainedResolver = new AccountTenantIdentityResolver(retainedAssociations, namespace);
       this.connectScopes = new AccountConnectScopeRepository(dsl, retainedResolver, freshTenants);
       this.joinOperations = new AccountJoinOperationRepository(dsl, connectScopes);
       var membershipEvents =
@@ -3549,7 +3555,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               membershipEvents);
       this.leases = new AccountGameplayAdmissionLeaseRepository(dsl);
       this.tokenFences = new AccountGameplayTokenIdentityFenceRepository(dsl);
-      this.tenantEvidence = freshTenantEvidence(tenantUuid);
+      this.tenantEvidence = freshTenantEvidence(namespace, tenantUuid);
       this.tenantProvenance =
           new VerifiedTenantProvenance(
               null,
@@ -3629,7 +3635,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           new AccountConnectScopeRepository(
               dsl,
               new AccountTenantIdentityResolver(
-                  mock(ApprovedLegacyTenantAssociationRepository.class), TEST_NAMESPACE),
+                  mock(ApprovedLegacyTenantAssociationRepository.class), namespace),
               freshTenants);
       var snapshots =
           new AccountCanonicalRuntimeMembershipSnapshotRepository(
@@ -3659,7 +3665,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           protectedTargets,
           manager,
           Clock.systemUTC(),
-          TEST_NAMESPACE);
+          namespace);
     }
 
     /**
@@ -3737,7 +3743,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               membershipRoles,
               authorityOutbox);
       return new net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner(
-          dsl, accounts, snapshots, issuance, connectScopes, manager, clock, TEST_NAMESPACE);
+          dsl, accounts, snapshots, issuance, connectScopes, manager, clock, namespace);
     }
 
     net.firedevops.firemud.accountservice.dto.CanonicalJoinScopeV2 capacityScope(
@@ -3765,7 +3771,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           new AccountConnectScopeRepository(
               dsl,
               new AccountTenantIdentityResolver(
-                  mock(ApprovedLegacyTenantAssociationRepository.class), TEST_NAMESPACE),
+                  mock(ApprovedLegacyTenantAssociationRepository.class), namespace),
               freshTenants);
       transaction.executeWithoutResult(
           status -> scopes.insertCanonical(account.getId(), scope, tenantProvenance));
@@ -3834,7 +3840,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           new AccountGameplayDelegationIssuanceRepository.PendingIntent(
               operationId,
               requestId,
-              CALLER_WORKLOAD,
+              "spiffe://firemud/ns/" + namespace + "/sa/game-session-service",
               callerContextId,
               tokenJti,
               now,
@@ -3991,8 +3997,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         try {
           Integer backendBefore =
               exactDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
-          T current =
-              read.apply(AccountGameplayAdmissionCurrentSources.bind(exactDsl, TEST_NAMESPACE));
+          T current = read.apply(AccountGameplayAdmissionCurrentSources.bind(exactDsl, namespace));
           Integer backendAfter =
               exactDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
           assertThat(backendAfter).isEqualTo(backendBefore);
@@ -4025,8 +4030,9 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         carrier.put("schema", AccountGameplayAdmissionLeaseEvidence.SCHEMA);
         carrier.put("schemaVersion", "1");
         carrier.put("mode", "PUBLIC_PRODUCTION");
-        carrier.put("targetNamespace", TEST_NAMESPACE);
-        carrier.put("callerWorkload", CALLER_WORKLOAD);
+        carrier.put("targetNamespace", namespace);
+        carrier.put(
+            "callerWorkload", "spiffe://firemud/ns/" + namespace + "/sa/game-session-service");
         carrier.put("requestId", allocation.requestId().toString());
         carrier.put("leaseId", allocation.leaseId().toString());
         carrier.put("leaseFence", Long.toString(allocation.leaseFence()));
@@ -4115,7 +4121,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               .findByRequest(
                   account.getAccountUuid(),
                   UUID.fromString((String) evidence.carrier().get("requestId")),
-                  CALLER_WORKLOAD)
+                  "spiffe://firemud/ns/" + namespace + "/sa/game-session-service")
               .orElseThrow());
     }
 
@@ -4270,20 +4276,21 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       return serializable.execute(status -> operation.get());
     }
 
-    private static FreshTenantCreationEvidence freshTenantEvidence(UUID tenantUuid) {
+    private static FreshTenantCreationEvidence freshTenantEvidence(
+        String namespace, UUID tenantUuid) {
       UUID requestId = UUID.randomUUID();
       UUID operationId = UUID.randomUUID();
       String sourceTenantKey =
           "fresh-" + UUID.randomUUID().toString().replace("-", "").substring(0, 30);
       String requestDigest =
           GameTenantCreationDigest.requestDigest(
-              TEST_NAMESPACE, requestId, sourceTenantKey, "Admission proof tenant", null);
+              namespace, requestId, sourceTenantKey, "Admission proof tenant", null);
       long sourceGameRowId =
           Math.max(1L, UUID.randomUUID().getMostSignificantBits() & Long.MAX_VALUE);
       String provenanceKind = "NEW_GAME_ROW";
       return new FreshTenantCreationEvidence(
           1,
-          TEST_NAMESPACE,
+          namespace,
           requestId,
           operationId,
           requestDigest,
@@ -4292,7 +4299,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           sourceTenantKey,
           provenanceKind,
           GameTenantCreationDigest.evidenceDigest(
-              TEST_NAMESPACE,
+              namespace,
               requestId,
               operationId,
               requestDigest,

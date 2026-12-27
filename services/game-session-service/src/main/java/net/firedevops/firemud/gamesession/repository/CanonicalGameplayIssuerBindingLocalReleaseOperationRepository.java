@@ -7,7 +7,6 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
-import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot;
 import net.firedevops.firemud.gamesession.binding.CanonicalIssuerPartitionReservation;
 import org.jooq.DSLContext;
 import org.jooq.Record;
@@ -58,6 +57,7 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
     var operation =
         dsl.transactionResult(configuration -> {
           DSLContext transaction = org.jooq.impl.DSL.using(configuration);
+          CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
           BigInteger currentRevision =
               CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
           var source =
@@ -198,6 +198,7 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
     var completed =
         dsl.transactionResult(configuration -> {
           DSLContext transaction = org.jooq.impl.DSL.using(configuration);
+          CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
           BigInteger currentRevision =
               CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
           UUID transitionId = expected.cleanupSource().transition().transitionId();
@@ -252,7 +253,7 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
                       + ISSUER_OBLIGATION
                       + " SET status = 'RELEASED', local_release_operation_id = ?, inventory_revision = ?"
                       + " WHERE transition_id = ? AND binding_ref = ? AND reservation_id = ?"
-                      + " AND status = 'REQUIRED' AND local_release_operation_id IS NULL"
+                      + " AND status IN ('REQUIRED', 'ACKNOWLEDGED') AND local_release_operation_id IS NULL"
                       + " AND inventory_revision = ?",
                   current.operationId(),
                   decimal(completionRevision),
@@ -317,8 +318,8 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
                   "UPDATE "
                       + TRANSITION
                       + " SET inventory_revision = ?"
-                      + " WHERE transition_id = ? AND status = 'ABORTED'"
-                      + " AND COALESCE(admission_orphan_cleanup_id, original_new_abandonment_orphan_cleanup_id) = ? AND inventory_revision = ?"
+                      + " WHERE transition_id = ? AND status IN ('ABORTED', 'COMMITTED')"
+                      + " AND COALESCE(admission_orphan_cleanup_id, original_new_abandonment_orphan_cleanup_id, gs_admitted_teardown_id(transition_id)) = ? AND inventory_revision = ?"
                       + " AND candidate_binding_ref = ? AND candidate_binding_generation = ?"
                       + " AND issuer_reservation_id = ?",
                   decimal(completionRevision),
@@ -534,7 +535,7 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
     String status = text(row, "status");
     Record transition =
         transaction.fetchOne(
-            "SELECT COALESCE(admission_orphan_cleanup_id, original_new_abandonment_orphan_cleanup_id) AS admission_orphan_cleanup_id, candidate_binding_ref,"
+            "SELECT COALESCE(admission_orphan_cleanup_id, original_new_abandonment_orphan_cleanup_id, gs_admitted_teardown_id(transition_id)) AS admission_orphan_cleanup_id, candidate_binding_ref,"
                 + " candidate_binding_generation FROM "
                 + TRANSITION
                 + " WHERE transition_id = ?",
@@ -597,11 +598,15 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
         || !originalValue.owner().issuerId().equals(text(row, "issuer_id"))) {
       throw conflict("Registered issuer release changes the original owner or anchor provenance");
     }
+    // The matched cleanup identity above exists for a COMMITTED row only through its teardown.
+    boolean endedStatus =
+        currentTransitionStatus.equals("ABORTED") || currentTransitionStatus.equals("COMMITTED");
     if ("PENDING_PHYSICAL_PROOF".equals(status)) {
-      if (!currentTransitionStatus.equals("ABORTED")
+      if (!endedStatus
           || !currentCandidateLifecycle.equals("TERMINAL_UNRESOLVED")
           || !currentReservationLifecycle.equals("RELEASE_PENDING")
-          || !currentIssuerObligationStatus.equals("REQUIRED")
+          || !currentIssuerObligationStatus.equals(
+              currentTransitionStatus.equals("COMMITTED") ? "ACKNOWLEDGED" : "REQUIRED")
           || currentReleaseOperationId != null
           || !currentInventoryRevision.equals(sourceRevision)
           || nullablePositive(row, "completion_inventory_revision") != null
@@ -621,7 +626,7 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
       }
     }
     if (!"RELEASED".equals(status)
-        || !currentTransitionStatus.equals("ABORTED")
+        || !endedStatus
         || (!currentCandidateLifecycle.equals("TERMINAL_UNRESOLVED") && !completedNegative)
         || !currentReservationLifecycle.equals("RELEASED")
         || !currentIssuerObligationStatus.equals("RELEASED")
@@ -646,7 +651,7 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
     BigInteger completionRevision = positive(release, "completion_inventory_revision");
     if (!source.cleanupComplete()
         || source.transition().inventoryRevision().compareTo(completionRevision) <= 0) {
-      throw conflict("Advanced release revision requires completed never-admitted cleanup");
+      throw conflict("Advanced release revision requires completed terminal cleanup");
     }
     CanonicalGameplayBindingInventoryRepository.requireCompletedIssuerLocalRelease(
         transaction,
@@ -755,8 +760,8 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
             "UPDATE "
                 + TRANSITION
                 + " SET inventory_revision = ?"
-                + " WHERE transition_id = ? AND status = 'ABORTED'"
-                + " AND COALESCE(admission_orphan_cleanup_id, original_new_abandonment_orphan_cleanup_id) = ? AND inventory_revision = ?"
+                + " WHERE transition_id = ? AND status IN ('ABORTED', 'COMMITTED')"
+                + " AND COALESCE(admission_orphan_cleanup_id, original_new_abandonment_orphan_cleanup_id, gs_admitted_teardown_id(transition_id)) = ? AND inventory_revision = ?"
                 + " AND candidate_binding_ref = ? AND candidate_binding_generation = ?"
                 + " AND issuer_reservation_id = ? AND expected_prior_binding_ref IS NULL"
                 + " AND expected_prior_binding_generation IS NULL",
@@ -820,7 +825,7 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
             "UPDATE "
                 + ISSUER_OBLIGATION
                 + " SET inventory_revision = ?"
-                + " WHERE transition_id = ? AND binding_ref = ? AND status = 'REQUIRED'"
+                + " WHERE transition_id = ? AND binding_ref = ? AND status IN ('REQUIRED', 'ACKNOWLEDGED')"
                 + " AND local_release_operation_id IS NULL AND inventory_revision = ?",
             decimal(nextRevision),
             transitionId,
@@ -832,7 +837,7 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
             "UPDATE "
                 + REGION_OBLIGATION
                 + " SET inventory_revision = ?"
-                + " WHERE transition_id = ? AND status IN ('REQUIRED', 'NEVER_DISPATCHED') AND inventory_revision = ?",
+                + " WHERE transition_id = ? AND status IN ('REQUIRED', 'ACKNOWLEDGED', 'NEVER_DISPATCHED') AND inventory_revision = ?",
             decimal(nextRevision),
             transitionId,
             decimal(priorRevision)),
@@ -1027,10 +1032,6 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
       CanonicalGameplayIssuerCleanupSource expected, CanonicalGameplayIssuerCleanupSource current) {
     if (!expected.transition().equals(current.transition())
         || !expected.candidate().equals(current.candidate())
-        || !expected
-            .originalDecision()
-            .targetEvidence()
-            .equals(current.originalDecision().targetEvidence())
         || !expected.transition().transitionId().equals(current.transition().transitionId())
         || expected.transition().status() != current.transition().status()
         || !expected
@@ -1056,10 +1057,7 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
         || expected.candidate().lifecycle() != current.candidate().lifecycle()
         || expected.candidate().accountIndexState() != current.candidate().accountIndexState()
         || expected.candidate().issuerIndexState() != current.candidate().issuerIndexState()
-        || !expected
-            .originalDecision()
-            .leaseEvidenceJson()
-            .equals(current.originalDecision().leaseEvidenceJson())) {
+        || !expected.sameOriginalDecision(current)) {
       throw conflict("Actual Account abort source changed during issuer release");
     }
   }
@@ -1106,17 +1104,13 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
         || expected.candidate().lifecycle() != current.candidate().lifecycle()
         || expected.candidate().accountIndexState() != current.candidate().accountIndexState()
         || expected.candidate().issuerIndexState() != current.candidate().issuerIndexState()
-        || !expected
-            .originalDecision()
-            .leaseEvidenceJson()
-            .equals(current.originalDecision().leaseEvidenceJson())) {
+        || !expected.sameOriginalDecision(current)) {
       throw conflict("Actual first-NEW abort identity changed while preparing issuer release");
     }
   }
 
   private static void requireAbortedSource(CanonicalGameplayIssuerCleanupSource source) {
-    if (!source.isAccountAborted()
-        || source.transition().status() != CanonicalGameplayBindingTransitionSnapshot.Status.ABORTED
+    if (!source.hasTerminalDecision()
         || (source.candidate().lifecycle()
                 != net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingInventoryEntry
                     .Lifecycle.TERMINAL_UNRESOLVED

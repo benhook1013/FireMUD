@@ -108,7 +108,7 @@ final class CanonicalGameplayIssuerBindingLocalOperationRepository {
       CanonicalGameplayIssuerCleanupSource abortSource) {
     Objects.requireNonNull(abortSource, "Actual Account-aborted source required");
     requireNoAmbientTransaction();
-    if (!abortSource.isAccountAborted()
+    if (!abortSource.hasTerminalDecision()
         || (abortSource.reservation().lifecycle()
                 != CanonicalIssuerPartitionReservation.Lifecycle.RELEASE_PENDING
             && abortSource.reservation().lifecycle()
@@ -125,6 +125,7 @@ final class CanonicalGameplayIssuerBindingLocalOperationRepository {
           // This reader invokes the installed-anchor source loader, whose snapshot contract
           // starts with the global inventory clock. Keep the same clock-before-source order
           // used by ordinary registration, abort retry, and release completion.
+          CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
           CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
           Record operationRow =
               transaction.fetchOne(

@@ -614,11 +614,13 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
                     .addCommand(CommandType.ACL, CommandKeyword.WHOAMI)
                     .addCommand(CommandType.SCRIPT, CommandKeyword.LOAD)
                     .addCommand(CommandType.EVALSHA)
+                    .addCommand(CommandType.EVALSHA_RO)
                     .addCommand(CommandType.TYPE)
                     .addCommand(CommandType.PTTL)
                     .addCommand(CommandType.GET)
                     .addCommand(CommandType.SET)
                     .addCommand(CommandType.SADD)
+                    .addCommand(CommandType.SREM)
                     .addCommand(CommandType.SISMEMBER)
                     .addCommand(CommandType.HGET)
                     .addCommand(CommandType.HGETALL)
@@ -699,7 +701,9 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
                     new net.firedevops.firemud.gamesession.service
                         .CanonicalGameplayCapacityOriginCustodyRedisScriptContribution(),
                     new net.firedevops.firemud.gamesession.service
-                        .CanonicalGameplayOriginalNewOriginFinalAdmissionRedisScriptContribution()));
+                        .CanonicalGameplayOriginalNewOriginFinalAdmissionRedisScriptContribution(),
+                    new net.firedevops.firemud.gamesession.service
+                        .CanonicalGameplayOriginalNewAdmittedLogoutRedisScriptContribution()));
         // Start the controlled source servers before issuing the lease used by the candidate.
         String otherSeed = "two-origin-transfer";
         if (withOtherCandidate) {

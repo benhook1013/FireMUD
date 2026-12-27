@@ -147,7 +147,19 @@ public final class AccountTenantCapacityRecoveryWorker {
     request.requireCommittable();
     return withExclusiveOperation(
         request.identity(),
-        () -> reconcileClaim(request, noCommitAction, this::readCurrentEvidence));
+        () -> reconcileClaim(request, noCommitAction, this::readCurrentEvidence, null));
+  }
+
+  /**
+   * Settles a held reservation from an exact COMMITTED answer that this process just read. A second
+   * read could fail and spend one of the reservation's bounded recovery observations.
+   */
+  Result reconcileCommitted(Request request, Observation committed) {
+    request.requireCommittable();
+    if (committed.disposition() != Disposition.COMMITTED) throw unavailable();
+    return withExclusiveOperation(
+        request.identity(),
+        () -> reconcileClaim(request, NoCommitAction.RETAIN_FOR_REARM, null, committed));
   }
 
   /** Settles only an exact positive historical receipt for an existing held reservation. */
@@ -160,11 +172,15 @@ public final class AccountTenantCapacityRecoveryWorker {
     return withExclusiveOperation(
         request.identity(),
         () ->
-            reconcileClaim(request, NoCommitAction.RETAIN_FOR_REARM, this::readHistoricalEvidence));
+            reconcileClaim(
+                request, NoCommitAction.RETAIN_FOR_REARM, this::readHistoricalEvidence, null));
   }
 
   private Result reconcileClaim(
-      Request request, NoCommitAction noCommitAction, EvidenceReader reader) {
+      Request request,
+      NoCommitAction noCommitAction,
+      EvidenceReader reader,
+      Observation completedCommit) {
     Claim claim = claim(request);
     if (claim.reservation().state() != State.RESERVED) return claim.reservation();
     if (claim.noCommitProof() != null) {
@@ -193,7 +209,13 @@ public final class AccountTenantCapacityRecoveryWorker {
       });
     }
     RecoveryEvidence candidate = null;
-    if (claim.attempts() < AccountCapacityOriginContinuation.MAX_OBSERVATIONS) {
+    if (completedCommit != null) {
+      // The retirement owner has already completed its bounded FINAL read. Revalidate its exact
+      // identity against the claimed reservation, but do not start a second observation deadline.
+      // The same live claim and reservation checks below still fence the resulting write.
+      requireExactSource(request, claim.reservation(), completedCommit);
+      candidate = new RecoveryEvidence(Disposition.COMMITTED, proof(request, completedCommit));
+    } else if (claim.attempts() < AccountCapacityOriginContinuation.MAX_OBSERVATIONS) {
       Instant started = clock.instant();
       boolean positiveOnly = !started.isBefore(claim.reconcileDeadline());
       Instant deadline = started.plusSeconds(AccountCapacityOriginContinuation.OBSERVATION_SECONDS);
