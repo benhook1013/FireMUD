@@ -2118,6 +2118,7 @@ class AccountServiceImplTest {
                 net.firedevops.firemud.accountservice.client.AccountBootstrapRosterReadClient
                     .class);
     private Target resolvedTarget = target;
+    private Runnable afterPublishedOwnerRead = () -> {};
     private byte[] policyBytes =
         "controlled-unit-policy-set".getBytes(java.nio.charset.StandardCharsets.UTF_8);
     private final net.firedevops.firemud.accountservice.repository
@@ -2256,6 +2257,7 @@ class AccountServiceImplTest {
             when(world.lifecycleStatus()).thenReturn("ACTIVE");
             when(world.lifecycleEpoch()).thenReturn(activeWorldEpoch);
             when(published.worldLifecycleEvidence()).thenReturn(world);
+            afterPublishedOwnerRead.run();
             return published;
           });
       when(pending.status()).thenReturn("PENDING");
@@ -4148,13 +4150,10 @@ class AccountServiceImplTest {
     Clock clock = org.mockito.Mockito.mock(Clock.class);
     when(clock.instant()).thenAnswer(ignored -> expires && finalRead.get() ? expiresAt : issuedAt);
     f.compose(clock);
-    org.mockito.Mockito.doAnswer(
-            invocation -> {
-              if (issuerReturned.get()) finalRead.set(true);
-              return f.resolve(invocation.getArgument(0), f.target);
-            })
-        .when(f.targets)
-        .resolvePublishedRealmAdmissionTarget(org.mockito.ArgumentMatchers.any());
+    f.afterPublishedOwnerRead =
+        () -> {
+          if (issuerReturned.get()) finalRead.set(true);
+        };
     var issuer =
         org.mockito.Mockito.mock(
             net.firedevops.firemud.accountservice.service.session.AccountConnectTokenIssuanceOwner
