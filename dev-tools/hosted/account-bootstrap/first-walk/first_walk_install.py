@@ -96,6 +96,7 @@ class FirstWalkInstall:
 
     def install(self, last="walk"):
         require(last in STEPS, "Unknown step")
+        self.require_installed_checkout()
         self._finish_restart()
         for name in STEPS[:STEPS.index(last) + 1]:
             if name not in _LOCAL and self.cluster is None:
@@ -161,11 +162,21 @@ class FirstWalkInstall:
             "namespaceUid": identity("namespace", layout.NAMESPACE),
         }
 
-    def step_images(self):
-        """Import locally built images by digest. Nothing is pulled into the cluster."""
+    def clean_checkout(self):
         head = self._runner(["git", "-C", str(layout.REPO), "rev-parse", "HEAD"], None).strip()
         dirty = self._runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=no"], None)
         require(not dirty.strip(), "The checkout has uncommitted changes, so its images have no exact source")
+        return head
+
+    def require_installed_checkout(self):
+        """The overlay, Redis configuration and registration scripts must match the imported images."""
+        if self.journal.state("images") == "DONE":
+            installed = self.journal.receipt("images")["head"]
+            require(self.clean_checkout() == installed, f"Use the checkout of the installed commit {installed}")
+
+    def step_images(self):
+        """Import locally built images by digest. Nothing is pulled into the cluster."""
+        head = self.clean_checkout()
         local = {name: runtime_image_tag(head, name) for name in layout.SERVICES}
         local["driver"] = f"firemud-game-session-migration-driver:{head}"
         local["materializer"] = f"firemud-{layout.MATERIALIZER}:{head}"
@@ -433,6 +444,7 @@ SELECT json_build_object(
 
     def play(self):
         """Let a person on this machine log in and walk by hand until they stop it."""
+        self.require_installed_checkout()
         self.bind()
         if not self._finish_restart():
             self.ensure_registered()
@@ -446,6 +458,7 @@ SELECT json_build_object(
 
     def restart_services(self):
         """Stop and start every service on the same volumes, then register the new processes."""
+        self.require_installed_checkout()
         self.bind()
         self.journal.attempt("restart")  # Written first: any later command finishes a restart that was cut off.
         self.cluster.stop(*reversed(layout.INGRESS))
@@ -473,6 +486,7 @@ SELECT json_build_object(
 
     def reregister(self):
         """After a PC restart every process is new. Storage first, then the services, then World's registration."""
+        self.require_installed_checkout()
         wait_until(self.bind, 300, "the cluster to answer")
         require(self.journal.state("register") == "DONE", "Nothing was registered yet; run install again")
 

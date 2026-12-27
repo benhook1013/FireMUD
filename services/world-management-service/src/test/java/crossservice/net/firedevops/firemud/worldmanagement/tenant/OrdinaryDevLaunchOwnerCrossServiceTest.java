@@ -581,7 +581,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             assertThat(player.type("LOOK")).contains(SECOND_ROOM);
             assertThat(player.type("LOGOUT")).startsWith("OK");
           }
-          browser.logOut();
+          browser.logOut(cookie);
         }
         try (var telnet = playing(cluster, account, world, false)) {
           assertThat(telnet.type("LOOK")).contains(SECOND_ROOM);

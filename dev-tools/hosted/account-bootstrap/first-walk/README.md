@@ -62,6 +62,8 @@ Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root:
 
 **Stop and resume.** Ctrl+C is safe at any other time. Run the same command again: finished steps are skipped, and a restart of the services that was cut off is run again first. `--until STEP` stops earlier, for example `--until coordination`.
 
+Once `images` finishes, use a clean checkout of that same commit to resume, walk, play, restart services or register again. The tool checks the commit and tracked files before it resumes any work, including an interrupted restart.
+
 **Afterwards**, each with `--folder ~/.local/state/firemud-first-walk`:
 
 | Command | Use |
