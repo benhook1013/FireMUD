@@ -6,7 +6,9 @@ At four ticks a second, the target for planning, sealing and dispatching a batch
 
 ## What runs in CI
 
-On every pull request, CI selects the [affected services](../architecture/system-architecture-cicd.md#pull-request-runtime-and-preview-chain). Their tests fail on excess work. Elapsed time on a shared runner is diagnostic.
+The checks below run when full CI tests the [affected modules](../architecture/system-architecture-cicd.md#pull-request-runtime-and-preview-chain). Quick checks on stacked PRs compile those modules and their test sources but skip these tests. See the [validation guide](validation-and-runtime-proof.md) for when the `full-ci` label applies.
+
+These tests fail on excess work. Elapsed time on a shared runner is diagnostic.
 
 | Check | What it catches | What it leaves out |
 | --- | --- | --- |
