@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -251,6 +252,7 @@ class FakeTool:
     def apply_objects(self, _objects, *, force):
         assert force
         assert not self.cluster.running and self.cluster.copy == "old data"
+        assert state.Journal(self.folder).update_copy_required()
         assert [line for line in self.events if "delete" in line] == [
             "delete secret changed", "delete secret redis-coord-tls"]
         self.cluster.version = NEW
@@ -295,6 +297,29 @@ class UpdateTest(unittest.TestCase):
 
     def head(self):
         return self.tool.journal.receipt("images")["head"]
+
+    def run_update(self):
+        self.tool.update = lambda: updates.update(self.tool, release())
+        errors = io.StringIO()
+        with patch.object(installer, "FirstWalkInstall", return_value=self.tool), redirect_stderr(errors):
+            code = installer.main(["update", "--folder", str(self.tool.folder), "--release", "release.json"])
+        return code, errors.getvalue()
+
+    def test_the_old_realm_policy_needs_a_new_world_before_shutdown(self):
+        self.packaged[(1039,)] = ROW[(1,)]
+        self.tool.journal.finish("assignment", {})
+        path = self.tool.folder / "release.json"
+        path.write_text(json.dumps(release()), encoding="utf-8")
+        with (patch.object(installer.FirstWalkInstall, "update", lambda _: updates.update(self.tool, release())),
+              redirect_stderr(io.StringIO()) as errors):
+            code = installer.main(["update", "--folder", str(self.tool.folder), "--release", str(path)])
+        self.assertEqual(code, 10)
+        self.assertIn(f"{layout.GAME_DESIGN}: migration V1039", errors.getvalue())
+        self.assertNotIn("stop services", self.tool.events)
+        self.assertIsNone(self.tool.journal.state("update"))
+        self.assertEqual(self.head(), OLD)
+        self.assertEqual(updates.world_conflicts(layout.WORLD, ROW, self.packaged), [])
+        self.assertEqual(updates.world_conflicts(layout.GAME_DESIGN, self.packaged, self.packaged), [])
 
     def test_a_newer_version_runs_on_the_kept_world(self):
         self.packaged[(2,)] = ROW[(1,)]
@@ -420,6 +445,53 @@ class UpdateTest(unittest.TestCase):
                 self.assertEqual((self.head(), self.tool.cluster.version, self.tool.cluster.data),
                                  (OLD, OLD, "old data"))
 
+    def test_an_interrupted_update_cannot_claim_rollback_without_the_published_copy(self):
+        self.tool.journal.finish("assignment", {})
+        self.probe = Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_update()
+        cluster = self.tool.cluster
+        self.assertEqual((cluster.version, cluster.data, cluster.copy), (NEW, "new data", "old data"))
+        cluster.copy = None
+        self.tool.journal = state.Journal(self.tool.folder)
+        self.tool.events.clear()
+        code, error = self.run_update()
+        self.assertEqual(code, 30)
+        self.assertIn("required update copy is missing", error)
+        self.assertFalse(cluster.running)
+        self.assertFalse(any(event.startswith("start ") for event in self.tool.events))
+        self.assertEqual(state.Journal(self.tool.folder).state("update"), "ATTEMPTED")
+        self.assertTrue((self.tool.folder / "update-before.json").exists())
+
+    def test_unconfirmed_final_journal_write_never_reports_a_pre_update_failure(self):
+        replace, sync = os.replace, os.fsync
+
+        def finishing(path):
+            return json.loads(path.read_bytes())["steps"].get("update", {}).get("state") == "DONE"
+
+        def fail_replace(source, target):
+            if finishing(source):
+                raise OSError("full disk")
+            replace(source, target)
+
+        def fail_sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and finishing(self.tool.folder / "journal.json"):
+                raise OSError("directory sync failed")
+            sync(fd)
+
+        for name, failure, visible in (("replace", fail_replace, "ATTEMPTED"), ("fsync", fail_sync, "DONE")):
+            with self.subTest(name=name):
+                self.tool = FakeTool(private_temporary(self))
+                self.tool.journal.finish("assignment", {})
+                with patch.object(os, name, failure):
+                    code, _ = self.run_update()
+                self.assertEqual(code, 30)
+                self.assertEqual(self.tool.cluster.version, NEW)
+                self.assertEqual(self.tool.cluster.copy, "old data")
+                self.assertEqual(self.tool.journal.state("update"), "ATTEMPTED")
+                self.assertEqual(self.head(), OLD)
+                self.assertEqual(state.Journal(self.tool.folder).state("update"), visible)
+
     def test_game_session_keeps_old_commands_from_before_it_starts_on_data_put_back(self):
         self.tool.fails = "play"
         begin = self.tool.start_services
@@ -483,6 +555,13 @@ class CommandTest(unittest.TestCase):
 
 @unittest.skipIf(os.name == "nt", "POSIX shell")
 class CopyTest(unittest.TestCase):
+    def test_copy_publication_syncs_the_rename_before_returning(self):
+        cluster = object.__new__(clusters.FirstWalkCluster)
+        cluster.forget_copy, cluster.change_node = Mock(), Mock()
+        cluster.copy_data()
+        command = cluster.change_node.call_args.args[-1]
+        self.assertTrue(command.endswith(f"mv {clusters._COPY}.pending {clusters._COPY}; sync -f {clusters._COPY}"))
+
     def test_the_copy_is_complete_and_the_volume_directories_stay(self):
         import subprocess
 

@@ -1,7 +1,15 @@
 package net.firedevops.firemud.common.testing;
 
+import java.util.List;
+import java.util.UUID;
+import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayload;
 import net.firedevops.firemud.common.authoring.WorldContent;
 import net.firedevops.firemud.common.authoring.WorldContent.InvalidWorldContentException;
+import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceValues;
 
 /** Small made-up worlds. The words of a real game never belong in this repository. */
 public final class WorldContentFixture {
@@ -10,6 +18,42 @@ public final class WorldContentFixture {
   /** Two rooms, one step apart, and one HELP topic with another name. */
   public static WorldContent twoRooms() {
     return WorldContent.parse(twoRoomsJson());
+  }
+
+  /** A binding with a real template payload for tests that do not run Game Design. */
+  public static DraftCommitBinding reviewed(
+      DevInitialDraftCreationReceipt initial, WorldContent content) {
+    var version = initial.target().canonicalVersionId().toString();
+    var config =
+        """
+        {"schemaVersion":1,"baseVersionId":"%s","world":{"regions":[],"rooms":[]},
+         "entity":{"items":[],"npcs":[]},"gameLogic":{"inputs":[]},
+         "automation":{"scripts":[],"scriptPatch":{"presence":"ABSENT"}},
+         "supportedSettings":[],"content":%s}
+        """
+            .formatted(version, content.canonicalJson());
+    var payload =
+        TemplateConfigSourceValues.createPayload(
+            "Test world", new TemplateConfigSourceValues.Config(config));
+    var scope = TemplateConfigSourceValues.SCOPE;
+    return DraftCommitBinding.create(
+        initial.target(),
+        UUID.randomUUID(),
+        UUID.randomUUID(),
+        "genesis:" + initial.genesisReceiptId(),
+        List.of(
+            new RevisionPayload("0", UUID.randomUUID(), Owner.GAME_DESIGN_CONTROL_PLANE, payload),
+            new RevisionPayload("1", UUID.randomUUID(), Owner.WORLD_MANAGEMENT, "{}")),
+        List.of(
+            new AffectedUnit(
+                Owner.GAME_DESIGN_CONTROL_PLANE,
+                scope,
+                version,
+                scope,
+                TemplateConfigSourceValues.SCOPE_ID,
+                "0"),
+            new AffectedUnit(
+                Owner.WORLD_MANAGEMENT, "REGION", "region", "AGGREGATE", "region", "0")));
   }
 
   public static String twoRoomsJson() {

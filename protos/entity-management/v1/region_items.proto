@@ -11,7 +11,8 @@ option java_outer_classname = "RegionItemsProto";
 
 // Only Game Logic reads. Only Game Session applies and settles.
 service RegionItemsService {
-  rpc ReadItemFacts(ReadItemFactsRequest) returns (ReadItemFactsResponse);
+  // One snapshot, one bounded reply per command in request order.
+  rpc ReadItemFacts(ReadItemFactsRequest) returns (stream ReadItemFactsResponse);
   rpc ReadCarried(ReadCarriedRequest) returns (ReadCarriedResponse);
   rpc ApplyItemBatch(ApplyItemBatchRequest) returns (ApplyItemBatchResponse);
   rpc SettleRegion(RegionItemsServiceSettleRegionRequest) returns (RegionItemsServiceSettleRegionResponse);

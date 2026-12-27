@@ -15,6 +15,7 @@ import java.util.function.Function;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.world.FirstWalkIssuerCohortSourceCodec;
 import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiver.ExpectedTargetDeploymentEvidence;
 import org.jooq.DSLContext;
 import tools.jackson.databind.JsonNode;
@@ -58,10 +59,36 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
 
   @Override
   public StableEvidence readCurrent(RegionScope scope) {
+    return readCurrent(scope, null);
+  }
+
+  @Override
+  public StableEvidence readCurrent(
+      RegionScope scope, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     Objects.requireNonNull(scope, "scope");
     try {
-      requireNoEarlierWork(scope);
-      return evidence(scope, world.apply(Deadline.after(READ_SECONDS, TimeUnit.SECONDS)));
+      if (!withoutEarlierWork.contains(scope)) {
+        if (budget == null) {
+          requireNoEarlierWork(scope, dsl);
+        } else {
+          // PostgreSQL can still be waiting on a lock after the driver closes its socket.
+          budget
+              .sql(dsl)
+              .transaction(configuration -> {
+                DSLContext transaction = configuration.dsl();
+                transaction.execute("SET TRANSACTION READ ONLY");
+                budget.boundPostgresReadTransaction(transaction);
+                requireNoEarlierWork(scope, transaction);
+              });
+        }
+        withoutEarlierWork.add(scope);
+      }
+      Deadline deadline =
+          budget == null
+              ? Deadline.after(READ_SECONDS, TimeUnit.SECONDS)
+              : OperationDeadline.capGrpcDeadline(
+                  budget.operationDeadline(), READ_SECONDS, TimeUnit.SECONDS);
+      return evidence(scope, world.apply(deadline));
     } catch (IOException | RuntimeException unavailable) {
       throw new IllegalStateException(
           "Current first-walk region incarnation is unavailable", unavailable);
@@ -72,14 +99,13 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
    * This process may start serving a region only when no MOVE from an earlier process is still
    * open. Its own MOVEs come later and do not repeat this check.
    */
-  private void requireNoEarlierWork(RegionScope scope) {
-    if (withoutEarlierWork.contains(scope)) return;
+  private void requireNoEarlierWork(RegionScope scope, DSLContext sql) {
     Object[] region = {scope.tenantId(), scope.gameInstanceId(), scope.regionId()};
     for (String unfinished :
         List.of(
             "game_session_movement_root WHERE applied_at IS NULL",
             "game_session_canonical_movement_batch WHERE cleared_at IS NULL")) {
-      if (dsl.resultQuery(
+      if (sql.resultQuery(
                   "SELECT 1 FROM "
                       + unfinished
                       + " AND tenant_id=? AND game_instance_id=? AND region_id=? LIMIT 1",
@@ -90,7 +116,6 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
         throw new IllegalStateException("Region has unfinished work from an earlier process");
       }
     }
-    withoutEarlierWork.add(scope);
   }
 
   static StableEvidence evidence(

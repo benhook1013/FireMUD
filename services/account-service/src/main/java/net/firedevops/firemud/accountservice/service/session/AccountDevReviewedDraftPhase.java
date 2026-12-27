@@ -72,9 +72,14 @@ final class AccountDevReviewedDraftPhase {
   DraftCommitBinding prepare(
       DevInitialDraftCreationReceipt initial, UUID commitOperationId, WorldContent content) {
     var request = new ProposalRequest(commitOperationId, initial, content);
-    return retained(commitOperationId, initial)
-        .map(CommitRequest::reviewed)
-        .orElseGet(() -> gameDesign.propose(request));
+    return reviewed(request, retained(commitOperationId, initial));
+  }
+
+  private DraftCommitBinding reviewed(ProposalRequest request, Optional<CommitRequest> retained) {
+    if (retained.isEmpty()) return gameDesign.propose(request);
+    var reviewed = retained.orElseThrow().reviewed();
+    if (!request.matchesContent(reviewed)) throw unavailable();
+    return reviewed;
   }
 
   Result commit(
@@ -85,8 +90,7 @@ final class AccountDevReviewedDraftPhase {
       String reviewedDigest) {
     var proposal = new ProposalRequest(commitOperationId, initial, content);
     var retained = retained(commitOperationId, initial);
-    var reviewed =
-        retained.map(CommitRequest::reviewed).orElseGet(() -> gameDesign.propose(proposal));
+    var reviewed = reviewed(proposal, retained);
     if (!reviewed.digest().equals(reviewedDigest)) throw unavailable();
     if (retained.isPresent()) {
       // The first reply may only have been lost, so read the owners before dispatching again.

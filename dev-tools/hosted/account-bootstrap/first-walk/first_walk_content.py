@@ -7,8 +7,11 @@ itself and answers with the broken rule and the entry's key.
 import json
 import subprocess
 from collections import namedtuple
+from hashlib import sha256
 from pathlib import Path
+from uuid import UUID
 
+import first_walk_layout as layout
 from first_walk_wire import digest
 from kind_native_backing import require, write_private
 
@@ -94,55 +97,74 @@ def topics(raw):
     return {key: topic["title"] for key, topic in json.loads(raw)["topics"].items()}
 
 
+def place_id(tenant, kind, key):
+    """PlayableDevWorldInput.placeId: a version 8 UUID for the permanent key, independent of display text."""
+    identity = "\n".join(("playable-dev-authored-place/v1", kind, tenant, key))
+    raw = bytearray(sha256(identity.encode("ascii")).digest()[:16])
+    raw[6] = (raw[6] & 0x0f) | 0x80
+    raw[8] = (raw[8] & 0x3f) | 0x80
+    return str(UUID(bytes=bytes(raw)))
+
+
+def _authored(content):
+    """WorldContent's projection after Account has validated the file."""
+    selected = {key: content[key] for key in _PARTS}
+    selected["rooms"] = {key: {field: room[field] for field in ("zone", "name", "description", "exits")}
+                         for key, room in content["rooms"].items()}
+    return selected
+
+
+def _places(content, tenant):
+    region = place_id(tenant, "region", "region")
+    places = {region: ("REGION", "region", {"name": layout.WORLD_NAME})}
+    for key, name in content["zones"].items():
+        places[place_id(tenant, "zone", key)] = ("ZONE", "zone", {"regionId": region, "name": name})
+    for key, room in content["rooms"].items():
+        origin = place_id(tenant, "room", key)
+        places[origin] = ("ROOM", "room", {"zoneId": place_id(tenant, "zone", room["zone"]),
+                                           "name": room["name"], "description": room["description"]})
+        for direction, target in room["exits"].items():
+            exit_id = place_id(tenant, "exit", key + "/" + direction)
+            places[exit_id] = ("ROOM_EXIT", "roomExit", {"fromRoomId": origin, "direction": direction.upper(),
+                                                       "toRoomId": place_id(tenant, "room", target)})
+    return places
+
+
+def _matches(binding, content):
+    """Only revision payloads and template configJson contain encoded documents. Prose is always text."""
+    tenant = binding["canonicalTenantId"]
+    start = {"tenantId": tenant, "versionId": binding["canonicalVersionId"],
+             "roomTemplateId": place_id(tenant, "room", content["start"])}
+    remaining = _places(content, tenant)
+    templates = []
+    for revision in binding["revisions"]:
+        row = json.loads(revision["payload"])
+        if revision["owner"] == "GAME_DESIGN_CONTROL_PLANE":
+            if row["revisionKind"] == "TEMPLATE_CONFIG" and row["operation"] != "DECLARE_OWNER_SOURCE_INVENTORY":
+                if row["operation"] != "CREATE":
+                    return False
+                templates.append(json.loads(row["configJson"])["content"])
+            continue
+        if revision["owner"] != "WORLD_MANAGEMENT":
+            return False
+        kind, field, expected = remaining.pop(row["aggregateId"])
+        if (row["aggregateType"] != "WORLD_DESIGN_AGGREGATE_TYPE_" + kind
+                or row["operation"] != "WORLD_DESIGN_MUTATION_OPERATION_UPSERT" or row[field] != expected):
+            return False
+        if kind == "REGION":
+            graph = row["freshGraphDeclaration"]
+            if (graph["tenantId"] != tenant or graph["versionId"] != binding["canonicalVersionId"]
+                    or graph["startLocation"] != start):
+                return False
+        elif "freshGraphDeclaration" in row:
+            return False
+    return not remaining and templates == [_authored(content)]
+
+
 def require_prepared(draft, raw):
-    """The owner's exact Draft must hold the rooms, ways, start and topics of this file, nothing else."""
-    content = json.loads(raw)
-    rows = list(_revisions(json.loads(draft)))
-    names = {part: {row["aggregateId"]: row[part]["name"] for row in rows if part in row} for part in ("zone", "room")}
-    wanted_rooms = content["rooms"].values()
-    found = {
-        "zones": sorted(names["zone"].values()),
-        "rooms": sorted((names["zone"][row["room"]["zoneId"]], row["room"]["name"], row["room"]["description"])
-                        for row in rows if "room" in row),
-        "exits": sorted((names["room"][row["roomExit"]["fromRoomId"]], row["roomExit"]["direction"],
-                         names["room"][row["roomExit"]["toRoomId"]]) for row in rows if "roomExit" in row),
-        "start": [names["room"][row["freshGraphDeclaration"]["startLocation"]["roomTemplateId"]]
-                  for row in rows if "freshGraphDeclaration" in row],
-        "topics": [value["topics"] for value in _authored(json.loads(draft))],
-        "other": [row for row in rows if not {"region", "zone", "room", "roomExit"} & row.keys()],
-    }
-    require(found == {
-        "zones": sorted(content["zones"].values()),
-        "rooms": sorted((content["zones"][room["zone"]], room["name"], room["description"]) for room in wanted_rooms),
-        "exits": sorted((room["name"], direction.upper(), content["rooms"][target]["name"])
-                        for room in wanted_rooms for direction, target in room["exits"].items()),
-        "start": [content["rooms"][content["start"]]["name"]],
-        "topics": [content["topics"]],
-        "other": [],
-    }, "The prepared Draft is not the world in your content file")
-
-
-def _nested(node):
-    """Every object in the Draft. Payloads are JSON text inside JSON."""
-    if isinstance(node, dict):
-        yield node
-        children = node.values()
-    elif isinstance(node, list):
-        children = node
-    elif isinstance(node, str) and node.startswith("{"):
-        try:
-            children = [json.loads(node)]
-        except ValueError:
-            return  # Text of the game that only looks like an object.
-    else:
-        return
-    for child in children:
-        yield from _nested(child)
-
-
-def _revisions(draft):
-    return (node for node in _nested(draft) if "aggregateType" in node and "logicalRevisionId" in node)
-
-
-def _authored(draft):
-    return (node["content"] for node in _nested(draft) if "supportedSettings" in node and "content" in node)
+    """Check both the authored template and the graph the owner will commit."""
+    try:
+        matches = _matches(json.loads(draft), json.loads(raw))
+    except (KeyError, TypeError, ValueError, RecursionError):
+        matches = False  # Neither a parser message nor a missing key may disclose private text.
+    require(matches, "The prepared Draft is not the world in your content file")

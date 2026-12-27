@@ -110,7 +110,7 @@ public final class RegionPlayerCommands {
   private boolean missed;
   private Answer observer;
   private BooleanSupplier backedUp = () -> false;
-  private volatile boolean away;
+  private Boolean away = Boolean.FALSE;
   // When the speech allowance is full again. Each line moves it on by one interval.
   private long speechFull = System.nanoTime();
 
@@ -137,8 +137,10 @@ public final class RegionPlayerCommands {
     }
   }
 
-  private boolean markAway(boolean value) {
-    if (away == value) return true;
+  private synchronized boolean markAway(boolean value) {
+    if (Boolean.valueOf(value).equals(away)) return true;
+    // A lost reply can follow a commit. Only a confirmed write restores the cache.
+    away = null;
     try {
       if (!look.away(binding.player(), address(), value)) return false;
     } catch (RuntimeException unavailable) {
@@ -625,6 +627,23 @@ public final class RegionPlayerCommands {
       }
     }
 
+    // An inherited step's success is sent only to its original holder. Spread the remaining
+    // snapshots across this LOOK's deadline, leaving time for the room read itself.
+    private void recheckInherited() {
+      if (remainingChecks == 0 || deadline.isExpired()) return;
+      int budget = remainingChecks;
+      long delay = deadline.timeRemaining(TimeUnit.NANOSECONDS) / (budget + 1);
+      workers.schedule(
+          () -> {
+            synchronized (inputLock) {
+              // A save or notice may already have woken this read.
+              if (!running && remainingChecks == budget && reads.contains(this)) wake();
+            }
+          },
+          delay,
+          TimeUnit.NANOSECONDS);
+    }
+
     void wake() {
       if (running) {
         dirty = true;
@@ -661,10 +680,12 @@ public final class RegionPlayerCommands {
                     : look.attempt(
                         target, hint, locale, deadline, RegionPlayerCommands.this::served);
         synchronized (inputLock) {
-          if (result == RegionPlayerLook.Pending.WAIT) {
+          if (result == RegionPlayerLook.Pending.WAIT
+              || result == RegionPlayerLook.Pending.WAIT_INHERITED) {
             remainingChecks--;
             running = false;
             if (dirty) wake();
+            else if (result == RegionPlayerLook.Pending.WAIT_INHERITED) recheckInherited();
             return;
           }
           if (result == RegionPlayerLook.Pending.STOPPED) {
