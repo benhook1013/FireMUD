@@ -13,6 +13,7 @@ import static org.mockito.Mockito.when;
 import com.google.protobuf.ByteString;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -855,10 +856,10 @@ class AuthenticatedDirectTextSessionsTest {
       throws Exception {
     var teardown = mock(AdmittedGameplayTeardown.class);
     var beans = new StaticListableBeanFactory(Map.of("teardown", teardown));
+    var budget = Duration.ofMillis(300);
     var ending =
         new AuthenticatedDirectTextSessions(
-            beans.getBeanProvider(AdmittedGameplayTeardown.class),
-            java.time.Duration.ofMillis(300));
+            beans.getBeanProvider(AdmittedGameplayTeardown.class), budget);
     ending.start();
     var socket = socket();
     ending.open(socket);
@@ -883,16 +884,35 @@ class AuthenticatedDirectTextSessionsTest {
                 ? executor.submit(() -> ending.close(socket, CloseStatus.GOING_AWAY))
                 : null;
         if (alreadyClosing) assertThat(closing.await(2, TimeUnit.SECONDS)).isTrue();
-        var stop = executor.submit(() -> ending.stop());
+        // Measure within the worker, not from submission; queueing and the caller's
+        // latch wait must not become part of the lifecycle duration.
+        var stop =
+            executor.submit(() -> {
+              long started = System.nanoTime();
+              ending.stop();
+              return System.nanoTime() - started;
+            });
         assertThat(closing.await(2, TimeUnit.SECONDS)).isTrue();
-        stop.get(2, TimeUnit.SECONDS);
+        long stopElapsed = stop.get(2, TimeUnit.SECONDS);
+        assertThat(stopElapsed)
+            .as("blocked transport uses the configured lifecycle budget with scheduling tolerance")
+            .isBetween(budget.minusMillis(50).toNanos(), budget.plusMillis(500).toNanos());
         assertThat(ending.isRunning()).isFalse();
         assertThatThrownBy(() -> ending.require(socket)).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> ending.open(socket("43")))
             .isInstanceOf(IllegalStateException.class);
         verify(teardown, org.mockito.Mockito.timeout(2_000).times(1)).end(transition);
-        // The destruction callback neither claims completion nor waits a second full budget.
-        ending.closeAll();
+        // The transport is still blocked. Destruction shares the already-expired
+        // deadline rather than getting another 300 ms; allow 200 ms of scheduling tolerance.
+        var destruction =
+            executor.submit(() -> {
+              long started = System.nanoTime();
+              ending.closeAll();
+              return System.nanoTime() - started;
+            });
+        assertThat(destruction.get(2, TimeUnit.SECONDS))
+            .as("destruction must not renew the shutdown budget")
+            .isLessThan(Duration.ofMillis(200).toNanos());
         verify(teardown, org.mockito.Mockito.times(1)).end(transition);
         release.countDown();
         if (closer != null) closer.get(2, TimeUnit.SECONDS);
