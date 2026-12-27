@@ -111,6 +111,8 @@ Use `get pods` in place of `logs ...` for an overview. Only read this way; don't
 
 First it checks everything that can be known beforehand and changes nothing. Then it stops all services, PostgreSQL and Redis, copies their data inside the node, starts the new version and logs both players in without moving them. If that fails, or a character is in another room, it puts the old version and the old data back. Whoever plays during an update is disconnected.
 
+Before changing any manifests, the tool syncs the finished copy under its final name and records in the installation journal that recovery needs it. If that copy is missing, recovery keeps the services stopped. An interruption before copying starts can still restart the unchanged version.
+
 Data that was put back is marked before Game Session starts, so that it keeps every old command record ([retention and recovery](../../../../design/architecture/system-architecture-ticks.md#command-retention-and-recovery)). The next registration removes the mark once no command from that data is open.
 
 | Exit code | Meaning |
@@ -119,11 +121,11 @@ Data that was put back is marked before Game Session starts, so that it keeps ev
 | 1 | It stopped before it changed anything, for a reason that can be fixed: a missing image, a wrong checkout, too little disk space. |
 | 10 | This version can't keep the installed world. Nothing was changed and the old version still runs. |
 | 20 | The new version failed. The old version is back on its old data. |
-| 30 | Putting the old version back failed too. Run `update` again; if that doesn't help, look at the logs. The copy of the old data stays in the node until the old version is back. |
+| 30 | The tool could not confirm the final journal write or finish putting the old version back. Keep the installation folder and the node. If the required copy is missing, recover it before retrying. Otherwise run `update` again to check the recorded version or finish recovery. |
 
 **Exit 10** has one of these causes: the installation was made before characters had names, which also means before the services kept coordination records and caches in separate Redis servers, a migration that was already applied has changed or disappeared, a new migration would run before one that was applied, Game Session's Redis scripts changed, Coordination Redis has other settings, Coordination Redis or PostgreSQL has another version, the version needs a key that is only made at installation, or Kubernetes refuses to change an installed object that way. Before v1 those changes are allowed and need a new world ([ADR 0185](../../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)).
 
-**Which checkout.** `play`, `walk`, `restart-services`, `reregister` and `install` run only from the installed version's checkout, because they describe that version to Account and World. `status` shows which one that is. After exit 0 it is the new checkout, otherwise still the old one. After exit 20, the old checkout's next `play`, `walk` or `reregister` registers the old version again; until then nobody can log in.
+**Which checkout.** `play`, `walk`, `restart-services`, `reregister` and `install` run only from the installed version's checkout, because they describe that version to Account and World. `status` shows which one the journal records. Exit 0 means the new checkout. Exits 1, 10 and 20 leave the old one. After exit 20, the old checkout's next `play`, `walk` or `reregister` registers the old version again. After exit 30, finish recovery before starting play.
 
 ## Steps
 

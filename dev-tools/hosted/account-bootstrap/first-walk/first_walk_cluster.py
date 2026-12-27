@@ -294,7 +294,9 @@ class FirstWalkCluster:
         """The copy gets its final name only when it is complete."""
         self.forget_copy()
         pending = _COPY + ".pending"
-        self.change_node("sh", "-ceu", f"cp -a {layout.NODE_DATA} {pending}; sync; mv {pending} {_COPY}", timeout=600)
+        self.change_node("sh", "-ceu", (
+            f"cp -a {layout.NODE_DATA} {pending}; sync -f {pending}; mv {pending} {_COPY}; sync -f {_COPY}"),
+            timeout=600)
 
     def has_copy(self):
         return self._run([*self.dock, "sh", "-c", f"test -d {_COPY} && echo yes || echo no"], None).strip() == "yes"
