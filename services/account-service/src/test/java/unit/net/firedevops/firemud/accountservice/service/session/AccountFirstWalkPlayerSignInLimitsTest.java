@@ -119,9 +119,20 @@ final class AccountFirstWalkPlayerSignInLimitsTest {
     assertThat(checks).isZero();
   }
 
+  @Test
+  void existingTabbedUsernamesAreAdmittedAndStillLimitedByCanonicalName() {
+    assertThat(right(null, "tab\tname")).isEqualTo("signed in");
+    for (int i = 0; i < 5; i++) wrong(null, "tab\tname");
+    assertThat(checks).isEqualTo(6);
+    assertThat(right(null, " TAB\tNAME ")).isEqualTo("AUTH_RETRY_LATER");
+    assertThat(checks).isEqualTo(6);
+    assertThat(right(null, "tab name")).isEqualTo("signed in");
+    assertThat(checks).isEqualTo(7);
+  }
+
   @ParameterizedTest
   @NullSource
-  @ValueSource(strings = {" ", "tab\tname@example.test"})
+  @ValueSource(strings = {" ", "line\nname", "line\rname", "nul\000name"})
   void aNameNoAccountCanHaveIsRefusedWithoutACheck(String name) {
     assertThat(right(HOME, name)).isEqualTo("AUTH_INVALID_CREDENTIALS");
     assertThat(checks).isZero();

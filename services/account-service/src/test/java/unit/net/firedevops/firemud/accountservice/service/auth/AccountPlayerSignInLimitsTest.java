@@ -80,6 +80,15 @@ class AccountPlayerSignInLimitsTest {
   }
 
   @Test
+  void concurrencyOnlyAdmitsAnExistingUsernameWithAnInternalTab() {
+    String username = "tab\tname";
+    assertThat(
+            AccountPlayerSignInLimits.concurrencyOnly()
+                .signIn(null, Transport.HTTP, username, () -> username))
+        .isEqualTo(username);
+  }
+
+  @Test
   void aWaitingCheckNeverHoldsADatabaseTransaction() {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     try {
