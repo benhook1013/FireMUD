@@ -59,7 +59,10 @@ public class AccountRepository {
         dsl.selectFrom(ACCOUNTS).where(ACCOUNTS.ID.eq(id)).fetchOne(this::toEntity));
   }
 
-  /** Bounds all lock waits in the password LOGIN preparation's own transaction. */
+  /**
+   * Bounds lock waits in a password sign-in transaction while the caller holds a password-check
+   * permit.
+   */
   @Transactional(propagation = Propagation.MANDATORY)
   public void limitGameplayLoginPreparationLockWait() {
     requireWritableOwnerTransaction();

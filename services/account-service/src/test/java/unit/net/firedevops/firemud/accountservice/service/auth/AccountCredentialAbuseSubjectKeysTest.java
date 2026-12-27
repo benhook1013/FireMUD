@@ -105,18 +105,24 @@ class AccountCredentialAbuseSubjectKeysTest {
   }
 
   @Test
-  void existingTabbedUsernamesKeepAnOpaqueDistinctCanonicalSubject() {
+  void existingControlCharacterUsernamesKeepOpaqueDistinctCanonicalSubjects() {
     try (var key = key("test-key")) {
       var keys = new AccountCredentialAbuseSubjectKeys("login-v1", key);
-      var tabbed = keys.candidate("tab\tname", 7);
-      var alias = keys.candidate(" TAB\tNAME ", 7);
-      var spaced = keys.candidate("tab name", 7);
-      assertThat(tabbed.redisKey()).isEqualTo(alias.redisKey()).isNotEqualTo(spaced.redisKey());
-      assertThat(tabbed.collisionWitness())
-          .isEqualTo(alias.collisionWitness())
-          .isNotEqualTo(spaced.collisionWitness());
-      assertThat(tabbed.redisKey()).doesNotContain("tab", "name", "\t");
-      assertThat(tabbed.collisionWitness()).doesNotContain("tab", "name", "\t");
+      var spaced = keys.candidate("legacy name", 7);
+      var seenKeys = new java.util.HashSet<String>();
+      var seenWitnesses = new java.util.HashSet<String>();
+      for (String control : List.of("\t", "\n", "\r", "\r\n", "\u0001", "\u0085")) {
+        var subject = keys.candidate("legacy" + control + "name", 7);
+        var alias = keys.candidate(" LEGACY" + control + "NAME ", 7);
+        assertThat(subject.redisKey()).isEqualTo(alias.redisKey()).isNotEqualTo(spaced.redisKey());
+        assertThat(subject.collisionWitness())
+            .isEqualTo(alias.collisionWitness())
+            .isNotEqualTo(spaced.collisionWitness());
+        assertThat(subject.redisKey()).doesNotContain("legacy", "name", control);
+        assertThat(subject.collisionWitness()).doesNotContain("legacy", "name", control);
+        assertThat(seenKeys.add(subject.redisKey())).isTrue();
+        assertThat(seenWitnesses.add(subject.collisionWitness())).isTrue();
+      }
     }
   }
 
@@ -138,7 +144,7 @@ class AccountCredentialAbuseSubjectKeysTest {
       }
       assertThatThrownBy(() -> new AccountCredentialAbuseSubjectKeys("tenant:invented", key))
           .isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(() -> keys.candidate("player\n@example.test", 7))
+      assertThatThrownBy(() -> keys.candidate("player\0@example.test", 7))
           .isInstanceOf(IllegalArgumentException.class);
       assertThatThrownBy(() -> keys.candidate("player\ud800@example.test", 7))
           .isInstanceOf(IllegalArgumentException.class);

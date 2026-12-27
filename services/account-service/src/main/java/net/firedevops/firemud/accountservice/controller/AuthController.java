@@ -2,8 +2,10 @@ package net.firedevops.firemud.accountservice.controller;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import jakarta.validation.Valid;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.function.Supplier;
+import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.accountservice.dto.AuthenticationResult;
 import net.firedevops.firemud.accountservice.dto.BootstrapCharacterDto;
 import net.firedevops.firemud.accountservice.dto.BootstrapRealmDto;
@@ -196,7 +198,22 @@ public class AuthController {
     if (browserSignIn) {
       throw new ResponseStatusException(HttpStatus.FORBIDDEN);
     }
-    return signInLimits.signIn(null, AccountCredentialAbuseService.Transport.HTTP, name, check);
+    try {
+      return signInLimits.signIn(null, AccountCredentialAbuseService.Transport.HTTP, name, check);
+    } catch (org.jooq.exception.DataAccessException
+        | org.springframework.dao.DataAccessException failure) {
+      // The transactional service has already rolled back and the password permit was released.
+      // PostgreSQL lock contention is not a failed credential verification.
+      boolean lockUnavailable =
+          failure instanceof org.jooq.exception.DataAccessException jooq
+              ? "55P03".equals(jooq.sqlState())
+              : failure.getCause() instanceof SQLException sql && "55P03".equals(sql.getSQLState());
+      if (lockUnavailable) {
+        throw new AuthenticationException(
+            AuthenticationErrorCodes.RETRY_LATER, "Authentication must be retried later");
+      }
+      throw failure;
+    }
   }
 
   private String extractBearerToken(String authorization) {

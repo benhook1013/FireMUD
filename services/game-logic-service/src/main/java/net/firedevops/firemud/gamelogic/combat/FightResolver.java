@@ -10,8 +10,8 @@ import java.util.Optional;
 /**
  * Works out one tick of a fight between one player and one creature.
  *
- * <p>Within a tick the creature is released first, then the player acts. If the fight continues
- * and the creature is not held, it announces a strike when none is pending. Otherwise a due strike
+ * <p>Within a tick the creature is released first, then the player acts. If the fight continues and
+ * the creature is not held, it announces a strike when none is pending. Otherwise a due strike
  * lands, and the next strike is announced only if the fight continues. So a player's action on the
  * same tick as a strike comes first.
  *
