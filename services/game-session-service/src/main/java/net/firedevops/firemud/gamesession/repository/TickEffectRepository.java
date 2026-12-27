@@ -5,13 +5,19 @@ import static net.firedevops.firemud.common.persistence.jooq.JooqPersistenceSupp
 import static net.firedevops.firemud.gamesession.jooq.tables.TickEffect.TICK_EFFECT;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import net.firedevops.firemud.gamesession.entity.TickEffect;
 import net.firedevops.firemud.gamesession.jooq.tables.records.TickEffectRecord;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.jooq.impl.DSL;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Repository
 @SuppressFBWarnings(
@@ -19,9 +25,12 @@ import org.springframework.stereotype.Repository;
     justification = "Injected DSLContext is an internal Spring collaborator.")
 public class TickEffectRepository {
   private final DSLContext dsl;
+  private final TransactionTemplate dispatchTransaction;
 
-  public TickEffectRepository(DSLContext dsl) {
+  public TickEffectRepository(DSLContext dsl, PlatformTransactionManager transactionManager) {
     this.dsl = dsl;
+    this.dispatchTransaction = new TransactionTemplate(transactionManager);
+    dispatchTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
   }
 
   public List<TickEffect> findByTickBatchId(String tickBatchId) {
@@ -31,12 +40,60 @@ public class TickEffectRepository {
         .fetch(this::toEntity);
   }
 
-  public List<TickEffect> findByTickBatchIdAndStatusOrderByIdAsc(
-      String tickBatchId, String status) {
+  public List<TickEffect> findUnfinishedByTickBatchId(String tickBatchId) {
     return dsl.selectFrom(TICK_EFFECT)
-        .where(TICK_EFFECT.TICK_BATCH_ID.eq(tickBatchId).and(TICK_EFFECT.STATUS.eq(status)))
+        .where(TICK_EFFECT.TICK_BATCH_ID.eq(tickBatchId))
+        .and(TICK_EFFECT.STATUS.in("DRAINED", TickEffect.ENTITY_DISPATCHED))
         .orderBy(TICK_EFFECT.ID.asc())
         .fetch(this::toEntity);
+  }
+
+  /** Lock against a first dispatch until the stale owner's requeue decision commits. */
+  public List<TickEffect> lockUnfinishedByTickBatchId(String tickBatchId) {
+    return dsl.selectFrom(TICK_EFFECT)
+        .where(TICK_EFFECT.TICK_BATCH_ID.eq(tickBatchId))
+        .and(TICK_EFFECT.STATUS.in("DRAINED", TickEffect.ENTITY_DISPATCHED))
+        .orderBy(TICK_EFFECT.ID.asc())
+        .forUpdate()
+        .fetch(this::toEntity);
+  }
+
+  /** Commit the request clock before the RPC, even if the caller subsequently rolls back. */
+  public Instant beginEntityDispatch(TickEffect effect) {
+    return dispatchTransaction.execute(status -> {
+      var stored =
+          dsl.update(TICK_EFFECT)
+              .set(TICK_EFFECT.STATUS, TickEffect.ENTITY_DISPATCHED)
+              .set(
+                  TICK_EFFECT.COMPLETED_AT,
+                  DSL.field("clock_timestamp() AT TIME ZONE 'UTC'", LocalDateTime.class))
+              .where(TICK_EFFECT.ID.eq(effect.getId()))
+              .and(TICK_EFFECT.EFFECT_ID.eq(effect.getEffectId()))
+              .and(TICK_EFFECT.STATUS.eq("DRAINED"))
+              .returning(TICK_EFFECT.COMPLETED_AT)
+              .fetchOptional()
+              .orElseThrow(
+                  () -> new IllegalStateException("Effect is no longer awaiting first dispatch"));
+      return toInstant(stored.getCompletedAt());
+    });
+  }
+
+  public void finishEntityDispatch(
+      TickEffect effect, String status, Instant now, String code, String message) {
+    int updated =
+        dsl.update(TICK_EFFECT)
+            .set(TICK_EFFECT.STATUS, status)
+            .set(TICK_EFFECT.COMPLETED_AT, toLocalDateTime(now))
+            .set(TICK_EFFECT.FAILURE_CODE, code)
+            .set(TICK_EFFECT.FAILURE_MESSAGE, message)
+            .where(TICK_EFFECT.ID.eq(effect.getId()))
+            .and(TICK_EFFECT.EFFECT_ID.eq(effect.getEffectId()))
+            .and(TICK_EFFECT.STATUS.eq(TickEffect.ENTITY_DISPATCHED))
+            .and(TICK_EFFECT.COMPLETED_AT.eq(toLocalDateTime(effect.getCompletedAt())))
+            .execute();
+    if (updated != 1) {
+      throw new IllegalStateException("Entity dispatch changed before finalization");
+    }
   }
 
   public List<TickEffect> saveAll(Iterable<TickEffect> entities) {
@@ -68,6 +125,7 @@ public class TickEffectRepository {
             .set(TICK_EFFECT.FAILURE_CODE, entity.getFailureCode())
             .set(TICK_EFFECT.FAILURE_MESSAGE, entity.getFailureMessage())
             .where(TICK_EFFECT.ID.eq(entity.getId()))
+            .and(TICK_EFFECT.STATUS.ne(TickEffect.ENTITY_DISPATCHED))
             .execute();
     if (updated != 1) {
       throw new IllegalStateException("Failed to update tick_effect id=" + entity.getId());

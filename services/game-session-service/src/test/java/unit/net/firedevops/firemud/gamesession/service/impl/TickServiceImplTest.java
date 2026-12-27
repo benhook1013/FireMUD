@@ -1485,7 +1485,7 @@ class TickServiceImplTest {
     when(tickBatchRepository.findByTenantIdAndGameInstanceIdAndStatusOrderByCompletedAtAsc(
             1L, 2L, "DRAINED"))
         .thenReturn(List.of(drainedBatch));
-    when(tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc("tb-drained", "DRAINED"))
+    when(tickEffectRepository.lockUnfinishedByTickBatchId("tb-drained"))
         .thenReturn(List.of(drainedEffect));
     when(gameplayCommandRepository.findByTenantIdAndGameInstanceIdAndCommandIdIn(
             1L, 2L, List.of("cmd-1")))

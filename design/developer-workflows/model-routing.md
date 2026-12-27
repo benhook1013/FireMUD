@@ -2,16 +2,17 @@
 
 Use this guide when choosing a model for a task, a subagent, or an independent review. It is the only place in the repository that names model families. [AI delegation and review](./ai-delegation-and-review.md) owns how delegation and review work; this guide only picks the model.
 
-FireMUD runs on two providers: Codex (Sol and Luna) and Claude (Opus). Either can run low on usage or go down, so each role has a model for every provider mode.
+FireMUD runs on two providers: Codex (Astra, Sol and Luna) and Claude (Opus). Either can run low on usage or go down, so each role has a model for every provider mode.
 
 ## Principles
 
-- Choose by task role, then read the model from the table. No role has a hard-coded provider.
+- Use the table as a starting point for the role and provider mode. Match effort to the work.
 - Use the latest available version of each family, as reported by the tool's model metadata. Do not pin version identifiers.
 - An explicit human model choice always wins. Keep the model and reasoning settings the human chose for a task.
-- The human starts Codex tasks with Sol. Luna is only ever a subagent, and the orchestrator verifies its work.
+- Use Codex efficiently. Choose Astra or Sol to suit the work. Luna is for subagents only.
+- When starting a FireController worker, name both the model and reasoning effort. Use the names the runtime accepts.
 - Prefer a reviewer or arbiter from the other provider (Codex versus Claude) when the mode allows, because different providers miss different things. That reviewer runs as a separate task, since a host cannot spawn the other provider's models. Otherwise use a different, stronger model from the same provider in a fresh context, or the author's own model in a fresh context when nothing stronger is eligible.
-- Within one host, subagents use that host's models: a Codex orchestrator delegates to Codex models, a Claude orchestrator to Claude models. Work for the other provider goes through a separate task (a t3code thread or a FireController job), not a subagent. That includes table entries naming the other provider's model, such as Opus work under a Sol orchestrator in `codex_low`.
+- Within one host, subagents use that host's models: a Codex orchestrator delegates to Codex models, a Claude orchestrator to Claude models. Work for the other provider goes through a separate task (a t3code thread or a FireController job), not a subagent. That includes table entries naming the other provider's model, such as Opus work under a Codex orchestrator in `codex_low`.
 
 ## Provider Mode
 
@@ -25,17 +26,17 @@ The FireController operator variable `provider_mode` says which providers to lea
 
 | Role | What it covers | `both` | `codex_low` | `claude_low` |
 | --- | --- | --- | --- | --- |
-| Orchestrator | Plans and runs a workstream, integrates and verifies subagent work, owns PRs | The human's choice: Sol or Opus | Opus | Sol |
-| Bulk executor (subagent) | Bounded investigation, mechanical edits, straightforward test updates | Luna `high` under Sol; Opus `medium` under Opus | Opus `medium` | Luna `high` |
-| Deep executor (subagent or task) | Substantial multi-file implementation, wide reading, documentation rewrites | Opus `high` under Opus; Luna `xhigh` under Sol | Opus `high` | Luna `xhigh`, then Sol `medium` |
-| Independent reviewer | Fresh-context review or commissioned audit | Sol `high` or Opus `high`, from the other provider than the author where possible | Opus `high`, fresh context | Sol `high`, fresh context |
-| Arbiter | Conflicting evidence, competing options, consequential analysis | Sol or Opus at `high`, preferring the one that did not produce the evidence | Opus `high` | Sol `high` |
+| Orchestrator | Plans and runs a workstream, integrates and verifies subagent work, owns PRs | Astra, Sol or Opus | Opus | Astra or Sol |
+| Bulk executor (subagent) | Bounded investigation, mechanical edits, straightforward test updates | Astra or Luna `high` under Codex, Opus `medium` under Claude | Opus `medium` | Astra or Luna `high` |
+| Deep executor (subagent or task) | Substantial multi-file implementation, wide reading, documentation rewrites | Astra, Luna `xhigh` or Sol `medium` under Codex, Opus `high` under Claude | Opus `high` | Astra, Luna `xhigh` or Sol `medium` |
+| Independent reviewer | Fresh-context review or commissioned audit | Astra, Sol or Opus at `high`, preferably from the other provider | Opus `high`, fresh context | Astra or Sol at `high`, fresh context |
+| Arbiter | Conflicting evidence, competing options, consequential analysis | Astra, Sol or Opus at `high`, preferably independent of the evidence | Opus `high` | Astra or Sol at `high` |
 
-Effort scales differ: Codex has `low`, `medium`, `high`, and `xhigh`; Claude has `low`, `medium`, `high`, `xhigh`, and `max`. Any tier in the table may be chosen without approval. `max` is not used.
+Codex offers `low`, `medium`, `high` and `xhigh`. Claude also offers `max`, which we don't use.
 
 ## Escalation
 
-- Start at the role's tier and escalate by raising effort within the role.
+- Start with the effort suited to the role and raise it if needed.
 - After two inconclusive passes, change model family if the provider mode allows it, rather than climbing further on the same model.
 
 ## Capacity, Quota, And Outages

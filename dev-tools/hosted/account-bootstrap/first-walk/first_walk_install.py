@@ -90,11 +90,7 @@ class FirstWalkInstall:
 
     def ensure_registered(self):
         """Keep the active registration only if a fresh observation gives exactly the same artifact."""
-        try:
-            self.require_whole_coordination()
-        except coordination.CoordinationLost:
-            self.registration.revoke_before_change()
-            raise
+        self.require_whole_coordination()
         self.refresh_coordination()
         installation = self.journal.operation("installation")
         latest = self.operators.read_registration()
@@ -111,7 +107,11 @@ class FirstWalkInstall:
 
     def require_whole_coordination(self):
         if self.journal.state("issuer") == "DONE":  # Before that step there is nothing to compare.
-            coordination.require_whole(self.bind(), self.keys)
+            try:
+                coordination.require_whole(self.bind(), self.keys)
+            except coordination.CoordinationLost:
+                self.registration.revoke_before_change()
+                raise
 
     def refresh_coordination(self):
         """After a Redis restart Account may rely on it again only through a newer binding."""
@@ -121,6 +121,7 @@ class FirstWalkInstall:
 
     def install(self, last="walk"):
         require(last in STEPS, "Unknown step")
+        self.require_installed_checkout()
         if self.options.world_content and self.journal.state("content") == "DONE":
             world_content.require_retained(self.options.world_content, self.journal.receipt("content"))
         self._finish_update()
@@ -205,7 +206,10 @@ class FirstWalkInstall:
         return self.import_images()
 
     def checkout(self):
-        return self.runner(["git", "-C", str(layout.REPO), "rev-parse", "HEAD"], None).strip()
+        head = self.runner(["git", "-C", str(layout.REPO), "rev-parse", "HEAD"], None).strip()
+        dirty = self.runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=no"], None)
+        require(not dirty.strip(), "The checkout has uncommitted changes, so its images have no exact source")
+        return head
 
     def require_installed_checkout(self):
         """This tool compares the installation with the scripts, manifests and counts of its own checkout."""
@@ -218,8 +222,6 @@ class FirstWalkInstall:
         head = self.checkout()
         release = self.options.release and read_release(self.options.release)
         require(not release or release["commit"] == head, "The checkout is not on the commit that the release file names")
-        dirty = self.runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=no"], None)
-        require(not dirty.strip(), "The checkout has uncommitted changes, so its images have no exact source")
         if release:
             local = dict(release["images"])
         else:
@@ -523,6 +525,7 @@ SELECT json_build_object(
 
     def play(self):
         """Let a person on this machine log in and walk by hand until they stop it."""
+        self.require_installed_checkout()
         if self.options.service:
             self.serve()
             return
@@ -558,9 +561,9 @@ SELECT json_build_object(
 
     def public(self):
         """Give the installation its public name, now and for every later version."""
+        require_origin(self.options.origin)
         self.bind()
         self._finish_update()
-        require_origin(self.options.origin)
         self.journal.attempt("restart")  # Written first: if this is cut off, the next command restarts the services.
         self.address.write_edge(self.keys)
         self.address.keep(self.options.origin)  # Last, so that a public name always has its proxy's files.
@@ -582,11 +585,12 @@ SELECT json_build_object(
 
     def restore(self):
         self.bind()
-        self._finish_update()
+        self._finish_update(replace_restore=self.options.discard_current and self.options.to is None)
         backups.restore(self, self.options.source, keep=self.options.to)
 
     def restart_services(self):
         """Stop and start every service on the same volumes, then register the new processes."""
+        self.require_installed_checkout()
         self.bind()
         self._finish_update()
         self.journal.attempt("restart")  # Written first: any later command finishes a restart that was cut off.
@@ -615,14 +619,20 @@ SELECT json_build_object(
         self.bind()
         require(self.journal.state("restart") != "ATTEMPTED",
                 "A restart was cut off. First run `reregister` from the checkout of the installed version")
+        require(self.journal.state("restore") != "ATTEMPTED",
+                "Finish the restore first with `reregister` from the checkout of the installed version")
         return updates.update(self, read_release(self.options.release))
 
-    def _finish_update(self):
-        """An update that was cut off left the data half changed. Put the version before it back."""
+    def _finish_update(self, *, replace_restore=False):
+        """Always undo an interrupted update. Only an explicit discard can replace a pending data restore."""
         if self.journal.state(updates.STEP) == "ATTEMPTED":
             self.out("update: was cut off, putting the version before it back")
             self.bind()
             updates.put_back(self)
+        if self.journal.state("restore") == "ATTEMPTED" and not replace_restore:
+            self.out("restore: finishing the interrupted restore")
+            self.bind()
+            backups.finish_restore(self)
 
     def _finish_restart(self):
         """If an earlier restart was cut off, its services may still be stopped. Start it over."""
@@ -636,6 +646,7 @@ SELECT json_build_object(
 
     def reregister(self):
         """After a PC restart every process is new. Storage first, then the services, then World's registration."""
+        self.require_installed_checkout()
         wait_until(self.bind, 300, "the cluster to answer")
         self._finish_update()
         require(self.journal.state("register") == "DONE", "Nothing was registered yet; run install again")
@@ -690,6 +701,8 @@ SELECT json_build_object(
             self.out(f"certificates between the services are valid until {self.keys.valid_until():%Y-%m-%d}")
         if self.journal.state(updates.STEP) == "ATTEMPTED":
             self.out("update: was cut off; the next command puts the version before it back")
+        if self.journal.state("restore") == "ATTEMPTED":
+            self.out("restore: incomplete. Resume it or use restore --from DIR --discard-current to replace it")
         known = self.journal.registration
         self.out("registration, as last recorded here: " + ("none" if known is None else f"{known['state']} revision {known['revision']}"))
 
@@ -801,7 +814,7 @@ def main(argv=None):
         # Never the command or its output: only what this tool itself wrote.
         text = str(failure) if isinstance(failure, (RuntimeError, ValueError)) else type(failure).__name__
         print(f"Stopped: {text}", file=sys.stderr)
-        cut_off = tool is not None and tool.journal.state(updates.STEP) == "ATTEMPTED"
+        cut_off = tool is not None and any(tool.journal.state(step) == "ATTEMPTED" for step in (updates.STEP, "restore"))
         return UPDATE_NEEDS_A_PERSON if cut_off else 1
     return 0
 

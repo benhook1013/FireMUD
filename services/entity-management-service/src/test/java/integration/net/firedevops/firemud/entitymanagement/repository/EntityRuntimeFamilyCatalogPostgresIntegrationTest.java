@@ -8,6 +8,7 @@ import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -23,6 +24,7 @@ import net.firedevops.firemud.common.entity.EntityRuntimeFamilyCatalog.StateClas
 import net.firedevops.firemud.common.entity.EntityRuntimeFamilyCatalogCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.entitymanagement.runtimecatalog.EntityRuntimeFamilyCatalogReadGrpcService;
+import net.firedevops.firemud.entitymanagement.runtimecatalog.FixedDemoEntitySqlCoverage.Installation;
 import net.firedevops.firemud.entitymanagement.v1.ReadEntityRuntimeFamilyCatalogResponse;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
@@ -76,6 +78,21 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
                   .getValues(0, String.class));
       assertThat(catalog.families().stream().filter(family -> family.component().isEmpty()).count())
           .isEqualTo(68);
+      var roster = new HashMap<String, Long>();
+      for (var row :
+          f.dsl.fetch(
+              """
+              SELECT r.relation_name, c.oid::bigint AS relation_id
+              FROM {0} r JOIN pg_namespace n ON n.nspname={1}
+              JOIN pg_class c ON c.relnamespace=n.oid AND c.relname=r.relation_name
+              WHERE r.component_name='' AND r.family_role IN ('RUNTIME_PAYLOAD','MIXED','ALLOCATOR','PROJECTION')
+              """,
+              DSL.name(f.schema, "entity_runtime_family_classification"), DSL.val(f.schema))) {
+        roster.put(row.get("relation_name", String.class), row.get("relation_id", Long.class));
+      }
+      var installation =
+          new Installation("dev", "entity_fixture", 1, f.schema, 2, 3, "observer", 4, roster);
+      assertThat(installation.relationIds()).hasSize(15).containsKey("entity_item");
       assertFamily(
           catalog,
           "entity_item",

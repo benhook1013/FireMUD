@@ -17,6 +17,8 @@ import java.net.InetSocketAddress;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchRequest;
 import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchResponse;
+import net.firedevops.firemud.entitymanagement.v1.ItemFact;
+import net.firedevops.firemud.entitymanagement.v1.ItemFacts;
 import net.firedevops.firemud.entitymanagement.v1.ReadCarriedRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsResponse;
@@ -50,7 +52,13 @@ class RegionItemsRpcTest {
         .thenReturn(ApplyItemBatchResponse.getDefaultInstance());
     when(repository.settle(settle))
         .thenReturn(RegionItemsServiceSettleRegionResponse.getDefaultInstance());
-    when(repository.facts(facts)).thenReturn(ReadItemFactsResponse.getDefaultInstance());
+    var oversized =
+        ItemFacts.newBuilder()
+            .setCommandId("large")
+            .addItems(ItemFact.newBuilder().setItemId("x".repeat(4 * 1024 * 1024)));
+    var small = ItemFacts.newBuilder().setCommandId("small").build();
+    when(repository.facts(facts))
+        .thenReturn(ReadItemFactsResponse.newBuilder().addFacts(oversized).addFacts(small).build());
     var entity = pki.identity("entity");
     var builder =
         NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
@@ -85,10 +93,14 @@ class RegionItemsRpcTest {
             refused(() -> stub.settleRegion(settle), Status.Code.PERMISSION_DENIED);
           }
           if ("logic".equals(alias)) {
-            stub.readItemFacts(facts);
+            var frames = stub.readItemFacts(facts);
+            assertThat(frames.next().getFactsList())
+                .containsExactly(oversized.clearItems().setUnreadable(true).build());
+            assertThat(frames.next().getFactsList()).containsExactly(small);
+            assertThat(frames.hasNext()).isFalse();
             refused(() -> stub.readCarried(carried), Status.Code.INVALID_ARGUMENT);
           } else {
-            refused(() -> stub.readItemFacts(facts), Status.Code.PERMISSION_DENIED);
+            refused(() -> stub.readItemFacts(facts).hasNext(), Status.Code.PERMISSION_DENIED);
             refused(() -> stub.readCarried(carried), Status.Code.PERMISSION_DENIED);
           }
         } finally {

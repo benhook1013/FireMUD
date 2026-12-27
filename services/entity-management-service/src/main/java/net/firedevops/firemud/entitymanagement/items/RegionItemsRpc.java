@@ -8,6 +8,7 @@ import io.grpc.stub.StreamObserver;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.security.PrivateMethodAccess;
@@ -58,7 +59,28 @@ public final class RegionItemsRpc extends RegionItemsServiceGrpc.RegionItemsServ
   @Override
   public void readItemFacts(
       ReadItemFactsRequest request, StreamObserver<ReadItemFactsResponse> reply) {
-    handle(RegionItemsServiceGrpc.getReadItemFactsMethod(), reply, () -> items.facts(request));
+    handle(
+        RegionItemsServiceGrpc.getReadItemFactsMethod(),
+        reply,
+        () -> items.facts(request),
+        snapshot -> {
+          for (var facts : snapshot.getFactsList()) {
+            if (io.grpc.Context.current().isCancelled()) return;
+            var frame =
+                ReadItemFactsResponse.newBuilder()
+                    .setTurn(snapshot.getTurn())
+                    .addFacts(facts)
+                    .build();
+            // Keep the ordinary 4 MiB transport limit. Never send a partial holder.
+            if (frame.getSerializedSize() > 4 * 1024 * 1024) {
+              frame =
+                  frame.toBuilder()
+                      .setFacts(0, facts.toBuilder().clearItems().setUnreadable(true))
+                      .build();
+            }
+            reply.onNext(frame);
+          }
+        });
   }
 
   @Override
@@ -91,6 +113,11 @@ public final class RegionItemsRpc extends RegionItemsServiceGrpc.RegionItemsServ
 
   private <T> void handle(
       MethodDescriptor<?, T> method, StreamObserver<T> reply, Supplier<T> work) {
+    handle(method, reply, work, reply::onNext);
+  }
+
+  private <T> void handle(
+      MethodDescriptor<?, T> method, StreamObserver<T> reply, Supplier<T> work, Consumer<T> send) {
     T value;
     try {
       access.requireCaller(method.getFullMethodName());
@@ -105,7 +132,7 @@ public final class RegionItemsRpc extends RegionItemsServiceGrpc.RegionItemsServ
       reply.onError(Status.UNAVAILABLE.asRuntimeException());
       return;
     }
-    reply.onNext(value);
+    send.accept(value);
     reply.onCompleted();
   }
 }
