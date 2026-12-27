@@ -268,10 +268,16 @@ components:
           $ref: '#/components/schemas/ResultStatus'
         data:
           type: object
-          required: [ended]
+          required: [ended, expiredWithoutIntent]
           properties:
             ended:
               type: boolean
+              description: >-
+                True when a committed logout is confirmed or the expired sign-in has no remaining acceptable connect token.
+            expiredWithoutIntent:
+              type: boolean
+              description: >-
+                True only when the expired sign-in has no remaining acceptable connect token and no logout intent was created.
         error:
           $ref: '#/components/schemas/ErrorDetail'
     ConnectTokenResponse:
@@ -1098,13 +1104,17 @@ paths:
             format: uuid
       responses:
         '200':
-          description: Logout confirmed for this sign-in. The ended flag is true.
+          description: >-
+            The ended flag is true. A committed logout has expiredWithoutIntent false;
+            an expired sign-in with no remaining acceptable connect token and no logout intent has expiredWithoutIntent true.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/BrowserLogoutResponse'
         '202':
-          description: New logins are blocked. The ended flag is false while connect tokens expire.
+          description: >-
+            Both flags are false while the connect-token acceptance window remains open.
+            A retained logout intent blocks new logins, but an expired sign-in without an intent has no such new fence.
           content:
             application/json:
               schema:

@@ -329,7 +329,7 @@ for script in (restore_script, verify_script):
         if capture.read_bytes() != b"-- selected valid hosted artifact\n":
             raise SystemExit(f"{script} streamed unexpected artifact bytes")
         psql_args = json.loads((tmp / "restore-latest-db-psql-args.json").read_text(encoding="utf-8"))
-        if ["-v", "ON_ERROR_STOP=1", "--single-transaction"] != psql_args[:3]:
+        if ["-X", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-"] != psql_args[:6]:
             raise SystemExit(
                 f"{script} did not enable fail-closed transactional psql restore: {psql_args!r}"
             )
@@ -5596,8 +5596,8 @@ for label, content in (("scheduled backup script", scheduled_backup_script),):
             raise SystemExit(f"{label} does not declare required immutable UTC S3 publication contract: {required}")
     if "aws s3 cp" in content:
         raise SystemExit(f"{label} must not use overwrite-capable aws s3 cp publication")
-if 'gunzip -c "$FILE" | psql' not in scheduled_restore_script:
-    raise SystemExit("hosted scheduled restore script does not consume .sql.gz with gunzip | psql")
+if 'gunzip -c "$FILE" >"$SQL"' not in scheduled_restore_script or 'psql "${PSQL_ARGS[@]}" <"$SQL"' not in scheduled_restore_script:
+    raise SystemExit("hosted scheduled restore script must finish decompressing .sql.gz before psql starts")
 if "--single-transaction" not in scheduled_restore_script:
     raise SystemExit("hosted scheduled restore script must keep the plain-SQL restore atomic")
 if "pg_dump" not in local_backup_script or "-Fc" not in local_backup_script or "pg_restore" not in local_restore_script:

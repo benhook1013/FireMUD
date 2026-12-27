@@ -6,18 +6,17 @@ Thank you for your interest in improving the FireMUD Game Platform! This documen
 
 - The `main` branch contains the latest stable code.
 - `develop` is the working integration branch; `main` contains stable code.
-- Create feature branches from `develop` using the format `feature/<short-description>` or `bugfix/<issue-number>`.
-- Keep your branch up to date by regularly pulling from `develop` and rebasing or merging as needed.
-- Open pull requests (PRs) against `develop` when your changes are ready for review.
+- For product work in this repository, branch from the top of the [PR stack](design/developer-workflows/pr-lifecycle.md#branch-and-pr-hygiene). Update a stacked branch by merging its parent.
+- For a contribution from a fork, start from `develop` and target `develop` as described below.
 
 ## Onboarding
 
 If you're setting up the project for the first time, follow these steps:
 
 1. Review prerequisites in [**Developer Setup**](DEVELOPER_SETUP.md) and install Java, Docker, Node.js, and other tools.
-2. Clone the repository and confirm the root Gradle wrapper works with `./gradlew help`.
+2. Clone the repository and confirm the root Gradle wrapper works with `bash dev-tools/validation/run-locked-gradle.sh help`.
 3. If you want to customize local Docker Compose settings, copy `.env.sample` to `.env` and adjust values as needed.
-4. Start the local stack with `./gradlew devUp` when you need the full source-built environment.
+4. Start the local stack with `bash dev-tools/validation/run-locked-gradle.sh devUp` when you need the full source-built environment.
 5. Explore [design/README.md](design/README.md) and the architecture docs under `design/`.
 
 Once your environment is running you can create a feature branch and submit a PR as described below.
@@ -54,15 +53,17 @@ Hooks run `spotlessApply` on commit and then run file-scoped fixes/checks for Ma
 
 ## Testing Requirements
 
-- All functionality must be covered by unit tests.
+- Test what isn't already covered. Extend existing tests where you can.
 - Use **JUnit** with **Mockito** for backend unit tests and **Jest** for frontend components.
 - Integration tests rely on **Spring Test**, and we use **Gatling** (see `dev-tools/load-testing`) for load testing.
-- Run the validation path that matches your change scope rather than relying only on `./gradlew test`.
-- For service code, prefer `./gradlew :<service>:check -PfullCheck`.
-- For Markdown or design-doc changes, run `./gradlew linkCheck lintMarkdown`.
+- Choose the [checks that match your change](design/developer-workflows/validation-and-runtime-proof.md).
+- For a service, replace `<service>` in `bash dev-tools/validation/run-locked-gradle.sh :<service>:check -PfullCheck` with its Gradle project name.
+- For Markdown or design-doc changes, run `bash dev-tools/validation/run-locked-gradle.sh linkCheck lintMarkdown`.
 - For runtime/bootstrap/smoke-sensitive changes, run the canonical smoke proof under `dev-tools/`.
 
 ## How to Submit a PR
+
+For a contribution from a fork, follow these steps.
 
 1. Fork the repository and clone your fork locally.
 2. Create your feature branch: `git switch -c feature/my-change`.
