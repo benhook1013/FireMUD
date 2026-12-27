@@ -144,6 +144,7 @@ class OrdinaryFirstWalkAccountOwners {
         AccountServiceGrpc.getReadTenantCapacityAdmissionOutcomeMethod().getFullMethodName());
     methods.add(
         AccountServiceGrpc.getReadTenantCapacityAdmissionReservationMethod().getFullMethodName());
+    methods.add(AccountServiceGrpc.getRetireFinalizedTenantCapacityMethod().getFullMethodName());
     return new WorkloadGrpcMethods(methods);
   }
 

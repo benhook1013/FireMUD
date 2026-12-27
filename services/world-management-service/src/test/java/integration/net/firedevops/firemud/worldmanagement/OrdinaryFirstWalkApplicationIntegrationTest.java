@@ -64,6 +64,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
         .containsExactlyInAnyOrder(
             FirstWalkPorts.WORLD_AUTHORING,
             FirstWalkPorts.WORLD_LAUNCH,
+            FirstWalkPorts.WORLD_PLAYER,
             FirstWalkPorts.WORLD_READ,
             FirstWalkPorts.WORLD_OPERATOR);
   }

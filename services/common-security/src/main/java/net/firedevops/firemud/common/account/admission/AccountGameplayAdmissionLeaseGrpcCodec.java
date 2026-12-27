@@ -26,6 +26,9 @@ import net.firedevops.firemud.account.v1.FinalizeGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.IssueOriginalNewGameplayCredentialRequest;
 import net.firedevops.firemud.account.v1.OriginalNewAdmissionConfirmationResponse;
 import net.firedevops.firemud.account.v1.OriginalNewGameplayCredentialResult;
+import net.firedevops.firemud.account.v1.OriginalNewGameplayLineageIdentity;
+import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageRequest;
+import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageResponse;
 import net.firedevops.firemud.account.v1.ReadGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
@@ -68,6 +71,7 @@ public final class AccountGameplayAdmissionLeaseGrpcCodec {
           + GameSessionAccountDelegationProfile.MAX_COMPACT_JWT_BYTES
           + 16 * 1024;
 
+  public static final int MAX_LINEAGE_WIRE_BYTES = 1024;
   private static final int SCHEMA_VERSION = 1;
   private static final BigInteger UINT64_MAX =
       BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
@@ -348,6 +352,35 @@ public final class AccountGameplayAdmissionLeaseGrpcCodec {
     @Override
     public String toString() {
       return "AccountGameplayAdmissionLeaseGrpcCodec.OriginalFinalAdmissionConfirmationRequest[redacted]";
+    }
+  }
+
+  /**
+   * Non-secret identity of one confirmed original lineage. It selects Account's own durable
+   * issuance for comparison and is never authority by itself; the credential and handle are not
+   * present.
+   */
+  public record OriginalNewLineage(
+      UUID lineageId,
+      UUID originalLeaseId,
+      long originalLeaseFence,
+      String originalLeaseSha256,
+      String tokenSha256,
+      long tokenGeneration,
+      long issuanceFence) {
+    public OriginalNewLineage {
+      highEntropyUuid(lineageId);
+      highEntropyUuid(originalLeaseId);
+      digest(originalLeaseSha256);
+      digest(tokenSha256);
+      if (originalLeaseFence <= 0L || tokenGeneration <= 0L || issuanceFence <= 0L) {
+        throw invalid("Lineage counters must be positive");
+      }
+    }
+
+    @Override
+    public String toString() {
+      return "AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage[redacted]";
     }
   }
 
@@ -1024,6 +1057,74 @@ public final class AccountGameplayAdmissionLeaseGrpcCodec {
     }
     return new OriginalFinalAdmissionConfirmation(
         lineage, lease, leaseFence, admissionAt, continuityExpires, readbackDigest, capacityResult);
+  }
+
+  public static ReadActiveOriginalNewGameplayLineageRequest toReadActiveOriginalNewLineageRequest(
+      OriginalNewLineage lineage) {
+    return ReadActiveOriginalNewGameplayLineageRequest.newBuilder()
+        .addSchemaVersion(SCHEMA_VERSION)
+        .addLineage(toWireLineage(lineage))
+        .build();
+  }
+
+  public static OriginalNewLineage parseReadActiveOriginalNewLineageRequest(
+      ReadActiveOriginalNewGameplayLineageRequest request) {
+    Objects.requireNonNull(request, "request");
+    requireWireSize(request.getSerializedSize(), MAX_LINEAGE_WIRE_BYTES, "lineage request");
+    requireNoUnknownFields(request.getUnknownFields().asMap().isEmpty(), "lineage request");
+    requireSchema(one(request.getSchemaVersionList(), "lineageRequest.schemaVersion"));
+    return fromWireLineage(one(request.getLineageList(), "lineageRequest.lineage"));
+  }
+
+  public static ReadActiveOriginalNewGameplayLineageResponse toReadActiveOriginalNewLineageResponse(
+      OriginalNewLineage activeLineage) {
+    return ReadActiveOriginalNewGameplayLineageResponse.newBuilder()
+        .addSchemaVersion(SCHEMA_VERSION)
+        .addLineage(toWireLineage(activeLineage))
+        .build();
+  }
+
+  /** Accepts only an ACTIVE reply for the exact requested lineage. */
+  public static void requireActiveOriginalNewLineageResponse(
+      OriginalNewLineage requested, ReadActiveOriginalNewGameplayLineageResponse response) {
+    Objects.requireNonNull(requested, "requested");
+    Objects.requireNonNull(response, "response");
+    requireWireSize(response.getSerializedSize(), MAX_LINEAGE_WIRE_BYTES, "lineage response");
+    requireNoUnknownFields(response.getUnknownFields().asMap().isEmpty(), "lineage response");
+    requireSchema(one(response.getSchemaVersionList(), "lineageResponse.schemaVersion"));
+    if (!requested.equals(
+        fromWireLineage(one(response.getLineageList(), "lineageResponse.lineage")))) {
+      throw invalid("Lineage response differs from the exact requested lineage");
+    }
+  }
+
+  private static OriginalNewGameplayLineageIdentity toWireLineage(OriginalNewLineage lineage) {
+    Objects.requireNonNull(lineage, "lineage");
+    return OriginalNewGameplayLineageIdentity.newBuilder()
+        .addLineageUuid(lineage.lineageId().toString())
+        .addOriginalLeaseUuid(lineage.originalLeaseId().toString())
+        .addOriginalLeaseFence(Long.toString(lineage.originalLeaseFence()))
+        .addOriginalLeaseSha256(lineage.originalLeaseSha256())
+        .addTokenSha256(lineage.tokenSha256())
+        .addTokenGeneration(Long.toString(lineage.tokenGeneration()))
+        .addIssuanceFence(Long.toString(lineage.issuanceFence()))
+        .build();
+  }
+
+  private static OriginalNewLineage fromWireLineage(OriginalNewGameplayLineageIdentity wire) {
+    requireNoUnknownFields(wire.getUnknownFields().asMap().isEmpty(), "lineage");
+    return new OriginalNewLineage(
+        highEntropyUuid(one(wire.getLineageUuidList(), "lineage.lineageUuid")),
+        highEntropyUuid(one(wire.getOriginalLeaseUuidList(), "lineage.originalLeaseUuid")),
+        positiveLongDecimal(
+            one(wire.getOriginalLeaseFenceList(), "lineage.originalLeaseFence"),
+            "originalLeaseFence"),
+        digest(one(wire.getOriginalLeaseSha256List(), "lineage.originalLeaseSha256")),
+        digest(one(wire.getTokenSha256List(), "lineage.tokenSha256")),
+        positiveLongDecimal(
+            one(wire.getTokenGenerationList(), "lineage.tokenGeneration"), "tokenGeneration"),
+        positiveLongDecimal(
+            one(wire.getIssuanceFenceList(), "lineage.issuanceFence"), "issuanceFence"));
   }
 
   public static AccountGameplayAdmissionLeaseResponse toIssueOriginalNewCredentialResponse(

@@ -34,6 +34,7 @@ import net.firedevops.firemud.entitymanagement.v1.RunOwnedFixtureLookEntityServi
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalGameplayRosterOwnerReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredSourceIntakeServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredVersionIdentityServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldDraftTerminalReadServiceGrpc;
@@ -283,6 +284,14 @@ public final class GrpcRequestBytePolicy {
   // World accepts at most two 64KiB canonical values plus a read UUID in one hold request.
   private static final int INITIAL_ADMISSION_HOLD_REQUEST_BYTES =
       2 * 64 * 1024 + AUTHORING_SELECTOR_BYTES;
+
+  /** World's player placement for Game Session in the first walk. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkWorldPlayer() {
+    return new GrpcRequestBytePolicy(
+        CanonicalInitialPlayerLocationServiceGrpc.getServiceDescriptor().getMethods().stream()
+            .map(method -> new MethodBound(method, ORDINARY_MAXIMUM_BYTES))
+            .toList());
+  }
 
   /** World's preparation, protected activation and first-admission hold for one ordinary launch. */
   public static GrpcRequestBytePolicy ordinaryFirstWalkWorldLaunch() {

@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.service.session;
 
+import io.grpc.Context;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -67,6 +68,11 @@ public final class AccountJwtJwksConfigMapClient {
             }
 
             @Override
+            public ApiResponse sendObservation(ApiCall call, byte[] body, Context caller) {
+              return operation.sendObservation(call, body, caller);
+            }
+
+            @Override
             public void close() {
               operation.close();
             }
@@ -93,11 +99,34 @@ public final class AccountJwtJwksConfigMapClient {
   /**
    * Reads only the fixed pre-created public ConfigMap after checking Account API identity and both
    * namespace incarnation pins. No list, create, delete, or Secret endpoint is available.
+   *
+   * <p>Kubernetes renews the projected token in place. A read that spans one renewal is discarded
+   * and repeated once from its first check, so no result combines two tokens.
    */
   public ConfigMapSnapshot observe() {
+    Context caller = Context.current();
+    try {
+      return observeOnce(caller);
+    } catch (BearerRenewedException renewed) {
+      return observeOnce(caller);
+    }
+  }
+
+  private ConfigMapSnapshot observeOnce(Context caller) {
+    requireObservationActive(caller);
     try (ApiSession operation = beginOperation()) {
-      verifyEnvironment(operation);
-      return readConfigMap(operation);
+      verifyEnvironment(operation, caller);
+      ConfigMapSnapshot observed = readConfigMap(operation, caller);
+      requireObservationActive(caller);
+      return observed;
+    }
+  }
+
+  private static void requireObservationActive(Context caller) {
+    if (Thread.currentThread().isInterrupted()
+        || caller.isCancelled()
+        || (caller.getDeadline() != null && caller.getDeadline().isExpired())) {
+      throw new ApiFailureException(0);
     }
   }
 
@@ -297,7 +326,11 @@ public final class AccountJwtJwksConfigMapClient {
   }
 
   private ConfigMapSnapshot readConfigMap(ApiSession operation) {
-    ApiResponse response = send(operation, ApiCall.READ_JWKS_CONFIG_MAP, null);
+    return readConfigMap(operation, null);
+  }
+
+  private ConfigMapSnapshot readConfigMap(ApiSession operation, Context caller) {
+    ApiResponse response = send(operation, ApiCall.READ_JWKS_CONFIG_MAP, null, caller);
     if (response.statusCode() == 404) {
       throw new ResourceMissingException();
     }
@@ -308,9 +341,14 @@ public final class AccountJwtJwksConfigMapClient {
   }
 
   private void verifyEnvironment(ApiSession operation) {
+    verifyEnvironment(operation, null);
+  }
+
+  private void verifyEnvironment(ApiSession operation, Context caller) {
     ParsedBinding binding = operation.binding();
     ApiResponse selfReview =
-        send(operation, ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL, SELF_SUBJECT_REVIEW_REQUEST);
+        send(
+            operation, ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL, SELF_SUBJECT_REVIEW_REQUEST, caller);
     if (selfReview.statusCode() == 408
         || selfReview.statusCode() == 429
         || (selfReview.statusCode() >= 500 && selfReview.statusCode() < 600)) {
@@ -322,11 +360,11 @@ public final class AccountJwtJwksConfigMapClient {
       throw new BindingRejectedException();
     }
     verifyNamespace(
-        send(operation, ApiCall.READ_KUBE_SYSTEM_NAMESPACE, null),
+        send(operation, ApiCall.READ_KUBE_SYSTEM_NAMESPACE, null, caller),
         "kube-system",
         binding.expectedClusterIncarnationUid());
     verifyNamespace(
-        send(operation, ApiCall.READ_TARGET_NAMESPACE, null),
+        send(operation, ApiCall.READ_TARGET_NAMESPACE, null, caller),
         binding.namespace(),
         binding.expectedNamespaceUid());
   }
@@ -426,9 +464,13 @@ public final class AccountJwtJwksConfigMapClient {
     }
   }
 
-  private ApiResponse send(ApiSession operation, ApiCall call, byte[] body) {
+  private ApiResponse send(ApiSession operation, ApiCall call, byte[] body, Context caller) {
     try {
-      return operation.send(call, body);
+      if (caller == null) return operation.send(call, body);
+      requireObservationActive(caller);
+      return operation.sendObservation(call, body, caller);
+    } catch (AccountJwtJwksApiBinding.BearerRenewedException ex) {
+      throw new BearerRenewedException();
     } catch (AccountJwtJwksApiBinding.BindingRejectedException ex) {
       throw new BindingRejectedException();
     } catch (AccountJwtJwksApiBinding.ApiTransportException ex) {
@@ -611,6 +653,10 @@ public final class AccountJwtJwksConfigMapClient {
 
     ApiResponse send(ApiCall call, byte[] body);
 
+    default ApiResponse sendObservation(ApiCall call, byte[] body, Context caller) {
+      return send(call, body);
+    }
+
     @Override
     void close();
   }
@@ -701,4 +747,6 @@ public final class AccountJwtJwksConfigMapClient {
       super("Account public JWKS API binding or identity was rejected");
     }
   }
+
+  private static final class BearerRenewedException extends BindingRejectedException {}
 }

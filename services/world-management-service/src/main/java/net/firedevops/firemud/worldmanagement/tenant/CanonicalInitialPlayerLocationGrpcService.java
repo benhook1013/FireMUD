@@ -65,7 +65,8 @@ public final class CanonicalInitialPlayerLocationGrpcService
     } catch (WorldCanonicalInitialPlayerLocationRepository.OperationBindingConflictException
         | WorldCanonicalInitialPlayerLocationRepository.InvalidInitialLocationEvidenceException
         | WorldCanonicalInitialPlayerLocationRepository.InvalidInitialLocationReadbackException
-        | WorldCanonicalInitialAdmissionHoldRepository.InvalidHoldEvidenceException rejected) {
+        | WorldCanonicalInitialAdmissionHoldRepository.InvalidHoldEvidenceException
+        | WorldRuntimeInstallationRegistry.RegistryUnavailableException rejected) {
       fail(
           responseObserver,
           Status.FAILED_PRECONDITION,
