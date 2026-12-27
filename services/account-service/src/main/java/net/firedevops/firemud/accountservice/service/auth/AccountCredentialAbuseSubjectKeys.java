@@ -59,12 +59,25 @@ public final class AccountCredentialAbuseSubjectKeys {
 
   /** Maps a presented candidate, without looking up whether an Account exists. */
   public Subject candidate(String candidate, long window) {
+    return candidate(candidate, window, false);
+  }
+
+  /** Player sign-in also accepts the raw legacy usernames that Account can store. */
+  Subject playerCandidate(String candidate, long window) {
+    return candidate(candidate, window, true);
+  }
+
+  private Subject candidate(String candidate, long window, boolean allowStoredUsernameControls) {
     if (candidate == null || candidate.length() > 254 || hasUnsupportedCandidateEncoding(candidate))
       throw invalid();
     String canonical;
     try {
       canonical = EmailCanonicalization.normalize(candidate);
     } catch (IllegalArgumentException malformed) {
+      throw invalid();
+    }
+    if (!allowStoredUsernameControls
+        && canonical.chars().anyMatch(value -> value != '\t' && Character.isISOControl(value))) {
       throw invalid();
     }
     byte[] encoded = utf8(canonical);
@@ -76,8 +89,7 @@ public final class AccountCredentialAbuseSubjectKeys {
   }
 
   /**
-   * Account stores nonblank usernames as PostgreSQL text; only NUL and invalid UTF-16 cannot be
-   * represented.
+   * Account stores usernames as PostgreSQL text; only NUL and invalid UTF-16 cannot be represented.
    */
   static boolean hasUnsupportedCandidateEncoding(String candidate) {
     return candidate.indexOf('\0') >= 0
