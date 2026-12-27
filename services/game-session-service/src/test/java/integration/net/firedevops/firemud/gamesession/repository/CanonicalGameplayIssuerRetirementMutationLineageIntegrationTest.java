@@ -77,6 +77,7 @@ class CanonicalGameplayIssuerRetirementMutationLineageIntegrationTest
       holder.setAutoCommit(false);
 
       var clockReads = new java.util.concurrent.atomic.AtomicInteger();
+      var clockToBlock = new java.util.concurrent.atomic.AtomicInteger(3);
       var listener =
           new org.jooq.impl.DefaultExecuteListener() {
             @Override
@@ -86,9 +87,9 @@ class CanonicalGameplayIssuerRetirementMutationLineageIntegrationTest
                   || !sql.contains(
                       "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock")
                   || !sql.contains("FOR UPDATE")
-                  || clockReads.incrementAndGet() != 3) return;
-              // The first two reads resolve the original source and owner; deliberately block
-              // the third clock acquisition, which belongs to actual preparation.
+                  || clockReads.incrementAndGet() != clockToBlock.get()) return;
+              // Preparation resolves two source reads first; projection owns a separate
+              // transaction and acquires the clock on its first read.
               DSL.using(holder, SQLDialect.POSTGRES)
                   .execute(
                       "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
@@ -118,11 +119,25 @@ class CanonicalGameplayIssuerRetirementMutationLineageIntegrationTest
       holder.rollback();
       // The original intent remains retryable, with no new state written by the failed call.
       var release = fixture.prepareIssuerRelease();
+      // Release preparation's transaction-local limit cannot protect this separate projection.
+      clockReads.set(0);
+      clockToBlock.set(1);
+      var projection =
+          new CanonicalGameplayIssuerBindingLocalProjectionRepository(
+              observed, fixture.currentIssuerSource());
+      assertThatThrownBy(() -> projection.readPreparedPartitionWork(release.originalSource()))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> assertThat(failure.sqlState()).isEqualTo("55P03"));
+      assertThat(clockReads.get()).isEqualTo(1);
+      holder.rollback();
+      clockToBlock.set(0);
       var releaseReadback = fixture.projectIssuerRelease(release);
       assertThat(releaseOwner.completeWithReadback(release, releaseReadback).status())
           .isEqualTo(CanonicalGameplayIssuerBindingLocalReleaseOperation.Status.RELEASED);
 
       clockReads.set(0);
+      clockToBlock.set(3);
       var retirementOwner =
           new CanonicalGameplayIssuerBindingLocalRetirementOperationRepository(
               observed, fixture.currentIssuerSource());

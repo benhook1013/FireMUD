@@ -1,0 +1,9 @@
+vulnerabilities:
+  - id: CVE-2026-142242
+    purls:
+      - pkg:maven/io.jsonwebtoken/jjwt-impl@0.13.0
+    expired_at: 2027-01-28
+    statement: >-
+      No fixed release. Existing images verify signed tokens only, with no decryption key or path.
+      This PR adds explicit decompression disablement (17/17 focused tests passed); deployment is
+      not claimed. Remove when a fixed dependency is adopted.

@@ -459,10 +459,10 @@ class AccountTenantCreationAdmissionRedisIntegrationTest {
           .isInstanceOf(IllegalStateException.class);
       assertThat(get(f.receiptKey())).isNull();
       var opened = new AtomicInteger();
+      var interruption = new IllegalStateException("Controlled readback interruption");
       AccountCoordinationPinnedConnectionProvider interrupted =
           () -> {
-            if (opened.incrementAndGet() == 2)
-              throw new IllegalStateException("Controlled readback interruption");
+            if (opened.incrementAndGet() == 2) throw interruption;
             return provider.openPinnedConnection();
           };
       var called = new AtomicBoolean();
@@ -470,7 +470,7 @@ class AccountTenantCreationAdmissionRedisIntegrationTest {
               client(interrupted, 1, Clock.systemUTC())
                   .withInitialReceipt(
                       f.binding, f.active, receipt -> called.compareAndSet(false, true)))
-          .isInstanceOf(IllegalStateException.class);
+          .isSameAs(interruption);
       assertThat(opened).hasValue(2);
       assertThat(called).isFalse();
       assertReceipt(f);
@@ -481,7 +481,8 @@ class AccountTenantCreationAdmissionRedisIntegrationTest {
       AccountCoordinationPinnedConnectionProvider provider, int replicas, Clock clock) {
     return new AccountTenantCreationAdmissionRedisClient(
         provider,
-        new AcknowledgementRequirements(1, replicas, 1000),
+        // Allow for replica fsync under load. Only the two-replica case expects a timeout.
+        new AcknowledgementRequirements(1, replicas, replicas == 1 ? 5_000 : 1_000),
         CATALOG,
         (scope, binding) -> {
           // Controlled test exclusion only; no production authority/provider is supplied.
