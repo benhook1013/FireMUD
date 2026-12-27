@@ -122,6 +122,33 @@ class CanonicalGameplayAdmittedTeardownLockIntegrationTest {
         assertThat(sql.fetchSingle("SHOW lock_timeout").get(0, String.class)).isEqualTo("0");
       }
       holder.rollback();
+
+      // The physical Redis teardown owners load these exact topology mappings before any Redis
+      // call. A held inventory clock must also fail their own SQL transaction within five seconds.
+      DSL.using(holder, SQLDialect.POSTGRES)
+          .execute(
+              "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
+                  + " WHERE singleton_id=1 FOR UPDATE");
+      var tags = new CanonicalGameplayTenantGameplayTagRepository(sql, "playable-dev", 1);
+      UUID settlement = UUID.randomUUID();
+      for (Runnable operation :
+          java.util.List.<Runnable>of(
+              () -> tags.assignmentForRetainedCapacityExecution(blocked),
+              () -> tags.assignmentForSettledAdmission(blocked, settlement))) {
+        assertThatThrownBy(operation::run)
+            .isInstanceOfSatisfying(
+                DataAccessException.class,
+                failure -> assertThat(failure.sqlState()).isEqualTo("55P03"));
+        assertThat(sql.fetchSingle("SHOW lock_timeout").get(0, String.class)).isEqualTo("0");
+      }
+      holder.rollback();
+      assertThat(
+              unrelated
+                  .fetchSingle(
+                      "SELECT inventory_revision FROM game_session_canonical_binding_inventory_clock"
+                          + " WHERE singleton_id=1 FOR UPDATE")
+                  .get(0, Integer.class))
+          .isZero();
     }
   }
 }
