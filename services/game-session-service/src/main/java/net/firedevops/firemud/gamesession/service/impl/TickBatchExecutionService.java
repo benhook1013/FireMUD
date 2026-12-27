@@ -372,6 +372,7 @@ final class TickBatchExecutionService {
 
   void markBatchManifestMismatch(
       TickBatch batch, List<TickQueuedCommandEnvelope> entries, String actualManifestDigest) {
+    requireNoEntityDispatch(batch);
     Instant now = Instant.now();
     String failureMessage =
         truncate(
@@ -403,6 +404,7 @@ final class TickBatchExecutionService {
 
   void markBatchIncompatibleReplay(
       TickBatch batch, List<TickQueuedCommandEnvelope> entries, String failureMessage) {
+    requireNoEntityDispatch(batch);
     Instant now = Instant.now();
     String message = truncate(failureMessage, 500);
     batch.setStatus("ABANDONED");
@@ -540,29 +542,30 @@ final class TickBatchExecutionService {
       markRemoteFollowupBatchAbandoned(batch, failureCode, failureMessage);
       return;
     }
+    if (wasDrained) {
+      abandonDrainedBatch(batch, failureCode, failureMessage, tickLease);
+      return;
+    }
+    requireNoEntityDispatch(batch);
     batch.setStatus("ABANDONED");
     batch.setCompletedAt(now);
     batch.setFailureCode(failureCode);
     batch.setFailureMessage(truncate(failureMessage, 500));
     tickBatchRepository.save(batch);
-    if (wasDrained) {
-      requeueRemainingDrainedEffects(batch, now, failureCode, failureMessage, tickLease);
-    } else {
-      updateEffectStatuses(batch.getTickBatchId(), "ABANDONED", now, failureCode, failureMessage);
-      updateGameplayCommands(
-          batch.getTenantId(),
-          batch.getGameInstanceId(),
-          batch.getRegionId(),
-          batch.getRegionEpoch(),
-          entries,
-          "RETRY_QUEUED",
-          "PENDING",
-          now,
-          failureCode,
-          failureMessage,
-          false);
-      recordRequeuedActions(batch.getTenantId(), batch.getGameInstanceId(), entries);
-    }
+    updateEffectStatuses(batch.getTickBatchId(), "ABANDONED", now, failureCode, failureMessage);
+    updateGameplayCommands(
+        batch.getTenantId(),
+        batch.getGameInstanceId(),
+        batch.getRegionId(),
+        batch.getRegionEpoch(),
+        entries,
+        "RETRY_QUEUED",
+        "PENDING",
+        now,
+        failureCode,
+        failureMessage,
+        false);
+    recordRequeuedActions(batch.getTenantId(), batch.getGameInstanceId(), entries);
     remoteFollowupDrainService.releaseClaimedFollowups(
         batch.getTickBatchId(), failureCode, failureMessage);
     logger.warn(
@@ -621,14 +624,13 @@ final class TickBatchExecutionService {
         if (isRemoteFollowupBatch(batch)) {
           markRemoteFollowupBatchAbandoned(batch, "STALE_EXECUTOR_FENCE", ex.getMessage());
         } else {
-          abandonStaleDrainedBatch(batch, ex.getMessage(), tickLease);
+          abandonDrainedBatch(batch, "STALE_EXECUTOR_FENCE", ex.getMessage(), tickLease);
         }
         continue;
       }
       requireCompleteEffectSet(batch);
       List<TickEffect> drainedEffects =
-          tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc(
-              batch.getTickBatchId(), "DRAINED");
+          tickEffectRepository.findUnfinishedByTickBatchId(batch.getTickBatchId());
       if (drainedEffects.isEmpty()) {
         batch.setStatus("APPLIED");
         tickBatchRepository.save(batch);
@@ -642,14 +644,12 @@ final class TickBatchExecutionService {
           if (isRemoteFollowupBatch(batch)) {
             markRemoteFollowupBatchAbandoned(batch, "STALE_EXECUTOR_FENCE", ex.getMessage());
           } else {
-            abandonStaleDrainedBatch(batch, ex.getMessage(), tickLease);
+            abandonDrainedBatch(batch, "STALE_EXECUTOR_FENCE", ex.getMessage(), tickLease);
           }
           continue batchLoop;
         }
       }
-      if (tickEffectRepository
-          .findByTickBatchIdAndStatusOrderByIdAsc(batch.getTickBatchId(), "DRAINED")
-          .isEmpty()) {
+      if (tickEffectRepository.findUnfinishedByTickBatchId(batch.getTickBatchId()).isEmpty()) {
         batch.setStatus("APPLIED");
         tickBatchRepository.save(batch);
       }
@@ -676,40 +676,48 @@ final class TickBatchExecutionService {
     return Optional.of(status);
   }
 
-  private void abandonStaleDrainedBatch(
-      TickBatch batch, String failureMessage, TickQueueControlService.QueueLockLease tickLease) {
-    if (isRemoteFollowupBatch(batch)) {
-      markRemoteFollowupBatchAbandoned(batch, "STALE_EXECUTOR_FENCE", failureMessage);
-      return;
-    }
-    Instant now = Instant.now();
-    List<GameplayCommand> commands =
-        requeueRemainingDrainedEffects(
-            batch, now, "STALE_EXECUTOR_FENCE", failureMessage, tickLease);
-    remoteFollowupDrainService.releaseClaimedFollowups(
-        batch.getTickBatchId(), "STALE_EXECUTOR_FENCE", failureMessage);
-    batch.setStatus("ABANDONED");
-    batch.setCompletedAt(now);
-    batch.setFailureCode("STALE_EXECUTOR_FENCE");
-    batch.setFailureMessage(truncate(failureMessage, 500));
-    tickBatchRepository.save(batch);
-    logger.warn(
-        "Abandoned stale drained tick batch tickBatchId={} tenantId={} gameInstanceId={} requeuedCommands={}",
-        batch.getTickBatchId(),
-        batch.getTenantId(),
-        batch.getGameInstanceId(),
-        commands.size());
+  private void abandonDrainedBatch(
+      TickBatch batch,
+      String failureCode,
+      String failureMessage,
+      TickQueueControlService.QueueLockLease tickLease) {
+    transactionOperations.executeWithoutResult(status -> {
+      Instant now = Instant.now();
+      List<TickEffect> unfinished =
+          tickEffectRepository.lockUnfinishedByTickBatchId(batch.getTickBatchId());
+      List<TickEffect> safeToRequeue =
+          unfinished.stream().filter(effect -> !effect.entityDispatched()).toList();
+      requeueRemainingDrainedEffects(
+          batch, safeToRequeue, now, failureCode, failureMessage, tickLease);
+      if (safeToRequeue.size() != unfinished.size()) {
+        // The original owner may have lost the reply after Entity committed.
+        return;
+      }
+      remoteFollowupDrainService.releaseClaimedFollowups(
+          batch.getTickBatchId(), failureCode, failureMessage);
+      batch.setStatus("ABANDONED");
+      batch.setCompletedAt(now);
+      batch.setFailureCode(failureCode);
+      batch.setFailureMessage(truncate(failureMessage, 500));
+      tickBatchRepository.save(batch);
+      logger.warn(
+          "Abandoned drained tick batch tickBatchId={} code={} requeuedEffects={}",
+          batch.getTickBatchId(),
+          failureCode,
+          safeToRequeue.size());
+    });
   }
 
-  private List<GameplayCommand> requeueRemainingDrainedEffects(
+  private void requeueRemainingDrainedEffects(
       TickBatch batch,
+      List<TickEffect> drainedEffects,
       Instant now,
       String failureCode,
       String failureMessage,
       TickQueueControlService.QueueLockLease tickLease) {
-    List<TickEffect> drainedEffects =
-        tickEffectRepository.findByTickBatchIdAndStatusOrderByIdAsc(
-            batch.getTickBatchId(), "DRAINED");
+    if (drainedEffects.isEmpty()) {
+      return;
+    }
     List<GameplayCommand> commands = loadCommandsForEffects(batch, drainedEffects);
     requeueCommands(batch.getTenantId(), batch.getGameInstanceId(), commands, tickLease);
     for (TickEffect effect : drainedEffects) {
@@ -718,9 +726,7 @@ final class TickBatchExecutionService {
       effect.setFailureCode(failureCode);
       effect.setFailureMessage(truncate(failureMessage, 500));
     }
-    if (!drainedEffects.isEmpty()) {
-      tickEffectRepository.saveAll(drainedEffects);
-    }
+    tickEffectRepository.saveAll(drainedEffects);
     for (GameplayCommand command : commands) {
       command.setExecutionOutcome("RETRY_QUEUED");
       stampQueueSource(command, "RETRY_QUEUED", null, 0);
@@ -734,7 +740,6 @@ final class TickBatchExecutionService {
       gameplayCommandRepository.saveAll(commands);
     }
     recordRequeuedCommands(commands);
-    return commands;
   }
 
   private boolean isRemoteFollowupBatch(TickBatch batch) {
@@ -906,6 +911,29 @@ final class TickBatchExecutionService {
     }
     DurableGameplayCommandExecutionService.DurableGameplayCommandExecutionResult applied =
         result.orElseThrow();
+    if ("PENDING".equals(applied.gameplayResult())) {
+      return;
+    }
+    if (effect.entityDispatched()) {
+      // The effect and its command must either both finish or both remain replayable.
+      transactionOperations.executeWithoutResult(status -> {
+        Instant now = Instant.now();
+        tickEffectRepository.finishEntityDispatch(
+            effect,
+            applied.effectStatus(),
+            now,
+            applied.failureCode(),
+            truncate(applied.failureMessage(), 500));
+        finishCommand(
+            command,
+            applied.commandExecutionOutcome(),
+            applied.gameplayResult(),
+            now,
+            applied.failureCode(),
+            applied.failureMessage());
+      });
+      return;
+    }
     markEffectTerminal(
         batch,
         effect,
@@ -924,6 +952,11 @@ final class TickBatchExecutionService {
       String gameplayResult,
       String failureCode,
       String failureMessage) {
+    // Only finishEntityDispatch may settle a previously dispatched effect. A missing command,
+    // failed fence or changed route supplies no evidence about the participant's outcome.
+    if (effect.entityDispatched()) {
+      return;
+    }
     Instant now = Instant.now();
     effect.setStatus(effectStatus);
     effect.setCompletedAt(now);
@@ -936,21 +969,43 @@ final class TickBatchExecutionService {
     gameplayCommandRepository
         .findByTenantIdAndGameInstanceIdAndCommandId(
             batch.getTenantId(), batch.getGameInstanceId(), effect.getCommandId())
-        .ifPresent(command -> {
-          command.setExecutionOutcome(commandExecutionOutcome);
-          command.setGameplayResult(gameplayResult);
-          command.setCompletedAt(now);
-          command.setLastAttemptAt(now);
-          command.setFailureCode(failureCode);
-          command.setFailureMessage(truncate(failureMessage, 500));
-          gameplayCommandRepository.save(command);
-        });
+        .ifPresent(command ->
+            finishCommand(
+                command,
+                commandExecutionOutcome,
+                gameplayResult,
+                now,
+                failureCode,
+                failureMessage));
+  }
+
+  private void finishCommand(
+      GameplayCommand command,
+      String outcome,
+      String result,
+      Instant now,
+      String failureCode,
+      String failureMessage) {
+    command.setExecutionOutcome(outcome);
+    command.setGameplayResult(result);
+    command.setCompletedAt(now);
+    command.setLastAttemptAt(now);
+    command.setFailureCode(failureCode);
+    command.setFailureMessage(truncate(failureMessage, 500));
+    gameplayCommandRepository.save(command);
   }
 
   private void markEffectRetryable(TickEffect effect, String failureCode, String failureMessage) {
     effect.setFailureCode(failureCode);
     effect.setFailureMessage(truncate(failureMessage, 500));
     tickEffectRepository.save(effect);
+  }
+
+  private void requireNoEntityDispatch(TickBatch batch) {
+    if (tickEffectRepository.findByTickBatchId(batch.getTickBatchId()).stream()
+        .anyMatch(TickEffect::entityDispatched)) {
+      throw new IllegalStateException("Cannot replace a batch with an unresolved Entity dispatch");
+    }
   }
 
   private void updateEffectStatuses(
@@ -964,6 +1019,9 @@ final class TickBatchExecutionService {
       return;
     }
     for (TickEffect effect : effects) {
+      if (effect.entityDispatched()) {
+        throw new IllegalStateException("Cannot overwrite an unresolved Entity dispatch");
+      }
       effect.setStatus(status);
       effect.setCompletedAt(completedAt);
       effect.setFailureCode(failureCode);

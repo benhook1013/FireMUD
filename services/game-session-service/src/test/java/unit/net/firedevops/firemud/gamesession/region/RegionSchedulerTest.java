@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.region;
 
 import static net.firedevops.firemud.common.command.RegionCommandExamples.NORTH;
 import static net.firedevops.firemud.common.command.RegionCommandExamples.REGION;
+import static net.firedevops.firemud.common.command.RegionCommandExamples.SEVEN;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -216,6 +217,8 @@ class RegionSchedulerTest {
           return new Installed(-1, Optional.empty());
         });
     var serving = new java.util.concurrent.CopyOnWriteArrayList<RegionOwner>();
+    when(recovery.targets())
+        .thenAnswer(i -> List.of(new Target(REGION, 1, Optional.of(installed.getLast()), 250)));
     doAnswer(i -> serving.add(i.getArgument(0))).when(lease).activated(any());
     try (var scheduler = clock(250)) {
       scheduler.reconcile(List.of(target(REGION, 250)));
@@ -224,7 +227,7 @@ class RegionSchedulerTest {
       scheduler.reconcile(List.of(new Target(REGION, 1, Optional.of(first), 250)));
       verify(lease, never()).retire();
       // Its lease is still good, but a successor closed the region and was never heard of again.
-      var closing = List.of(new Target(REGION, 1, Optional.of(first), 250, true));
+      var closing = List.of(new Target(REGION, 1, Optional.of(first), 250, true, false));
       pulseUntil(
           scheduler,
           () -> {
@@ -535,6 +538,16 @@ class RegionSchedulerTest {
       scheduler.reconcile(List.of(target(REGION, 100)));
       scheduler.pulse();
       verify(leases, never()).acquire(any(), anyLong(), anyLong());
+    }
+
+    try (var scheduler = clock(100)) {
+      var prior = new Target(REGION, 1, Optional.of(SEVEN), 250);
+      for (int pass = 0; pass < 2; pass++) {
+        scheduler.reconcile(List.of(prior));
+        scheduler.pulse();
+      }
+      verify(leases, after(50).never()).acquire(any(), anyLong(), anyLong());
+      verify(recovery, never()).install(any(), any(), anyString());
     }
   }
 }
