@@ -1,0 +1,231 @@
+package net.firedevops.firemud.gamesession.region;
+
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.Deadline;
+import io.grpc.Status;
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import net.firedevops.firemud.common.command.CommandTransitions;
+import net.firedevops.firemud.common.command.CommandTransitions.LookDecision;
+import net.firedevops.firemud.common.command.CommandTransitions.PrecedingStep;
+import net.firedevops.firemud.common.command.CommandTransitions.Step;
+import net.firedevops.firemud.common.command.RegionLookEvidence;
+import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
+import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
+import net.firedevops.firemud.gamesession.client.RegionLookClient;
+import net.firedevops.firemud.gamesession.command.text.LookTextRenderer;
+import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
+import net.firedevops.firemud.gamesession.v1.CommandHolder;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import net.firedevops.firemud.gamesession.v1.LookFloor;
+import net.firedevops.firemud.gamesession.v1.LookRead;
+import net.firedevops.firemud.gamesession.v1.LookWorkSpan;
+import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
+import org.jooq.DSLContext;
+
+/** One LOOK attempt. The connection retries WAIT on a save or finish, outside the input reader. */
+public final class RegionPlayerLook {
+  // Each attempt runs on a virtual thread. Wait for its world before borrowing server capacity.
+  private final Semaphore server = new Semaphore(64, true);
+  private final ConcurrentHashMap<String, Semaphore> worlds = new ConcurrentHashMap<>();
+  private final DSLContext dsl;
+  private final RegionLookClient logic;
+  private final LookTextRenderer renderer = new LookTextRenderer();
+
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "Injected database context and LOOK client")
+  public RegionPlayerLook(DSLContext dsl, RegionLookClient logic) {
+    this.dsl = Objects.requireNonNull(dsl);
+    this.logic = Objects.requireNonNull(logic);
+  }
+
+  /** Captured from PLAY and the original connection. Only the room hint changes on a retry. */
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Immutable player and holder protobufs")
+  public record Target(
+      PlayerExecutionContext player,
+      CommandHolder holder,
+      String server,
+      UUID regionId,
+      long epoch,
+      long lastStepSequence) {
+    public Target {
+      if (!player.getSessionId().equals(holder.getSessionId())
+          || !holder.getBindingGeneration().matches("[1-9][0-9]*")
+          || holder.getFrontEndGeneration() <= 0
+          || server.isBlank()
+          || epoch <= 0
+          || lastStepSequence < 0) {
+        throw new IllegalArgumentException("Invalid LOOK binding");
+      }
+    }
+  }
+
+  public sealed interface Outcome permits Pending, View {}
+
+  public enum Pending implements Outcome {
+    WAIT,
+    STEP_UNDER_WAY,
+    STOPPED
+  }
+
+  public record View(long room, PlayerOutput output) implements Outcome {}
+
+  public Outcome attempt(
+      Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
+    var world =
+        worlds.computeIfAbsent(
+            target.player().getGameInstanceId(), ignored -> new Semaphore(16, true));
+    acquire(world, deadline);
+    try {
+      acquire(server, deadline);
+      try {
+        return resolve(target, room, locale, deadline, stillServed);
+      } finally {
+        server.release();
+      }
+    } finally {
+      world.release();
+    }
+  }
+
+  private static void acquire(Semaphore slots, Deadline deadline) {
+    try {
+      if (!slots.tryAcquire(deadline.timeRemaining(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS))
+        throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw Status.CANCELLED.asRuntimeException();
+    }
+  }
+
+  private Outcome resolve(
+      Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
+    if (!stillServed.getAsBoolean()) return Pending.STOPPED;
+    var player = target.player();
+    var holder = target.holder();
+    // Saved steps survive transfer, but the sequence restarts on the new binding. Only
+    // steps from this binding can have been typed after this LOOK.
+    var row =
+        dsl.resultQuery(
+                """
+                SELECT r.state, r.last_tick, r.world_work_tick, r.entity_work_tick, a.last_settled_sequence,
+                       prior.sealed, prior.first_step
+                FROM gs_command_region r
+                JOIN gs_command_actor a USING (tenant_id, game_instance_id, region_id, region_epoch)
+                JOIN gs_command_session s ON s.tenant_id = a.tenant_id AND s.game_instance_id = a.game_instance_id
+                  AND s.namespace_id = a.namespace_id AND s.actor_id = a.actor_id
+                  AND s.binding_generation = a.open_binding_generation
+                CROSS JOIN LATERAL (
+                  SELECT bool_or(c.state = 'IN_BATCH') AS sealed,
+                         min(c.first_tick) FILTER (WHERE c.state = 'WAITING') AS first_step
+                  FROM gs_region_command c
+                  WHERE c.tenant_id = a.tenant_id AND c.game_instance_id = a.game_instance_id
+                    AND c.region_id = a.region_id AND c.region_epoch = a.region_epoch
+                    AND c.namespace_id = a.namespace_id AND c.actor_id = a.actor_id
+                    AND c.source_kind = 'PLAYER' AND c.is_step AND c.depends_on_place
+                    AND (c.state = 'WAITING' OR c.batch_id = r.open_batch_id)
+                    AND (c.session_id <> s.session_id OR c.binding_generation <> s.binding_generation
+                      OR c.front_end_generation <> s.front_end_generation OR c.session_sequence <= ?)
+                ) prior
+                WHERE r.tenant_id = ? AND r.game_instance_id = ? AND r.region_id = ? AND r.region_epoch = ?
+                  AND a.namespace_id = ? AND a.actor_id = ?
+                  AND s.subject_id = ? AND s.session_id = ? AND s.binding_generation = ?
+                  AND s.connection_server = ? AND s.front_end_generation = ? AND s.end_reason IS NULL
+                """,
+                target.lastStepSequence(),
+                UUID.fromString(player.getTenantId()),
+                UUID.fromString(player.getGameInstanceId()),
+                target.regionId(),
+                target.epoch(),
+                UUID.fromString(player.getPlayableStateNamespaceId()),
+                UUID.fromString(player.getCharacterId()),
+                UUID.fromString(player.getAccountId()),
+                UUID.fromString(holder.getSessionId()),
+                new BigInteger(holder.getBindingGeneration()),
+                target.server(),
+                holder.getFrontEndGeneration())
+            .queryTimeout(1)
+            .fetchOne();
+    if (row == null || !stillServed.getAsBoolean()) return Pending.STOPPED;
+    if (!"ACTIVE".equals(row.get("state", String.class)))
+      throw Status.UNAVAILABLE.asRuntimeException();
+    long tick = row.get("last_tick", Long.class);
+    var steps = new ArrayList<PrecedingStep>(3);
+    if (row.get("last_settled_sequence", Long.class) < target.lastStepSequence()) {
+      steps.add(new PrecedingStep(Step.UNSAVED, 0));
+    }
+    if (Boolean.TRUE.equals(row.get("sealed", Boolean.class))) {
+      steps.add(new PrecedingStep(Step.SEALED, 0));
+    }
+    Long first = row.get("first_step", Long.class);
+    if (first != null) steps.add(new PrecedingStep(Step.WAITING, first));
+    LookDecision decision =
+        CommandTransitions.look(steps, Math.incrementExact(tick), deadline.isExpired());
+    if (decision == LookDecision.WAIT) return Pending.WAIT;
+    if (decision == LookDecision.STEP_UNDER_WAY) return Pending.STEP_UNDER_WAY;
+    if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+
+    var floor =
+        LookFloor.newBuilder()
+            .setRegion(
+                CommandRegion.newBuilder()
+                    .setTenantId(player.getTenantId())
+                    .setGameInstanceId(player.getGameInstanceId())
+                    .setRegionId(target.regionId().toString()))
+            .setRegionEpoch(target.epoch())
+            .setCommittedTick(tick)
+            .setRoomInstanceId(room)
+            .build();
+    var request =
+        ResolveRegionLookRequest.newBuilder()
+            .setPlayer(player)
+            .setFloor(floor)
+            .setWorld(span(row.get("world_work_tick", Long.class), tick))
+            .setEntity(span(row.get("entity_work_tick", Long.class), tick))
+            .setPreferredLocale(locale)
+            .build();
+    var response = logic.look(request, deadline);
+    if (!stillServed.getAsBoolean()) return Pending.STOPPED;
+    if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    return view(request, response);
+  }
+
+  private static LookWorkSpan span(long work, long tick) {
+    return LookWorkSpan.newBuilder().setLastWorkTick(work).setNoLaterWorkThroughTick(tick).build();
+  }
+
+  private View view(ResolveRegionLookRequest request, ResolveRegionLookResponse response) {
+    var look = response.getLook();
+    var room = look.getRoomInstance();
+    // Game Logic may have followed one World correction. No other floor field may change.
+    long actual = response.getWorld().getFloor().getRoomInstanceId();
+    var corrected = request.getFloor().toBuilder().setRoomInstanceId(actual).build();
+    var read = LookRead.newBuilder().setFloor(corrected).setPlayer(request.getPlayer());
+    RegionLookEvidence.requireProof(read.setWork(request.getWorld()).build(), response.getWorld());
+    RegionLookEvidence.requireProof(
+        read.setWork(request.getEntity()).build(), response.getEntity());
+    if (!response.getUnknownFields().asMap().isEmpty()
+        || !look.getUnknownFields().asMap().isEmpty()
+        || look.hasError()
+        || !room.getUnknownFields().asMap().isEmpty()
+        || !room.getTenantId().equals(request.getPlayer().getTenantId())
+        || !room.getGameInstanceId().equals(request.getPlayer().getGameInstanceId())
+        || !room.getRoomInstanceId().equals("R-" + actual)
+        || !look.getWorldSnapshotId().equals(response.getWorld().getComponentVersion())
+        || !look.getEntitySnapshotId().equals(response.getEntity().getComponentVersion())
+        || look.getLookSnapshotId().isBlank()
+        || look.getRoomName().isBlank()) {
+      throw Status.FAILED_PRECONDITION.asRuntimeException();
+    }
+    return new View(actual, renderer.toPlayerOutput(look));
+  }
+}

@@ -44,6 +44,14 @@ public class LookAggregationService {
 
   public LookResult project(RoomSnapshot snapshot, ListRoomEntitiesResponse entityResponse) {
     requireSameReadFence(snapshot, entityResponse);
+    LookResult result = project(snapshot, entityResponse, snapshot.getWorldSnapshotId());
+    LOG.debug("Rendered LOOK text:\n{}", renderer.render(result));
+    return result;
+  }
+
+  // The regional caller checks both component proofs before projection.
+  LookResult project(
+      RoomSnapshot snapshot, ListRoomEntitiesResponse entityResponse, String viewId) {
 
     LookResult.Builder builder =
         LookResult.newBuilder()
@@ -58,16 +66,14 @@ public class LookAggregationService {
             .setLongDescription(snapshot.getLongDescription())
             .setWorldSnapshotId(snapshot.getWorldSnapshotId())
             .setEntitySnapshotId(entityResponse.getEntitySnapshotId())
-            .setLookSnapshotId(snapshot.getWorldSnapshotId())
+            .setLookSnapshotId(viewId)
             .addAllRoomFlags(snapshot.getRoomFlagsList())
             .setAmbientState(toAmbientState(snapshot.getAmbientState()));
 
     snapshot.getExitsList().forEach(exit -> builder.addExits(toLookExit(exit)));
     entityResponse.getEntitiesList().stream().map(this::toRoomEntity).forEach(builder::addEntities);
 
-    LookResult result = builder.build();
-    LOG.debug("Rendered LOOK text:\n{}", renderer.render(result));
-    return result;
+    return builder.build();
   }
 
   private RoomSnapshot fetchSnapshot(LookRequest request) {
