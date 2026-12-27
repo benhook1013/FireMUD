@@ -53,9 +53,10 @@ final class CommandSql {
     // A lost connection, shutdown or lost commit reply can hide a committed transaction.
     if (state == null || state.startsWith("08") || state.startsWith("57P") || state.equals("40003"))
       return SealFailure.UNKNOWN;
-    if (state.startsWith("22") || state.startsWith("23") || state.equals("P0001"))
-      return SealFailure.STALL;
-    return SealFailure.RETRY;
+    return switch (state) {
+      case "55P03", "57014", "40001", "40P01" -> SealFailure.RETRY;
+      default -> SealFailure.STALL;
+    };
   }
 
   static String sqlState(Throwable failure) {

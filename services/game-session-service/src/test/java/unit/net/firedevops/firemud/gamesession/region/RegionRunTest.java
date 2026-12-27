@@ -777,7 +777,7 @@ final class RegionRunTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"23514", "22003", "P0001"})
+  @ValueSource(strings = {"23514", "22003", "P0001", "42P01"})
   void aPersistentSealViolationStallsWithoutReplanningOrFinishing(String sqlState) {
     doThrow(sql(sqlState)).when(db).seal(any(), any());
     var run = start(REGION);
