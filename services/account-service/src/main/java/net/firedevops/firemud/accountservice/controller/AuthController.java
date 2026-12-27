@@ -2,10 +2,8 @@ package net.firedevops.firemud.accountservice.controller;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import jakarta.validation.Valid;
-import java.sql.SQLException;
 import java.util.List;
 import java.util.function.Supplier;
-import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.accountservice.dto.AuthenticationResult;
 import net.firedevops.firemud.accountservice.dto.BootstrapCharacterDto;
 import net.firedevops.firemud.accountservice.dto.BootstrapRealmDto;
@@ -159,10 +157,11 @@ public class AuthController {
   @PostMapping("/complete-password-reset")
   public ResponseEntity<ApiResponse<Void>> completePasswordReset(
       @Valid @RequestBody CompletePasswordResetRequest request) {
-    signInLimits.bounded(() -> {
-      accountService.completePasswordReset(request);
-      return null;
-    });
+    HttpPasswordWork.retryLockContention(() ->
+        signInLimits.bounded(() -> {
+          accountService.completePasswordResetWithBoundedLockWait(request);
+          return null;
+        }));
     return ResponseEntity.ok(ApiResponse.success(null));
   }
 
@@ -189,22 +188,8 @@ public class AuthController {
 
   /** This listener authenticates no Gateway, so it takes no client address from a header. */
   private <T> T signIn(String name, Supplier<T> check) {
-    try {
-      return signInLimits.signIn(null, AccountCredentialAbuseService.Transport.HTTP, name, check);
-    } catch (org.jooq.exception.DataAccessException
-        | org.springframework.dao.DataAccessException failure) {
-      // The transactional service has already rolled back and the password permit was released.
-      // PostgreSQL lock contention is not a failed credential verification.
-      boolean lockUnavailable =
-          failure instanceof org.jooq.exception.DataAccessException jooq
-              ? "55P03".equals(jooq.sqlState())
-              : failure.getCause() instanceof SQLException sql && "55P03".equals(sql.getSQLState());
-      if (lockUnavailable) {
-        throw new AuthenticationException(
-            AuthenticationErrorCodes.RETRY_LATER, "Authentication must be retried later");
-      }
-      throw failure;
-    }
+    return HttpPasswordWork.retryLockContention(
+        () -> signInLimits.signIn(null, AccountCredentialAbuseService.Transport.HTTP, name, check));
   }
 
   private String extractBearerToken(String authorization) {
