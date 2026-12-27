@@ -618,6 +618,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var socket = mock(WebSocketSession.class);
     var sessions = mock(AuthenticatedDirectTextSessions.class);
     var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
+    when(connection.touch()).thenReturn(true);
     when(sessions.require(socket)).thenReturn(connection);
     when(connection.isOrdinaryTransport()).thenReturn(true);
     when(connection.beginCommand()).thenReturn(true);
