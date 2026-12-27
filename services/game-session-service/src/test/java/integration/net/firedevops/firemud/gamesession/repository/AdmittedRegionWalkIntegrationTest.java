@@ -12,6 +12,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
@@ -19,6 +20,7 @@ import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.presentation.LookViewOutput;
 import net.firedevops.firemud.gamesession.region.CommandHistory;
 import net.firedevops.firemud.gamesession.region.PostgresRegionCommands;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionPlayerCommands;
 import net.firedevops.firemud.gamesession.region.RegionRoster;
 import net.firedevops.firemud.gamesession.region.RegionScheduler;
@@ -155,7 +157,23 @@ class AdmittedRegionWalkIntegrationTest
                   admissions,
                   services.look(db),
                   1000);
-          var player = play.open(binding, realm, proof.requestId(), 10001L, () -> true);
+          var opening = new AtomicReference<Address>();
+          var player =
+              play.open(
+                  binding,
+                  realm,
+                  proof.requestId(),
+                  10001L,
+                  () -> true,
+                  address -> {
+                    assertThat(
+                            db.fetchOne(
+                                "select 1 from gs_command_session where session_id=?::uuid",
+                                address.holder().getSessionId()))
+                        .isNull();
+                    opening.set(address);
+                  });
+          assertThat(opening.get()).isEqualTo(player.address());
           look(player, "R-10001");
           assertThat(send(player, "west").commandResult().accepted()).isFalse();
           look(player, "R-10001");

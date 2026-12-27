@@ -296,7 +296,11 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
                     row.get("initialization_operation_id", UUID.class),
                     row.get("preparation_digest", String.class)))
             .collect(Collectors.toUnmodifiableSet()),
-        rows.stream().anyMatch(row -> row.get("redis_meta_digest") != null));
+        // A later start can prove the baseline even if the original writer lost its reply.
+        rows.stream()
+            .anyMatch(row ->
+                row.get("redis_meta_digest") != null
+                    || "STARTED".equals(row.get("timeline_preimage_state", String.class))));
   }
 
   Optional<TimelinePreparation> findTimelinePreparation(Source source) {

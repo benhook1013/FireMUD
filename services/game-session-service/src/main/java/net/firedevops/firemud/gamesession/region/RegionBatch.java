@@ -8,6 +8,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import net.firedevops.firemud.common.command.BatchTransitions;
 import net.firedevops.firemud.common.command.BatchTransitions.FinishedMember;
@@ -24,6 +25,7 @@ import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamesession.region.CommandCompletion.End;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Outcome;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
 import net.firedevops.firemud.gamesession.v1.PickedMove;
@@ -119,6 +121,7 @@ final class RegionBatch {
     var entity = ItemBatch.newBuilder().setTurn(turn).setBatchId(id);
     var included = new ArrayList<MovePlan>();
     var members = new ArrayList<Member>();
+    var listeners = RegionAudience.atSeal(tx, writer, plans.getPlansList());
     for (var plan : plans.getPlansList()) {
       var move = plan.getMove();
       var key = move.getCommandId();
@@ -146,7 +149,7 @@ final class RegionBatch {
       if (move.hasAction()) {
         var saved =
             plan.toBuilder().setMove(PickedMove.newBuilder().setPlace(move.getPlace())).build();
-        action = Base64.getEncoder().encodeToString(saved.toByteArray());
+        action = Base64.getEncoder().encodeToString(RegionAudience.encode(saved, listeners));
       }
       members.add(
           new Member(
@@ -248,7 +251,7 @@ final class RegionBatch {
     return candidate;
   }
 
-  private record Open(Sealed batch, List<Record> rows) {}
+  private record Open(Sealed batch, List<Record> rows, Map<String, Address> listeners) {}
 
   static Optional<Sealed> recover(DSLContext tx, Record region) {
     return region.get("open_batch_id") == null
@@ -283,17 +286,13 @@ final class RegionBatch {
     }
     var entity = ItemBatch.newBuilder().setTurn(turn).setBatchId(id);
     var plans = new ArrayList<MovePlan>();
+    var listeners = new HashMap<String, Address>();
     int sent = 0;
     for (var row : rows) {
       int ordinal = plans.size();
       require(number(row, "ordinal") == ordinal);
       if (row.get("action_plan") != null) {
-        MovePlan stored;
-        try {
-          stored = MovePlan.parseFrom(row.get("action_plan", byte[].class));
-        } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
-          throw new IllegalStateException("Invalid sealed action");
-        }
+        var stored = RegionAudience.decode(row, listeners);
         var picked = move(row, stored.getMove().getPlace());
         var action = stored.toBuilder().setMove(picked).build();
         require(
@@ -346,7 +345,7 @@ final class RegionBatch {
                   ItemBatchContract.manifest(part), header.get("entity_manifest", byte[].class)));
       items = Optional.of(part);
     }
-    return new Open(new Sealed(id, turn, plans, world, items), rows);
+    return new Open(new Sealed(id, turn, plans, world, items), rows, listeners);
   }
 
   static List<Outcome> finish(
@@ -458,7 +457,7 @@ final class RegionBatch {
               broken));
       outcomes.add(new Outcome(command, state, reason, Optional.ofNullable(version)));
     }
-    var lines = RegionAudience.lines(tx, batch, outcomes);
+    var lines = RegionAudience.lines(tx, batch, outcomes, open.listeners());
     if (!steps.isEmpty()) adjustSteps(tx, writer, tick, steps, ends);
     CommandCompletion.archive(tx, ends, tick, true, List.of(), lines);
     require(

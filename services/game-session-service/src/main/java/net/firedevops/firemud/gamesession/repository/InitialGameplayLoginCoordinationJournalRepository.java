@@ -3,7 +3,10 @@ package net.firedevops.firemud.gamesession.repository;
 import com.google.protobuf.InvalidProtocolBufferException;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -214,8 +217,14 @@ public final class InitialGameplayLoginCoordinationJournalRepository {
     });
   }
 
+  /** Both times come from PostgreSQL. Only this exact lease can restore the old queue position. */
+  public record AbandonmentClaim(
+      InitialGameplayLoginAttemptCoordinates coordinates,
+      OffsetDateTime dueAt,
+      OffsetDateTime leaseUntil) {}
+
   /** Commit a short retry lease before any Redis or Account I/O. A lost worker leaves a due row. */
-  public List<InitialGameplayLoginAttemptCoordinates> claimDueAbandonments(int limit) {
+  public List<AbandonmentClaim> claimDueAbandonments(int limit) {
     if (limit <= 0 || limit > 64) {
       throw new IllegalArgumentException("LOGIN claim size must be between 1 and 64");
     }
@@ -226,22 +235,61 @@ public final class InitialGameplayLoginCoordinationJournalRepository {
           .fetch(
               """
               WITH due AS (
-                SELECT request_id FROM game_session_initial_gameplay_login_journal
+                SELECT request_id, next_try_at FROM game_session_initial_gameplay_login_journal
                 WHERE next_try_at <= statement_timestamp() AND abandoned
                   AND (disposal_disposition IS NULL OR disposal_disposition = 'PENDING')
                 ORDER BY next_try_at, request_id LIMIT ? FOR UPDATE SKIP LOCKED
+              ), claimed AS (
+                UPDATE game_session_initial_gameplay_login_journal AS journal
+                SET next_try_at = clock_timestamp() + interval '60 seconds'
+                FROM due WHERE journal.request_id = due.request_id
+                RETURNING journal.request_id, journal.caller_context_id, journal.expected_attempt_fence,
+                          due.next_try_at AS due_at, journal.next_try_at AS lease_until
               )
-              UPDATE game_session_initial_gameplay_login_journal AS journal
-              SET next_try_at = clock_timestamp() + interval '60 seconds'
-              FROM due WHERE journal.request_id = due.request_id
-              RETURNING journal.request_id, journal.caller_context_id, journal.expected_attempt_fence
+              SELECT * FROM claimed ORDER BY due_at, request_id
               """,
               limit)
           .map(row ->
-              new InitialGameplayLoginAttemptCoordinates(
-                  required(row, "request_id", UUID.class),
-                  required(row, "caller_context_id", UUID.class),
-                  required(row, "expected_attempt_fence", Long.class)));
+              new AbandonmentClaim(
+                  new InitialGameplayLoginAttemptCoordinates(
+                      required(row, "request_id", UUID.class),
+                      required(row, "caller_context_id", UUID.class),
+                      required(row, "expected_attempt_fence", Long.class)),
+                  required(row, "due_at", OffsetDateTime.class),
+                  required(row, "lease_until", OffsetDateTime.class)));
+    });
+  }
+
+  /** Give back the untouched tail without waiting on locks or undoing a newer claim or receipt. */
+  public void releaseUnattempted(List<AbandonmentClaim> tail) {
+    if (tail.isEmpty()) return;
+    if (tail.size() > 64) throw new IllegalArgumentException("Oversized LOGIN claim");
+    requireNoTransaction();
+    var values =
+        String.join(
+            ",", Collections.nCopies(tail.size(), "(?::uuid, ?::timestamptz, ?::timestamptz)"));
+    var arguments = new ArrayList<Object>();
+    for (var claim : tail) {
+      arguments.add(claim.coordinates().requestId());
+      arguments.add(claim.dueAt());
+      arguments.add(claim.leaseUntil());
+    }
+    dsl.connection(connection -> {
+      requireConnection(connection, false);
+      DSL.using(connection, SQLDialect.POSTGRES)
+          .execute(
+              """
+              WITH untouched AS (
+                SELECT j.request_id, c.due_at FROM game_session_initial_gameplay_login_journal j
+                JOIN (VALUES %s) AS c(request_id, due_at, lease_until)
+                  ON j.request_id = c.request_id AND j.next_try_at = c.lease_until
+                FOR UPDATE OF j SKIP LOCKED
+              )
+              UPDATE game_session_initial_gameplay_login_journal j SET next_try_at = untouched.due_at
+              FROM untouched WHERE j.request_id = untouched.request_id
+              """
+                  .formatted(values),
+              arguments.toArray());
     });
   }
 

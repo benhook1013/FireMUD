@@ -13,17 +13,23 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Context;
+import io.grpc.Deadline;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
+import io.lettuce.core.api.async.RedisAsyncCommands;
 import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.output.CommandOutput;
+import io.lettuce.core.protocol.AsyncCommand;
 import io.lettuce.core.protocol.CommandArgs;
 import io.lettuce.core.protocol.ProtocolKeyword;
+import io.lettuce.core.protocol.RedisCommand;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Arrays;
@@ -34,6 +40,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -43,6 +53,8 @@ import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegatio
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository.CommittedCandidateVerificationData;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository.PendingIntent;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationPendingIdentity;
+import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayIssuanceRepository.Genesis;
+import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayIssuanceRepository.Status;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider.AcknowledgementRequirements;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationAuthorityProjection;
@@ -780,6 +792,144 @@ class AccountGameplayDelegationRedisClientTest {
 
     verify(connection, org.mockito.Mockito.never()).sync();
     verify(connection, org.mockito.Mockito.never()).close();
+  }
+
+  @Test
+  void boundedLineageReadVerifiesTheActiveRecordAndWipesTheReply() throws Exception {
+    var fixture = activationFixture();
+    var genesis = committedLineage(fixture.pendingRecord().tokenHash());
+    when(genesis.pendingRegistryRecordBytes()).thenReturn(fixture.registryValue().get().clone());
+    when(genesis.accountId()).thenReturn(UUID.fromString(fixture.pendingRecord().accountId()));
+    when(genesis.tokenJti()).thenReturn(UUID.fromString(fixture.pendingRecord().jti()));
+    when(genesis.expiresAtEpochSecond()).thenReturn(fixture.pendingRecord().expiresAtEpochSecond());
+    fixture.client().activateCommittedPending(fixture.pendingReceipt(), fixture.owner());
+    var reply = fixture.registryValue().get().clone();
+    var redis = new LineageConnection();
+    var read = replyOf(reply);
+    when(redis.commands.get(any(byte[].class))).thenReturn(read);
+    var expiry = replyOf(fixture.absoluteExpiryMillis());
+    when(redis.commands.pexpiretime(any(byte[].class))).thenReturn(expiry);
+
+    var active =
+        redis.client.requireExactOriginalNewActiveRecord(
+            genesis, fixture.absoluteExpiryMillis(), Deadline.after(2, TimeUnit.SECONDS));
+    assertThat(active.tokenHash()).isEqualTo(genesis.tokenHash());
+    assertThat(reply).containsOnly((byte) 0);
+    verify(redis.connection).closeAsync();
+  }
+
+  @Test
+  void lineageDoesNotStartGetWhenTheCallerBudgetRunsOutDuringIdentityCheck() {
+    var redis = new LineageConnection();
+    var time = new AtomicLong();
+    var cutoff =
+        Deadline.after(
+            100,
+            TimeUnit.MILLISECONDS,
+            new Deadline.Ticker() {
+              @Override
+              public long nanoTime() {
+                return time.get();
+              }
+            });
+    var identity = replyOf(AccountGameplayDelegationRedisClient.REQUIRED_ACL_IDENTITY);
+    when(redis.commands.aclWhoami())
+        .thenAnswer(invocation -> {
+          time.set(TimeUnit.MILLISECONDS.toNanos(100));
+          return identity;
+        });
+    var genesis = committedLineage("a".repeat(64));
+    assertThatThrownBy(() -> redis.client.requireExactOriginalNewActiveRecord(genesis, 1L, cutoff))
+        .isInstanceOf(AccountGameplayDelegationRedisClient.AccountCoordinationRedisException.class);
+    verify(redis.provider).openPinnedConnectionAsync(Duration.ofMillis(100));
+    verify(redis.commands, org.mockito.Mockito.never()).get(any(byte[].class));
+    verify(redis.connection).closeAsync();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+  void cancelledLineageClosesLateConnectionsAndWipesLateGetWithoutReadingExpiry(
+      boolean duringConnect) throws Exception {
+    var redis = new LineageConnection();
+    var opened = new CompletableFuture<StatefulRedisConnection<byte[], byte[]>>();
+    AsyncCommand<byte[], byte[], byte[]> reply = newRedisReply();
+    var sent = new CountDownLatch(1);
+    if (duringConnect) {
+      when(redis.provider.openPinnedConnectionAsync(any()))
+          .thenAnswer(invocation -> {
+            sent.countDown();
+            return opened;
+          });
+    } else {
+      when(redis.commands.get(any(byte[].class)))
+          .thenAnswer(invocation -> {
+            sent.countDown();
+            return reply;
+          });
+    }
+    var genesis = committedLineage("a".repeat(64));
+    try (var executor = Executors.newSingleThreadExecutor();
+        var caller = Context.ROOT.withCancellation()) {
+      var pending =
+          executor.submit(() ->
+              caller.run(() ->
+                  assertThatThrownBy(() ->
+                          redis.client.requireExactOriginalNewActiveRecord(
+                              genesis, 1L, Deadline.after(10, TimeUnit.SECONDS)))
+                      .isInstanceOf(
+                          AccountGameplayDelegationRedisClient.AccountCoordinationRedisException
+                              .class)));
+      assertThat(sent.await(3, TimeUnit.SECONDS)).isTrue();
+      caller.cancel(null);
+      pending.get(2, TimeUnit.SECONDS);
+      if (duringConnect) {
+        assertThat(opened.complete(redis.connection)).isTrue();
+        verify(redis.commands, org.mockito.Mockito.never()).aclWhoami();
+      } else {
+        byte[] late = {1, 2, 3};
+        assertThat(reply.complete(late)).isTrue();
+        assertThat(late).containsOnly((byte) 0);
+      }
+      verify(redis.connection).closeAsync();
+      verify(redis.commands, org.mockito.Mockito.never()).pexpiretime(any(byte[].class));
+    }
+  }
+
+  private static Genesis committedLineage(String hash) {
+    var genesis = mock(Genesis.class);
+    when(genesis.status()).thenReturn(Status.COMMITTED);
+    when(genesis.tokenHash()).thenReturn(hash);
+    return genesis;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <V> AsyncCommand<byte[], byte[], V> newRedisReply() {
+    return new AsyncCommand<>(mock(RedisCommand.class));
+  }
+
+  private static <V> AsyncCommand<byte[], byte[], V> replyOf(V value) {
+    AsyncCommand<byte[], byte[], V> reply = newRedisReply();
+    reply.complete(value);
+    return reply;
+  }
+
+  private static final class LineageConnection {
+    private final AccountCoordinationPinnedConnectionProvider provider =
+        mock(AccountCoordinationPinnedConnectionProvider.class);
+    private final StatefulRedisConnection<byte[], byte[]> connection = connection();
+    private final AccountGameplayDelegationRedisClient client = client(provider);
+
+    @SuppressWarnings("unchecked")
+    private final RedisAsyncCommands<byte[], byte[]> commands = mock(RedisAsyncCommands.class);
+
+    LineageConnection() {
+      when(provider.openPinnedConnectionAsync(any()))
+          .thenReturn(CompletableFuture.completedFuture(connection));
+      when(connection.async()).thenReturn(commands);
+      when(connection.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+      var identity = replyOf(AccountGameplayDelegationRedisClient.REQUIRED_ACL_IDENTITY);
+      when(commands.aclWhoami()).thenReturn(identity);
+    }
   }
 
   @Test

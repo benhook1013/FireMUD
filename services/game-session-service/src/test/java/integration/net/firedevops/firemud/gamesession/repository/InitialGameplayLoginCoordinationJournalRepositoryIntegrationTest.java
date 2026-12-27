@@ -46,6 +46,7 @@ import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginDisposalResult
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerTestFixtures;
 import net.firedevops.firemud.gamesession.repository.GameSessionLoginCleanupConfiguration;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository;
+import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.AbandonmentClaim;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.JournalConflictException;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.JournalUnavailableException;
 import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
@@ -577,7 +578,7 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
     var second = journal.claimDueAbandonments(64);
     assertThat(first).hasSize(1);
     assertThat(second).hasSize(1);
-    assertThat(List.of(first.getFirst(), second.getFirst()))
+    assertThat(List.of(first.getFirst().coordinates(), second.getFirst().coordinates()))
         .containsExactlyInAnyOrder(held, pending);
     assertThat(journal.claimDueAbandonments(64)).isEmpty();
   }
@@ -604,13 +605,20 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
       start.countDown();
       var left = first.get(5, TimeUnit.SECONDS);
       var right = second.get(5, TimeUnit.SECONDS);
-      assertThat(left).hasSize(64).doesNotContainAnyElementsOf(right);
+      assertThat(left)
+          .hasSize(64)
+          .extracting(AbandonmentClaim::coordinates)
+          .doesNotContainAnyElementsOf(right.stream().map(AbandonmentClaim::coordinates).toList());
       assertThat(right).hasSize(64);
       assertThat(journal.claimDueAbandonments(64)).isEmpty();
-      var lost = left.getFirst();
+      var lost = left.getFirst().coordinates();
       dsl.execute(
           "UPDATE " + TABLE + " SET next_try_at=now() WHERE request_id=?", lost.requestId());
-      assertThat(other.claimDueAbandonments(64)).containsExactly(lost);
+      assertThat(other.claimDueAbandonments(64))
+          .extracting(AbandonmentClaim::coordinates)
+          .containsExactly(lost);
+      journal.releaseUnattempted(left.subList(0, 1));
+      assertThat(journal.claimDueAbandonments(64)).isEmpty();
     }
   }
 
@@ -623,7 +631,9 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
     dsl.execute(
         "UPDATE " + TABLE + " SET next_try_at=now() WHERE request_id=?",
         first.coordinates().requestId());
-    assertThat(journal.claimDueAbandonments(64)).containsExactly(first.coordinates());
+    assertThat(journal.claimDueAbandonments(64))
+        .extracting(AbandonmentClaim::coordinates)
+        .containsExactly(first.coordinates());
     assertThat(journal.claimDueAbandonments(64)).isEmpty();
   }
 

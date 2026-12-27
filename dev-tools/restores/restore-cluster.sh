@@ -1,31 +1,42 @@
 #!/usr/bin/env bash
-# Restore a FireMUD Kubernetes cluster from a Velero backup and restart services.
-#
-# This helper is intended for production emergencies. It automates the
-# Velero restore workflow so operators can quickly rehydrate volumes,
-# restore resources, and restart pods with a single command.
+# Restore configuration only. The recovery controller owns workload release.
 set -euo pipefail
 
-BACKUP_NAME=${1:?"Usage: restore-cluster.sh <backup-name>"}
-NAMESPACE=${FIREMUD_K8S_NAMESPACE:-firemud}
-
-# Account may not live through a restore of its database. Its pods must be gone, and nothing may ask
-# for new ones.
-if ! ACCOUNT_WANTED=$(kubectl get deployment account-service -n "$NAMESPACE" --ignore-not-found -o 'jsonpath={.spec.replicas}') \
-  || ! ACCOUNT_PODS=$(kubectl get pods -n "$NAMESPACE" -l app=account-service -o name); then
-  echo "Can't check whether Account is stopped, so nothing was changed" >&2
-  exit 1
-fi
-if [ "${ACCOUNT_WANTED:-0}" != "0" ] || [ -n "$ACCOUNT_PODS" ]; then
-  echo "Account is still running in $NAMESPACE. Scale it to zero and wait until its pods are gone; nothing was changed" >&2
+BACKUP_NAME=${1:?"Usage: restore-cluster.sh <backup-name> [target-namespace]"}
+NAMESPACE=${2:-${FIREMUD_K8S_NAMESPACE:-firemud}}
+if [[ ! "$NAMESPACE" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ || ${#NAMESPACE} -gt 63 ]]; then
+  echo "Invalid restore namespace, so nothing was changed" >&2
   exit 1
 fi
 
-# Restore the backup and wait for completion
-velero restore create --from-backup "$BACKUP_NAME" --wait
+# An empty namespace by itself is no fence. Require an unscoped zero-pod quota
+# observed by the quota controller, and leave it in place even after success.
+quarantined() {
+  local quota pods wanted
+  quota=$(kubectl get resourcequota firemud-restore-quarantine -n "$NAMESPACE" \
+    -o 'jsonpath={.spec.hard.pods}/{.status.hard.pods}/{.status.used.pods}/{.spec.scopes}/{.spec.scopeSelector}/{.metadata.deletionTimestamp}') || return 1
+  [[ "$quota" == "0/0/0///" ]] || return 1
+  pods=$(kubectl get pods -n "$NAMESPACE" -o name) || return 1
+  [[ -z "$pods" ]] || return 1
+  wanted=$(kubectl get deployment account-service -n "$NAMESPACE" --ignore-not-found -o 'jsonpath={.spec.replicas}') || return 1
+  [[ -z "$wanted" || "$wanted" == "0" ]]
+}
 
-# Restart all deployments and statefulsets to ensure they pick up restored volumes
-kubectl rollout restart deployment -n "$NAMESPACE"
-kubectl rollout restart statefulset -n "$NAMESPACE"
+if ! quarantined; then
+  echo "Cannot verify the zero-pod quarantine and stopped Account in $NAMESPACE, so nothing was changed" >&2
+  exit 1
+fi
 
-echo "Cluster restored from $BACKUP_NAME and services restarted"
+# Exclude all workload controllers, pods, credentials and cluster resources.
+mapping=()
+if [[ "$NAMESPACE" != firemud ]]; then
+  mapping=(--namespace-mappings "firemud:$NAMESPACE")
+fi
+velero restore create --from-backup "$BACKUP_NAME" --include-namespaces firemud "${mapping[@]}" \
+  --include-resources configmaps --include-cluster-resources=false --wait
+
+if ! quarantined; then
+  echo "Cannot confirm quarantine after restore in $NAMESPACE. Stop recovery and check the target" >&2
+  exit 1
+fi
+echo "Velero configuration bootstrap finished in $NAMESPACE. Keep workloads stopped for recovery"

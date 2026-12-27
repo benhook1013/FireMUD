@@ -288,6 +288,34 @@ class BrowserGameplaySocketTest {
     verify(player.lobbies).join(any(), any(), eq(player.connection), eq(selected));
   }
 
+  @Test
+  void pendingBrowserJoinWithAnExpiredScopeDirectsThePlayerToReconnect() throws Exception {
+    var player = new Player(ACCOUNT, 30_000L);
+    player.realmIs(INSTANCE);
+    var selected = player.scope.recordId();
+    when(player.lobbies.join(any(), any(), eq(player.connection), eq(selected)))
+        .thenThrow(new IllegalStateException("Lost JOIN answer"));
+    assertThat(player.type("PLAY world").errorCode()).isEqualTo("UNAVAILABLE");
+    var pending = player.connection.pendingBrowserJoin;
+    // The unchanged menu still resolves the exact target, but its issued scope has expired.
+    var target = player.scope.publicTarget();
+    when(player.selections.resolve(pending.menu(), "world")).thenReturn(Optional.of(target));
+    when(player.lobbies.isScopeLive(player.scope)).thenReturn(false);
+
+    for (var command : List.of("JOIN world", "PLAY world")) {
+      var refusal = player.type(command);
+      assertThat(refusal.errorCode()).isEqualTo("CONNECT_SCOPE_MISMATCH");
+      assertThat(refusal.errorMessage()).contains("Reconnect");
+      assertThat(player.connection.pendingBrowserJoin).isSameAs(pending);
+      assertThat(player.connection.menu).isSameAs(pending.menu());
+      assertThat(player.connection.selectedScope).isSameAs(pending.scope());
+      assertThat(player.connection.joinedOrdinary).isNull();
+    }
+    verify(player.lobbies).join(any(), any(), eq(player.connection), eq(selected));
+    verify(player.lobbies).realms(any(), any(), eq(player.connection), any(), eq("world"));
+    verify(player.selections).browse();
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
   void logoutOrSocketReplacementClearsThePendingJoinButReloginCannot(boolean logout)
@@ -524,6 +552,7 @@ class BrowserGameplaySocketTest {
       when(target.catalogRevision()).thenReturn(2L);
       when(target.pointerVersion()).thenReturn(3L);
       var record = UUID.randomUUID();
+      when(lobbies.isScopeLive(scope)).thenReturn(true);
       when(scope.publicTarget()).thenReturn(target);
       when(scope.recordId()).thenReturn(record);
       when(selections.browse())

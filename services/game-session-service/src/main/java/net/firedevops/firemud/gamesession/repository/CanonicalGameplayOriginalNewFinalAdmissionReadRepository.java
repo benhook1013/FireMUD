@@ -259,7 +259,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
                       .where("transition_id = ?", transitionId))
               && !(settlesSelectedMove
                   && Boolean.TRUE.equals(
-                      tx.fetchValue("SELECT gs_admitted_effects_unsettled(?)", transitionId)))) {
+                      tx.fetchValue(
+                          "SELECT gs_admitted_canonical_effects_unsettled(?)", transitionId)))) {
             throw conflict("Original NEW binding is closed by its retained logout");
           }
 

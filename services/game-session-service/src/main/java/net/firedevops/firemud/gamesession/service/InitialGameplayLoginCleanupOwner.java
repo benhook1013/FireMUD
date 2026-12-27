@@ -178,9 +178,13 @@ public final class InitialGameplayLoginCleanupOwner {
     int limit = PAGE - local.size();
     while (!sweep.stopped()) {
       var page = journal.claimDueAbandonments(limit);
-      for (var coordinates : page) {
-        // A partial page keeps its retry leases. Never cancel an in-flight receipt write.
-        if (sweep.stopped()) return remaining;
+      for (int i = 0; i < page.size(); i++) {
+        if (sweep.stopped()) {
+          // A single bad original must not keep taking the first turn on every retry.
+          if (sweep.accountUnavailable) journal.releaseUnattempted(page.subList(i, page.size()));
+          return remaining;
+        }
+        var coordinates = page.get(i).coordinates();
         if (!local.contains(coordinates) && !terminal(abandonAndRetire(coordinates, sweep))) {
           remaining++;
         }

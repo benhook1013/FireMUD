@@ -2,19 +2,27 @@ package net.firedevops.firemud.gamesession.region;
 
 import static net.firedevops.firemud.gamesession.region.CommandSql.*;
 
+import com.google.protobuf.CodedInputStream;
+import com.google.protobuf.CodedOutputStream;
+import com.google.protobuf.ExtensionRegistryLite;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import net.firedevops.firemud.common.command.BatchTransitions.Sealed;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
+import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Outcome;
 import net.firedevops.firemud.gamesession.text.RegionalAudience;
+import net.firedevops.firemud.gamesession.v1.CommandHolder;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.ConnectedActor;
 import net.firedevops.firemud.gamesession.v1.PickedMove;
 import net.firedevops.firemud.gamesession.v1.PlayerAction;
@@ -58,37 +66,37 @@ final class RegionAudience {
   }
 
   static List<ConnectedActor> forPlanning(DSLContext tx, PlanMovesRequest pick) {
-    return members(tx, pick.getTurn().getOwner(), pick.getMovesList(), Set.of()).values().stream()
+    return members(tx, pick.getTurn().getOwner(), pick.getMovesList(), Map.of()).values().stream()
         .map(Member::actor)
         .toList();
   }
 
   private static Map<String, Member> members(
-      DSLContext tx, RegionOwner owner, List<PickedMove> moves, Set<Long> extraRooms) {
+      DSLContext tx, RegionOwner owner, List<PickedMove> moves, Map<Long, Integer> departures) {
     var region = owner.getRegion();
     var tenant = region.getTenantId();
     var instance = region.getGameInstanceId();
-    var rooms = new HashSet<>(extraRooms);
+    var rooms = new HashMap<>(departures);
     var names = new HashSet<String>();
     for (var move : moves) {
-      if (move.hasPlace()) rooms.add(move.getPlace().getRoomInstanceId());
+      if (move.hasPlace()) rooms.putIfAbsent(move.getPlace().getRoomInstanceId(), 0);
       var action = move.getAction();
       if (action.getKind() == PlayerAction.Kind.KIND_TELL
           || action.getKind() == PlayerAction.Kind.KIND_WHISPER) names.add(action.getTarget());
     }
     var members = new LinkedHashMap<String, Member>();
-    // Limit each room independently. Include speakers and exact targets even
-    // beyond the first 101 so a crowded room cannot hide a private recipient.
+    // Keep the crowd sentinel even if every departure falls in the sample.
+    // Speakers, movers and exact targets are also included independently.
     var rows =
         tx.fetch(
             """
-            select found.* from jsonb_array_elements_text(?::jsonb) k(room)
+            select found.* from jsonb_each_text(?::jsonb) k(room,departures)
             cross join lateral (
             """
                 + CONNECTED
                 + """
                   and a.region_id=?::uuid and a.region_epoch=? and a.room_instance_id=k.room::bigint
-                  order by a.actor_id limit 101
+                  order by a.actor_id limit (101 + k.departures::int)
                 ) found
                 union all
                 select found.* from jsonb_array_elements_text(?::jsonb) k(name)
@@ -133,17 +141,75 @@ final class RegionAudience {
     return members;
   }
 
-  static Map<String, Line> lines(DSLContext tx, Sealed batch, List<Outcome> outcomes) {
+  static Map<String, Address> atSeal(DSLContext tx, RegionOwner owner, List<MovePlan> plans) {
+    var speakers = plans.stream().filter(MovePlan::hasSpeech).map(MovePlan::getMove).toList();
+    if (speakers.isEmpty()) return Map.of();
+    var listeners = new HashMap<String, Address>();
+    members(tx, owner, speakers, Map.of())
+        .forEach((id, member) -> listeners.put(id, member.address()));
+    return listeners;
+  }
+
+  // Game Session's private action_plan stores the reduced plan and one optional address
+  // per listener, in plan order. Neither addresses nor speech text go back to Game Logic.
+  static byte[] encode(MovePlan saved, Map<String, Address> listeners) {
+    if (!saved.hasSpeech()) return saved.toByteArray();
+    var bytes = new ByteArrayOutputStream();
+    var out = CodedOutputStream.newInstance(bytes);
+    try {
+      out.writeMessageNoTag(saved);
+      for (var id : saved.getSpeech().getListenersList()) {
+        var address = listeners.get(id);
+        out.writeBoolNoTag(address != null);
+        if (address != null) {
+          out.writeMessageNoTag(address.region());
+          out.writeStringNoTag(address.server());
+          out.writeMessageNoTag(address.holder());
+        }
+      }
+      out.flush();
+      return bytes.toByteArray();
+    } catch (IOException failed) {
+      throw new UncheckedIOException(failed);
+    }
+  }
+
+  static MovePlan decode(Record row, Map<String, Address> listeners) {
+    var bytes = row.get("action_plan", byte[].class);
+    try {
+      if (!row.get("speech", Boolean.class)) return MovePlan.parseFrom(bytes);
+      var in = CodedInputStream.newInstance(bytes);
+      var registry = ExtensionRegistryLite.getEmptyRegistry();
+      var saved = in.readMessage(MovePlan.parser(), registry);
+      for (var id : saved.getSpeech().getListenersList()) {
+        if (!in.readBool()) continue;
+        var address =
+            new Address(
+                in.readMessage(CommandRegion.parser(), registry),
+                in.readStringRequireUtf8(),
+                in.readMessage(CommandHolder.parser(), registry));
+        var previous = listeners.putIfAbsent(id, address);
+        require(previous == null || previous.equals(address));
+      }
+      require(in.isAtEnd());
+      return saved;
+    } catch (IOException invalid) {
+      throw new IllegalStateException("Invalid sealed action");
+    }
+  }
+
+  static Map<String, Line> lines(
+      DSLContext tx, Sealed batch, List<Outcome> outcomes, Map<String, Address> sealed) {
     var result = new HashMap<String, Line>();
-    var rooms = new HashSet<Long>();
+    var rooms = new HashMap<Long, Integer>();
     var moves = new ArrayList<PickedMove>();
     for (int i = 0; i < outcomes.size(); i++) {
       if (outcomes.get(i).state() != State.APPLIED) continue;
       var plan = batch.plans().get(i);
       moves.add(plan.getMove());
       if (plan.hasRoute()) {
-        rooms.add(plan.getRoute().getFromRoomInstanceId());
-        rooms.add(plan.getRoute().getToRoomInstanceId());
+        rooms.merge(plan.getRoute().getFromRoomInstanceId(), 1, Integer::sum);
+        rooms.putIfAbsent(plan.getRoute().getToRoomInstanceId(), 0);
       }
     }
     var members =
@@ -176,10 +242,10 @@ final class RegionAudience {
         var shown = plan.hasPresentation() ? plan.toBuilder().setPresentation(own).build() : plan;
         var audience = RegionalAudience.observers(before, finalActors, shown);
         for (var entry : audience.entrySet()) {
-          if (plan.hasSpeech() && !plan.getSpeech().getListenersList().contains(entry.getKey()))
-            continue;
           var recipient = members.get(entry.getKey());
-          if (recipient != null) listeners.put(recipient.address(), entry.getValue());
+          if (recipient == null) continue;
+          if (plan.hasSpeech() && !recipient.address().equals(sealed.get(entry.getKey()))) continue;
+          listeners.put(recipient.address(), entry.getValue());
         }
       }
       result.put(

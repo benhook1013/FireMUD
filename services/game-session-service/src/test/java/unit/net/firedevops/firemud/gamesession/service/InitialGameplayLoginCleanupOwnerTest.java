@@ -18,6 +18,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -37,6 +38,7 @@ import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginDisposalResult
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginDisposalResult.ProofKind;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginJournalSnapshot;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository;
+import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.AbandonmentClaim;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.JournalConflictException;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginAttemptClosure.AcknowledgedClosure;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupOwner.CleanupObservation;
@@ -60,6 +62,8 @@ class InitialGameplayLoginCleanupOwnerTest {
   private static final InitialGameplayLoginAttemptCoordinates ORIGINAL =
       new InitialGameplayLoginAttemptCoordinates(uuid(1), uuid(2), 7);
   private static final UUID OPERATION = uuid(3);
+  private static final AbandonmentClaim CLAIM =
+      new AbandonmentClaim(ORIGINAL, OffsetDateTime.MIN, OffsetDateTime.MAX);
 
   @AfterEach
   void clearTransactions() {
@@ -382,7 +386,7 @@ class InitialGameplayLoginCleanupOwnerTest {
   @Test
   void aHeldRetirementIsResumedFromTheJournalUntilAccountIsTerminal() {
     Fixture fixture = new Fixture();
-    when(fixture.journal.claimDueAbandonments(64)).thenReturn(List.of(ORIGINAL));
+    when(fixture.journal.claimDueAbandonments(64)).thenReturn(List.of(CLAIM));
     doReturn(Optional.empty())
         .doAnswer(invocation -> {
           Function<AcknowledgedClosure, CleanupObservation> continuation =
@@ -461,7 +465,7 @@ class InitialGameplayLoginCleanupOwnerTest {
     fixture.failAbandon = true;
     assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.HELD);
     fixture.failAbandon = false;
-    when(fixture.journal.claimDueAbandonments(63)).thenReturn(List.of(ORIGINAL));
+    when(fixture.journal.claimDueAbandonments(63)).thenReturn(List.of(CLAIM));
     fixture.events.clear();
 
     assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1);

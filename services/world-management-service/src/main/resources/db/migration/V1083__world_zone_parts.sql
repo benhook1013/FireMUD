@@ -65,7 +65,9 @@ CREATE TABLE world_draft_part_place (
     PRIMARY KEY (template_id,commit_id),
     FOREIGN KEY (commit_id,digest) REFERENCES world_draft_part_pin(commit_id,digest)
 );
-CREATE INDEX world_prepared_part ON world_draft_part_place(digest,commit_id,family);
+-- Activation clears one commit. Batch reads supply all three keys, and destination
+-- lookups still use the template-first primary key.
+CREATE INDEX world_prepared_part ON world_draft_part_place(commit_id,digest,family);
 
 -- The small activation receipt must commit with the original application, never alone.
 -- It gives every transition the same locked owner and exact binding without copying

@@ -46,6 +46,11 @@ public final class DirectTextAuthenticatedLobbyOwner {
     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
   }
 
+  /** Non-authorizing liveness check using the same clock as the actual JOIN owner. */
+  public boolean isScopeLive(DirectTextAuthenticatedLobbyScope scope) {
+    return scope.issued().isLive(clock);
+  }
+
   /**
    * One fresh explicit REALMS intent, from this selection owner's genuine guarded public handle.
    * Scope issuance has no recoverable request identity: an unknown response is never reissued.

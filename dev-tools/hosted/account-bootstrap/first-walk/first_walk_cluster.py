@@ -25,6 +25,11 @@ _MARKER = "cluster-marker"  # Written before the cluster exists, in the folder o
 _SESSION_SECONDS = 30  # How long an open database session may take to answer or to end.
 
 
+def _restore_path(slot):
+    require(type(slot) is int and slot in (0, 1), "Unknown restore copy")
+    return f"{_COPY}.restore-{slot}"
+
+
 def create_kind_cluster(folder, kind, node_image, marker, *, runner=run):
     """Create the one dedicated cluster. An existing cluster of this name is never adopted here."""
     require(_PINNED_NODE_IMAGE.fullmatch(node_image) is not None, "A pinned kindest/node image is required")
@@ -308,26 +313,30 @@ class FirstWalkCluster:
         """The copy gets its final name only when it is complete."""
         self.forget_copy()
         pending = _COPY + ".pending"
-        self.change_node("sh", "-ceu", f"cp -a {layout.NODE_DATA} {pending}; sync; mv {pending} {_COPY}", timeout=600)
+        self.change_node("sh", "-ceu", (
+            f"cp -a {layout.NODE_DATA} {pending}; sync -f {pending}; mv {pending} {_COPY}; sync -f {_COPY}"),
+            timeout=600)
 
     def has_copy(self):
         return self._run([*self.dock, "sh", "-c", f"test -d {_COPY} && echo yes || echo no"], None).strip() == "yes"
 
-    def copy_is_whole(self):
+    def copy_is_whole(self, slot=None):
         """Whether it holds what each store can't start without. Its complete bytes are checked by their digest."""
         needed = ["postgres/data/PG_VERSION", *(f"{name}/appendonlydir/appendonly.aof.manifest" for name in layout.REDIS)]
-        test = " && ".join(f"test -s {_COPY}/{path}" for path in needed)
+        source = _COPY if slot is None else _restore_path(slot)
+        test = " && ".join(f"test -s {source}/{path}" for path in needed)
         return self._run([*self.dock, "sh", "-c", f"{test} && echo yes || echo no"], None).strip() == "yes"
 
-    def copy_back(self):
+    def copy_back(self, slot=None):
         """Files are replaced and directories stay. Game Session knows Coordination's store by its directories."""
+        source = _COPY if slot is None else _restore_path(slot)
         for name in layout.BACKING:
             live = f"{layout.NODE_DATA}/{name}"
             self.change_node("sh", "-ceu", (
-                f"find {live} -mindepth 1 ! -type d -delete; cp -a {_COPY}/{name}/. {live}/; "
+                f"find {live} -mindepth 1 ! -type d -delete; cp -a {source}/{name}/. {live}/; "
                 # A directory that only the failed version made is empty now.
                 f"cd {live}; find . -mindepth 1 -depth -type d | while IFS= read -r part; do "
-                f'[ -d "{_COPY}/{name}/$part" ] || rmdir "$part"; done; sync'), timeout=600)
+                f'[ -d "{source}/{name}/$part" ] || rmdir "$part"; done; sync'), timeout=600)
 
     def save_copy(self, path):
         """Write the copy to a new private file on this machine."""
@@ -350,13 +359,16 @@ class FirstWalkCluster:
             target.flush()
             os.fsync(target.fileno())
 
-    def load_copy(self, path):
-        """Make such a file the copy. It gets its final name only when it is complete."""
-        self.forget_copy()
-        pending = _COPY + ".pending"
+    def load_copy(self, path, slot):
+        """Stage a restore without disturbing an interrupted one. The journal names it only after sync."""
+        self.forget_restore(slot)
+        target = _restore_path(slot)
         with open(path, "rb") as source:
-            subprocess.run([*self.dock, "sh", "-ceu", f"mkdir {pending}; tar -C {pending} -xzpf -; sync; mv {pending} {_COPY}"],
+            subprocess.run([*self.dock, "sh", "-ceu", f"mkdir {target}; tar -C {target} -xzpf -; sync"],
                            stdin=source, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=1800)
+
+    def forget_restore(self, slot):
+        self._run([*self.dock, "sh", "-ceu", f"rm -rf {_restore_path(slot)}; sync"], None, timeout=300)
 
     def forget_copy(self):
         """No revocation first: the copy is not part of what World registered. A power cut can't bring it back."""
