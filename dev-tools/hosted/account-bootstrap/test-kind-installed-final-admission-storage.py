@@ -90,6 +90,37 @@ class InstalledFinalAdmissionStorageTest(unittest.TestCase):
                 self.assertNotIn(completion, columns["INSERT"])
                 self.assertNotIn(completion, columns["UPDATE"])
 
+    def test_both_admission_owners_read_what_marks_an_attempt_as_ended(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        migrations = (
+            Path(__file__).resolve().parents[3] / "services/game-session-service/src/main/resources/db/migration"
+        )
+        sql = "".join(
+            (migrations / name).read_text(encoding="utf-8")
+            for name in ("V1091__original_new_admitted_teardown.sql", "V1092__settle_expired_gameplay_admission.sql")
+        )
+        for module, provision_name in (
+            ("kind_installed_original_new_storage", "provision_original_new_storage"),
+            ("kind_installed_final_admission_storage", "provision_final_admission_storage"),
+        ):
+            with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+                storage = importlib.import_module(module)
+            with patch.object(storage, "provision_pinned_game_session_storage") as provision:
+                getattr(storage, provision_name)(Mock())
+            columns = provision.call_args.kwargs["column_grants"]
+            for table in (
+                "game_session_original_new_admitted_logout_intent",
+                "game_session_original_new_admitted_teardown",
+                "game_session_expired_admission_settlement",
+            ):
+                with self.subTest(module=module, table=table):
+                    aliases = set(re.findall(rf"\b(?:FROM|JOIN) {table} ([a-z]+)\b", sql))
+                    compared = set(re.findall(rf"\b(?:{'|'.join(aliases)})\.([a-z_]+)", sql))
+                    self.assertTrue(compared)
+                    self.assertLessEqual(compared, set(columns["SELECT"][table]))
+                    self.assertNotIn(table, columns["INSERT"])
+                    self.assertNotIn(table, columns["UPDATE"])
+
 
 if __name__ == "__main__":
     unittest.main()

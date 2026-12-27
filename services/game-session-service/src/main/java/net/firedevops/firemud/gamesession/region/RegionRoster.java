@@ -40,7 +40,7 @@ public final class RegionRoster {
     for (var row :
         db.fetch(
             """
-            select * from gs_command_region where state in ('ACTIVE','SETTLING')
+            select * from gs_command_region where state in ('ACTIVE','SETTLING','CLOSING')
             """)) {
       var owner = CommandSql.owner(row);
       targets.put(

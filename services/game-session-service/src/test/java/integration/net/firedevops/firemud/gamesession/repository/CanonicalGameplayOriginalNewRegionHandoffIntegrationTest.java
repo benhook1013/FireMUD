@@ -709,6 +709,8 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                 .readExact(controlledCapacity.request(), controlledCapacity.reservation())
                 .disposition())
         .isEqualTo("NOT_EXECUTED_AFTER_AUTHORIZATION");
+    var teardowns = new CanonicalGameplayAdmittedTeardownRepository(fixture.dsl());
+    assertThat(teardowns.readUnresolvedFinal(original.transitionId).closed()).isTrue();
 
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
     var fresh =
@@ -762,6 +764,10 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         var bound = raw.bindCapacityExecution(next)) {
       capacity.authorize(source, bound, controlledAccountOpen(), issuerOpen(), next, deadline());
     }
+    // Recovery of a lost FINAL follows the rearmed attempt, not the closure before it.
+    var unresolved = teardowns.readUnresolvedFinal(original.transitionId);
+    assertThat(unresolved.closed()).isFalse();
+    assertThat(unresolved.execution().digest()).isEqualTo(next.digest());
 
     var repository = new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), CLOCK, tags);
     UUID transfer =

@@ -245,12 +245,25 @@ import os
 import pathlib
 import sys
 
+if "--single-transaction" not in sys.argv:
+    print("closed")
+    raise SystemExit
 pathlib.Path(os.environ["PSQL_CAPTURE"]).write_bytes(sys.stdin.buffer.read())
 pathlib.Path(os.environ["PSQL_ARGS_CAPTURE"]).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
 ''',
     encoding="utf-8",
 )
-for tool in ("aws", "velero", "psql"):
+# The restore runs its client in the Compose container: sh -ec <script> sh <client> <arguments...>
+(fake_bin / "docker").write_text(
+    """#!/usr/bin/env bash
+while [[ $# -gt 0 && "$1" != "exec" ]]; do shift; done
+[[ $# -gt 0 ]] || exit 0
+shift 7
+exec "$@"
+""",
+    encoding="utf-8",
+)
+for tool in ("aws", "docker", "velero", "psql"):
     (fake_bin / tool).chmod(0o755)
 
 objects_with_legacy_newer = [

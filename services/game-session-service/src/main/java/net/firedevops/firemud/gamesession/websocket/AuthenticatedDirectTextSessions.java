@@ -329,6 +329,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
     OrdinaryGameplayAdmissionOwner.Admitted admittedOrdinary;
     private AdmittedSessions.Session served;
+    private OrdinaryGameplayAdmissionOwner.Admitted servedAdmission;
     private volatile RegionPlayerCommands player;
     private volatile EndReason endReason = EndReason.DISCONNECTED;
     String ordinaryPlaySelector;
@@ -397,6 +398,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
           // This is only local expiry: the fresh login is non-admitting and the fresh
           // gameplay owner must reconcile any older durable operation before admission.
         }
+        stopServing();
         if (outcome != null) {
           outcome.close();
           outcome = null;
@@ -581,19 +583,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       var owner = admissions == null ? null : admissions.getIfAvailable();
       if (regional != null && owner == null) throw unavailable();
       if (owner != null && served == null) {
-        served =
-            owner.serve(
-                admitted,
-                reason -> {
-                  endReason =
-                      switch (reason) {
-                        case ENDED_BY_ACCOUNT -> EndReason.ENDED_BY_ACCOUNT;
-                        case UNCONFIRMED -> EndReason.UNCONFIRMED;
-                        case CONTINUITY_OVER -> EndReason.CONTINUITY_OVER;
-                        case NOT_SERVED -> throw unavailable();
-                      };
-                  AuthenticatedDirectTextSessions.this.close(socket, ADMISSION_ENDED);
-                });
+        served = owner.serve(admitted, reason -> closeEndedAdmission(admitted, reason));
+        servedAdmission = admitted;
       }
       if (regional != null && player == null) player = regional.open(admitted, this::isCurrent);
       admittedOrdinary = admitted;
@@ -604,9 +595,44 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       return currentPlayer == null ? "" : ". " + currentPlayer.pace();
     }
 
+    private void closeEndedAdmission(
+        OrdinaryGameplayAdmissionOwner.Admitted ended, AdmittedSessions.EndReason reason) {
+      var endedFor =
+          switch (reason) {
+            case ENDED_BY_ACCOUNT -> EndReason.ENDED_BY_ACCOUNT;
+            case UNCONFIRMED -> EndReason.UNCONFIRMED;
+            case CONTINUITY_OVER -> EndReason.CONTINUITY_OVER;
+            case NOT_SERVED -> throw unavailable();
+          };
+      // The callback may have been queued before LOGOUT or an expired attempt
+      // was replaced by a new LOGIN. Fence this decision against both actions
+      // before claiming closure, not in a separate check followed by close().
+      command.lock();
+      try {
+        lifetime.writeLock().lock();
+        try {
+          // Serving starts before the player opens, so an end in between must also close.
+          if (servedAdmission != ended || !isCurrent() || !closing.compareAndSet(false, true)) {
+            return;
+          }
+          endReason = endedFor;
+        } finally {
+          lifetime.writeLock().unlock();
+        }
+      } finally {
+        command.unlock();
+      }
+      try {
+        finishClose(ADMISSION_ENDED);
+      } finally {
+        current.remove(ingress.transport().transportSessionId(), this);
+      }
+    }
+
     private void stopServing() {
       if (served != null) served.close();
       served = null;
+      servedAdmission = null;
     }
 
     /**
@@ -719,17 +745,22 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         if (interrupted) Thread.currentThread().interrupt();
         return;
       }
+      finishClose(status);
+    }
+
+    private void finishClose(CloseStatus status) {
       closingThread = Thread.currentThread();
       live.set(false);
       var presentation = credentials;
       if (presentation != null) presentation.close();
       Optional<UUID> admitted = Optional.empty();
       RegionPlayerCommands endingPlayer = null;
+      InitialGameplayLoginOwner.Outcome owned = null;
       try {
         drainPredecessor();
         lifetime.writeLock().lock();
         try {
-          if (outcome != null) outcome.close();
+          owned = outcome;
           outcome = null;
           menu = null;
           selectedScope = null;
@@ -754,14 +785,20 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         try {
           if (socket.isOpen()) socket.close(status);
         } catch (IOException ignored) {
-          // Custody was already revoked and drained before the best-effort transport close.
+          // The transport close is best effort; admission and custody are still cleaned up below.
         }
       } finally {
         try {
           if (endingPlayer != null) regional.end(endingPlayer.address(), endReason);
           else admitted.ifPresent(AuthenticatedDirectTextSessions.this::endClosedAdmission);
         } finally {
-          drained.countDown();
+          // Retire exact LOGIN custody after transport closure and admission
+          // teardown have begun. Its remote cleanup cannot delay either.
+          try {
+            if (owned != null) owned.close();
+          } finally {
+            drained.countDown();
+          }
         }
       }
     }

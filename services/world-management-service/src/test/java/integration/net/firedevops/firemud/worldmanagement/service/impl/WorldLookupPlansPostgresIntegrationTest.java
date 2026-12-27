@@ -94,10 +94,11 @@ class WorldLookupPlansPostgresIntegrationTest {
         RegionLookRoom.ROOM_QUERY,
         1,
         tenant,
-        instance,
         player.get("ns"),
-        "SHARED",
+        instance,
         player.get("actor"),
+        player.get("actor"),
+        "SHARED",
         player.get("account"),
         player.get("realm"),
         region,
@@ -114,6 +115,8 @@ class WorldLookupPlansPostgresIntegrationTest {
                   world,
                   count)
               .get(0, String.class);
+      checkPlans(
+          sql, worlds, "LOCK", RegionMovePostgresProof.lockQuery(), count, picks, tenant, instance);
       for (String route : RegionMovePostgresProof.routeQueries()) {
         checkPlans(
             sql,
@@ -185,7 +188,7 @@ class WorldLookupPlansPostgresIntegrationTest {
   }
 
   private static void populate(DSLContext sql, int worlds) {
-    // Ten shared tenants. Each world has 100 distinct assignments and 500 rooms in pairs.
+    // Ten shared tenants. Each world has at least 100 distinct assignments and 500 rooms in pairs.
     sql.execute(
         """
         CREATE TEMP TABLE worlds ON COMMIT DROP AS
@@ -200,6 +203,13 @@ class WorldLookupPlansPostgresIntegrationTest {
         SELECT worlds.*, k player, gen_random_uuid() account, gen_random_uuid() actor, id*10000+2*k+1 room
         FROM worlds, generate_series(0,99) k
         """);
+    // The world under test is busy: 20,000 more characters, all standing in its first room.
+    sql.execute(
+        """
+        INSERT INTO players SELECT worlds.*, 100+k, gen_random_uuid(), gen_random_uuid(), id*10000+1
+        FROM worlds, generate_series(0,19999) k WHERE id=?
+        """,
+        worlds / 2 + 1);
     sql.execute(
         """
         INSERT INTO world_instance(id,tenant_id,game_instance_id,version_id,published_release_bundle_ref,
