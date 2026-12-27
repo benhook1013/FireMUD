@@ -554,14 +554,17 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
                 key,
                 java.util.Map.of(
                     ascii("session_id"), invalid, ascii("binding_generation"), ascii("2")));
-        assertThat(redis.admin().<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, old, generation))
+        assertThat(
+                redis.admin().<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, old, generation))
             .isZero();
         assertThat(redis.admin().hget(key, ascii("session_id"))).containsExactly(invalid);
         assertThat(redis.admin().hget(key, ascii("binding_generation")))
             .containsExactly(ascii("2"));
         assertThat(redis.admin().pttl(key)).isEqualTo(-1L);
         assertThat(
-                redis.admin().<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, invalid, ascii("2")))
+                redis
+                    .admin()
+                    .<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, invalid, ascii("2")))
             .isEqualTo(-1L);
         assertThat(redis.admin().hget(key, ascii("session_id"))).containsExactly(invalid);
       }
@@ -573,7 +576,8 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
       redis
           .admin()
           .hset(
-              key, java.util.Map.of(ascii("session_id"), old, ascii("binding_generation"), generation));
+              key,
+              java.util.Map.of(ascii("session_id"), old, ascii("binding_generation"), generation));
       assertThat(redis.admin().<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, old, generation))
           .isEqualTo(1L);
       assertThat(redis.admin().<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, old, generation))
