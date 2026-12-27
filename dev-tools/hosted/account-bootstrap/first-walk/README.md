@@ -26,17 +26,13 @@ Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root:
    export FIREMUD_PLAY_BASE_SOURCE=<commit that built that base image>
    head=$(git rev-parse HEAD)
    bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build ~/.local/state/firemud-play-build
-   bash dev-tools/validation/run-locked-gradle.sh :account-jwt-materializer:installDist
+   bash dev-tools/validation/run-locked-gradle.sh --no-daemon :account-jwt-materializer:installDist
    docker buildx build --load --provenance=false --sbom=false --build-arg "BASE_IMAGE=$FIREMUD_PLAY_BASE_IMAGE" \
        --label "net.firedevops.firemud.play.source=$head" --file k8s/account-jwt-materializer/Dockerfile \
        --tag "firemud-account-jwt-materializer:$head" .
    ```
 
-4. **Stop Gradle, and don't start it again while the cluster runs.** Thirteen Pods and a Gradle build don't fit in 10 GB together.
-
-   ```bash
-   ./gradlew --stop
-   ```
+4. **Let the builds finish before you start the cluster.** Both builds use `--no-daemon`. Thirteen Pods and a Gradle build don't fit in 10 GB together. On a shared PC use the [heavy-job queue](../../../../design/developer-workflows/validation-and-runtime-proof.md) for the build and the walk.
 
 5. **Write your creator terms.** Creating a world records that you, as its creator, accepted the operator's terms. The tool never supplies wording. Put the exact text to show in one file and the facts about it in another:
 

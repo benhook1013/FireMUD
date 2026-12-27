@@ -293,7 +293,7 @@ assert.equal(admits(trigger, success, true), false);
   const direct = await resolve();
   assert.deepEqual((await resolve({artifacts: []})).output, {}, "a run without the titled archive has nothing to publish");
   await assert.rejects(resolve({artifacts: [{...archive, expired: true}]}), /has expired/);
-  await assert.rejects(resolve({artifacts: [], jobs: [{name: "PR Full-Stack Smoke (runtime-required=true, websocket)", steps: [
+  await assert.rejects(resolve({artifacts: [], jobs: [{name: "PR Full-Stack Smoke (runtime-required=true)", steps: [
     {name: "Upload preview image artifact", status: "completed", conclusion: "success"}]}]}), /uploaded but is gone/);
   await assert.rejects(resolve({artifactError: true}), /artifact lookup unavailable/);
   const pending = {...source, status: "in_progress", conclusion: null};
