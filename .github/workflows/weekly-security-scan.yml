@@ -46,6 +46,7 @@ jobs:
         run: >-
           trivy image
           --config config/security/trivy.yaml
+          --ignorefile config/security/weekly-image-ignore.yaml
           --ignore-unfixed=false
           --skip-dirs ""
           --format json

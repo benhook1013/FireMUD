@@ -65,6 +65,7 @@ public final class AdmittedSessions implements AutoCloseable {
   private final LinkedHashSet<Session> urgent = new LinkedHashSet<>();
   private final LinkedHashSet<Session> catchUp = new LinkedHashSet<>();
   private final LinkedHashSet<Session> routine = new LinkedHashSet<>();
+  private final LinkedHashSet<Session> retries = new LinkedHashSet<>();
   private final Context.CancellableContext lifetime = Context.ROOT.withCancellation();
   private Thread watcher;
   private boolean waking;
@@ -204,7 +205,7 @@ public final class AdmittedSessions implements AutoCloseable {
       // Invalidate outstanding questions now, even for the last group checked.
       for (var session : sessions.values()) {
         session.doubt++;
-        if (!urgent.contains(session)) catchUp.add(session);
+        if (!urgent.contains(session) && !retries.contains(session)) catchUp.add(session);
       }
       groupSize = Math.ceilDiv(catchUp.size(), CATCH_UP_GROUPS);
       scheduleGroup(ThreadLocalRandom.current().nextLong(1, 1001));
@@ -217,6 +218,7 @@ public final class AdmittedSessions implements AutoCloseable {
   private void doubt(Session session) {
     session.doubt++;
     routine.remove(session);
+    retries.remove(session);
     catchUp.remove(session);
     urgent.add(session);
   }
@@ -263,12 +265,12 @@ public final class AdmittedSessions implements AutoCloseable {
     synchronized (this) {
       var due = new ArrayList<Session>();
       for (var session : sessions.values()) {
+        if (urgent.contains(session)) continue;
         if (session.retry) {
           routine.remove(session);
           catchUp.remove(session);
-          urgent.add(session);
-        } else if (!urgent.contains(session)
-            && session.unconfirmedFor() >= RECHECK_AFTER.toNanos()) {
+          retries.add(session);
+        } else if (session.unconfirmedFor() >= RECHECK_AFTER.toNanos()) {
           due.add(session);
         }
       }
@@ -294,8 +296,16 @@ public final class AdmittedSessions implements AutoCloseable {
       scheduleGroup(250);
     }
     var batch = new ArrayList<Question>();
-    while (batch.size() < BATCH && (!urgent.isEmpty() || !routine.isEmpty())) {
-      var session = urgent.isEmpty() ? routine.removeFirst() : urgent.removeFirst();
+    take(urgent, batch);
+    take(routine, batch);
+    // Never fill a short fresh batch with retries. One failing lineage could sink both.
+    if (batch.isEmpty()) take(retries, batch);
+    return batch;
+  }
+
+  private void take(LinkedHashSet<Session> queue, List<Question> batch) {
+    while (batch.size() < BATCH && !queue.isEmpty()) {
+      var session = queue.removeFirst();
       catchUp.remove(session);
       if (session.current() instanceof Ended(var reason)) {
         session.end(reason);
@@ -303,7 +313,6 @@ public final class AdmittedSessions implements AutoCloseable {
         batch.add(new Question(session, session.doubt));
       }
     }
-    return batch;
   }
 
   /** One caller at a time, reselecting urgent work between batches. */
@@ -346,10 +355,15 @@ public final class AdmittedSessions implements AutoCloseable {
     urgent.remove(session);
     catchUp.remove(session);
     routine.remove(session);
+    retries.remove(session);
   }
 
   synchronized boolean indexEmpty() {
-    return streams.isEmpty() && urgent.isEmpty() && catchUp.isEmpty() && routine.isEmpty();
+    return streams.isEmpty()
+        && urgent.isEmpty()
+        && catchUp.isEmpty()
+        && routine.isEmpty()
+        && retries.isEmpty();
   }
 
   @Override

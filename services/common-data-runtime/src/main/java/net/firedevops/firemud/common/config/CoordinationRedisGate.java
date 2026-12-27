@@ -117,8 +117,11 @@ final class CoordinationRedisGate implements DisposableBean {
     return client;
   }
 
-  /** Throws why the client is still closed, if it is. */
+  /** A refused first connection has no reconnect loop. Let health probe a fresh handshake. */
   void requireOpen() {
+    if (closedBecause instanceof UnsafeCoordinationRedisException) {
+      confirm();
+    }
     var reason = closedBecause;
     if (reason != null) {
       throw new IllegalStateException("Coordination Redis is closed", reason);
@@ -195,13 +198,17 @@ final class CoordinationRedisGate implements DisposableBean {
         .whenComplete((ignored, failure) -> report(failure));
   }
 
-  /** Refuses the cache a process that coordination uses. Coordination itself is not asked. */
+  /** A cache connection opened before the first comparison could outlive a detected collision. */
   CompletionStage<Void> checkCache(CompletionStage<Properties> cache) {
     if (properties.isEphemeralTestSharedEndpoint()) {
       return CompletableFuture.completedFuture(null);
     }
     return cache.thenAccept(server -> {
-      if (required(server, "run_id").equals(separateRunId)) {
+      var confirmed = separateRunId;
+      if (confirmed == null) {
+        throw new IllegalStateException("Redis role separation has not been confirmed.");
+      }
+      if (required(server, "run_id").equals(confirmed)) {
         throw new IllegalStateException(
             "FIREMUD_REDIS_CACHE_* now reaches the Redis process that Coordination Redis uses.");
       }
@@ -212,6 +219,7 @@ final class CoordinationRedisGate implements DisposableBean {
     requireNoEviction(coordination);
     var runId = required(coordination, "run_id");
     if (runId.equals(required(cache, "run_id"))) {
+      separateRunId = null;
       throw new UnsafeCoordinationRedisException(
           "FIREMUD_REDIS_COORD_* and FIREMUD_REDIS_CACHE_* reach the same Redis process.");
     }
