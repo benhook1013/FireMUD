@@ -190,8 +190,8 @@ final class CanonicalGameplayAdmittedTeardownRepository {
   }
 
   /**
-   * Keyset page of admissions still to end: closed ones whose receipt Account has not acknowledged,
-   * and open ones whose session continuity is over.
+   * Keyset page of admissions still to end: unfinished closing ones and open ones whose session
+   * continuity is over. Terminal receipts have their own delivery sweep.
    */
   List<UUID> unfinished(long nowMillis, UUID after, int limit) {
     noAmbientTransaction();
@@ -202,7 +202,7 @@ final class CanonicalGameplayAdmittedTeardownRepository {
                   FROM game_session_original_new_admitted_logout_intent intent
                   LEFT JOIN game_session_original_new_admitted_teardown teardown
                     ON teardown.logout_id = intent.logout_id
-                 WHERE teardown.state IS DISTINCT FROM 'RETIRED'
+                 WHERE teardown.state IS NULL OR teardown.state = 'SETTLING'
                 UNION
                 SELECT expired.transition_id
                   FROM game_session_canonical_binding_transition expired
@@ -217,6 +217,23 @@ final class CanonicalGameplayAdmittedTeardownRepository {
             WHERE pending.transition_id > ? ORDER BY pending.transition_id LIMIT ?
             """,
             nowMillis,
+            after,
+            limit)
+        .getValues("transition_id", UUID.class);
+  }
+
+  /** A different keyset scan prevents slow Account delivery from delaying character cleanup. */
+  List<UUID> pendingReceipts(UUID after, int limit) {
+    noAmbientTransaction();
+    return dsl.fetch(
+            """
+            SELECT intent.transition_id
+              FROM game_session_original_new_admitted_logout_intent intent
+              JOIN game_session_original_new_admitted_teardown teardown
+                ON teardown.logout_id = intent.logout_id
+             WHERE teardown.state = 'TERMINAL'
+               AND intent.transition_id > ? ORDER BY intent.transition_id LIMIT ?
+            """,
             after,
             limit)
         .getValues("transition_id", UUID.class);
