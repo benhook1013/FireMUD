@@ -1,0 +1,14 @@
+{
+  "start": "hall",
+  "zones": {"house": "House", "yard": "Yard", "ridge": "Ridge"},
+  "regions": {
+    "region": {"name": "Home", "zones": ["yard"]},
+    "hills": {"name": "Hills", "zones": ["ridge"]}
+  },
+  "rooms": {
+    "hall": {"zone": "house", "name": "Hall", "description": "A hall.", "exits": {"east": "peak", "north": "gate"}},
+    "peak": {"zone": "ridge", "name": "Peak", "description": "A peak.", "exits": {"west": "hall"}},
+    "gate": {"zone": "yard", "name": "Gate", "description": "A gate.", "exits": {"south": "hall"}}
+  },
+  "topics": {}
+}

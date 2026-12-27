@@ -79,14 +79,18 @@ def read(folder, retained):
 
 
 def route(raw):
-    """The first way out of the starting room whose room has another name, because LOOK shows only names."""
+    """MOVE stays in one region and LOOK distinguishes the two rooms by name."""
     content = json.loads(raw)
     rooms = content["rooms"]
     start = rooms[content["start"]]
+    regions = {zone: key for key, region in content.get("regions", {}).items() for zone in region["zones"]}
+    origin = regions.get(start["zone"], "region")
     for direction, target in sorted(start["exits"].items()):
-        if rooms[target]["name"] != start["name"]:
-            return Route(start["name"], direction.upper(), rooms[target]["name"], _BACK[direction].upper())
-    raise RuntimeError("The starting room needs a way to a room with another name for the walking proof")
+        far = rooms[target]
+        if (far["name"] != start["name"] and regions.get(far["zone"], "region") == origin
+                and far["exits"].get(_BACK[direction]) == content["start"]):
+            return Route(start["name"], direction.upper(), far["name"], _BACK[direction].upper())
+    raise RuntimeError("The walking proof needs a return trip to a room with another name in the same region")
 
 
 def topics(raw):

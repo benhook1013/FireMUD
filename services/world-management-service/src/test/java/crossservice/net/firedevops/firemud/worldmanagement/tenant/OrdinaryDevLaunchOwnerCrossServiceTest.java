@@ -698,6 +698,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           .containsEntry("room_instance", (long) rooms)
           .containsEntry("room_instance_exit", (long) manifest.exits());
       long places = (long) rooms + manifest.exits() + manifest.zones();
+      assertThat(reads.get("world_draft_part_place"))
+          .as("Read only this upload's rooms, destinations, exits and cleanup rows")
+          .isLessThanOrEqualTo(10L * (rooms + manifest.exits()));
       assertThat(reads.get("room")).isGreaterThanOrEqualTo((long) rooms);
       assertThat(reads.values().stream().mapToLong(Long::longValue).sum())
           .as("World heap and index rows read for %s places: %s", places, reads)

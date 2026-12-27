@@ -1880,6 +1880,23 @@ class InstallRefusalTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
                 world_content.require_prepared(prepared_draft(world), raw)
 
+    def test_walk_stays_in_the_starting_region_and_can_return(self):
+        source = layout.REPO / "services/common-platform-core/src/test/resources/first-walk-regions.json"
+        raw = source.read_bytes()
+        world = json.loads(raw)
+        self.assertEqual(world_content.source_digest(world),
+                         "sha256:d073c5239fa27fb84dc1900a9cabe070225dc0c49ef81fe25ed38dda178393d0")
+        self.assertEqual(world_content.route(raw), ("Hall", "NORTH", "Gate", "SOUTH"))
+        folder, edited = private_temporary(self), private_temporary(self) / "edited.json"
+        crossing = json.loads(raw)
+        crossing["regions"] = {"hills": {"name": "Hills", "zones": ["ridge", "yard"]}}
+        world["rooms"]["gate"]["exits"] = {}
+        for refused in (crossing, world):
+            edited.write_text(json.dumps(refused))
+            with self.assertRaisesRegex(RuntimeError, "same region"):
+                world_content.retain(folder, edited)
+            self.assertFalse((folder / "world-content.json").exists())
+
     def test_the_content_file_is_copied_once_and_none_of_its_text_is_shown(self):
         folder, source = private_temporary(self), private_temporary(self) / "step-1.json"
         source.write_bytes(world_content.EXAMPLE.read_bytes())

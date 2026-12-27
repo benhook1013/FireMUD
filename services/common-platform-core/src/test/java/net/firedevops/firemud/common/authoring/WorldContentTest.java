@@ -81,6 +81,13 @@ class WorldContentTest {
   }
 
   @Test
+  void theInstallToolAndOwnerAgreeOnTheNamedDefaultRegionAndItsUnlistedZone() throws Exception {
+    var file = java.nio.file.Path.of("src/test/resources/first-walk-regions.json");
+    assertThat(WorldContent.parse(java.nio.file.Files.readAllBytes(file)).manifest().sourceDigest())
+        .isEqualTo("sha256:d073c5239fa27fb84dc1900a9cabe070225dc0c49ef81fe25ed38dda178393d0");
+  }
+
+  @Test
   void boundariesKeepSourceExitsInBoundedDigestCheckedParts() {
     var content = WorldContentFixture.regional(2000);
     var header = content.manifest();
