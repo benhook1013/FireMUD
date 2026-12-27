@@ -2,9 +2,12 @@ package net.firedevops.firemud.worldmanagement.tenant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.EOFException;
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -267,23 +270,30 @@ final class OrdinaryFirstWalkThings {
   private static int juggle(OrdinaryFirstWalkPlayer player, AtomicBoolean stop) throws Exception {
     int moved = 0;
     for (int turn = 0; !stop.get(); turn++) {
+      boolean taking = turn % 2 == 0;
+      String answer;
       try {
-        player.type(turn % 2 == 0 ? "GET COIN" : "DROP COIN");
-        var answer =
-            player.read(
-                line -> line.startsWith("You ") || line.startsWith("ERROR "), "one answer", 60);
-        if (answer.startsWith("You ") && answer.endsWith("a copper coin.")) moved++;
-        else
-          assertThat(answer)
-              .matches(
-                  ".*(You can't do that right now|That may not have happened\\. Check before you"
-                      + " try again|Someone else got to it first|You aren't carrying that|You don't"
-                      + " see that here)\\.");
-      } catch (Exception | AssertionError broken) {
-        if (player.isDisconnected()) return moved;
-        throw broken;
+        player.type(taking ? "GET COIN" : "DROP COIN");
+        answer = player.read(OrdinaryFirstWalkPlayer::answer, "one answer", 60);
+      } catch (EOFException closed) {
+        return moved;
+      } catch (CompletionException failure) {
+        if (failure.getCause() instanceof IOException && player.isDisconnected()) return moved;
+        throw failure;
+      }
+      if (answer.startsWith("You ")) {
+        assertThat(answer)
+            .isEqualTo(taking ? "You pick up a copper coin." : "You drop a copper coin.");
+        moved++;
+      } else {
+        assertThat(answer)
+            .matches(
+                "ERROR .* (You can't do that right now|That may not have happened\\. Check before you"
+                    + " try again|Someone else got to it first|You aren't carrying that|You don't"
+                    + " see that here)\\.");
       }
     }
+    player.noMoreAnswers();
     return moved;
   }
 
@@ -325,11 +335,13 @@ final class OrdinaryFirstWalkThings {
       cyd.reads("You move west.");
     }
     for (var player : everyone) player.look();
+    for (var player : List.of(ash, bryn)) player.noMoreAnswers();
     for (var player : everyone) player.forget();
   }
 
   void enterAgain() throws Exception {
     for (var player : everyone) {
+      if (player != cyd) player.noMoreAnswers();
       player.close();
       player.enter();
     }
