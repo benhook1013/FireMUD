@@ -1529,6 +1529,24 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   @Test
   void attemptsLostBeforeAccountCommittedTheirLeaseAreSettledToo() throws Exception {
     try (Session session = playableDevSession()) {
+      // A negative settlement check must not scan retained reservations across all tenants.
+      var guardIndex =
+          session.dsl.fetchSingle(
+              """
+              SELECT indisvalid, indnkeyatts, pg_get_indexdef(indexrelid, 1, true) AS first_key,
+                     pg_get_indexdef(indexrelid, 2, true) AS second_key,
+                     pg_get_expr(indpred, indrelid) AS predicate
+                FROM pg_index
+               WHERE indexrelid = 'account_capacity_reservation_expiry_guard_idx'::regclass
+                 AND indrelid = 'account_tenant_capacity_reservations'::regclass
+              """);
+      assertThat(guardIndex.get("indisvalid", Boolean.class)).isTrue();
+      assertThat(guardIndex.get("indnkeyatts", Integer.class)).isEqualTo(2);
+      assertThat(guardIndex.get("first_key", String.class)).isEqualTo("request_id");
+      assertThat(guardIndex.get("second_key", String.class)).isEqualTo("admission_id");
+      assertThat(guardIndex.get("predicate", String.class))
+          .contains("state", "'RESERVED'", "'FINALIZED'")
+          .doesNotContain("'RELEASED'", "'QUARANTINED_REQUIRES_AUTHORITY_REMEDIATION'");
       session.awaitLeaseExpiry(session.lease);
       // PLAY settles the fenced character on demand.
       session.gs.expiredSettlement(session.client).settleExpired(session.gs.candidate());
