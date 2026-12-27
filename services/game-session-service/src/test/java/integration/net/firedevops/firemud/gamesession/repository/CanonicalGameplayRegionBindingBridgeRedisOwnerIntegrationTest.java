@@ -580,6 +580,7 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
               java.util.Map.of(ascii("session_id"), old, ascii("binding_generation"), generation));
       assertThat(redis.admin().<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, old, generation))
           .isEqualTo(1L);
+      assertThat(redis.admin().type(key)).isEqualTo("none");
       assertThat(redis.admin().<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, old, generation))
           .isEqualTo(2L);
       assertThat(redis.admin().type(key)).isEqualTo("none");
