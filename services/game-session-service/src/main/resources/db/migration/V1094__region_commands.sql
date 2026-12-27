@@ -413,6 +413,39 @@ BEGIN
 END;
 $$;
 
+-- Opening a command session takes SHARE on the exact inventory row before the region lock.
+-- V1091 takes NO KEY UPDATE on that row before the logout intent closes the same session.
+CREATE INDEX gs_regional_admission ON game_session_canonical_gameplay_binding_inventory
+    (session_id, tenant_id, game_instance_id, binding_generation);
+
+CREATE FUNCTION gs_admitted_command_session(admitted_transition UUID)
+RETURNS SETOF gs_command_session LANGUAGE sql STABLE
+SET search_path = pg_catalog, "${serviceSchema}", pg_temp AS $$
+    SELECT s.* FROM game_session_canonical_gameplay_binding_inventory b
+    JOIN gs_command_session s
+      ON (s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id,s.subject_id,s.session_id,s.binding_generation)
+       = (b.tenant_id,b.game_instance_id,b.playable_state_namespace_id,b.character_id,b.account_id,b.session_id::uuid,b.binding_generation)
+    WHERE b.transition_id=admitted_transition
+$$;
+
+-- Preserve the narrower read exception for an already selected canonical movement.
+ALTER FUNCTION gs_admitted_effects_unsettled(UUID) RENAME TO gs_admitted_canonical_effects_unsettled;
+CREATE FUNCTION gs_admitted_effects_unsettled(admitted_transition UUID) RETURNS BOOLEAN
+LANGUAGE sql STABLE SET search_path = pg_catalog, "${serviceSchema}", pg_temp AS $$
+    SELECT gs_admitted_canonical_effects_unsettled(admitted_transition)
+        OR EXISTS (SELECT FROM gs_admitted_command_session(admitted_transition)
+                   WHERE end_reason IS NULL OR places_used > 0)
+        -- Transfer moves the charge to the successor, but preserves the original command address.
+        OR EXISTS (
+            SELECT FROM game_session_canonical_gameplay_binding_inventory b
+            JOIN gs_region_command c
+              ON (c.tenant_id,c.game_instance_id,c.session_id,c.binding_generation)
+               = (b.tenant_id,b.game_instance_id,b.session_id::uuid,b.binding_generation)
+            WHERE b.transition_id=admitted_transition
+              AND (c.namespace_id,c.actor_id,c.subject_id)
+                = (b.playable_state_namespace_id,b.character_id,b.account_id))
+$$;
+
 INSERT INTO game_session_runtime_family_classification
     (family_id,relation_name,family_role,state_class,fresh_disposition,retention_disposition,owner_consequence)
 SELECT family,family,'PROVENANCE','NOT_PAYLOAD','RUNTIME_EVIDENCE_BLOCKING','UNRESOLVED_RETAINED',

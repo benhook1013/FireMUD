@@ -2,6 +2,18 @@
 
 Internals of the canonical local Gradle wrapper, `run-locked-gradle.sh`. How to use it and what to report are in [local Gradle execution](../../design/developer-workflows/validation-and-runtime-proof.md#local-gradle-execution).
 
+## Shared queue and lock settings
+
+For a local machine with a shared heavy-job queue, set `HEAVY_JOB_RUNNER` to the optional space-, tab-, or newline-separated executable and argument prefix supplied by its operator. FireMUD enters that queue before its own lock and runtime budgets, clears the variable on the admitted command, and skips re-entry for an inherited resource session. CI and print-only lock queries do not queue; an unset or missing runner preserves the ordinary local path. Exit 75 from the configured queue means the command was not started. Direct installed Kind smoke enters the same queue after argument and checkout qualification, before creating a cluster; the queued command clears the variable before nested Gradle work. Explicit cleanup-only invocations never wait for the queue. A launch already holding the PC-wide queue uses its normal nested-call handling.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `FIREMUD_LOCK_GRADLE_WAIT` | Unset | Fail immediately on lock contention; set to `1` to wait within one total acquisition budget. |
+| `FIREMUD_LOCK_GRADLE_WAIT_SECONDS` | `300` | Positive lock-acquisition budget in seconds when waiting is enabled, shared across all acquired locks. |
+| `FIREMUD_LOCK_GRADLE_RUN_SECONDS` | `7200` | Positive local budget in seconds before cancellation begins; increase explicitly for a longer legitimate proof. Unlimited local runs are unavailable. |
+| `FIREMUD_LOCK_GRADLE_CANCEL_SECONDS` | `30` | Positive local cancellation grace in seconds before escalation from TERM to KILL. |
+| `FIREMUD_LOCK_GRADLE_RESOURCE_DIR` | `${XDG_CACHE_HOME:-$HOME/.cache}/firemud/gradle-validation` | Override only for isolated tooling tests or an explicitly separate resource boundary; changing this directory bypasses contention with the default guard. |
+
 ## Local Gradle Wrapper Internals
 
 Local execution requires Linux with `/proc`, kernel pidfd support, and Python `os.pidfd_open` / `signal.pidfd_send_signal`. The source-built Compose boot-jar builder uses this entrypoint.

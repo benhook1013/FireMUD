@@ -18,9 +18,6 @@ command -v aws >/dev/null 2>&1 || {
 
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf -- "$TMP_DIR"' EXIT
-# Closing the database replaces that trap, so its own one deletes the folder too.
-# shellcheck disable=SC2034 # closed-postgres.shlib uses it.
-RESTORE_TMP_DIR="$TMP_DIR"
 FILE="$TMP_DIR/latest.sql.gz"
 
 AWS_ENDPOINT_ARGS=()
@@ -43,19 +40,26 @@ esac
 
 aws s3 cp "s3://$BUCKET/$KEY" "$FILE" "${AWS_ENDPOINT_ARGS[@]}"
 
-echo "Restoring $KEY"
+# A corrupt gzip trailer can follow complete SQL statements. Check the whole
+# download before letting psql treat end of input as a successful transaction.
+SQL="$TMP_DIR/latest.sql"
+if ! gunzip -c "$FILE" >"$SQL"; then
+  echo "Could not unpack $KEY, so nothing was changed" >&2
+  exit 1
+fi
 
+echo "Restoring $KEY"
+PSQL_ARGS=(-X -v ON_ERROR_STOP=1 --single-transaction -f -)
 if restores_compose_postgres; then
   close_compose_postgres
-  gunzip -c "$FILE" | compose_postgres psql -v ON_ERROR_STOP=1 --single-transaction
+  compose_postgres psql "${PSQL_ARGS[@]}" <"$SQL"
   open_compose_postgres
 else
-  gunzip -c "$FILE" >"$TMP_DIR/latest.sql"
-  refuse_account_data "$TMP_DIR/latest.sql"
-  gunzip -c "$FILE" | psql -v ON_ERROR_STOP=1 --single-transaction \
-                      -h "$FIREMUD_POSTGRES_HOST" \
-                      -U "${FIREMUD_POSTGRES_USER:-firemud}" \
-                      -d "${FIREMUD_POSTGRES_DB:-firemud}"
+  refuse_account_data "$SQL"
+  psql "${PSQL_ARGS[@]}" \
+    -h "$FIREMUD_POSTGRES_HOST" \
+    -U "${FIREMUD_POSTGRES_USER:-firemud}" \
+    -d "${FIREMUD_POSTGRES_DB:-firemud}" <"$SQL"
 fi
 
 echo "Database restored from $KEY"

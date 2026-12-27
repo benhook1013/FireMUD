@@ -63,10 +63,12 @@ class Journal:
                           "signIns": {}}
             self._write()
 
-    def _write(self):
+    def _write(self, body=None):
+        if body is None:
+            body = self._body
         pending = self._path.with_suffix(".pending")
         pending.unlink(missing_ok=True)
-        write_private(pending, json.dumps(self._body, indent=2, sort_keys=True) + "\n")
+        write_private(pending, json.dumps(body, indent=2, sort_keys=True) + "\n")
         descriptor = os.open(pending, os.O_RDONLY)
         try:
             os.fsync(descriptor)
@@ -78,6 +80,7 @@ class Journal:
             os.fsync(directory)
         finally:
             os.close(directory)
+        self._body = body
 
     def operation(self, name):
         """One retained UUID per operation, written down before anything can use it."""
@@ -110,24 +113,48 @@ class Journal:
     def state(self, step):
         return self._body["steps"].get(step, {}).get("state")
 
+    def restore_slot(self):
+        if self.state("restore") != "ATTEMPTED":
+            return None
+        slot = self._body["steps"]["restore"].get("slot")
+        require(type(slot) is int and slot in (0, 1), "The restore record is damaged")
+        return slot
+
+    def attempt_restore(self, slot):
+        """Switch to the new, complete copy in one journal write."""
+        self._body["steps"]["restore"] = {"state": "ATTEMPTED", "slot": slot}
+        self._write()
+
     def receipt(self, step):
         require(self.state(step) == "DONE", f"Step {step} has not finished")
         return self._body["steps"][step]["receipt"]
 
     def attempt(self, step):
         self._body["steps"][step] = {"state": "ATTEMPTED"}
+        if step == "update":
+            self._body["steps"][step]["copyRequired"] = False
         self._write()
 
-    def finish(self, step, receipt):
-        self._body["steps"][step] = {"state": "DONE", "receipt": receipt}
+    def mark_update_copy(self):
+        """No manifest may change until rollback knows it must find this copy."""
+        require(self.state("update") == "ATTEMPTED", "No update is in progress")
+        self._body["steps"]["update"]["copyRequired"] = True
         self._write()
+
+    def update_copy_required(self):
+        return self._body["steps"]["update"].get("copyRequired") is not False
+
+    def finish(self, step, receipt):
+        self.finish_together({step: receipt})
         return receipt
 
     def finish_together(self, receipts):
         """Several steps in one write, for a change that must be seen as a whole or not at all."""
+        # The exit code relies on ATTEMPTED until the directory sync confirms the rename.
+        steps = self._body["steps"].copy()
         for step, receipt in receipts.items():
-            self._body["steps"][step] = {"state": "DONE", "receipt": receipt}
-        self._write()
+            steps[step] = {"state": "DONE", "receipt": receipt}
+        self._write({**self._body, "steps": steps})
 
     @property
     def registration(self):
