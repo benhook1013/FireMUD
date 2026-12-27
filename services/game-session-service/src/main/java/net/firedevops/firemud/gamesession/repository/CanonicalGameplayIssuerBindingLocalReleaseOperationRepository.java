@@ -57,6 +57,7 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
     var operation =
         dsl.transactionResult(configuration -> {
           DSLContext transaction = org.jooq.impl.DSL.using(configuration);
+          CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
           BigInteger currentRevision =
               CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
           var source =
@@ -197,6 +198,7 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
     var completed =
         dsl.transactionResult(configuration -> {
           DSLContext transaction = org.jooq.impl.DSL.using(configuration);
+          CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
           BigInteger currentRevision =
               CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
           UUID transitionId = expected.cleanupSource().transition().transitionId();

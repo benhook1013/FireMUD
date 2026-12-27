@@ -125,6 +125,7 @@ final class CanonicalGameplayIssuerBindingLocalOperationRepository {
           // This reader invokes the installed-anchor source loader, whose snapshot contract
           // starts with the global inventory clock. Keep the same clock-before-source order
           // used by ordinary registration, abort retry, and release completion.
+          CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
           CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
           Record operationRow =
               transaction.fetchOne(
