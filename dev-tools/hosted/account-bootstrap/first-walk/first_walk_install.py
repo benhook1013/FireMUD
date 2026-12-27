@@ -89,11 +89,7 @@ class FirstWalkInstall:
 
     def ensure_registered(self):
         """Keep the active registration only if a fresh observation gives exactly the same artifact."""
-        try:
-            self.require_whole_coordination()
-        except coordination.CoordinationLost:
-            self.registration.revoke_before_change()
-            raise
+        self.require_whole_coordination()
         self.refresh_coordination()
         installation = self.journal.operation("installation")
         latest = self.operators.read_registration()
@@ -110,7 +106,11 @@ class FirstWalkInstall:
 
     def require_whole_coordination(self):
         if self.journal.state("issuer") == "DONE":  # Before that step there is nothing to compare.
-            coordination.require_whole(self.bind(), self.keys)
+            try:
+                coordination.require_whole(self.bind(), self.keys)
+            except coordination.CoordinationLost:
+                self.registration.revoke_before_change()
+                raise
 
     def refresh_coordination(self):
         """After a Redis restart Account may rely on it again only through a newer binding."""
@@ -537,9 +537,9 @@ SELECT json_build_object(
 
     def public(self):
         """Give the installation its public name, now and for every later version."""
+        require_origin(self.options.origin)
         self.bind()
         self._finish_update()
-        require_origin(self.options.origin)
         self.journal.attempt("restart")  # Written first: if this is cut off, the next command restarts the services.
         self.address.write_edge(self.keys)
         self.address.keep(self.options.origin)  # Last, so that a public name always has its proxy's files.
@@ -561,7 +561,7 @@ SELECT json_build_object(
 
     def restore(self):
         self.bind()
-        self._finish_update()
+        self._finish_update(replace_restore=self.options.discard_current and self.options.to is None)
         backups.restore(self, self.options.source, keep=self.options.to)
 
     def restart_services(self):
@@ -594,14 +594,20 @@ SELECT json_build_object(
         self.bind()
         require(self.journal.state("restart") != "ATTEMPTED",
                 "A restart was cut off. First run `reregister` from the checkout of the installed version")
+        require(self.journal.state("restore") != "ATTEMPTED",
+                "Finish the restore first with `reregister` from the checkout of the installed version")
         return updates.update(self, read_release(self.options.release))
 
-    def _finish_update(self):
-        """An update that was cut off left the data half changed. Put the version before it back."""
+    def _finish_update(self, *, replace_restore=False):
+        """Always undo an interrupted update. Only an explicit discard can replace a pending data restore."""
         if self.journal.state(updates.STEP) == "ATTEMPTED":
             self.out("update: was cut off, putting the version before it back")
             self.bind()
             updates.put_back(self)
+        if self.journal.state("restore") == "ATTEMPTED" and not replace_restore:
+            self.out("restore: finishing the interrupted restore")
+            self.bind()
+            backups.finish_restore(self)
 
     def _finish_restart(self):
         """If an earlier restart was cut off, its services may still be stopped. Start it over."""
@@ -669,6 +675,8 @@ SELECT json_build_object(
             self.out(f"certificates between the services are valid until {self.keys.valid_until():%Y-%m-%d}")
         if self.journal.state(updates.STEP) == "ATTEMPTED":
             self.out("update: was cut off; the next command puts the version before it back")
+        if self.journal.state("restore") == "ATTEMPTED":
+            self.out("restore: incomplete. Resume it or use restore --from DIR --discard-current to replace it")
         known = self.journal.registration
         self.out("registration, as last recorded here: " + ("none" if known is None else f"{known['state']} revision {known['revision']}"))
 
@@ -817,7 +825,7 @@ def main(argv=None):
         # Never the command or its output: only what this tool itself wrote.
         text = str(failure) if isinstance(failure, (RuntimeError, ValueError)) else type(failure).__name__
         print(f"Stopped: {text}", file=sys.stderr)
-        cut_off = tool is not None and tool.journal.state(updates.STEP) == "ATTEMPTED"
+        cut_off = tool is not None and any(tool.journal.state(step) == "ATTEMPTED" for step in (updates.STEP, "restore"))
         return UPDATE_NEEDS_A_PERSON if cut_off else 1
     return 0
 

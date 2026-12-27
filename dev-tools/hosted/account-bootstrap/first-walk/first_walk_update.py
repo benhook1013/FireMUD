@@ -221,10 +221,15 @@ def put_back(tool):
             tool.journal.registration = None
         tool.cluster.start(*layout.BACKING)
         if tool.cluster.has_copy():
-            tool.cluster.admin_sql(_GAME, _RESTORED)  # Before Game Session starts and could clean anything up.
+            mark_restored(tool.cluster)
         tool.start_services()
     tool.journal.finish(STEP, {"putBack": True})
     _clean_up(tool)
+
+
+def mark_restored(cluster):
+    """Before Game Session starts and could clean anything up."""
+    cluster.admin_sql(_GAME, _RESTORED)
 
 
 def settle_restored(tool, seconds=120):

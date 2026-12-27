@@ -154,7 +154,7 @@ WantedBy=multi-user.target
 
 Stop the unit before any other command except `status`: only one command at a time holds the folder.
 
-**Public name.** By default the game accepts only a page on this machine. To let a proxy on this machine publish it:
+**Public name.** By default the game accepts only a page on this machine. Give the proxy's HTTPS origin without a path. Omit port 443 and include any other port, such as `:8443`. To let a proxy on this machine publish it:
 
 ```bash
 python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py public --folder ~/.local/state/firemud-first-walk \
@@ -173,6 +173,8 @@ All services restart once, and later versions keep the name. From then on Gatewa
 `backup --to DIR` writes the world, the accounts, the characters and the positions to a new or empty folder with mode 0700. The game stops for a few minutes, because PostgreSQL and Redis must be copied at the same moment. A folder without `backup.json` is not a complete backup. It also holds everything secret about the installation, in `installation.tar.gz`, all keys and passwords, the public proxy's certificate and Account's signing key, and in `cluster.tar.gz`, Kubernetes' own store and keys. Whoever has a backup can act as the server, so encrypt it before it leaves the machine.
 
 `restore --from DIR` replaces the installed data with a backup and starts the game on it. Everything that happened after the backup is lost, so say what becomes of the present world: `--to DIR` saves it as a new backup first, and `--discard-current` loses it for good. Use the second one if the present world no longer starts. The installed version stays; it may be newer than the backup as long as it only added migrations.
+
+If a restore was interrupted, run `reregister` from the installed checkout to finish it. If that world cannot start, use `restore --from DIR --discard-current` with a good backup, for example the one saved with `--to`. The tool checks and stages the replacement before it switches away from the unfinished restore. An interrupted version update must still roll back first.
 
 **After a restore, repeat what protected an account.** The accounts return as they were at the time of the backup: an old password works again, a blocked account is open again, and a sign-in that was ended may be valid again until it runs out. Before players come back, repeat every block and password change made since the backup. If someone broke in, change all passwords.
 

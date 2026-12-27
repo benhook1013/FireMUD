@@ -10,7 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,13 +48,21 @@ class PublicAddressTest(unittest.TestCase):
         address = PublicAddress(private_temporary(self))
         self.assertIsNone(address.origin)
         address.keep("https://play.example.org:8443")
-        for origin in (f"https://{HOST}:99999", f"http://{HOST}", f"https://{HOST}/play", f"https://{HOST},https://other.example.org",
+        for origin in (f"https://{HOST}:443", f"https://{HOST}:99999", f"http://{HOST}", f"https://{HOST}/play",
+                       f"https://{HOST},https://other.example.org",
                        "https://*", "https://localhost", f"https://{HOST}\n"):
             with self.subTest(origin), self.assertRaisesRegex(RuntimeError, "must look like"):
                 address.keep(origin)
         self.assertEqual(address.origin, "https://play.example.org:8443")
         address.keep(f"https://{HOST}")
         self.assertEqual((address.origin, address._path.stat().st_mode & 0o777), (f"https://{HOST}", 0o600))
+
+    def test_default_port_is_refused_before_any_change(self):
+        tool = installer.FirstWalkInstall(private_temporary(self), SimpleNamespace(origin=f"https://{HOST}:443"))
+        with patch.object(tool, "bind", side_effect=AssertionError("already binding")), self.assertRaises(RuntimeError):
+            tool.public()
+        self.assertIsNone(tool.journal.state("restart"))
+        self.assertIsNone(tool.address.origin)
 
     def test_it_allows_only_its_own_origin_and_adds_the_listener_for_the_proxy(self):
         address = PublicAddress(private_temporary(self))
@@ -244,6 +252,7 @@ class BackupTest(unittest.TestCase):
     def setUp(self):
         self.folder, self.events = private_temporary(self), []
         self.data, self.copy, self.whole = b"world", None, True
+        self.staged = {}
         self.packaged = ROWS
         events = self.events
 
@@ -256,7 +265,9 @@ class BackupTest(unittest.TestCase):
 
         self.cluster = SimpleNamespace(
             get=lambda kind, name: {"kind": kind, "metadata": {"name": name}}, data_can_be_copied=lambda _bytes=0: True, data_bytes=lambda: 1,
-            copy_is_whole=lambda: self.whole, copy_data=copy_data, forget_copy=forget,
+            copy_is_whole=lambda slot=None: self.whole and (slot is None or slot in self.staged),
+            copy_data=copy_data, forget_copy=forget, forget_restore=lambda slot: self.staged.pop(slot, None),
+            copy_back=self.copy_back, admin_sql=lambda *_: events.append("mark restored"),
             stop=lambda *names: events.append(f"stop {' '.join(names)}"), start=lambda *names: events.append(f"start {' '.join(names)}"),
             save_identity=lambda path: os.close(os.open(path, os.O_CREAT, 0o600)), save_copy=self.save_copy,
             load_copy=self.load_copy)
@@ -267,14 +278,16 @@ class BackupTest(unittest.TestCase):
         journal = state.Journal(self.folder)
         journal.finish("cluster", {"clusterUid": "c"})
         journal.finish("images", {"head": "a", "local": dict.fromkeys(layout.SERVICES, "image")})
-        self.tool = SimpleNamespace(
-            folder=self.folder, cluster=self.cluster, journal=journal, runner=None, out=lambda _line: None,
-            stop_services=lambda: events.append("stop services"), start_services=lambda: events.append("start services"),
-            open_browser=lambda: None, require_whole_coordination=lambda: None, ensure_registered=lambda: events.append("register"),
-            reregister=lambda: events.append("reregister"))
+        self.tool = installer.FirstWalkInstall(self.folder, SimpleNamespace(), out=lambda _line: None)
+        self.tool.cluster = self.cluster
+        self.tool.registration = SimpleNamespace(everything_stops=nullcontext)
+        self.tool.stop_services = lambda: events.append("stop services")
+        self.tool.start_services = lambda: events.append("start services")
+        self.tool.open_browser = lambda: None
+        self.tool.ensure_registered = lambda: events.append("register")
+        self.tool.reregister = lambda: events.append("reregister")
         for target, name, value in (
             (backups, "applied_migrations", lambda *_: ROWS), (backups, "image_migrations", lambda *_: self.packaged),
-            (updates, "put_back", self.put_back),
         ):
             patcher = patch.object(target, name, value)
             patcher.start()
@@ -288,14 +301,78 @@ class BackupTest(unittest.TestCase):
                 setattr(entry, key, value)
             archive.addfile(entry, io.BytesIO(self.copy))
 
-    def load_copy(self, path):
+    def load_copy(self, path, slot):
         with tarfile.open(path) as archive:
-            self.copy = archive.extractfile("./postgres/data").read()
+            self.staged[slot] = archive.extractfile("./postgres/data").read()
 
-    def put_back(self, tool):
-        self.assertEqual(tool.journal.state("update"), "ATTEMPTED")
-        self.data = self.copy
-        updates.forget_before(tool, {})
+    def copy_back(self, slot):
+        self.data = self.staged[slot]
+
+    def test_failed_start_can_be_replaced_by_the_world_saved_before_restore(self):
+        broken, saved = private_temporary(self), private_temporary(self)
+        self.data = b"cannot start"
+        backups.backup(self.tool, broken)
+        self.data = b"good"
+
+        def start():
+            if self.data == b"cannot start":
+                raise RuntimeError("failed to start")
+            self.events.append("start services")
+
+        self.tool.start_services = start
+        self.tool.options = SimpleNamespace(source=broken, to=saved, discard_current=False)
+        with self.assertRaisesRegex(RuntimeError, "failed to start"):
+            self.tool.restore()
+        self.tool.journal = state.Journal(self.folder)
+        self.events.clear()
+        self.tool.options = SimpleNamespace(source=saved, to=None, discard_current=True)
+        self.tool.restore()
+        self.assertEqual((self.data, self.staged), (b"good", {}))
+        self.assertEqual(self.events, [f"stop {layout.WORLD}", "stop services", f"stop {' '.join(layout.BACKING)}",
+                                       f"start {' '.join(layout.BACKING)}", "mark restored", "start services", "reregister"])
+
+    def test_incomplete_replacement_leaves_the_interrupted_restore_resumable(self):
+        target = private_temporary(self)
+        backups.backup(self.tool, target)
+        self.events.clear()
+        self.staged[0] = b"previous"
+        self.tool.journal.attempt_restore(0)
+        self.tool.options = SimpleNamespace(source=target, to=None, discard_current=True)
+        self.whole = False
+        with self.assertRaisesRegex(RuntimeError, "misses a part"):
+            self.tool.restore()
+        self.tool.journal = state.Journal(self.folder)
+        self.assertEqual((self.events, self.staged, self.tool.journal.restore_slot()), ([], {0: b"previous"}, 0))
+        with self.assertRaisesRegex(RuntimeError, "staged restore"):
+            self.tool._finish_update()
+        self.assertEqual(self.events, [])
+        self.whole = True
+        self.tool._finish_update()
+        self.assertEqual((self.data, self.tool.journal.restore_slot()), (b"previous", None))
+
+    def test_discard_cannot_bypass_interrupted_version_rollback(self):
+        self.tool.options = SimpleNamespace(source=self.folder, to=None, discard_current=True)
+        self.tool.journal.attempt(updates.STEP)
+        with patch.object(updates, "put_back", side_effect=RuntimeError("rollback required")) as rollback, \
+                self.assertRaisesRegex(RuntimeError, "rollback required"):
+            self.tool.restore()
+        rollback.assert_called_once_with(self.tool)
+        self.assertEqual((self.events, self.staged), ([], {}))
+
+    def test_only_confirmed_loss_revokes_an_active_registration_before_backup_and_update(self):
+        self.tool.journal.finish("characters", {})
+        self.tool.journal.finish("issuer", {})
+        self.tool.registration.revoke_before_change = lambda: setattr(self.tool.journal, "registration", None)
+        target = self.folder / "new"
+        for action in (lambda: backups.backup(self.tool, target), lambda: updates.update(self.tool, {"commit": "b"})):
+            for failure in (RuntimeError, coordination.CoordinationLost):
+                with self.subTest(action=action, failure=failure):
+                    active = {"state": "ACTIVE", "revision": 1}
+                    self.tool.journal.registration = active
+                    with patch.object(coordination, "require_whole", side_effect=failure("failure")), self.assertRaises(failure):
+                        action()
+                    self.assertEqual(self.tool.journal.registration, None if failure is coordination.CoordinationLost else active)
+                    self.assertEqual((target.exists(), self.events), (False, []))
 
     def test_a_backup_brings_the_same_world_back(self):
         target = private_temporary(self)
@@ -434,14 +511,16 @@ class BackupTest(unittest.TestCase):
             cluster.save_copy(root / "file")
             self.assertEqual((root / "file").stat().st_mode & 0o777, 0o600)
             (root / "copy/postgres/extra").touch()
-            cluster.load_copy(root / "file")
-            self.assertEqual([path.name for path in (root / "copy/postgres").iterdir()], [".hidden"])
+            cluster.load_copy(root / "file", 0)
+            staged = root / "copy.restore-0"
+            self.assertEqual([path.name for path in (staged / "postgres").iterdir()], [".hidden"])
+            self.assertTrue((root / "copy/postgres/extra").exists())
             for name in ("postgres/data/PG_VERSION", *(f"{name}/appendonlydir/appendonly.aof.manifest"
                                                        for name in layout.REDIS)):
-                self.assertFalse(cluster.copy_is_whole())
-                (root / "copy" / name).parent.mkdir(parents=True)
-                (root / "copy" / name).write_text("x", encoding="ascii")
-            self.assertTrue(cluster.copy_is_whole())
+                self.assertFalse(cluster.copy_is_whole(0))
+                (staged / name).parent.mkdir(parents=True)
+                (staged / name).write_text("x", encoding="ascii")
+            self.assertTrue(cluster.copy_is_whole(0))
 
 
 class CommandTest(unittest.TestCase):

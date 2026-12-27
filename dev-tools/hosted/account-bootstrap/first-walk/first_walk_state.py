@@ -110,6 +110,18 @@ class Journal:
     def state(self, step):
         return self._body["steps"].get(step, {}).get("state")
 
+    def restore_slot(self):
+        if self.state("restore") != "ATTEMPTED":
+            return None
+        slot = self._body["steps"]["restore"].get("slot")
+        require(type(slot) is int and slot in (0, 1), "The restore record is damaged")
+        return slot
+
+    def attempt_restore(self, slot):
+        """Switch to the new, complete copy in one journal write."""
+        self._body["steps"]["restore"] = {"state": "ATTEMPTED", "slot": slot}
+        self._write()
+
     def receipt(self, step):
         require(self.state(step) == "DONE", f"Step {step} has not finished")
         return self._body["steps"][step]["receipt"]
