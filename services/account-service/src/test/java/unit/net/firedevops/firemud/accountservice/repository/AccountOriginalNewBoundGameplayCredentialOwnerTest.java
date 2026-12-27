@@ -113,28 +113,74 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
             return now.get();
           }
         };
+    Deadline operationDeadline = Deadline.after(2, TimeUnit.SECONDS, ticker);
     DSLContext dsl = mock();
     try (var scheduler = Executors.newSingleThreadScheduledExecutor();
         var caller =
             Context.current()
                 .withDeadline(Deadline.after(10, TimeUnit.SECONDS, ticker), scheduler)) {
       caller.run(() -> {
-        AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(dsl);
-        now.set(TimeUnit.MILLISECONDS.toNanos(9_500));
-        AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(dsl);
-        now.set(TimeUnit.SECONDS.toNanos(10));
-        assertThatThrownBy(() -> AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(dsl))
+        AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(dsl, operationDeadline);
+        now.set(TimeUnit.MILLISECONDS.toNanos(1_500));
+        AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(dsl, operationDeadline);
+        now.set(TimeUnit.SECONDS.toNanos(2));
+        assertThatThrownBy(() ->
+                AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(
+                    dsl, operationDeadline))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("Original-new bound gameplay credential is unavailable");
       });
     }
-    verify(dsl).fetch("SELECT set_config('statement_timeout', ?, true)", "2000ms");
-    verify(dsl).fetch("SELECT set_config('statement_timeout', ?, true)", "500ms");
+    verify(dsl).fetch(AccountOriginalNewBoundGameplayCredentialOwner.LINEAGE_TIMEOUT_SQL, 2000L);
+    verify(dsl).fetch(AccountOriginalNewBoundGameplayCredentialOwner.LINEAGE_TIMEOUT_SQL, 500L);
+    verifyNoMoreInteractions(dsl);
+  }
+
+  @Test
+  void lineageReadHonorsEarlierCallerDeadline() {
+    var now = new AtomicLong();
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return now.get();
+          }
+        };
+    Deadline operationDeadline = Deadline.after(2, TimeUnit.SECONDS, ticker);
+    DSLContext dsl = mock();
+    try (var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var caller =
+            Context.current()
+                .withDeadline(Deadline.after(1, TimeUnit.SECONDS, ticker), scheduler)) {
+      caller.run(() -> {
+        AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(dsl, operationDeadline);
+        now.set(TimeUnit.MILLISECONDS.toNanos(750));
+        AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(dsl, operationDeadline);
+        now.set(TimeUnit.SECONDS.toNanos(1));
+        assertThatThrownBy(() ->
+                AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(
+                    dsl, operationDeadline))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("Original-new bound gameplay credential is unavailable");
+      });
+    }
+    verify(dsl).fetch(AccountOriginalNewBoundGameplayCredentialOwner.LINEAGE_TIMEOUT_SQL, 1000L);
+    verify(dsl).fetch(AccountOriginalNewBoundGameplayCredentialOwner.LINEAGE_TIMEOUT_SQL, 250L);
     verifyNoMoreInteractions(dsl);
   }
 
   @Test
   void lineageReadCancellationDuringTimeoutSetupStopsBeforeTheSourceRead() {
+    Deadline operationDeadline =
+        Deadline.after(
+            2,
+            TimeUnit.SECONDS,
+            new Deadline.Ticker() {
+              @Override
+              public long nanoTime() {
+                return 0L;
+              }
+            });
     try (var caller = Context.current().withCancellation()) {
       DSLContext dsl =
           mock(
@@ -144,11 +190,12 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
                 return null;
               });
       caller.run(() ->
-          assertThatThrownBy(
-                  () -> AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(dsl))
+          assertThatThrownBy(() ->
+                  AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(
+                      dsl, operationDeadline))
               .isInstanceOf(IllegalStateException.class)
               .hasMessage("Original-new bound gameplay credential is unavailable"));
-      verify(dsl).fetch("SELECT set_config('statement_timeout', ?, true)", "2000ms");
+      verify(dsl).fetch(AccountOriginalNewBoundGameplayCredentialOwner.LINEAGE_TIMEOUT_SQL, 2000L);
       verifyNoMoreInteractions(dsl);
     }
   }

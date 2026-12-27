@@ -451,8 +451,10 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
     // Both ordinals would select the same target, but they are different inputs.
     assertThat(browser.play("01").errorCode()).isEqualTo("INVALID_ARGUMENT");
     assertThat(browser.play("1").errorCode()).isEqualTo("UNAVAILABLE");
+    clock.now = NOW.plusSeconds(59);
+    assertThat(browser.play("1").errorCode()).isEqualTo("UNAVAILABLE");
     clock.now = NOW.plusSeconds(60);
-    assertThat(browser.play("1").accepted()).isFalse();
+    assertThat(browser.play("1").errorCode()).isEqualTo("CONNECT_SCOPE_MISMATCH");
     clock.now = NOW.plusSeconds(301);
     var expired = browser.play("1");
     assertThat(expired.accepted()).isFalse();
