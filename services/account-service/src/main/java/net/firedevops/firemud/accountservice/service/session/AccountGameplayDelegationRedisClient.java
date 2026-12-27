@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.service.session;
 
+import io.grpc.Deadline;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -1019,6 +1020,10 @@ public final class AccountGameplayDelegationRedisClient {
    * current committed Account issuance and verify the JWT signature/profile independently.
    */
   public ActiveRegistryReadback readActiveRecord(String tokenHash) {
+    return readActiveRecord(tokenHash, null);
+  }
+
+  private ActiveRegistryReadback readActiveRecord(String tokenHash, Deadline deadline) {
     if (tokenHash == null || !TOKEN_HASH.matcher(tokenHash).matches()) {
       throw new IllegalArgumentException("Account token hash is malformed");
     }
@@ -1026,9 +1031,15 @@ public final class AccountGameplayDelegationRedisClient {
       throw unavailable();
     }
 
+    var budget = deadline == null ? null : new AccountLineageRedisReadBudget(deadline);
     final StatefulRedisConnection<byte[], byte[]> connection;
     try {
-      connection = connectionProvider.openPinnedConnection();
+      connection =
+          budget == null
+              ? connectionProvider.openPinnedConnection()
+              : budget.await(
+                  () -> connectionProvider.openPinnedConnectionAsync(budget.remaining()),
+                  StatefulRedisConnection::closeAsync);
     } catch (RuntimeException ex) {
       throw unavailable();
     }
@@ -1038,10 +1049,20 @@ public final class AccountGameplayDelegationRedisClient {
     byte[] pendingBytes = null;
     try {
       RedisCommands<byte[], byte[]> commands = requirePinnedCommands(connection);
-      requireAccountAclIdentity(commands);
       byte[] key = ascii(TOKEN_KEY_PREFIX + tokenHash);
-      activeBytes = commands.get(key);
-      Long absoluteExpiryMillis = commands.pexpiretime(key);
+      Long absoluteExpiryMillis;
+      if (budget == null) {
+        requireAccountAclIdentity(commands);
+        activeBytes = commands.get(key);
+        absoluteExpiryMillis = commands.pexpiretime(key);
+      } else {
+        var async = connection.async();
+        String identity = budget.await(async::aclWhoami, ignored -> {});
+        if (!REQUIRED_ACL_IDENTITY.equals(identity)) throw unavailable();
+        activeBytes =
+            budget.await(() -> async.get(key), AccountGameplayDelegationRedisClient::wipe);
+        absoluteExpiryMillis = budget.await(() -> async.pexpiretime(key), ignored -> {});
+      }
       if (!boundedRegistryRecord(activeBytes)
           || absoluteExpiryMillis == null
           || absoluteExpiryMillis <= 0L) {
@@ -1069,7 +1090,13 @@ public final class AccountGameplayDelegationRedisClient {
       if (activeBytes != null) Arrays.fill(activeBytes, (byte) 0);
       if (pendingBytes != null) Arrays.fill(pendingBytes, (byte) 0);
       try {
-        connection.close();
+        if (budget == null) {
+          connection.close();
+        } else {
+          // Initiate close even when there is no time left to await the acknowledgement.
+          var closed = connection.closeAsync();
+          budget.await(() -> closed, ignored -> {});
+        }
       } catch (RuntimeException ex) {
         throw unavailable();
       }
@@ -1209,13 +1236,18 @@ public final class AccountGameplayDelegationRedisClient {
   /** Exact read-only ACTIVE check for a retained original-new lineage after confirmation. */
   public ActiveRegistryReadback requireExactOriginalNewActiveRecord(
       Genesis committedOriginalNew, long absoluteExpiryMillis) {
+    return requireExactOriginalNewActiveRecord(committedOriginalNew, absoluteExpiryMillis, null);
+  }
+
+  public ActiveRegistryReadback requireExactOriginalNewActiveRecord(
+      Genesis committedOriginalNew, long absoluteExpiryMillis, Deadline deadline) {
     Objects.requireNonNull(committedOriginalNew);
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || committedOriginalNew.status()
             != net.firedevops.firemud.accountservice.repository
                 .AccountOriginalNewBoundGameplayIssuanceRepository.Status.COMMITTED
         || absoluteExpiryMillis <= 0L) throw unavailable();
-    ActiveRegistryReadback active = readActiveRecord(committedOriginalNew.tokenHash());
+    ActiveRegistryReadback active = readActiveRecord(committedOriginalNew.tokenHash(), deadline);
     byte[] pendingRecordBytes = committedOriginalNew.pendingRegistryRecordBytes();
     try {
       if (!active.tokenHash().equals(committedOriginalNew.tokenHash())

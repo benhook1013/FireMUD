@@ -1,6 +1,6 @@
 # Review Orchestration
 
-Use this guide for the deliberate whole-system review after the main target-state design is complete. It coordinates a bounded review pass; it does not establish a recurring post-change process.
+Only the user can start a round. They may request the whole post-design review or individual prompts and repeat either over time to keep the docs aligned with the implementation. For a single prompt, follow its scope and the shared contract. The sequence below applies to a whole-system round.
 
 Normal pull-request review owns change-level design, implementation, and proof review. Do not run this library after every pull request and do not add a step that decides which prompt each change should trigger.
 
