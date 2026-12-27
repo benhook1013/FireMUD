@@ -473,6 +473,28 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
+  void lostOpenReplyCanDrainAndReopenOnTheSameFrontEnd() {
+    var first = player(OWNER, 2, false);
+    var pending = address(first);
+    // Ignore the reply. The socket holds only the address it recorded before opening.
+    open(first, 2);
+    var fresh =
+        next(first, 1).toBuilder()
+            .setBindingGeneration("2")
+            .setPlayer(first.getPlayer().toBuilder().setSessionId(uuid()))
+            .build();
+    assertThatThrownBy(() -> open(fresh, 2)).isInstanceOf(IllegalStateException.class);
+    store.end(pending, EndReason.DISCONNECTED);
+    assertThat(store.drained()).containsExactly(pending);
+    store.acknowledgeTeardown(pending);
+    open(fresh, 2);
+    store.end(pending, EndReason.LOGOUT);
+    assertThat(store.drained()).isEmpty();
+    save(fresh);
+    assertThat(pick(OWNER, 0).getMoves(0).getCommandId()).isEqualTo(fresh.getCommandId());
+  }
+
+  @Test
   void transferRejectsAnEndedBindingBeforeAndAfterTeardown() {
     var command = player(OWNER, 1);
     var address = address(command);

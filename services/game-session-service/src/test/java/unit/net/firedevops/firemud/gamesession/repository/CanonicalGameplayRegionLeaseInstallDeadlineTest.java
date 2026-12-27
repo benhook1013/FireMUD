@@ -2,7 +2,12 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import io.grpc.Deadline;
 import java.time.Clock;
@@ -38,6 +43,19 @@ class CanonicalGameplayRegionLeaseInstallDeadlineTest {
 
     assertThat(installation.remainingNanos()).isEqualTo(Duration.ofMillis(750).toNanos());
     assertThat(installation.toGrpcDeadline()).isEqualTo(handoff.toGrpcDeadline());
+  }
+
+  @Test
+  void readinessRechecksTheHandedOffGrantBeforeSeekingAFreshTransfer() {
+    var scheduler = mock(RegionalLeaseOwner.class);
+    var leaseOwner = leaseOwner(Duration.ofSeconds(1)).scheduledBy(scheduler);
+    var source = mock(CanonicalGameplayRegionRuntimeStatusRepository.Source.class);
+    var held = mock(CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant.class);
+    when(held.regionEpoch()).thenReturn(1L);
+    when(scheduler.isActive(held)).thenReturn(true);
+    leaseOwner.awaitRestart(source, 1, Deadline.after(2, TimeUnit.SECONDS), held);
+    verify(scheduler).isActive(held);
+    verify(scheduler, never()).forTransfer(any(), anyLong(), any());
   }
 
   @Test

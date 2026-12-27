@@ -9,7 +9,11 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -831,24 +835,79 @@ final class CanonicalGameplayRegionLeaseOwner {
 
   /** A readiness check only. No player binding or authority survives this call. */
   void awaitRestart(
-      CanonicalGameplayRegionRuntimeStatusRepository.Source source, long epoch, Deadline deadline) {
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      long epoch,
+      Deadline deadline,
+      CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant held) {
+    if (scheduler == null) return;
     var limit = OperationDeadline.start(clock, Long.MAX_VALUE).withLimit(deadline);
-    if (scheduler != null) awaitScheduledGrant(source, epoch, limit);
+    requestDiscovery(source, epoch, limit);
+    // A handed-off PLAY grant can be active but can never be lent for a fresh transfer.
+    awaitScheduledGrant(
+        clock,
+        limit,
+        () ->
+            held != null && held.regionEpoch() == epoch && scheduler.isActive(held)
+                ? Optional.of(held)
+                : scheduler.forTransfer(source, epoch, runtimeIdentity));
   }
 
   private CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant awaitScheduledGrant(
       CanonicalGameplayRegionRuntimeStatusRepository.Source source,
       long epoch,
       OperationDeadline limit) {
-    if (limit.isExpiredIncludingWallCutoff(clock) || Context.current().isCancelled())
-      throw new OrdinaryGameplayAdmissionOwner.RegionStartingException();
-    scheduler.requestTransfer(source, epoch);
+    requestDiscovery(source, epoch, limit);
     return awaitScheduledGrant(
         clock, limit, () -> scheduler.forTransfer(source, epoch, runtimeIdentity));
   }
 
+  private void requestDiscovery(
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      long epoch,
+      OperationDeadline limit) {
+    if (limit.isExpiredIncludingWallCutoff(clock) || Context.current().isCancelled())
+      throw new OrdinaryGameplayAdmissionOwner.RegionStartingException();
+    scheduler.requestTransfer(source, epoch);
+  }
+
   /** Discovery and settlement can take several ticks. Never extend the original PLAY deadline. */
   static CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant awaitScheduledGrant(
+      Clock clock,
+      OperationDeadline limit,
+      Supplier<Optional<CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant>> lookup) {
+    requireNoAmbientTransaction();
+    var context = Context.current();
+    if (limit.isExpiredIncludingWallCutoff(clock) || context.isCancelled())
+      throw new OrdinaryGameplayAdmissionOwner.RegionStartingException();
+    // The read-only probe can itself wait for a connection, SQL or Redis. Never join a late
+    // provider after cancellation. Only this caller can use the returned grant.
+    var probe = new FutureTask<>(() -> pollGrant(clock, limit, lookup));
+    Context.CancellationListener cancel = ignored -> probe.cancel(true);
+    context.addListener(cancel, Runnable::run);
+    try {
+      Thread.ofVirtual().name("regional-play-readiness").start(context.wrap(probe));
+      var grant =
+          probe.get(
+              limit.toGrpcDeadline(clock).timeRemaining(TimeUnit.NANOSECONDS),
+              TimeUnit.NANOSECONDS);
+      if (!limit.isExpiredIncludingWallCutoff(clock) && !context.isCancelled()) return grant;
+    } catch (TimeoutException | CancellationException expired) {
+      // Same refusal as a scheduler that has not yet activated its grant.
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw unavailable();
+    } catch (ExecutionException failure) {
+      if (failure.getCause() instanceof RuntimeException problem) throw problem;
+      if (failure.getCause() instanceof Error error) throw error;
+      throw unavailable();
+    } finally {
+      context.removeListener(cancel);
+      probe.cancel(true);
+    }
+    throw new OrdinaryGameplayAdmissionOwner.RegionStartingException();
+  }
+
+  private static CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant pollGrant(
       Clock clock,
       OperationDeadline limit,
       Supplier<Optional<CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant>> lookup) {
