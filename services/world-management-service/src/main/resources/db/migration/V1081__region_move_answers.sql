@@ -2,6 +2,13 @@
 -- With stale statistics the shorter index can scan the world for each move.
 DROP INDEX idx_room_instance_tenant_game;
 
+-- Keep the room lookup, but do not give character lookups a second path
+-- through every occupant in the same tenant, namespace and game.
+DROP INDEX idx_world_character_location_occupants;
+CREATE INDEX idx_world_character_location_occupants
+    ON character_location (runtime_room_instance_id, canonical_tenant_id,
+                           playable_state_namespace_id, canonical_game_instance_id);
+
 -- Only Settle installs an owner. Preserve its exact request even after an
 -- Apply by that owner, so a lost Settle response can still be recovered.
 CREATE TABLE world_move_region (
