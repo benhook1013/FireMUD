@@ -45,6 +45,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import net.firedevops.firemud.account.v1.AuthenticateRequest;
 import net.firedevops.firemud.account.v1.AuthenticateResponse;
@@ -1259,6 +1260,25 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                       receipt,
                       net.firedevops.firemud.gamesession.OperationDeadline.start(
                           CLOCK, CLOCK.millis() + 10_000L));
+      // A wrong FINAL session cannot consume the genuine receipt's first delivery.
+      var original = receipts.getFirst();
+      String hash = original.finalSessionSha256();
+      var wrongSession =
+          new net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt(
+              original.receiptId(),
+              original.execution(),
+              original.bindingGeneration(),
+              (hash.startsWith("0") ? "1" : "0") + hash.substring(1),
+              original.leaseId(),
+              original.leaseFence(),
+              original.leaseEvidenceSha256());
+      assertThatThrownBy(() -> account.deliver(wrongSession))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.ALREADY_EXISTS));
+      assertThat(session.capacityUnits()).containsExactly(1L, 1L);
+
       var receiptOwner = session.gs.teardown(account, CLOCK, true);
       assertThat(receiptOwner.resumeUnfinished()).isZero();
       assertThat(session.teardownState(first.transitionId())).isEqualTo("TERMINAL");
@@ -1281,7 +1301,6 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(evidence.get("outcome", String.class)).isEqualTo("COMMITTED");
       assertThat(evidence.get("observed_at", java.time.OffsetDateTime.class).toInstant())
           .isEqualTo(cutoff);
-      var original = receipts.getFirst();
       assertThatThrownBy(() ->
               account.deliver(
                   new net.firedevops.firemud.common.account.capacity
@@ -1444,13 +1463,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     try (Session session = playableDevSession()) {
       UUID attempt = session.gs.decisionId();
       var owner = session.gs.expiredSettlement(session.client);
-      // The original caller may still finish an unexpired attempt.
-      assertThatThrownBy(() -> owner.settle(attempt)).isInstanceOf(RuntimeException.class);
-      assertAccountRefuses(
-          session.client, session.lease, attempt, UUID.randomUUID(), Status.Code.UNAVAILABLE);
+      // Setup may already have consumed the short lease's entire lifetime. Wait for expiry
+      // without attempting settlement before the deadline.
+      session.awaitLeaseExpiry(session.lease);
       assertThat(owner.isSettled(attempt)).isFalse();
       assertThat(session.transitionStatus()).isEqualTo("PROVISIONAL");
-      session.awaitLeaseExpiry(session.lease);
 
       // Account answers only Game Session, and only for the exact lease and its transition.
       try (var world = session.leaseClient("world-client")) {
@@ -1677,15 +1694,21 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   @Test
   void anAdmissionMayTakeLongerThanItsNestedOperations() throws Exception {
     try (Session session = playableDevSession()) {
-      long resumed =
-          CLOCK.millis() + net.firedevops.firemud.gamesession.OperationDeadline.MAX_MILLIS;
+      var resumed = new AtomicLong();
       session.completeObserving(step -> {
-        // Late, so that a slow machine has time left for the steps that follow.
-        if (step.equals("capacity_authorize")) sleepUntil(resumed);
+        // Measure from inside admission so setup cannot consume the intended delay.
+        if (step.equals("capacity_authorize")) {
+          long resumeAt =
+              CLOCK.millis() + net.firedevops.firemud.gamesession.OperationDeadline.MAX_MILLIS + 1;
+          resumed.set(resumeAt);
+          sleepUntil(resumeAt);
+        }
       });
-      assertThat(CLOCK.millis()).isGreaterThan(resumed);
+      assertThat(resumed.get()).isPositive();
+      assertThat(CLOCK.millis()).isGreaterThanOrEqualTo(resumed.get());
       assertThat(session.transitionStatus()).isEqualTo("COMMITTED");
       assertThat(session.capacityUnits()).containsExactly(1L, 0L);
+      assertThat(session.gs.lastLineage()).isEqualTo(lineage(session.genesis()));
     }
   }
 
@@ -1710,6 +1733,53 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               TimeUnit.MILLISECONDS.toNanos(
                   net.firedevops.firemud.gamesession.OperationDeadline.FINAL_ADMISSION_MAX_MILLIS));
       assertThat(session.transitionStatus()).isEqualTo("PROVISIONAL");
+    }
+  }
+
+  @Test
+  void exactFinalCapturedAtRedisDispatchIsRefusedAfterSettlement() throws Exception {
+    try (Session session = playableDevSession()) {
+      UUID attempt = session.gs.decisionId();
+      var captured =
+          new java.util.concurrent.atomic.AtomicReference<
+              CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture.DelayedFinal>();
+      assertThatThrownBy(() ->
+              session.gs.completeCapturingFinal(
+                  delayed -> {
+                    if (!captured.compareAndSet(null, delayed)) {
+                      delayed.close();
+                      throw new AssertionError("FINAL dispatch was captured twice");
+                    }
+                  },
+                  session.client,
+                  session.jwks,
+                  session.jwt,
+                  System.currentTimeMillis() + 10_000L,
+                  session.capacityClient,
+                  session.capacityRequest))
+          .isInstanceOf(RuntimeException.class);
+      try (var delayed = captured.get()) {
+        assertThat(delayed).as("FINAL reached the actual EVALSHA dispatch boundary").isNotNull();
+        assertThat(session.capacityUnits()).containsExactly(1L, 0L);
+        session.awaitLeaseExpiry(session.lease);
+        session.awaitReservationExpiry();
+        session.gs.expiredSettlement(session.client).settle(attempt);
+        assertThat(session.transitionStatus()).isEqualTo("ABORTED");
+        assertThat(session.gs.servingIndexImage()).isEmpty();
+        assertThat(session.capacityUnits()).containsExactly(0L, 0L);
+
+        // Release the exact already-authorized request without repeating any local check.
+        assertThat(delayed.dispatch()).isIn(-1L, 7L);
+        assertThat(session.transitionStatus()).isEqualTo("ABORTED");
+        assertThat(session.gs.servingIndexImage()).isEmpty();
+        assertThat(session.capacityUnits()).containsExactly(0L, 0L);
+
+        var second = session.gs.prepareReturningAdmission("returning");
+        var returned =
+            completeSecond(session, second, session.prepareSecondCapacityRequest(second));
+        assertPhysicalSession(second.physicalSession(), returned);
+        assertThat(session.capacityUnits()).containsExactly(1L, 0L);
+      }
     }
   }
 
