@@ -199,7 +199,7 @@ class GameSessionWebSocketHandlerTest {
             null, beans.getBeanProvider(AdmittedSessions.class), now::get);
     var regional = Mockito.mock(RegionalPlay.class);
     var player = Mockito.mock(RegionPlayerCommands.class);
-    when(regional.open(any(), any())).thenReturn(player);
+    when(regional.open(any(), any(), any())).thenReturn(player);
     sessions.regionalPlay(regional);
     handler.authenticatedDirectTextReceiving(
         sessions, new AuthenticatedDirectTextCommandReceiver(sessions, null, null, null));
