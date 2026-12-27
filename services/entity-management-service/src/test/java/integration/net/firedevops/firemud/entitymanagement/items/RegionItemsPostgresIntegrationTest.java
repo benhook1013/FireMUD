@@ -864,6 +864,36 @@ class RegionItemsPostgresIntegrationTest {
   }
 
   @Test
+  void everyInstanceOfAVersionSharesTheWholeDefinitionSetEvenWhenEmpty() {
+    setup.install(tenant, UUID.randomUUID(), version, kinds.reversed(), List.of());
+    for (var changed :
+        List.of(
+            List.<ItemKind>of(),
+            List.of(lamp),
+            List.of(lamp, coins, bag, cloak, fixed, large, kind("a hat", "hats", "hat").build()),
+            List.of(
+                lamp.toBuilder().setName("a different lamp").build(),
+                coins,
+                bag,
+                cloak,
+                fixed,
+                large))) {
+      assertThatThrownBy(
+              () -> setup.install(tenant, UUID.randomUUID(), version, changed, List.of()))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+    var empty = UUID.randomUUID();
+    var a = UUID.randomUUID();
+    var b = UUID.randomUUID();
+    setup.install(tenant, a, empty, List.of(), List.of());
+    var addition = lamp.toBuilder().setGameVersionId(empty.toString()).build();
+    assertThatThrownBy(() -> setup.install(tenant, b, empty, List.of(addition), List.of()))
+        .isInstanceOf(IllegalArgumentException.class);
+    setup.install(tenant, b, empty, List.of(), List.of());
+    setup.install(tenant, a, empty, List.of(), List.of());
+  }
+
+  @Test
   void theNextVersionCanKeepTheSameItemKinds() {
     var next = UUID.randomUUID();
     var same = lamp.toBuilder().setGameVersionId(next.toString()).build();
@@ -900,6 +930,12 @@ class RegionItemsPostgresIntegrationTest {
     assertThat(old.getUnusable()).isFalse();
     var kept = find(before, cloak);
     assertThat(kept.getUnusable()).isTrue();
+    var added = cloak.toBuilder().setGameVersionId(next.toString()).build();
+    assertThatThrownBy(() ->
+            setup.install(
+                tenant, UUID.randomUUID(), next, List.of(renamed, coin, added), List.of()))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThat(find(carried(ash), cloak).getUnusable()).isTrue();
     refused(move(ash, KIND_DROP, kept, 1), "OUT_OF_USE");
     ok(move(ash, KIND_REMOVE, kept, 1));
     ok(move(ash, KIND_DROP, old, 1));

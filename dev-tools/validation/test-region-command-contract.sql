@@ -253,6 +253,20 @@ BEGIN
 END;
 $$;
 
+-- Participant checks in the stalled tick runbook, under the same row locks.
+CREATE FUNCTION reviewed_batch(wc integer, wd text, ec integer, ed text) RETURNS uuid
+LANGUAGE sql AS $$
+    SELECT b.batch_id FROM gs_command_region r
+    JOIN gs_command_batch b USING (tenant_id,game_instance_id,region_id,region_epoch)
+    WHERE r.state='STALLED' AND r.open_batch_id=b.batch_id AND b.retry_state='EXHAUSTED'
+      AND b.finished_at IS NULL AND (b.world_count>0 OR b.entity_count>0)
+      AND b.world_count=wc AND b.entity_count=ec
+      AND b.world_digest IS NOT DISTINCT FROM decode(nullif(wd,''),'hex')
+      AND b.entity_digest IS NOT DISTINCT FROM decode(nullif(ed,''),'hex')
+      AND b.tick_id=r.last_tick+1
+    FOR UPDATE OF r,b
+$$;
+
 SET LOCAL ROLE contract_game_session;
 DO $test$
 BEGIN
@@ -314,13 +328,48 @@ UPDATE gs_command_batch SET retry_state='SENT',attempts=attempts+1;
 UPDATE gs_command_batch SET world_manifest=NULL,finished_at=now();
 UPDATE gs_command_region SET open_batch_id=NULL,state='ACTIVE';
 
+-- Review an item-only batch with no World digest, then a mixed batch.
+UPDATE gs_command_batch SET batch_id=uuidv7(),tick_id=3,world_count=0,world_digest=NULL,
+    entity_count=1,entity_manifest='items',entity_digest=sha256('items'),attempts=17284,
+    retry_state=NULL,finished_at=NULL;
+UPDATE gs_command_region SET last_tick=2,open_batch_id=(SELECT batch_id FROM gs_command_batch),state='STALLED';
+UPDATE gs_command_batch SET retry_state='EXHAUSTED';
+SET LOCAL ROLE firemud_command_operator;
+DO $test$
+DECLARE ed text := encode(sha256('items'),'hex');
+BEGIN
+    IF reviewed_batch(0,'',1,ed) IS DISTINCT FROM (SELECT open_batch_id FROM gs_command_region)
+       OR reviewed_batch(0,ed,1,ed) IS NOT NULL OR reviewed_batch(0,'',1,'') IS NOT NULL
+       OR reviewed_batch(0,'',2,ed) IS NOT NULL THEN
+        RAISE EXCEPTION 'Wrong item-only recovery evidence';
+    END IF;
+END;
+$test$;
+UPDATE gs_command_batch SET retry_state='MANUAL';
+UPDATE gs_command_region SET state='SETTLING';
+SET LOCAL ROLE contract_game_session;
+UPDATE gs_command_batch SET retry_state='SENT',attempts=attempts+1;
+UPDATE gs_command_batch SET entity_manifest=NULL,finished_at=now();
+UPDATE gs_command_region SET open_batch_id=NULL,state='ACTIVE',last_tick=3;
+
 -- The next seal starts fresh. This time age alone exhausts the budget.
-UPDATE gs_command_batch SET batch_id=uuidv7(),tick_id=3,world_manifest='next',
+UPDATE gs_command_batch SET batch_id=uuidv7(),tick_id=4,member_count=2,world_count=1,
+    world_manifest='next',entity_manifest='items',
     world_digest=sha256('next'),sealed_at=now()-interval '24 hours',attempts=3,
     last_attempt_at=now(),retry_state=NULL,finished_at=NULL;
 UPDATE gs_command_region SET open_batch_id=(SELECT batch_id FROM gs_command_batch),state='STALLED';
 UPDATE gs_command_batch SET retry_state='EXHAUSTED';
 SET LOCAL ROLE firemud_command_operator;
+DO $test$
+DECLARE wd text := encode(sha256('next'),'hex'); ed text := encode(sha256('items'),'hex');
+BEGIN
+    IF reviewed_batch(1,wd,1,ed) IS DISTINCT FROM (SELECT open_batch_id FROM gs_command_region)
+       OR reviewed_batch(1,wd,0,'') IS NOT NULL OR reviewed_batch(1,wd,1,wd) IS NOT NULL
+       OR reviewed_batch(1,ed,1,ed) IS NOT NULL OR reviewed_batch(2,wd,1,ed) IS NOT NULL THEN
+        RAISE EXCEPTION 'Wrong mixed recovery evidence';
+    END IF;
+END;
+$test$;
 UPDATE gs_command_batch SET retry_state='MANUAL';
 UPDATE gs_command_region SET state='SETTLING';
 SET LOCAL ROLE contract_game_session;

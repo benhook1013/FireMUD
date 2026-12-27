@@ -4,6 +4,13 @@ CREATE TABLE game_design_help_part (
     content BYTEA NOT NULL CHECK (octet_length(content) BETWEEN 1 AND 262144)
 );
 -- [jooq ignore start]
+-- Selection now follows the manifest. Drafts without a world name the empty HELP part.
+CREATE OR REPLACE FUNCTION draft_commit_help_topics_digest(binding_json TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE WHEN binding_json::JSONB ? 'world' THEN binding_json::JSONB->'world'->>'topicsDigest'
+        ELSE 'sha256:' || encode(sha256(convert_to('{"topics":{}}', 'UTF8')), 'hex') END;
+$$;
+REVOKE ALL ON FUNCTION draft_commit_help_topics_digest(TEXT) FROM PUBLIC;
+
 -- PostgreSQL computes the digest over the exact bytes, including on a direct database insert.
 ALTER TABLE game_design_help_part ADD CONSTRAINT ck_game_design_help_part_digest
     CHECK (digest = 'sha256:' || encode(sha256(content),'hex'));

@@ -77,16 +77,20 @@ public final class RegionRoster {
           var prior = target.prior();
           if (attempted != null && prior.filter(attempted.owner()::equals).isPresent())
             previous = attempted;
-          boolean retained = previous != null && prior.filter(previous.owner()::equals).isPresent();
+          boolean retained =
+              previous != null
+                  && previous.owner().getRegionEpoch() == owner.getRegionEpoch()
+                  && prior.filter(previous.owner()::equals).isPresent();
           return new FrontEnd(owner, retained ? previous.generation() : owner.getOwnerCount());
         });
   }
 
-  void installed(Target target, RegionOwner owner) {
+  boolean installed(Target target, RegionOwner owner) {
     var local = attempts.get(target.region());
     if (local == null || !local.owner().equals(owner))
       throw new IllegalStateException("Unexpected region installation");
-    frontEnds.put(target.region(), local);
+    var previous = frontEnds.put(target.region(), local);
+    return previous != null && previous.generation() != local.generation();
   }
 
   long localGeneration(Address address) {

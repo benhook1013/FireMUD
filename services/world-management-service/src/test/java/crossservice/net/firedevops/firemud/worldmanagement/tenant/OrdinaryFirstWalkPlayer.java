@@ -2,6 +2,7 @@ package net.firedevops.firemud.worldmanagement.tenant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.EOFException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -125,7 +126,13 @@ final class OrdinaryFirstWalkPlayer implements AutoCloseable {
       assertThat(left)
           .as("%s waits for <%s>; unread %s; %s", name, wanted, unread, recently())
           .isPositive();
-      receive(connection.next(left));
+      var frame = connection.next(Math.min(left, TimeUnit.MILLISECONDS.toNanos(250)));
+      if (frame == null && connection.isClosed()) {
+        // Drain any last complete frame queued between the poll and the close.
+        frame = connection.next(0);
+        if (frame == null) throw new EOFException(name + " disconnected waiting for " + wanted);
+      }
+      receive(frame);
     }
   }
 
@@ -133,6 +140,16 @@ final class OrdinaryFirstWalkPlayer implements AutoCloseable {
   void nothingMore() throws Exception {
     receiveAll();
     assertThat(unread).as("%s: %s", name, recently()).isEmpty();
+  }
+
+  /** A bystander's notices can be left over, but each command gets just one answer. */
+  void noMoreAnswers() throws Exception {
+    receiveAll();
+    assertThat(unread).as("%s: %s", name, recently()).noneMatch(OrdinaryFirstWalkPlayer::answer);
+  }
+
+  static boolean answer(String line) {
+    return line.startsWith("You ") || line.startsWith("ERROR ");
   }
 
   void forget() throws Exception {

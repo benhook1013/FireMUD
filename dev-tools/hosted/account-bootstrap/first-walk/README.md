@@ -67,12 +67,14 @@ Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root:
 
 **Stop and resume.** Ctrl+C is safe at any other time. Run the same command again: finished steps are skipped, and a restart of the services that was cut off is run again first. `--until STEP` stops earlier, for example `--until coordination`.
 
+Once `images` finishes, use a clean checkout of that same commit to resume, walk, play, restart services or register again. The tool checks the commit and tracked files before it resumes any work, including an interrupted restart.
+
 **Afterwards**, each with `--folder ~/.local/state/firemud-first-walk`:
 
 | Command | Use |
 | --- | --- |
 | `status` | Shows the installed version, each step and World's registration, also while the game is open. |
-| `walk` | Repeats the walking proof. |
+| `walk` | Repeats the walking proof. Like a repeat `install`, it checks both positions before moving either player. If someone has explored farther, use `play` to walk them back to either room named by the tool and try again. |
 | `play` | Keeps the game open so that you can log in and walk by hand; see below. |
 | `update` | Moves the installation to another version and keeps the world; see [Update](#update). |
 | `play --service` | Keeps the game open for a service manager; see [Always on](#always-on). |
@@ -116,6 +118,8 @@ Use `get pods` in place of `logs ...` for an overview. Only read this way; don't
 
 First it checks everything that can be known beforehand and changes nothing. Then it stops all services, PostgreSQL and Redis, copies their data inside the node, starts the new version and logs both players in without moving them. If that fails, or a character is in another room, it puts the old version and the old data back. Whoever plays during an update is disconnected.
 
+Before changing any manifests, the tool syncs the finished copy under its final name and records in the installation journal that recovery needs it. If that copy is missing, recovery keeps the services stopped. An interruption before copying starts can still restart the unchanged version.
+
 Data that was put back is marked before Game Session starts, so that it keeps every old command record ([retention and recovery](../../../../design/architecture/system-architecture-ticks.md#command-retention-and-recovery)). The next registration removes the mark once no command from that data is open.
 
 | Exit code | Meaning |
@@ -124,11 +128,13 @@ Data that was put back is marked before Game Session starts, so that it keeps ev
 | 1 | It stopped before it changed anything, for a reason that can be fixed: a missing image, a wrong checkout, too little disk space. |
 | 10 | This version can't keep the installed world. Nothing was changed and the old version still runs. |
 | 20 | The new version failed. The old version is back on its old data. |
-| 30 | Putting the old version back failed too. Run `update` again; if that doesn't help, look at the logs. The copy of the old data stays in the node until the old version is back. |
+| 30 | The tool could not confirm the final journal write or finish putting the old version back. Keep the installation folder and the node. If the required copy is missing, recover it before retrying. Otherwise run `update` again to check the recorded version or finish recovery. |
 
 **Exit 10** has one of these causes: the installation was made before characters had names, which also means before the services kept coordination records and caches in separate Redis servers, a migration that was already applied has changed or disappeared, a new migration would run before one that was applied, Game Session's Redis scripts changed, Coordination Redis has other settings, Coordination Redis or PostgreSQL has another version, the version needs a key that is only made at installation, or Kubernetes refuses to change an installed object that way. Before v1 those changes are allowed and need a new world ([ADR 0185](../../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)). An update or restore that would apply Account V1064, Game Design V1040, V1041 or V1042, or World V1082 or V1083 requires a new installation. These migrations change how the services read published worlds and leave the previous records in their old format. V1042 requires an item digest and byte count in the world header, even for a world without items. Later updates can keep a world already using the new format.
 
-**Which checkout.** `play`, `walk`, `restart-services`, `reregister` and `install` run only from the installed version's checkout, because they describe that version to Account and World. `status` shows which one that is. After exit 0 it is the new checkout, otherwise still the old one. After exit 20, the old checkout's next `play`, `walk` or `reregister` registers the old version again; until then nobody can log in.
+An update that would apply Game Design V1039 also stops with exit 10. Game Session's saved realm policy uses an older format that the migration cannot rewrite. The tool checks this before shutdown and also refuses to restore a backup across that change.
+
+**Which checkout.** `play`, `walk`, `restart-services`, `reregister` and `install` run only from the installed version's checkout, because they describe that version to Account and World. `status` shows which one the journal records. Exit 0 means the new checkout. Exits 1, 10 and 20 leave the old one. After exit 20, the old checkout's next `play`, `walk` or `reregister` registers the old version again. After exit 30, finish recovery before starting play.
 
 ## Always on
 
@@ -156,7 +162,7 @@ WantedBy=multi-user.target
 
 Stop the unit before any other command except `status`: only one command at a time holds the folder.
 
-**Public name.** By default the game accepts only a page on this machine. To let a proxy on this machine publish it:
+**Public name.** By default the game accepts only a page on this machine. Give the proxy's HTTPS origin without a path. Omit port 443 and include any other port, such as `:8443`. To let a proxy on this machine publish it:
 
 ```bash
 python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py public --folder ~/.local/state/firemud-first-walk \
@@ -175,6 +181,8 @@ All services restart once, and later versions keep the name. From then on Gatewa
 `backup --to DIR` writes the world, the accounts, the characters and the positions to a new or empty folder with mode 0700. The game stops for a few minutes, because PostgreSQL and Redis must be copied at the same moment. A folder without `backup.json` is not a complete backup. It also holds everything secret about the installation, in `installation.tar.gz`, all keys and passwords, the public proxy's certificate and Account's signing key, and in `cluster.tar.gz`, Kubernetes' own store and keys. Whoever has a backup can act as the server, so encrypt it before it leaves the machine.
 
 `restore --from DIR` replaces the installed data with a backup and starts the game on it. Everything that happened after the backup is lost, so say what becomes of the present world: `--to DIR` saves it as a new backup first, and `--discard-current` loses it for good. Use the second one if the present world no longer starts. The installed version stays; it may be newer than the backup as long as it only added migrations that keep the [installed world](#update).
+
+If a restore was interrupted, run `reregister` from the installed checkout to finish it. If that world cannot start, use `restore --from DIR --discard-current` with a good backup, for example the one saved with `--to`. The tool checks and stages the replacement before it switches away from the unfinished restore. An interrupted version update must still roll back first.
 
 **After a restore, repeat what protected an account.** The accounts return as they were at the time of the backup: an old password works again, a blocked account is open again, and a sign-in that was ended may be valid again until it runs out. Before players come back, repeat every block and password change made since the backup. If someone broke in, change all passwords.
 
@@ -197,13 +205,13 @@ A backup returns only to the installation it came from. World's launch is tied t
 - **Browser.** A browser connects with a single-use token ([ADR 0029](../../../../design/architecture/decisions/adr-0029-single-use-gameplay-connect-token-carriage.md)). A new Coordination Redis can't say which tokens were already spent, so Gateway refuses all browsers until every older token has expired. The tool waits for that and then opens it, here and after `restart-services` and `reregister`. The same wait starts when Gateway loses an answer from Redis while it spends a token, or finds Redis above 90% of its memory limit. If browsers are refused for more than a minute while Telnet works, run `reregister`. Telnet doesn't depend on any of this.
 - **Join.** Gateway and TCP Proxy start first. Then each player joins over Telnet as anyone would: LOGIN, WORLDS, REALMS, JOIN, LOGOUT. Joining needs no INITIAL signer; only PLAY does.
 - **Character.** You choose only the name. The creator signs in and orders one preseeded character with that name for each player, Account records the order and Game Session carries it out. If Account answers that a player hasn't joined or may not play, nothing was ordered: the tool stops, and the next run lets the players join first. Account also refuses a name that another character of the world has, in any letter case.
-- **Walk.** Telnet over TLS for the first player: LOGIN, WORLDS, REALMS, JOIN, PLAY, HELP, LOOK, one step to the room beside, LOOK, back, LOOK, and once more to the other room. The way comes from the content file: the first exit of the starting room that leads to a room with another name. While the first is still connected, the second player does the same, and the first must still be in the other room. LOOK never lists other players. The second player then comes back as a browser does and walks on from there. Then all services restart and both players must still be in that room at their first PLAY, the first over Telnet and the second from the browser connection. A public WebSocket without a connect token must be refused.
+- **Walk.** Telnet over TLS for the first player: LOGIN, WORLDS, REALMS, JOIN, PLAY, HELP, LOOK, one step to the room beside, LOOK, back, LOOK, and once more to the other room. The way comes from the content file: the first exit of the starting room that leads to a differently named room in the same region and has a way straight back. The installer checks for that round trip before it retains the file. While the first is still connected, the second player does the same, and the first must still be in the other room. The walk reads the room name from the header immediately after `OK LOOK`. A description can span lines and mention other rooms. LOOK never lists other players. The second player then comes back as a browser does and walks on from there. Then all services restart and both players must still be in that room at their first PLAY, the first over Telnet and the second from the browser connection. A public WebSocket without a connect token must be refused.
 - **Only changer.** One lock per folder. Don't change the namespace by hand while an installation exists.
 - **Revoke first.** Every cluster change first revokes World's current registration and reads that back. If World still serves the old one, nothing is changed. After a registration that was cut off before World answered, the tool first waits 70 seconds: World writes none after its call's 60-second deadline, so its answer is final then. Only a new observation, registered as a new artifact, restores it. Starting Gateway and TCP Proxy counts as a change too.
 - **No blind retries.** Operation IDs are written down before use. A lost reply is read back, or the same operation ID is repeated where its owner defines that as the exact retry. `publish` also keeps its sign-in and repeats it for a minute, because Account lets only that sign-in continue a publication that stopped halfway. A launch claim that was never used is replaced only after its 30 seconds are over and Game Session shows no attempt for it.
 - **Keys.** A private key is mounted only in its own service's Pods; the tool refuses a manifest that says otherwise. The two CA keys, the operator key and the INITIAL signing key stay in the folder. Secrets reach `kubectl`, `psql` and `redis-cli` through standard input.
 - **INITIAL barrier.** The tool signs Game Session's INITIAL reads with this installation's own RSA key while `walk` or `play` runs. It answers for the exact accounts of its two players and for nobody else. When a PLAY starts and when it ends, the tool checks that World's registration is unchanged and that both Coordination Redis processes are still the registered ones. It doesn't compare the other services' Pods; the answers in between reread only their own row. `play` can't know when you type PLAY, so there one such check window follows another, each ending 30 seconds after the last answer. It refuses run-owned fixture trust, the fixture request format and a Redis that restarted after the registration.
-- **Content.** `--world-content` on the first run names the built content file of the world to publish: its zones, rooms, exits, starting room, the things that lie there and HELP topics. Without it the tool uses the small [`example-world.json`](example-world.json). The tool keeps a private copy, writes down its SHA-256 and the Git commit that holds it, and never prints its text, so the file can stay in a private repository. Account checks the content, and the Draft that Game Design prepares must match it exactly before the tool commits it. If Account refuses the file, it names the entry and the rule and nothing is published: correct the file and repeat with `--world-content`. After `commit` the file can't be replaced here.
+- **Content.** `--world-content` on the first run names the built content file of the world to publish: its zones, rooms, exits, starting room, the things that lie there and HELP topics. Without it the tool uses the small [`example-world.json`](example-world.json). The tool keeps a private copy, writes down its SHA-256 and the Git commit that holds it, and never prints its text, so the file can stay in a private repository. Account checks the content, and the tool checks that the prepared Draft matches the authored content, including the permanent keys, starting room and exit destinations, before it commits. If Account refuses the file, it names the entry and the rule and nothing is published: correct the file and repeat with `--world-content`. After `commit` the file can't be replaced here.
 
 ## When a step was cut off
 

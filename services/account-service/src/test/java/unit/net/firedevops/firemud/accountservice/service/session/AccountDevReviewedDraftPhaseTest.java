@@ -113,6 +113,20 @@ class AccountDevReviewedDraftPhaseTest {
   }
 
   @Test
+  void aRetainedDigestCannotAuthorizeOtherContentOrEvenReadItsOutcome() {
+    when(actors.readRetainedOriginalDraft(operation)).thenReturn(Optional.of(original.original()));
+    var changed = WorldContent.parse(content.canonicalJson().replace("Test Hall", "Lobby"));
+
+    assertThatThrownBy(() -> phase.prepare(initial, operation, changed))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> phase.commit(CREATOR, initial, operation, changed, reviewed.digest()))
+        .isInstanceOf(IllegalStateException.class);
+
+    verify(actors, never()).reserveReviewedDraft(any(), any(), any(), any());
+    verifyNoInteractions(owners, gameDesign);
+  }
+
+  @Test
   void aRetainedOperationIsReadBackAndNeverProposedReservedOrResentOnceSettled() {
     when(actors.readRetainedOriginalDraft(operation)).thenReturn(Optional.of(original.original()));
     when(owners.reconcile(operation)).thenReturn(Optional.of(Settlement.COMMITTED));

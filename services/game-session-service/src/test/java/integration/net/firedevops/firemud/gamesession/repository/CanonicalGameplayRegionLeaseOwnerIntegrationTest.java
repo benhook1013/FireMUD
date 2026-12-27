@@ -1750,6 +1750,90 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     }
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(
+      strings = {"game_session_movement_root", "game_session_canonical_movement_batch"})
+  void expiredOrdinaryInstallationRetiresBlockedMoveReadBeforeWorld(String table) throws Exception {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+    TestSchema schema = newTestSchema();
+    try (var pool = newCompositionPool(schema);
+        var holder = schema.dataSource().getConnection()) {
+      pool.setMaximumPoolSize(1);
+      var sql = DSL.using(pool, SQLDialect.POSTGRES);
+      WorldFixture world = WorldFixture.open();
+      var inventory = mock(CanonicalGameplayBindingInventoryRepository.class);
+      var evidence = provisionalEvidence(world.request());
+      when(inventory.readProvisionalCasEvidence(TRANSITION_ID)).thenReturn(evidence);
+      when(inventory.forBudget(any())).thenReturn(inventory);
+      var observed = new AtomicReference<Deadline>();
+      var incarnation =
+          new OrdinaryDevRegionIncarnationSource(
+              deadline -> {
+                observed.set(deadline);
+                throw new IllegalStateException("Stop at the World registration read");
+              },
+              sql);
+      var owner =
+          new CanonicalGameplayRegionLeaseOwner(
+              inventory,
+              new CanonicalGameplayRegionRuntimeStatusRepository(schema.dsl()),
+              mock(CanonicalGameplayRegionLeaseRedisOwner.class),
+              incarnation,
+              world.resolver(),
+              runtimeIdentity("ordinary-blocked-move"),
+              Duration.ofSeconds(30),
+              Clock.systemUTC(),
+              true);
+
+      int pid = sql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+      holder.setAutoCommit(false);
+      var held = DSL.using(holder, SQLDialect.POSTGRES);
+      held.execute("LOCK TABLE {0} IN ACCESS EXCLUSIVE MODE", DSL.name(table));
+      var pending =
+          CompletableFuture.supplyAsync(() ->
+              catchThrowable(() ->
+                  owner.installForTransition(
+                      null,
+                      TRANSITION_ID,
+                      world.request(),
+                      null,
+                      System.currentTimeMillis() + 2250L)));
+      await()
+          .atMost(Duration.ofSeconds(2))
+          .until(() ->
+              held.fetchSingle("SELECT pg_backend_pid() = ANY(pg_blocking_pids(?))", pid)
+                  .get(0, Boolean.class));
+      assertThat(pending.get(4, TimeUnit.SECONDS)).isInstanceOf(IllegalStateException.class);
+      // Keep the table locked until the exact backend and both worker slots are free.
+      var permits =
+          (java.util.concurrent.Semaphore)
+              org.springframework.test.util.ReflectionTestUtils.getField(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                  "BACKGROUND_OPERATIONS");
+      int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
+      assertThat(permits.tryAcquire(slots, 2, TimeUnit.SECONDS)).isTrue();
+      permits.release(slots);
+      await()
+          .atMost(Duration.ofSeconds(2))
+          .until(() ->
+              pool.getHikariPoolMXBean().getActiveConnections() == 0
+                  && schema.dsl().fetchOne("SELECT 1 FROM pg_stat_activity WHERE pid = ?", pid)
+                      == null);
+      assertThat(observed.get()).isNull();
+      holder.rollback();
+
+      // A fresh attempt gets a fresh connection and passes only its remaining time to World.
+      long cutoff = System.currentTimeMillis() + 2000L;
+      var latest = Deadline.after(2100L, TimeUnit.MILLISECONDS);
+      assertThatThrownBy(
+              () -> owner.installForTransition(null, TRANSITION_ID, world.request(), null, cutoff))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(observed.get()).isNotNull().isLessThanOrEqualTo(latest);
+    } finally {
+      dropSchema(schema.schema());
+    }
+  }
+
   @Test
   void ordinaryInstallationBorrowsAdmissionWhenOtherBackgroundSlotIsHeld() throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);

@@ -2185,6 +2185,26 @@ class GameDesignSourcePostgresIntegrationTest {
   }
 
   @Test
+  void rawSelectionCannotSubstituteAnotherHelpDigest() {
+    var local = fixture();
+    var selected = synchronizedStorageSelection(local);
+    String changed =
+        selected
+            .canonicalJson()
+            .replaceFirst(
+                "\"helpTopicsDigest\":\"sha256:[0-9a-f]{64}\"",
+                "\"helpTopicsDigest\":\"sha256:" + "1".repeat(64) + "\"");
+    assertThat(changed).isNotEqualTo(selected.canonicalJson());
+    var other =
+        AuthoredDraftPublishSelection.fromStored(
+            changed, CommandSource.sha256(changed.getBytes(StandardCharsets.UTF_8)));
+    assertThatThrownBy(() -> insertRawSelection(local.dsl(), other))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class)
+        .hasMessageContaining("differs from exact durable binding");
+    insertRawSelection(local.dsl(), selected);
+  }
+
+  @Test
   void rawSelectionFirstRejectsSlotInsertEvenWhenSlotSnapshotPredatesSelection() throws Exception {
     for (int isolation : storageIsolationLevels()) {
       var local = fixture();

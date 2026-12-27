@@ -6,7 +6,7 @@ Apply the [shared review contract](../system-review-prompts/00-shared-review-con
 
 Before sampling, identify the declared review boundary and discovery objective; assess completion under the shared review contract for that scope.
 
-Use `AGENTS.md` only as always-on AI intent, safety, and workflow-routing guidance. Architecture documents own the technical target state and service boundaries.
+[AGENTS.md](../../../../AGENTS.md) explains how we work on FireMUD. Architecture documents own the technical target state and service boundaries.
 
 ## Starting Sources
 
