@@ -26,16 +26,21 @@ public final class RegionLookRoom {
       WITH actor AS MATERIALIZED (
         SELECT l.runtime_room_instance_id, l.row_version, l.active_lifecycle_epoch,
                w.id AS world_id, w.tenant_id, w.game_instance_id, m.region_id, m.last_batch_tick
-        FROM character_location l
+        FROM (
+          -- Only the primary key returns this order, so old statistics cannot pick another index
+          -- and read every character in the world.
+          SELECT * FROM character_location
+          WHERE canonical_tenant_id = ? AND playable_state_namespace_id = ?
+            AND canonical_game_instance_id = ? AND character_id BETWEEN ? AND ?
+          ORDER BY character_id OFFSET 0
+        ) l
         JOIN world_instance w ON w.id = l.world_instance_id AND w.status = 'ACTIVE'
           AND w.lifecycle_epoch = l.active_lifecycle_epoch
           AND w.canonical_tenant_id = l.canonical_tenant_id
           AND w.canonical_game_instance_id = l.canonical_game_instance_id
         JOIN world_move_region m ON m.tenant_id = l.canonical_tenant_id
           AND m.game_instance_id = l.canonical_game_instance_id
-        WHERE l.canonical_tenant_id = ? AND l.canonical_game_instance_id = ?
-          AND l.playable_state_namespace_id = ? AND l.playable_state_scope = ?
-          AND l.character_id = ? AND l.canonical_account_id = ? AND l.realm_id = ?
+        WHERE l.playable_state_scope = ? AND l.canonical_account_id = ? AND l.realm_id = ?
           AND m.region_id = ? AND m.region_epoch = ? AND m.last_batch_tick >= ?
       ), current_room AS MATERIALIZED (
         SELECT a.runtime_room_instance_id, a.row_version, a.active_lifecycle_epoch,
@@ -83,10 +88,11 @@ public final class RegionLookRoom {
         dsl.resultQuery(
                 ROOM_QUERY,
                 UUID.fromString(player.getTenantId()),
-                UUID.fromString(player.getGameInstanceId()),
                 UUID.fromString(player.getPlayableStateNamespaceId()),
-                player.getPlayableStateScope(),
+                UUID.fromString(player.getGameInstanceId()),
                 UUID.fromString(player.getCharacterId()),
+                UUID.fromString(player.getCharacterId()),
+                player.getPlayableStateScope(),
                 UUID.fromString(player.getAccountId()),
                 UUID.fromString(player.getRealmId()),
                 UUID.fromString(floor.getRegion().getRegionId()),

@@ -32,7 +32,8 @@ CREATE TABLE gs_command_region (
     -- This stays when seal replaces the finished header. Repeated finish writes nothing.
     last_finished_batch_id UUID,
     CHECK (open_batch_id IS DISTINCT FROM last_finished_batch_id OR open_batch_id IS NULL),
-    state TEXT NOT NULL CHECK (state IN ('SETTLING', 'ACTIVE', 'PAUSED', 'STALLED'))
+    -- CLOSING: a successor has shut out the prior owner, which is still the one recorded.
+    state TEXT NOT NULL CHECK (state IN ('SETTLING', 'ACTIVE', 'CLOSING', 'PAUSED', 'STALLED'))
 );
 
 -- Open before intake. Transfer replaces a live binding in place. An ended
@@ -52,7 +53,9 @@ CREATE TABLE gs_command_session (
         ('ENDED_BY_ACCOUNT', 'UNCONFIRMED', 'CONTINUITY_OVER', 'LOGOUT', 'DISCONNECTED')),
     capacity INTEGER NOT NULL CHECK (capacity > 0),
     places_used INTEGER NOT NULL DEFAULT 0 CHECK (places_used BETWEEN 0 AND capacity),
-    UNIQUE (tenant_id, game_instance_id, session_id)
+    -- Lead with the session. Leading with the world as the primary key does can make PostgreSQL
+    -- pick this index for one actor's row, and then read every session in the world.
+    UNIQUE (session_id, tenant_id, game_instance_id)
 );
 
 -- Check places_used in the drain query so each admission and finish can update it in place.
@@ -142,7 +145,7 @@ BEGIN
     SELECT state INTO region_state FROM gs_command_region
     WHERE (tenant_id,game_instance_id,region_id,region_epoch,open_batch_id) =
           (OLD.tenant_id,OLD.game_instance_id,OLD.region_id,OLD.region_epoch,OLD.batch_id)
-    FOR UPDATE;
+    FOR NO KEY UPDATE;
     IF region_state IS NULL OR OLD.finished_at IS NOT NULL THEN
         RAISE EXCEPTION 'Retry requires the open batch' USING ERRCODE = '23514';
     END IF;

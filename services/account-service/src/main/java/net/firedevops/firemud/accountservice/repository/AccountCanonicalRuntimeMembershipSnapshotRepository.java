@@ -102,18 +102,31 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
 
   /** Builds and validates one snapshot from exact UUID-qualified Account owner reads. */
   public Snapshot readCurrent(UUID accountUuid, UUID tenantUuid) {
-    return readCurrent(accountUuid, tenantUuid, null);
+    return readCurrent(accountUuid, tenantUuid, null, null).orElseThrow();
+  }
+
+  /**
+   * A confirmed lineage is not a new admission. An independently verified newer Account source with
+   * a non-ACTIVE lifecycle is a definite refusal, not an unavailable positive snapshot. All other
+   * source and identity inconsistencies still throw.
+   */
+  Optional<Snapshot> readCurrentForConfirmedLineage(
+      UUID accountUuid, UUID tenantUuid, long admittedIssuanceFence) {
+    return readCurrent(accountUuid, tenantUuid, null, admittedIssuanceFence);
   }
 
   /** Requalifies an unchanged membership only under the exact currently verified paid receipt. */
   Snapshot requalifyPaidAcquisition(
       UUID accountUuid, UUID tenantUuid, AccountHostingSubscriptionCurrentReceipt receipt) {
     Objects.requireNonNull(receipt);
-    return readCurrent(accountUuid, tenantUuid, receipt);
+    return readCurrent(accountUuid, tenantUuid, receipt, null).orElseThrow();
   }
 
-  private Snapshot readCurrent(
-      UUID accountUuid, UUID tenantUuid, AccountHostingSubscriptionCurrentReceipt paidReceipt) {
+  private Optional<Snapshot> readCurrent(
+      UUID accountUuid,
+      UUID tenantUuid,
+      AccountHostingSubscriptionCurrentReceipt paidReceipt,
+      Long admittedIssuanceFence) {
     requireOwnerTransaction();
     requireCanonicalUuid(accountUuid, "Account UUID");
     requireCanonicalUuid(tenantUuid, "tenant UUID");
@@ -142,7 +155,19 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
         accounts
             .findByAccountUuid(accountUuid)
             .orElseThrow(() -> unavailable("Canonical Account row is absent"));
-    requireActiveCanonicalAccount(account, accountUuid, currentSources.account());
+    requireCanonicalAccountIdentity(account, accountUuid, currentSources.account());
+    if (account.getLifecycleState() != AccountLifecycleState.ACTIVE) {
+      // The prior lineage was ACTIVE. A lawful lifecycle transition has a closed source event
+      // and advances its issuance fence. Missing or contradictory evidence remains unavailable.
+      if (admittedIssuanceFence != null
+          && admittedIssuanceFence > 0L
+          && account.getLifecycleState() != null
+          && currentSources.account().checkpoint().sequence() > 0L
+          && composite.issuanceFence().value() > admittedIssuanceFence) {
+        return Optional.empty();
+      }
+      throw unavailable("Current Account lifecycle or insert provenance is unavailable");
+    }
 
     FreshTenantCreationEvidence freshTenant =
         freshTenants
@@ -321,10 +346,10 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
             .equals(tuple.tenantAuthorityGeneration())) {
       appendPaidCheckpoint(
           accountUuid, tenantUuid, paidReceipt, tenantEvent, pair, memberEvent, snapshot);
-      return readCurrent(accountUuid, tenantUuid);
+      return Optional.of(readCurrent(accountUuid, tenantUuid));
     }
     RuntimeMembershipAuthorityEvidenceValidator.validate(snapshot);
-    return snapshot;
+    return Optional.of(snapshot);
   }
 
   private void appendPaidCheckpoint(
@@ -394,7 +419,7 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
     }
   }
 
-  private static void requireActiveCanonicalAccount(
+  private static void requireCanonicalAccountIdentity(
       Account account, UUID accountUuid, CurrentSourceEvidence source) {
     if (account.getId() == null
         || account.getId() <= 0L
@@ -402,7 +427,6 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
         || account.getAccountUuidProvenance() != AccountIdentityProvenance.ACCOUNT_REPOSITORY_INSERT
         || account.getAccountUuidSourceNumericId() == null
         || account.getAccountUuidSourceNumericId() <= 0L
-        || account.getLifecycleState() != AccountLifecycleState.ACTIVE
         || !Objects.equals(source.accountSourceNumericId(), account.getId())
         || !AccountIdentityProvenance.ACCOUNT_REPOSITORY_INSERT
             .name()
