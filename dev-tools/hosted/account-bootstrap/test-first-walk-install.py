@@ -1419,6 +1419,7 @@ FULL_ORDER = [
 class InstallOrderTest(unittest.TestCase):
     def setUp(self):
         self.folder, self.events = private_temporary(self), []
+        self.git = {"rev-parse": "f" * 40, "status": ""}
         self.cluster = self.operators = None
         self.sleeps = []
         events = self.events
@@ -1447,7 +1448,7 @@ class InstallOrderTest(unittest.TestCase):
             (installer.FirstWalkInstall, "step_keys", fake_keys),
             (installer.FirstWalkInstall, "step_cluster", lambda _t: events.append("create cluster") or {}),
             (installer.FirstWalkInstall, "step_images", lambda _t: events.append("images") or {
-                "driver": "d", "materializer": "m", "workloads": {}}),
+                "head": self.git["rev-parse"], "driver": "d", "materializer": "m", "workloads": {}}),
             (installer, "trust_config", lambda *_: {"kind": "ConfigMap", "metadata": {"name": "trust"}}),
             (coordination, "refresh", lambda *_: events.append("coordination") or {"bindingId": SHA, "fence": 1}),
             (coordination, "require_whole", lambda *_: None),
@@ -1516,11 +1517,36 @@ class InstallOrderTest(unittest.TestCase):
         chosen = argparse.Namespace(service=False, **{
             "accept_creator_terms": True, "new_launch": False, "creator_terms": self.folder / "operator-terms.json",
             "creator_terms_document": self.folder / "operator-terms.txt", "world_content": None, "characters": ["Ash", "Bryn"], **options})
-        self.tool = installer.FirstWalkInstall(self.folder, chosen, sleep=self.sleeps.append, out=lambda _line: None)
+        self.tool = installer.FirstWalkInstall(
+            self.folder, chosen, runner=lambda argv, _: self.git[argv[3]], sleep=self.sleeps.append, out=lambda _line: None)
         self.tool.keys = shared_keys()
         with patch.object(installer.FirstWalkInstall, "bind", lambda tool: self.bind(tool)):
             self.tool.install(last)
         return self.tool
+
+    def test_resume_uses_the_clean_checkout_that_supplied_the_images(self):
+        self.run_tool(last="images")
+        self.events.clear()
+        for head, dirty, reason in (("a" * 40, "", "checkout"), ("f" * 40, " M file", "uncommitted")):
+            self.git = {"rev-parse": head, "status": dirty}
+            with self.assertRaisesRegex(RuntimeError, reason):
+                self.run_tool(last="manifests")
+            self.assertIsNone(self.tool.journal.state("manifests"))
+            self.assertEqual(self.events, [])
+        self.git = {"rev-parse": "f" * 40, "status": ""}
+        self.run_tool(last="manifests")
+        self.assertEqual(self.tool.journal.state("manifests"), "DONE")
+
+    def test_checkout_is_checked_before_recovering_a_restart(self):
+        self.run_tool()
+        self.tool.journal.attempt("restart")
+        self.events.clear()
+        self.git["status"] = "M  file"
+        for resume in (self.run_tool, self.tool.play, self.tool.restart_services, self.tool.reregister):
+            with self.assertRaisesRegex(RuntimeError, "uncommitted"):
+                resume()
+            self.assertEqual(self.tool.journal.state("restart"), "ATTEMPTED")
+            self.assertEqual(self.events, [])
 
     def test_a_refused_content_file_is_replaced_and_a_published_one_is_not(self):
         source = self.folder / "mine.json"

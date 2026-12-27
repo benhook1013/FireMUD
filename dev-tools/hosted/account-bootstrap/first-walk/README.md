@@ -67,6 +67,8 @@ Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root:
 
 **Stop and resume.** Ctrl+C is safe at any other time. Run the same command again: finished steps are skipped, and a restart of the services that was cut off is run again first. `--until STEP` stops earlier, for example `--until coordination`.
 
+Once `images` finishes, use a clean checkout of that same commit to resume, walk, play, restart services or register again. The tool checks the commit and tracked files before it resumes any work, including an interrupted restart.
+
 **Afterwards**, each with `--folder ~/.local/state/firemud-first-walk`:
 
 | Command | Use |
@@ -116,6 +118,8 @@ Use `get pods` in place of `logs ...` for an overview. Only read this way; don't
 
 First it checks everything that can be known beforehand and changes nothing. Then it stops all services, PostgreSQL and Redis, copies their data inside the node, starts the new version and logs both players in without moving them. If that fails, or a character is in another room, it puts the old version and the old data back. Whoever plays during an update is disconnected.
 
+Before changing any manifests, the tool syncs the finished copy under its final name and records in the installation journal that recovery needs it. If that copy is missing, recovery keeps the services stopped. An interruption before copying starts can still restart the unchanged version.
+
 Data that was put back is marked before Game Session starts, so that it keeps every old command record ([retention and recovery](../../../../design/architecture/system-architecture-ticks.md#command-retention-and-recovery)). The next registration removes the mark once no command from that data is open.
 
 | Exit code | Meaning |
@@ -124,13 +128,13 @@ Data that was put back is marked before Game Session starts, so that it keeps ev
 | 1 | It stopped before it changed anything, for a reason that can be fixed: a missing image, a wrong checkout, too little disk space. |
 | 10 | This version can't keep the installed world. Nothing was changed and the old version still runs. |
 | 20 | The new version failed. The old version is back on its old data. |
-| 30 | Putting the old version back failed too. Run `update` again; if that doesn't help, look at the logs. The copy of the old data stays in the node until the old version is back. |
+| 30 | The tool could not confirm the final journal write or finish putting the old version back. Keep the installation folder and the node. If the required copy is missing, recover it before retrying. Otherwise run `update` again to check the recorded version or finish recovery. |
 
 **Exit 10** has one of these causes: the installation was made before characters had names, which also means before the services kept coordination records and caches in separate Redis servers, a migration that was already applied has changed or disappeared, a new migration would run before one that was applied, Game Session's Redis scripts changed, Coordination Redis has other settings, Coordination Redis or PostgreSQL has another version, the version needs a key that is only made at installation, or Kubernetes refuses to change an installed object that way. Before v1 those changes are allowed and need a new world ([ADR 0185](../../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)).
 
 An update that would apply Game Design V1039 also stops with exit 10. Game Session's saved realm policy uses an older format that the migration cannot rewrite. The tool checks this before shutdown and also refuses to restore a backup across that change.
 
-**Which checkout.** `play`, `walk`, `restart-services`, `reregister` and `install` run only from the installed version's checkout, because they describe that version to Account and World. `status` shows which one that is. After exit 0 it is the new checkout, otherwise still the old one. After exit 20, the old checkout's next `play`, `walk` or `reregister` registers the old version again; until then nobody can log in.
+**Which checkout.** `play`, `walk`, `restart-services`, `reregister` and `install` run only from the installed version's checkout, because they describe that version to Account and World. `status` shows which one the journal records. Exit 0 means the new checkout. Exits 1, 10 and 20 leave the old one. After exit 20, the old checkout's next `play`, `walk` or `reregister` registers the old version again. After exit 30, finish recovery before starting play.
 
 ## Always on
 
@@ -158,7 +162,7 @@ WantedBy=multi-user.target
 
 Stop the unit before any other command except `status`: only one command at a time holds the folder.
 
-**Public name.** By default the game accepts only a page on this machine. To let a proxy on this machine publish it:
+**Public name.** By default the game accepts only a page on this machine. Give the proxy's HTTPS origin without a path. Omit port 443 and include any other port, such as `:8443`. To let a proxy on this machine publish it:
 
 ```bash
 python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py public --folder ~/.local/state/firemud-first-walk \
@@ -177,6 +181,8 @@ All services restart once, and later versions keep the name. From then on Gatewa
 `backup --to DIR` writes the world, the accounts, the characters and the positions to a new or empty folder with mode 0700. The game stops for a few minutes, because PostgreSQL and Redis must be copied at the same moment. A folder without `backup.json` is not a complete backup. It also holds everything secret about the installation, in `installation.tar.gz`, all keys and passwords, the public proxy's certificate and Account's signing key, and in `cluster.tar.gz`, Kubernetes' own store and keys. Whoever has a backup can act as the server, so encrypt it before it leaves the machine.
 
 `restore --from DIR` replaces the installed data with a backup and starts the game on it. Everything that happened after the backup is lost, so say what becomes of the present world: `--to DIR` saves it as a new backup first, and `--discard-current` loses it for good. Use the second one if the present world no longer starts. The installed version stays; it may be newer than the backup as long as it only added migrations.
+
+If a restore was interrupted, run `reregister` from the installed checkout to finish it. If that world cannot start, use `restore --from DIR --discard-current` with a good backup, for example the one saved with `--to`. The tool checks and stages the replacement before it switches away from the unfinished restore. An interrupted version update must still roll back first.
 
 **After a restore, repeat what protected an account.** The accounts return as they were at the time of the backup: an old password works again, a blocked account is open again, and a sign-in that was ended may be valid again until it runs out. Before players come back, repeat every block and password change made since the backup. If someone broke in, change all passwords.
 

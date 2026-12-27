@@ -1,6 +1,8 @@
 package net.firedevops.firemud.accountservice.service.session;
 
 import io.lettuce.core.api.StatefulRedisConnection;
+import java.time.Duration;
+import java.util.concurrent.CompletionStage;
 
 /** Opens one private, dedicated, non-clustered Coordination connection for one Account read. */
 @FunctionalInterface
@@ -11,6 +13,12 @@ public interface AccountCoordinationPinnedConnectionProvider {
    * open/no-auto-reconnect contract and authenticates its ACL identity before reading data.
    */
   StatefulRedisConnection<byte[], byte[]> openPinnedConnection();
+
+  /** A lineage read cannot fall back to a blocking connect with a separate timeout. */
+  default CompletionStage<StatefulRedisConnection<byte[], byte[]>> openPinnedConnectionAsync(
+      Duration remaining) {
+    throw new IllegalStateException("Bounded Account Coordination connection required");
+  }
 
   /** Bounded durability acknowledgement requirements for one owner Coordination operation. */
   record AcknowledgementRequirements(

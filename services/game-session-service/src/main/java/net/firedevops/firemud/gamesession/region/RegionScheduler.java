@@ -253,7 +253,10 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
               || slot.run.superseded(target)
               || target.epoch() != slot.run.target.epoch()
               || target.intervalMs() != slot.run.target.intervalMs()) slot.run.retire();
-          return slot.run.lost() && !slot.busy && !slot.renewing;
+          return slot.run.lost()
+              && !slot.busy
+              && !slot.renewing
+              && (target == null || !slot.run.retryingStall(target));
         });
     var worlds = new java.util.HashSet<World>();
     for (var region : assigned.keySet())
@@ -278,9 +281,9 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
       var eligible = new ArrayList<Slot>();
       var renew = new ArrayList<Slot>();
       for (var slot : regions.values()) {
-        if (slot.run.lost()) continue;
         if (!slot.renewing && slot.run.renewalDue(now)) renew.add(slot);
-        if (!slot.busy && slot.run.permitted() && now - slot.run.retryAt >= 0) eligible.add(slot);
+        if (!slot.busy && slot.run.dispatchable() && now - slot.run.retryAt >= 0)
+          eligible.add(slot);
       }
       renewals.dispatch(renew, slot -> true, true);
       eligible.sort(Comparator.comparingLong(slot -> slot.run.due - now));

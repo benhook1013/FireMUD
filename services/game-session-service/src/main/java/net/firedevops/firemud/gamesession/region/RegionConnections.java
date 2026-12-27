@@ -50,7 +50,11 @@ public final class RegionConnections implements RegionSessions {
 
   @Override
   public void installed(RegionCommands.Target target, RegionOwner owner) {
-    roster.ifPresent(local -> local.installed(target, owner));
+    if (roster.isEmpty() || !roster.get().installed(target, owner)) return;
+    // The replacement fence is proven. Retire only the sockets whose PLAY is now stale.
+    live.forEach((address, player) -> {
+      if (address.region().equals(target.region()) && !local(address)) stop(address, player);
+    });
   }
 
   private long localGeneration(Address address) {
@@ -73,8 +77,14 @@ public final class RegionConnections implements RegionSessions {
   }
 
   public void open(RegionPlayerCommands player) {
-    if (!current(player.address()) || live.putIfAbsent(player.address(), player) != null) {
+    var address = player.address();
+    if (!current(address) || live.putIfAbsent(address, player) != null) {
       throw new IllegalStateException("Connection already registered or addressed elsewhere");
+    }
+    // Installation can retire the previous generation between the check and registration.
+    if (!local(address)) {
+      stop(address, player);
+      throw new IllegalStateException("Connection generation changed during registration");
     }
   }
 
@@ -92,7 +102,12 @@ public final class RegionConnections implements RegionSessions {
   @Override
   public void stopOutput(Address address) {
     var player = live.get(address);
-    if (player != null) player.stop();
+    if (player != null) stop(address, player);
+  }
+
+  private void stop(Address address, RegionPlayerCommands player) {
+    player.stop();
+    live.remove(address, player);
   }
 
   @Override
@@ -144,6 +159,5 @@ public final class RegionConnections implements RegionSessions {
       throw new IllegalStateException("The installation cannot confirm this holder");
     stopOutput(address);
     teardown.accept(address);
-    live.remove(address);
   }
 }

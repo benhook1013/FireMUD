@@ -6,7 +6,9 @@ import io.lettuce.core.RedisURI;
 import io.lettuce.core.SslOptions;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.ByteArrayCodec;
+import java.time.Duration;
 import java.util.Objects;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -20,6 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class LettuceAccountCoordinationPinnedConnectionProvider
     implements AccountCoordinationPinnedConnectionProvider, AutoCloseable {
   private final RedisClient client;
+  private final RedisURI endpoint;
   private final AtomicBoolean closed = new AtomicBoolean();
 
   public LettuceAccountCoordinationPinnedConnectionProvider(RedisURI coordinationRedisUri) {
@@ -28,11 +31,10 @@ public final class LettuceAccountCoordinationPinnedConnectionProvider
 
   public LettuceAccountCoordinationPinnedConnectionProvider(
       RedisURI coordinationRedisUri, SslOptions sslOptions) {
+    this.endpoint = Objects.requireNonNull(coordinationRedisUri, "coordinationRedisUri");
     this.client =
         Objects.requireNonNull(
-            RedisClient.create(
-                Objects.requireNonNull(coordinationRedisUri, "coordinationRedisUri")),
-            "Lettuce RedisClient creation returned no client");
+            RedisClient.create(endpoint), "Lettuce RedisClient creation returned no client");
     try {
       // Configure the dedicated standalone client before any physical connection is opened.
       this.client.setOptions(
@@ -65,6 +67,25 @@ public final class LettuceAccountCoordinationPinnedConnectionProvider
       throw new IllegalStateException("Account Coordination Redis client is closed");
     }
     return connection;
+  }
+
+  @Override
+  public CompletionStage<StatefulRedisConnection<byte[], byte[]>> openPinnedConnectionAsync(
+      Duration remaining) {
+    if (closed.get())
+      throw new IllegalStateException("Account Coordination Redis client is closed");
+    Duration timeout =
+        endpoint.getTimeout().compareTo(remaining) < 0 ? endpoint.getTimeout() : remaining;
+    RedisURI bounded = RedisURI.builder(endpoint).withTimeout(timeout).build();
+    return client
+        .connectAsync(ByteArrayCodec.INSTANCE, bounded)
+        .thenApply(connection -> {
+          if (closed.get()) {
+            connection.closeAsync();
+            throw new IllegalStateException("Account Coordination Redis client is closed");
+          }
+          return connection;
+        });
   }
 
   /** Shuts down this provider's dedicated client; callers close each returned connection. */
