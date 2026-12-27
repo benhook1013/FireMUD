@@ -99,7 +99,7 @@ def topics(raw):
 
 def place_id(tenant, kind, key):
     """PlayableDevWorldInput.placeId: a version 8 UUID for the permanent key, independent of display text."""
-    identity = "\n".join(("playable-dev-authored-place/v1", kind, tenant, key))
+    identity = "playable-dev-authored-place/v1\n" + kind + "\n" + tenant + "\n" + key
     raw = bytearray(sha256(identity.encode("ascii")).digest()[:16])
     raw[6] = (raw[6] & 0x0f) | 0x80
     raw[8] = (raw[8] & 0x3f) | 0x80
