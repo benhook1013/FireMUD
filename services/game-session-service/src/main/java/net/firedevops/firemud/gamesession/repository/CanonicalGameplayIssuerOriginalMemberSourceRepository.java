@@ -33,6 +33,7 @@ final class CanonicalGameplayIssuerOriginalMemberSourceRepository {
     var original =
         dsl.transactionResult(configuration -> {
           var transaction = org.jooq.impl.DSL.using(configuration);
+          CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
           CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
           var anchor =
               CanonicalGameplayIssuerBootstrapCoverageRepository
