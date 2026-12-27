@@ -31,7 +31,8 @@ _TERMS = {2: ("accountId", str), 3: ("creatorPartyId", str), 4: ("termsVersionId
 _SAME_SIGN_IN_SECONDS = 90
 _DRAFT_NOT_APPLIED = 1
 REGISTER_SECONDS = 60  # The deadline World itself enforces before it writes a registration.
-_PLAYER_NOT_ELIGIBLE = 1
+_PLAYER_NOT_ELIGIBLE, _NAME_TAKEN = 1, 2
+_CONTENT_REFUSED = "World content refused: "  # Account then names only an entry's key and the broken rule.
 
 
 class NotApplied(OutcomeUnknown):
@@ -48,6 +49,10 @@ class Refused(RuntimeError):
     def __init__(self, method, code):
         super().__init__(f"{method} was refused: {code}")
         self.code = code
+
+
+class ContentRefused(RuntimeError):
+    """Account found a mistake in the world content and changed nothing."""
 
 
 def call(port, keys, method, request, *, timeout, identity="operator"):
@@ -67,8 +72,10 @@ def call(port, keys, method, request, *, timeout, identity="operator"):
         try:
             return send(request, timeout=timeout)
         except grpc.RpcError as failure:
-            code = failure.code().name
-        # The owner's text is not printed: it is not ours to vouch for.
+            code, detail = failure.code().name, failure.details() or ""
+        # The owner's other text is not printed: it is not ours to vouch for.
+        if code == "INVALID_ARGUMENT" and detail.startswith(_CONTENT_REFUSED):
+            raise ContentRefused(detail.removeprefix(_CONTENT_REFUSED))
         if code in _REFUSED:
             raise Refused(method, code)
         if code == "FAILED_PRECONDITION":
@@ -116,7 +123,7 @@ class Operators:
     def register_person(self, person):
         """Account's own registration. The same operation ID with the same details is its exact retry."""
         operation = self.journal.operation(person)
-        name, email = layout.PEOPLE[person]
+        name, email = self.keys.account(person)
         try:
             answer = fields(self._call(layout.ACCOUNT, f"{_ACCOUNT}/RegisterHuman", message(
                 (1, 1), (2, operation), (3, name), (4, email), (5, self.keys.password(person)))),
@@ -130,7 +137,7 @@ class Operators:
 
     def _primary(self, request=None, context=None):
         """A new sign-in for each call, unless its IDs are given. The owner issues its own short credential."""
-        return message((1, request or str(uuid4())), (2, context or str(uuid4())), (3, layout.PEOPLE["creator"][1]),
+        return message((1, request or str(uuid4())), (2, context or str(uuid4())), (3, self.keys.account("creator")[1]),
                        (4, self.keys.password("creator")))
 
     def _phase(self, method, *body, reply, timeout=180, sign_in=()):
@@ -198,9 +205,9 @@ class Operators:
     def deliver(self, receipt):
         return self._phase("DeliverInitialDraftSource", (3, receipt), reply={2: ("identity", bytes)})["identity"]
 
-    def prepare(self, receipt):
+    def prepare(self, receipt, content):
         commit = self.journal.operation("draft-commit")
-        answer = self._phase("PrepareReviewedDraft", (3, receipt), (4, commit), reply={
+        answer = self._phase("PrepareReviewedDraft", (3, receipt), (4, commit), (5, content), reply={
             2: ("operation", str), 3: ("draft", bytes), 4: ("digest", str)})
         require(answer["operation"] == commit and digest(answer["draft"]) == answer["digest"],
                 "Account prepared another Draft")
@@ -213,10 +220,11 @@ class Operators:
         require(answer["outcome"] == wanted and answer["id"], f"The owner ended the operation as {answer['outcome']}")
         return answer["id"]
 
-    def commit(self, receipt, reviewed_digest):
+    def commit(self, receipt, content, reviewed_digest):
         commit = self.journal.operation("draft-commit")
-        answer = self._phase("CommitReviewedDraft", (3, receipt), (4, commit), (5, reviewed_digest), reply={
-            2: ("operation", str), 3: ("outcome", str), 4: ("id", str)}, timeout=300)
+        answer = self._phase(
+            "CommitReviewedDraft", (3, receipt), (4, commit), (5, reviewed_digest), (6, content),
+            reply={2: ("operation", str), 3: ("outcome", str), 4: ("id", str)}, timeout=300)
         return exact_uuid(self._settled(answer, commit, "COMMITTED"))
 
     def publish(self, receipt):
@@ -279,7 +287,7 @@ class Operators:
 
     # The preseeded character: Account holds the creator's order for a player, Game Session carries it out
 
-    def assign_character(self, person, player_account_id):
+    def assign_character(self, person, player_account_id, name):
         """The creator signs in and orders; the named player, who has joined, receives."""
         retained = f"assignment-{person}"
         operation = self.journal.operation(retained)
@@ -288,7 +296,7 @@ class Operators:
         except OutcomeUnknown:
             # Nothing is settled yet. Repeating the order never renews or duplicates it.
             found = self._assignment(retained, "AssignPreseeded", message(
-                (1, 1), (2, operation), (3, layout.CHARACTER_CHOICE), (4, layout.PEOPLE["creator"][1]),
+                (1, 1), (2, operation), (3, name), (4, self.keys.account("creator")[1]),
                 (5, self.keys.password("creator")), (6, exact_uuid(player_account_id))))
         if found["outcome"] != "COMMITTED":
             require(found["outcome"] == "HELD", f"Account ended the assignment as {found['outcome']}")
@@ -314,9 +322,11 @@ class Operators:
                                "Run the same command again: it uses a new operation") from None
         require(answer.get("schemaVersion") == 1 and answer.get("operation") == self.journal.operation(retained),
                 "Account answered another assignment")
-        if method == "AssignPreseeded" and answer.get("refusal") == _PLAYER_NOT_ELIGIBLE and set(answer) == {
-                "schemaVersion", "operation", "refusal"}:
-            raise PlayerNotEligible("The player has not joined the world or may not play in it")
+        if method == "AssignPreseeded" and set(answer) == {"schemaVersion", "operation", "refusal"}:
+            if answer["refusal"] == _PLAYER_NOT_ELIGIBLE:
+                raise PlayerNotEligible("The player has not joined the world or may not play in it")
+            require(answer["refusal"] != _NAME_TAKEN, "Another character of this world already has that name. "
+                    "Nothing was ordered")
         # A reply with neither an outcome nor that refusal, or with both, proves nothing about the order.
         if "refusal" in answer or "outcome" not in answer:
             raise OutcomeUnknown("Account did not say what became of the assignment; run the same command again")

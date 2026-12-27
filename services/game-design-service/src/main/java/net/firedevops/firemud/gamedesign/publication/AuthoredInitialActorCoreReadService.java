@@ -190,7 +190,7 @@ public final class AuthoredInitialActorCoreReadService {
             .templateConfig()
             .orElseThrow(
                 () -> conflict("Exact selected template configuration capture is unavailable"));
-    if (!templateCapture.snapshot().binding().equals(selection.selectedCommit())) {
+    if (!selection.selectedCommit().names(templateCapture.snapshot().binding())) {
       throw conflict("Selected template capture differs from its publication commit");
     }
     List<TemplateConfigSource.Entry> templateEntries =
@@ -241,7 +241,7 @@ public final class AuthoredInitialActorCoreReadService {
             operation.workflowId(),
             operation.canonicalBytes(),
             readback.terminalEvidenceBytes(),
-            selection.selectedCommit(),
+            templateCapture.snapshot().binding(),
             net.firedevops.firemud.common.gamedesign.RealmPolicySnapshot.fromStored(
                 capture.policy().snapshot().canonicalJson()),
             selectedRules.snapshot());

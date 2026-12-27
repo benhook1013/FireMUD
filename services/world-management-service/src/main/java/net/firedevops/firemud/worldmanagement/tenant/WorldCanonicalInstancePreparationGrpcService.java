@@ -5,6 +5,7 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import net.firedevops.firemud.common.LoggingUtil;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationReadEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
@@ -16,6 +17,8 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstancePrepa
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstancePreparation.Result;
 import net.firedevops.firemud.worldmanagement.v1.PrepareCanonicalWorldInstanceRequest;
 import net.firedevops.firemud.worldmanagement.v1.PrepareCanonicalWorldInstanceResponse;
+import net.firedevops.firemud.worldmanagement.v1.ReadPreparedRoomsRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadPreparedRoomsResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstancePreparationServiceGrpc;
 import org.jooq.exception.DataAccessException;
 import org.slf4j.Logger;
@@ -175,6 +178,42 @@ public final class WorldCanonicalInstancePreparationGrpcService
     } catch (RuntimeException failure) {
       LOG.warn("Canonical World preparation was refused", failure);
       fail(responseObserver, Status.INTERNAL, "Canonical World preparation failed");
+    }
+  }
+
+  @Override
+  public void readPreparedRooms(
+      ReadPreparedRoomsRequest request,
+      StreamObserver<ReadPreparedRoomsResponse> responseObserver) {
+    if (!requireAuthenticatedGameSessionPeer(responseObserver)) return;
+    if (!request.getUnknownFields().asMap().isEmpty()
+        || !trustedNamespace.equals(request.getTargetNamespace())) {
+      fail(responseObserver, Status.INVALID_ARGUMENT, "An exact prepared rooms read is required");
+      return;
+    }
+    try {
+      var rooms =
+          lifecycleRepository.preparedRooms(
+              UUID.fromString(request.getCanonicalTenantId()),
+              UUID.fromString(request.getCanonicalGameInstanceId()),
+              UUID.fromString(request.getCanonicalVersionId()));
+      if (rooms.isEmpty()) {
+        fail(responseObserver, Status.NOT_FOUND, "No such prepared instance");
+        return;
+      }
+      var response = ReadPreparedRoomsResponse.newBuilder().setRequest(request);
+      rooms.forEach((template, room) ->
+          response
+              .addRoomsBuilder()
+              .setRoomTemplateId(template.toString())
+              .setRoomInstanceId(room));
+      responseObserver.onNext(response.build());
+      responseObserver.onCompleted();
+    } catch (IllegalArgumentException malformed) {
+      fail(responseObserver, Status.INVALID_ARGUMENT, "An exact prepared rooms read is required");
+    } catch (RuntimeException unavailable) {
+      LOG.warn("World prepared rooms are unavailable", unavailable);
+      fail(responseObserver, Status.UNAVAILABLE, "World prepared rooms are unavailable");
     }
   }
 

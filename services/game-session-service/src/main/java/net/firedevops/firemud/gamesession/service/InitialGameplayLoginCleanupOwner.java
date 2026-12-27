@@ -111,12 +111,15 @@ public final class InitialGameplayLoginCleanupOwner {
       recorded = true;
       unrecorded.remove(coordinates);
       Optional<InitialGameplayLoginDisposalResult> previous = retainedReceipt;
-      return closure
-          .withAcknowledgedClosure(
-              coordinates,
-              acknowledged ->
-                  retireWithinQualifiedClosure(coordinates, acknowledged, previous, sweep))
-          .orElseGet(() -> held(coordinates, previous));
+      var observation =
+          closure
+              .withAcknowledgedClosure(
+                  coordinates,
+                  acknowledged ->
+                      retireWithinQualifiedClosure(coordinates, acknowledged, previous, sweep))
+              .orElseGet(() -> held(coordinates, previous));
+      if (terminal(observation)) forget(coordinates);
+      return observation;
     } catch (RuntimeException unavailableOrConflicting) {
       // No potentially sensitive transport/SQL/parser diagnostics become retained evidence.
       String reason =
@@ -186,6 +189,14 @@ public final class InitialGameplayLoginCleanupOwner {
       limit = PAGE;
     }
     return remaining;
+  }
+
+  private void forget(InitialGameplayLoginAttemptCoordinates coordinates) {
+    try {
+      closure.forget(coordinates);
+    } catch (RuntimeException unavailable) {
+      LOG.warn("Initial LOGIN cleanup operation=FORGET causes={}", FailureCauses.of(unavailable));
+    }
   }
 
   private static final class SweepRun {

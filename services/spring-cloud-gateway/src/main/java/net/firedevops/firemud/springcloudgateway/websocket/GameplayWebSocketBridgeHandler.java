@@ -28,6 +28,9 @@ import org.springframework.web.reactive.socket.WebSocketHandler;
 import org.springframework.web.reactive.socket.WebSocketMessage;
 import org.springframework.web.reactive.socket.WebSocketSession;
 import org.springframework.web.reactive.socket.client.ReactorNettyWebSocketClient;
+import reactor.core.Disposable;
+import reactor.core.Disposables;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
@@ -36,6 +39,8 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
   private static final Logger LOG = LoggerFactory.getLogger(GameplayWebSocketBridgeHandler.class);
   private static final Duration UPSTREAM_CONNECT_TIMEOUT = Duration.ofSeconds(1);
   private static final Duration DOWNSTREAM_CLOSE_TIMEOUT = UPSTREAM_CONNECT_TIMEOUT;
+  private static final Duration SILENCE_LIMIT = Duration.ofSeconds(90);
+  private static final int PINGS_PER_SILENCE_LIMIT = 3;
   private static final CloseStatus PLANNED_DRAIN =
       new CloseStatus(1000, "logout;subreason=gateway_restart");
   private static final String CONNECTION_MODE_HEADER = "X-Firemud-Connection-Mode";
@@ -65,6 +70,7 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
   private final GameplayWebSocketBridgeProperties properties;
   private final RuntimeIdentity runtimeIdentity;
   private final GameplayWebSocketObservability gameplayWebSocketObservability;
+  private final Duration silenceLimit;
   private final Set<BridgeState> activeBridges = ConcurrentHashMap.newKeySet();
   private final AtomicBoolean shuttingDown = new AtomicBoolean();
   private final AtomicBoolean missingAuthenticatedClientWarningLogged = new AtomicBoolean();
@@ -79,6 +85,21 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
     this(client, properties, runtimeIdentity, gameplayWebSocketObservability, null);
   }
 
+  public GameplayWebSocketBridgeHandler(
+      ReactorNettyWebSocketClient client,
+      GameplayWebSocketBridgeProperties properties,
+      RuntimeIdentity runtimeIdentity,
+      GameplayWebSocketObservability gameplayWebSocketObservability,
+      AuthenticatedGameplayWebSocketClient authenticatedClient) {
+    this(
+        client,
+        properties,
+        runtimeIdentity,
+        gameplayWebSocketObservability,
+        authenticatedClient,
+        SILENCE_LIMIT);
+  }
+
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification =
@@ -88,12 +109,14 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
       GameplayWebSocketBridgeProperties properties,
       RuntimeIdentity runtimeIdentity,
       GameplayWebSocketObservability gameplayWebSocketObservability,
-      AuthenticatedGameplayWebSocketClient authenticatedClient) {
+      AuthenticatedGameplayWebSocketClient authenticatedClient,
+      Duration silenceLimit) {
     this.client = client;
     this.properties = properties;
     this.runtimeIdentity = runtimeIdentity;
     this.gameplayWebSocketObservability = gameplayWebSocketObservability;
     this.authenticatedClient = authenticatedClient;
+    this.silenceLimit = silenceLimit;
   }
 
   GameplayWebSocketBridgeHandler(
@@ -169,6 +192,9 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
     Mono<Void> downstreamReceive =
         downstream
             .receive()
+            .doOnNext(message -> state.lastHeardNanos = System.nanoTime())
+            // An answer to a ping is for this Gateway alone. Game Session never sees it.
+            .filter(message -> message.getType() != WebSocketMessage.Type.PONG)
             .map(WebSocketMessage::getPayloadAsText)
             .doOnNext(payload -> emitIfConnected(downstream, state, payload))
             .then()
@@ -183,9 +209,36 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
 
     Mono<Void> upstreamLoop =
         connectWithRetry(downstream, upstreamConnector, state, 0, reconnectAttempts);
-    return Mono.when(downstreamSend, downstreamReceive, upstreamLoop)
-        .then()
+    return Mono.using(
+            () -> watchForSilence(state),
+            watch -> Mono.when(downstreamSend, downstreamReceive, upstreamLoop),
+            Disposable::dispose)
         .doFinally(signal -> activeBridges.remove(state));
+  }
+
+  /**
+   * A phone that loses its network says nothing, so the pings are what tells a quiet player from a
+   * vanished one. The close ends the upstream socket too, which frees the character for the next
+   * PLAY.
+   */
+  private Disposable watchForSilence(BridgeState state) {
+    WebSocketSession downstream = state.downstream;
+    Flux<Long> beat =
+        Flux.interval(silenceLimit.dividedBy(PINGS_PER_SILENCE_LIMIT)).onBackpressureDrop();
+    // Apart, so that a ping stuck behind a full socket can't hold up the close.
+    Disposable pings =
+        beat.concatMap(tick ->
+                downstream.send(
+                    Mono.fromSupplier(
+                        () -> downstream.pingMessage(factory -> factory.wrap(new byte[0])))))
+            .subscribe(ignored -> {}, failure -> LOG.debug("A gameplay ping was not sent"));
+    Disposable close =
+        beat.filter(tick -> System.nanoTime() - state.lastHeardNanos >= silenceLimit.toNanos())
+            .next()
+            .flatMap(
+                tick -> closeDownstream(state, gameplayWebSocketObservability.silentClientClose()))
+            .subscribe(ignored -> {}, failure -> LOG.debug("A silent client's socket stayed open"));
+    return Disposables.composite(pings, close);
   }
 
   @Override
@@ -525,6 +578,7 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
     private final AtomicReference<Mono<Void>> closeOperation = new AtomicReference<>();
     private final AtomicBoolean upstreamConnected = new AtomicBoolean(false);
     private final AtomicBoolean downstreamClosed = new AtomicBoolean(false);
+    private volatile long lastHeardNanos = System.nanoTime();
 
     private BridgeState(WebSocketSession downstream, int bufferCapacity) {
       this.downstream = downstream;

@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.testing.AuthoringFixtures;
 import net.firedevops.firemud.common.world.WorldDraftStartLocationEvidence;
 import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
@@ -67,9 +68,8 @@ class WorldCanonicalInstanceStartLocationReadbackTest {
                 "receipt_bytes", bytesWithLastByteChanged(fixture.receipt().canonicalBytes())),
             Map.entry(
                 "account_binding_bytes",
-                bytesWithLastByteChanged(fixture.selector().originalAccountBindingBytes())),
-            Map.entry(
-                "result_bytes", bytesWithLastByteChanged(fixture.selector().appliedResultBytes())),
+                bytesWithLastByteChanged(fixture.original().fullBinding())),
+            Map.entry("result_bytes", bytesWithLastByteChanged(fixture.original().result())),
             Map.entry("graph_bytes", bytesWithLastByteChanged(fixture.graphBytes())),
             Map.entry("graph_digest", "sha256:" + "f".repeat(64)))) {
       Map<String, Object> changedRow = originalRow(fixture);
@@ -187,13 +187,14 @@ class WorldCanonicalInstanceStartLocationReadbackTest {
 
   private static Fixture fixture() throws Exception {
     WorldPublishedStartLocationEvidence selector = AuthoringFixtures.startLocationEvidence();
+    var original =
+        AuthoringFixtures.committedFreshGraphReadback(AuthoringFixtures.freshGraphRequest());
     WorldDraftStartLocationEvidence receipt =
         WorldDraftStartLocationEvidence.fromStored(selector.selectorReceiptBytes());
     byte[] graphBytes =
         Base64.getDecoder()
-            .decode(
-                JSON.readTree(selector.appliedResultBytes()).get("graphBytesBase64").textValue());
-    return new Fixture(selector, receipt, graphBytes);
+            .decode(JSON.readTree(original.result()).get("graphBytesBase64").textValue());
+    return new Fixture(selector, original, receipt, graphBytes);
   }
 
   private static WorldCanonicalInstanceAssociation association(Fixture fixture) {
@@ -215,8 +216,8 @@ class WorldCanonicalInstanceStartLocationReadbackTest {
   private static Map<String, Object> originalRow(Fixture fixture) {
     Map<String, Object> values = new LinkedHashMap<>();
     values.put("receipt_bytes", fixture.selector().selectorReceiptBytes());
-    values.put("account_binding_bytes", fixture.selector().originalAccountBindingBytes());
-    values.put("result_bytes", fixture.selector().appliedResultBytes());
+    values.put("account_binding_bytes", fixture.original().fullBinding());
+    values.put("result_bytes", fixture.original().result());
     values.put("graph_bytes", fixture.graphBytes());
     values.put("graph_digest", fixture.receipt().graphDigest());
     return values;
@@ -272,6 +273,7 @@ class WorldCanonicalInstanceStartLocationReadbackTest {
 
   private record Fixture(
       WorldPublishedStartLocationEvidence selector,
+      DraftAuthorizationFenceBinding.OwnerReadback original,
       WorldDraftStartLocationEvidence receipt,
       byte[] graphBytes) {}
 }

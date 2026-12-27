@@ -216,13 +216,13 @@ class AccountSelectedPublicationOrderGrpcCodecTest {
             intent.selectedCommitId(),
             intent.selectedCommitDigest()),
         selection.target(),
-        selection.selectedCommit(),
+        AuthoredDraftPublishSelectionReadGrpcCodecTest.selectedCommit(),
         new VisibilityFence(
             selection.target(),
             selection.fenceRequestId(),
             selection.fenceCommitId(),
             selection.fenceInputDigest(),
-            selection.fenceResultVectorJson(),
+            "[]",
             OffsetDateTime.parse(selection.fenceCreatedAt())));
   }
 

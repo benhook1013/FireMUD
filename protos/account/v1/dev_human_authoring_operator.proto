@@ -167,6 +167,8 @@ message DevHumanPrepareReviewedDraftRequest {
   repeated DevHumanPrimary primary = 2;
   repeated bytes initial_draft_receipt = 3;
   repeated string commit_operation_id = 4;
+  // One built content file: zones, rooms, exits, start and HELP topics, as UTF-8 JSON.
+  repeated bytes world_content = 5;
 }
 message DevHumanPrepareReviewedDraftResponse {
   repeated int32 schema_version = 1;
@@ -181,6 +183,8 @@ message DevHumanCommitReviewedDraftRequest {
   repeated bytes initial_draft_receipt = 3;
   repeated string commit_operation_id = 4;
   repeated string reviewed_draft_digest = 5;
+  // The same content that was prepared.
+  repeated bytes world_content = 6;
 }
 message DevHumanCommitReviewedDraftResponse {
   repeated int32 schema_version = 1;
@@ -226,7 +230,8 @@ message DevHumanClaimFirstWalkLaunchResponse {
 message DevHumanAssignPreseededRequest {
   repeated int32 schema_version = 1;
   repeated string operator_operation_id = 2;
-  repeated string character_choice = 3;
+  // 2 to 20 ASCII letters. Shown to other players and typed by them, so it is one word.
+  repeated string character_name = 3;
   repeated string primary_email = 4;
   repeated string primary_secret = 5;
   repeated string player_account_id = 6;
@@ -236,14 +241,16 @@ message DevHumanAssignPreseededResponse {
   enum Refusal {
     REFUSAL_UNSPECIFIED = 0;
     PLAYER_NOT_ELIGIBLE = 1;
+    NAME_TAKEN = 2;
   }
   repeated int32 schema_version = 1;
   repeated string operator_operation_id = 2;
   repeated string outcome = 3;
   repeated bytes committed_receipt = 4;
   repeated string committed_receipt_digest = 5;
-  // Alone with the operation id. Nothing was ordered: the player has not joined or may not play.
-  // The same operation id may be ordered again after the player's JOIN.
+  // Alone with the operation id. Nothing was ordered: the player has not joined or may not play, or
+  // another character of this world has the name in any letter case. The same operation id may be
+  // ordered again after the player's JOIN or with another name.
   repeated Refusal refusal = 6;
 }
 

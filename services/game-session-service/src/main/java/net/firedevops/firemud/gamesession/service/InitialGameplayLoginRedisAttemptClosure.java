@@ -31,4 +31,14 @@ public final class InitialGameplayLoginRedisAttemptClosure
       return Optional.ofNullable(result);
     }
   }
+
+  @Override
+  public void forget(InitialGameplayLoginAttemptCoordinates coordinates) {
+    Objects.requireNonNull(coordinates);
+    var acquired = client.acquireQualification();
+    if (acquired.isEmpty()) return;
+    try (var held = acquired.orElseThrow()) {
+      client.forgetClosed(coordinates, held);
+    }
+  }
 }

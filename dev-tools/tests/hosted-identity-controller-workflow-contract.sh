@@ -346,6 +346,7 @@ assert run_scope([
 }
 
 runtime_job = workflow["jobs"]["pr-local-smoke"]
+assert runtime_job["name"] == "PR Full-Stack Smoke (runtime-required=${{ needs.image-meta.outputs.runtime_smoke_required }})"
 assert "needs.image-meta.outputs.runtime_smoke_required" not in runtime_job["if"]
 runtime_steps = runtime_job["steps"]
 runtime_steps_by_name = {

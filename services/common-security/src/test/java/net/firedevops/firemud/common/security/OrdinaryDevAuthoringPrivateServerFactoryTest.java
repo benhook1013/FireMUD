@@ -220,6 +220,7 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               WorldAuthoredSourceIntakeServiceGrpc.getReadAuthoredWorldSourceIntakeMethod(),
               WorldAuthoredSourceIntakeServiceGrpc.getReadAuthoredWorldSourceIntakeByIdMethod(),
               WorldAuthoredVersionIdentityServiceGrpc.getAssociateAuthoredWorldVersionMethod(),
+              WorldOriginalDraftGraphApplyServiceGrpc.getStageWorldPartMethod(),
               WorldOriginalDraftGraphApplyServiceGrpc.getApplyOriginalDraftGraphMethod(),
               WorldDraftTerminalReadServiceGrpc.getReadWorldDraftTerminalOutcomeMethod(),
               WorldSelectedDraftPublicationFreezeServiceGrpc
@@ -268,6 +269,7 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
       case WORLD_FIRST_WALK_LAUNCH ->
           List.of(
               WorldCanonicalInstancePreparationServiceGrpc.getPrepareCanonicalWorldInstanceMethod(),
+              WorldCanonicalInstancePreparationServiceGrpc.getReadPreparedRoomsMethod(),
               WorldStartSessionExecutionTerminalReadServiceGrpc
                   .getReadWorldStartSessionExecutionTerminalMethod(),
               WorldStartSessionExecutionTerminalReadServiceGrpc
@@ -294,6 +296,8 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               TenantIdentityServiceGrpc.getResolveFreshTenantCreationMethod(),
               PublishedRealmEntryPolicyServiceGrpc.getResolvePublishedRealmEntryPolicyMethod(),
               PublishedRealmEntryPolicyServiceGrpc.getListPublishedRealmEntryPoliciesMethod(),
+              PublishedRealmEntryPolicyServiceGrpc.getReadPublishedHelpTopicsMethod(),
+              PublishedRealmEntryPolicyServiceGrpc.getReadPublishedThingsMethod(),
               GameDesignStartSessionTemplateAssociationReadServiceGrpc
                   .getReadStartSessionTemplateAssociationMethod(),
               GameDesignStartSessionLaunchDescriptorServiceGrpc
@@ -362,6 +366,7 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                   .getGetPublishedRealmAdmissionOwnerReadMethod());
       case GDS_REVIEWED_DRAFT ->
           List.of(
+              DevReviewedDraftProposalServiceGrpc.getStageWorldPartMethod(),
               DevReviewedDraftProposalServiceGrpc.getPrepareReviewedDraftMethod(),
               DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod(),
               DevReviewedDraftPhaseServiceGrpc.getPublishCommittedDraftMethod());

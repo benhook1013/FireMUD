@@ -33,7 +33,6 @@ import org.junit.jupiter.api.Test;
 
 final class AdmittedSessionsTest {
   private static final Instant NOW = Instant.parse("2026-12-26T00:00:00Z");
-  private static final long CONTINUITY = NOW.plus(Duration.ofHours(1)).toEpochMilli();
 
   private final AtomicLong nanos = new AtomicLong();
   private final List<List<OriginalNewLineage>> asked = new ArrayList<>();
@@ -65,9 +64,9 @@ final class AdmittedSessionsTest {
   void noticesSelectOnlyTheirScopeAndNearbyChangesShareOneQuestion() {
     var account = UUID.randomUUID();
     var tenant = UUID.randomUUID();
-    var both = new Player(account, tenant, CONTINUITY);
-    var sameAccount = new Player(account, UUID.randomUUID(), CONTINUITY);
-    var sameTenant = new Player(UUID.randomUUID(), tenant, CONTINUITY);
+    var both = new Player(account, tenant);
+    var sameAccount = new Player(account, UUID.randomUUID());
+    var sameTenant = new Player(UUID.randomUUID(), tenant);
     var other = new Player();
     var all = List.of(both.lineage, sameAccount.lineage, sameTenant.lineage, other.lineage);
     sessions.recheck();
@@ -337,11 +336,9 @@ final class AdmittedSessionsTest {
   }
 
   @Test
-  void theDeadlineMovesOnlyWithAConfirmationAndNeverPastTheSessionsOwnTime() {
+  void theDeadlineMovesOnlyWithAConfirmation() {
     var player = new Player();
-    var ending = new Player(NOW.plusSeconds(30).toEpochMilli());
     assertThat(until(player)).isEqualTo(NOW.plus(AdmittedSessions.UNCONFIRMED_LIMIT));
-    assertThat(until(ending)).isEqualTo(NOW.plusSeconds(30));
 
     answer = lineages -> new LineageCheck(Set.of(), Set.of());
     pass(AdmittedSessions.RECHECK_AFTER);
@@ -375,13 +372,33 @@ final class AdmittedSessionsTest {
   }
 
   @Test
-  void aSessionWhoseTimeIsOverEndsWithoutAskingAccount() throws Exception {
-    var player = new Player(NOW.toEpochMilli());
-    assertThat(sessions.current(player.session)).isEqualTo(new Ended(EndReason.CONTINUITY_OVER));
+  void delayedHandoffRetainsTheOriginalConfirmationStart() throws Exception {
+    var account = UUID.randomUUID();
+    var tenant = UUID.randomUUID();
+    var session = UUID.randomUUID();
+    var identity = mock(CanonicalGameplayBindingIdentity.class);
+    when(identity.accountId()).thenReturn(account);
+    when(identity.tenantId()).thenReturn(tenant);
+    when(identity.issuerId()).thenReturn(GameSessionAccountDelegationProfile.ISSUER);
+    when(identity.sessionId()).thenReturn(session.toString());
+    var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    when(admitted.binding()).thenReturn(new AdmittedSessions.Binding(identity, BigInteger.ONE));
+    when(admitted.lineage())
+        .thenReturn(
+            new OriginalNewLineage(
+                UUID.randomUUID(), UUID.randomUUID(), 1, "a".repeat(64), "b".repeat(64), 1, 1));
+    when(admitted.confirmedAtNanos()).thenReturn(nanos.get());
+    pass(Duration.ofSeconds(49));
+    var ended = new CountDownLatch(1);
+    sessions.serve(admitted, why -> ended.countDown());
+    assertThat(sessions.current(session))
+        .isInstanceOfSatisfying(
+            Served.class, now -> assertThat(now.until()).isEqualTo(NOW.plusSeconds(1)));
+    pass(Duration.ofSeconds(1));
+    assertThat(sessions.current(session)).isEqualTo(new Ended(EndReason.UNCONFIRMED));
     sessions.recheck();
     assertThat(asked).isEmpty();
-    assertThat(player.ended.await(5, TimeUnit.SECONDS)).isTrue();
-    assertThat(player.reason).isEqualTo(EndReason.CONTINUITY_OVER);
+    assertThat(ended.await(5, TimeUnit.SECONDS)).isTrue();
   }
 
   @Test
@@ -412,14 +429,10 @@ final class AdmittedSessionsTest {
     private volatile EndReason reason;
 
     private Player() {
-      this(CONTINUITY);
+      this(UUID.randomUUID(), UUID.randomUUID());
     }
 
-    private Player(long continuityExpiresAtMillis) {
-      this(UUID.randomUUID(), UUID.randomUUID(), continuityExpiresAtMillis);
-    }
-
-    private Player(UUID account, UUID tenant, long continuityExpiresAtMillis) {
+    private Player(UUID account, UUID tenant) {
       this.account = account;
       var identity = mock(CanonicalGameplayBindingIdentity.class);
       when(identity.accountId()).thenReturn(account);
@@ -431,7 +444,6 @@ final class AdmittedSessionsTest {
           sessions.serve(
               binding,
               lineage,
-              continuityExpiresAtMillis,
               why -> {
                 reason = why;
                 calls.incrementAndGet();

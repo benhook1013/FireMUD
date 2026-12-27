@@ -8,7 +8,6 @@ import net.firedevops.firemud.common.operator.StartSessionOperatorAction;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
 import net.firedevops.firemud.common.world.RoomTemplateRef;
 import net.firedevops.firemud.common.world.WorldDraftStartLocationEvidence;
-import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 
 /**
  * Typed input and storage result for the owner-private canonical instance materialization cut.
@@ -317,30 +316,6 @@ public final class WorldCanonicalInstancePreparation {
     var selector =
         Objects.requireNonNull(release.worldStartLocationEvidence(), "World selector evidence");
     var freeze = topologyPlan.sourceBinding().freeze();
-    var expected =
-        new WorldPublishedStartLocationEvidence.Request(
-            freeze.targetNamespace(),
-            freeze.canonicalTenantId(),
-            freeze.canonicalVersionId(),
-            freeze.intakeRequestId(),
-            freeze.publicationFence(),
-            freeze.publicationRequestId(),
-            freeze.requestDigest(),
-            freeze.versionStateEpoch(),
-            freeze.publishWorkflowId(),
-            freeze.appliedCommitId(),
-            freeze.contentDigest(),
-            freeze.digestSchemaVersion(),
-            freeze.suppliedOwnedAffectedTuples().stream()
-                .map(tuple ->
-                    new WorldPublishedStartLocationEvidence.OwnedAffectedTuple(
-                        tuple.owner(),
-                        tuple.aggregateType(),
-                        tuple.aggregateId(),
-                        tuple.scopeType(),
-                        tuple.scopeId(),
-                        tuple.expectedEpoch()))
-                .toList());
     var receipt = WorldDraftStartLocationEvidence.fromStored(selector.selectorReceiptBytes());
     var declaration =
         topologyPlan
@@ -351,14 +326,10 @@ public final class WorldCanonicalInstancePreparation {
             .orElseThrow(() ->
                 new IllegalArgumentException(
                     "Selected World graph has no original fresh declaration"));
-    if (!selector.request().equals(expected)
+    if (!selector.request().equals(freeze.selection())
         || !declaration.startLocation().equals(receipt.startLocation())
         || !receipt.bindingDigest().equals(topologyPlan.sourceBinding().plan().binding().digest())
-        || topologyPlan.rooms().stream()
-                .filter(room ->
-                    room.identity().templateId().equals(receipt.startLocation().roomTemplateId()))
-                .count()
-            != 1) {
+        || !topologyPlan.hasStartRoom(receipt.startLocation().roomTemplateId())) {
       throw new IllegalArgumentException(
           "Release selector differs from the exact frozen request, declaration or ROOM");
     }
@@ -367,17 +338,7 @@ public final class WorldCanonicalInstancePreparation {
   static int entryCount(Input input, EntryType family) {
     Objects.requireNonNull(input, "input");
     Objects.requireNonNull(family, "family");
-    return (int)
-        input.topologyPlan().entries().stream().filter(entry -> matches(entry, family)).count();
-  }
-
-  private static boolean matches(WorldCanonicalInstanceTopologyPlan.Entry entry, EntryType family) {
-    return switch (family) {
-      case REGION -> entry instanceof WorldCanonicalInstanceTopologyPlan.Region;
-      case ZONE -> entry instanceof WorldCanonicalInstanceTopologyPlan.Zone;
-      case ROOM -> entry instanceof WorldCanonicalInstanceTopologyPlan.Room;
-      case ROOM_EXIT -> entry instanceof WorldCanonicalInstanceTopologyPlan.RoomExit;
-    };
+    return input.topologyPlan().count(WorldCanonicalAuthoredGraph.Family.valueOf(family.name()));
   }
 
   enum EntryType {

@@ -19,9 +19,11 @@ public final class RecentlyDecoded<K, V> {
 
   /**
    * All entries one decoder holds together, by the size it gives each of them. A small published
-   * world is already two megabytes.
+   * world is already two megabytes. A service has about ten decoders, so in a small container each
+   * keeps to a small part of the memory.
    */
-  static final int MAX_REMEMBERED_BYTES = 16 * 1024 * 1024;
+  static final int MAX_REMEMBERED_BYTES =
+      (int) Math.min(16 * 1024 * 1024, Runtime.getRuntime().maxMemory() / 32);
 
   private final Map<K, V> values = new LinkedHashMap<>(MAX_ENTRIES, 0.75f, true);
   private final ToLongBiFunction<? super K, ? super V> size;

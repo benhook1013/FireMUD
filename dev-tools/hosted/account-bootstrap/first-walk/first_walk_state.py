@@ -123,6 +123,12 @@ class Journal:
         self._write()
         return receipt
 
+    def finish_together(self, receipts):
+        """Several steps in one write, for a change that must be seen as a whole or not at all."""
+        for step, receipt in receipts.items():
+            self._body["steps"][step] = {"state": "DONE", "receipt": receipt}
+        self._write()
+
     @property
     def registration(self):
         """The newest registration this tool sent, as {digest, revision, state}."""

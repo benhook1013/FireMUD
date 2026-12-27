@@ -39,6 +39,8 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
   private final ScheduledExecutorService discovery =
       Executors.newSingleThreadScheduledExecutor(
           Thread.ofPlatform().daemon().name("region-discovery").factory());
+  private final ExecutorService installations =
+      Executors.newFixedThreadPool(4, Thread.ofVirtual().name("region-entity-", 0).factory());
   private final Map<Address, TeardownRetry> teardownRetries = new ConcurrentHashMap<>();
   private final TeardownLog teardownLog = new TeardownLog();
   private final ExecutorService endings =
@@ -280,6 +282,9 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
       for (var slot : regions.values()) {
         if (slot.run.lost()) continue;
         if (!slot.renewing && slot.run.renewalDue(now)) renew.add(slot);
+        if (!slot.busy && slot.run.phase == Phase.DUE && slot.run.needsEntity(now)) {
+          slot.run.installEntity(installations);
+        }
         if (!slot.busy && slot.run.permitted() && now - slot.run.retryAt >= 0) eligible.add(slot);
       }
       renewals.dispatch(renew, slot -> true, true);
@@ -324,6 +329,7 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
             discovery,
             teardown,
             endings,
+            installations,
             delivery,
             actions.workers,
             recovery.workers,

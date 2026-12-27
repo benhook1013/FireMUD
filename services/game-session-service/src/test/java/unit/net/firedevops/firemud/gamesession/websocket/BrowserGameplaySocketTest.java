@@ -229,6 +229,44 @@ class BrowserGameplaySocketTest {
     verify(player.lobbies, times(2)).join(any(), any(), eq(player.connection), eq(selected));
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"JOIN world", "PLAY world"})
+  void newerRetainedScopeAfterLostRealmsReadbackRequiresReconnect(String retry) throws Exception {
+    var player = new Player(ACCOUNT, 30_000L);
+    player.realmIs(INSTANCE);
+    var selected = player.scope.recordId();
+    var menu = mock(DirectTextWorldSelectionService.SelectionSnapshot.class);
+    player.connection.menu = menu;
+    var target = player.scope.publicTarget();
+    when(player.selections.resolve(menu, "world")).thenReturn(Optional.of(target));
+    when(player.lobbies.realms(any(), any(), eq(player.connection), any(), eq("world")))
+        .thenReturn(player.scope)
+        .thenThrow(new IllegalStateException("Lost newer REALMS readback"));
+    when(player.lobbies.join(any(), any(), eq(player.connection), eq(selected)))
+        .thenThrow(new DirectTextAuthenticatedLobbyOwner.SelectedScopeMismatchException());
+
+    assertThat(player.type("REALMS world").accepted()).isTrue();
+    assertThat(player.type("REALMS world").errorCode()).isEqualTo("UNAVAILABLE");
+    assertThat(player.connection.selectedScope).isSameAs(player.scope);
+
+    var first = player.type("JOIN world");
+    assertThat(first.errorCode()).isEqualTo("CONNECT_SCOPE_MISMATCH");
+    assertThat(first.errorMessage()).contains("Reconnect");
+    var pending = player.connection.pendingBrowserJoin;
+    assertThat(pending).isNotNull();
+    var repeated = player.type(retry);
+    assertThat(repeated.errorCode()).isEqualTo("CONNECT_SCOPE_MISMATCH");
+    assertThat(repeated.errorMessage()).contains("Reconnect");
+    assertThat(player.connection.pendingBrowserJoin).isSameAs(pending);
+    assertThat(player.connection.menu).isSameAs(menu);
+    assertThat(player.connection.selectedScope).isSameAs(player.scope);
+    assertThat(player.connection.joinedOrdinary).isNull();
+    verify(player.selections, never()).browse();
+    verify(player.lobbies, times(2))
+        .realms(any(), any(), eq(player.connection), any(), eq("world"));
+    verify(player.lobbies, times(2)).join(any(), any(), eq(player.connection), eq(selected));
+  }
+
   @Test
   void pendingBrowserJoinWithAnExpiredMenuDirectsThePlayerToReconnect() throws Exception {
     var player = new Player(ACCOUNT, 30_000L);
@@ -295,8 +333,10 @@ class BrowserGameplaySocketTest {
     return socket;
   }
 
-  @Test
-  void telnetStillBrowsesExplicitlyAfterAnUnansweredJoin() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void telnetStillBrowsesExplicitlyAfterAnUnansweredOrReplacedJoin(boolean scopeChanged)
+      throws Exception {
     var player = new Player(ACCOUNT, 30_000L);
     player.realmIs(INSTANCE);
     when(player.connection.connectContext()).thenReturn(Optional.empty());
@@ -308,7 +348,10 @@ class BrowserGameplaySocketTest {
     player.connection.menu = menu;
     when(player.selections.resolve(menu, "world")).thenReturn(Optional.of(target));
     when(player.lobbies.join(any(), any(), eq(player.connection), eq(selected)))
-        .thenThrow(new IllegalStateException("Lost JOIN answer"));
+        .thenThrow(
+            scopeChanged
+                ? new DirectTextAuthenticatedLobbyOwner.SelectedScopeMismatchException()
+                : new IllegalStateException("Lost JOIN answer"));
 
     assertThat(player.type("REALMS world").accepted()).isTrue();
     assertThat(player.type("JOIN world").errorCode()).isEqualTo("UNAVAILABLE");
@@ -376,6 +419,7 @@ class BrowserGameplaySocketTest {
       when(sessions.require(socket)).thenReturn(connection);
       when(connection.connectContext()).thenReturn(ingress.connectContext());
       when(connection.isOrdinaryTransport()).thenReturn(true);
+      when(connection.touch()).thenReturn(true);
       when(connection.beginCommand()).thenReturn(true);
       when(connection.withLogin(any()))
           .thenAnswer(invocation -> {
@@ -402,7 +446,8 @@ class BrowserGameplaySocketTest {
               null,
               null,
               null,
-              beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class));
+              beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class),
+              null);
     }
 
     /** The current realm, as the owners read it, runs this instance. */

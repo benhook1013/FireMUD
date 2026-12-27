@@ -16,6 +16,10 @@ playable=(
 
 fail() { echo "publish-release: $*" >&2; exit 1; }
 
+source_commit() {
+  jq -r --arg key "$label" '(.config // .["linux/amd64"].config).Labels[$key] // empty'
+}
+
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "HEAD_SHA must be a full commit"
 [[ "$(git rev-parse HEAD)" == "$HEAD_SHA" ]] || fail "the checkout is not at HEAD_SHA"
 
@@ -27,7 +31,7 @@ if [[ "$command" == current ]]; then
   # Runs can finish out of order, so the pointer only moves forward.
   pointer="$registry/firemud-playable-release:develop"
   if current="$(docker buildx imagetools inspect "$pointer" --format '{{json .Image}}' 2>"$work/error")"; then
-    current="$(jq -r --arg label "$label" '(.config // .["linux/amd64"].config).Labels[$label] // empty' <<<"$current")"
+    current="$(source_commit <<<"$current")"
     [[ "$current" =~ ^[0-9a-f]{40}$ ]] || fail "the current release does not say which commit it is"
     git cat-file -e "$current^{commit}" || fail "the current release's commit is not in this history"
     if ! git merge-base --is-ancestor "$current" "$HEAD_SHA"; then
@@ -61,8 +65,7 @@ build() {
 
 for service in "${playable[@]}"; do
   digest="$(jq -er --arg service "$service" '.[$service]' <<<"$RUNTIME_DIGESTS")" || fail "no digest for $service"
-  source="$(docker buildx imagetools inspect "$registry/$service@$digest" --format '{{json .Image}}' |
-    jq -r --arg label "$label" '(.config // .["linux/amd64"].config).Labels[$label] // empty')"
+  source="$(docker buildx imagetools inspect "$registry/$service@$digest" --format '{{json .Image}}' | source_commit)"
   [[ "$source" == "$HEAD_SHA" ]] || fail "$service was not built from $HEAD_SHA"
   add "$service" "$registry/$service@$digest"
 done

@@ -24,12 +24,12 @@ case "$2" in
     ;;
   imagetools)
     if [[ "$3" == create ]]; then printf '%s\n' "${*: -1}" >"$FAKE_OUT/pointer"; exit 0; fi
-    commit="$FAKE_SERVICE_SOURCE"
     if [[ "$4" == *:develop ]]; then
       [[ -n "${FAKE_POINTER:-}" ]] || { echo "${FAKE_POINTER_ERROR:-ERROR: not found}" >&2; exit 1; }
-      commit="$FAKE_POINTER"
+      printf '{"config":{"Labels":{"net.firedevops.firemud.play.source":"%s"}}}\n' "$FAKE_POINTER"
+    else
+      printf '{"linux/amd64":{"config":{"Labels":{"net.firedevops.firemud.play.source":"%s"}}}}\n' "$FAKE_SERVICE_SOURCE"
     fi
-    printf '{"config":{"Labels":{"net.firedevops.firemud.play.source":"%s"}}}\n' "$commit"
     ;;
   *) exit 92 ;;
 esac

@@ -56,6 +56,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       CanonicalGameplayTenantGameplayTagRepository tags,
       CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource issuerSource,
       ReceiptDelivery account,
+      ConnectedAdmissions connected,
       Clock clock) {
     this.teardowns = new CanonicalGameplayAdmittedTeardownRepository(dsl);
     this.intents = new CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository(dsl);
@@ -75,14 +76,18 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
         new CanonicalGameplayIssuerBindingLocalRetirementRedisOwner(
             redis, scripts, projections, retirements, issuerSource);
     this.account = Objects.requireNonNull(account);
+    Objects.requireNonNull(connected);
     this.clock = Objects.requireNonNull(clock);
     this.sweep =
         new AdmittedTeardownSweep(
-            duty -> teardowns.claim(duty, clock.millis()), this::resume, SWEEP_SLICE);
+            duty -> teardowns.claim(duty, clock.millis(), connected.transitionIds()),
+            this::resume,
+            SWEEP_SLICE);
   }
 
   @Override
   public Outcome end(UUID transitionId) {
+
     Work work = teardowns.read(transitionId);
     if (work == null) {
       if (!resolveFinal(transitionId)) return Outcome.NOT_ADMITTED;
@@ -163,7 +168,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
 
   /** Resumes a bounded share of each duty. Returns how many attempts were deferred. */
   public int resumeUnfinished() {
-    return sweep.run();
+    return sweep.run(Duty.RELEASE, Duty.FINAL);
   }
 
   private boolean resume(Duty duty, UUID transitionId) {
@@ -199,6 +204,11 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
     } finally {
       capacityTurn.release();
     }
+  }
+
+  /** Delivers durable receipts independently of the admission-cleanup sweep. */
+  public int resumeReceiptDelivery() {
+    return sweep.run(Duty.RECEIPT);
   }
 
   private static long leaseExpiry(CanonicalGameplayOriginalNewCandidate candidate) {

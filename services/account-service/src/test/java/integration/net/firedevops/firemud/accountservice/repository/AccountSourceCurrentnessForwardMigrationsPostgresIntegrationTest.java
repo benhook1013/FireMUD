@@ -615,14 +615,6 @@ class AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest {
                     "aggregate",
                     "test-region",
                     "0")));
-    String expectedTuples =
-        "[{\"owner\":\"WORLD_MANAGEMENT\",\"aggregateType\":\"region\","
-            + "\"aggregateId\":\"test-region\",\"scopeType\":\"aggregate\","
-            + "\"scopeId\":\"test-region\",\"expectedEpoch\":\"0\"}]";
-    String expectedEpochs =
-        "[{\"aggregateType\":\"region\",\"aggregateId\":\"test-region\","
-            + "\"scopeType\":\"aggregate\",\"scopeId\":\"test-region\","
-            + "\"expectedEpoch\":\"0\",\"resultingEpoch\":\"1\"}]";
     String selectedIntent =
         jsonObject(
             "canonicalTenantId", jsonString(identity.tenantUuid().toString()),
@@ -647,20 +639,22 @@ class AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest {
             "requestId", jsonString(selectedCommit.requestId().toString()),
             "commitId", jsonString(selectedCommit.commitId().toString()),
             "inputDigest", jsonString(selectedCommit.digest()),
-            "resultVectorJson", jsonString("[]"),
+            "resultVectorDigest", jsonString(sha256(utf8("[]"))),
             "createdAt", jsonString("test-only"));
+    String worldAffectedTuplesDigest =
+        sha256(utf8("WORLD_MANAGEMENT\tregion\ttest-region\taggregate\ttest-region\t0"));
     String selectedJson =
         jsonObject(
             "schemaVersion",
-            jsonString("1"),
+            jsonString("2"),
             "intent",
             selectedIntent,
             "target",
             selectedTarget,
-            "selectedCommitBindingJson",
-            jsonString(selectedCommit.canonicalJson()),
-            "selectedCommitDigest",
-            jsonString(selectedCommit.digest()),
+            "worldAffectedTuplesDigest",
+            jsonString(worldAffectedTuplesDigest),
+            "helpTopicsDigest",
+            jsonString(sha256(utf8("test-only HELP topics"))),
             "synchronizedFence",
             synchronizedFence);
     byte[] selectedBytes = utf8(selectedJson);
@@ -733,19 +727,7 @@ class AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest {
     String requestDigest = sha256(selectedBytes).substring("sha256:".length());
     String contentDigest = sha256(utf8("test-only content digest")).substring("sha256:".length());
     String graphDigest = sha256(utf8("test-only applied graph digest"));
-    byte[] appliedOperation =
-        encodeFrames(
-            List.of(
-                utf8("test-world-applied-operation/v1"), utf8(applicationOperationId.toString())));
-    byte[] appliedBytes =
-        utf8(
-            jsonObject(
-                "status",
-                jsonString("APPLIED"),
-                "operationBytesBase64",
-                jsonString(Base64.getEncoder().encodeToString(appliedOperation)),
-                "graphDigest",
-                jsonString(graphDigest)));
+    String appliedResultDigest = sha256(utf8("test-only APPLIED result"));
     String selectorRequest =
         jsonObject(
             "targetNamespace", jsonString("test"),
@@ -760,17 +742,20 @@ class AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest {
             "appliedCommitId", jsonString(selectedCommit.commitId().toString()),
             "contentDigest", jsonString(contentDigest),
             "digestSchemaVersion", "3",
-            "worldAffectedTuples", expectedTuples);
+            "worldAffectedTuplesDigest", jsonString(worldAffectedTuplesDigest));
+    String receiptJson =
+        jsonObject(
+            "operationId", jsonString(applicationOperationId.toString()),
+            "requestId", jsonString(selectedCommit.requestId().toString()),
+            "bindingDigest", jsonString(selectedCommit.digest()),
+            "graphDigest", jsonString(graphDigest));
     String selectorJson =
         jsonObject(
-            "schema", jsonString("world-published-start-location-evidence/v1"),
+            "schema", jsonString("world-published-start-location-evidence/v2"),
             "request", selectorRequest,
             "selectorReceiptBytesBase64",
-                jsonString(Base64.getEncoder().encodeToString(utf8("test-only selector receipt"))),
-            "originalAccountBindingBytesBase64",
-                jsonString(Base64.getEncoder().encodeToString(accountBinding)),
-            "appliedResultBytesBase64",
-                jsonString(Base64.getEncoder().encodeToString(appliedBytes)));
+                jsonString(Base64.getEncoder().encodeToString(utf8(receiptJson))),
+            "appliedResultDigest", jsonString(appliedResultDigest));
     byte[] selectorBytes = utf8(selectorJson);
     String regionFamilyCount = familyCount("REGION", regionRowCount);
     String modelJson =
@@ -819,8 +804,8 @@ class AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest {
             "0",
             "spawnBindingCount",
             "0",
-            "appliedEpochs",
-            expectedEpochs);
+            "worldAffectedTuplesDigest",
+            jsonString(worldAffectedTuplesDigest));
     String inventoryJson =
         jsonObject(
             "schema", jsonString("world-selected-publication-artifact-inventory/v1"),
@@ -844,7 +829,7 @@ class AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest {
                     "applicationRequestId", jsonString(selectedCommit.requestId().toString()),
                     "appliedCommitId", jsonString(selectedCommit.commitId().toString()),
                     "bindingDigest", jsonString(selectedCommit.digest()),
-                    "appliedResultDigest", jsonString(sha256(appliedBytes))),
+                    "appliedResultDigest", jsonString(appliedResultDigest)),
             "accountOrder",
                 jsonObject(
                     "operationId", jsonString(operationId.toString()),

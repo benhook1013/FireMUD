@@ -24,18 +24,21 @@ import tools.jackson.databind.JsonNode;
  * World's current first-walk registration retained. A revoked registration refuses every read.
  *
  * <p>Only the Redis pair's storage and setup and the installation scope feed the value. A new
- * volume, append-only directory, image, configuration or ACL changes it. The run, container and pod
- * IDs are left out on purpose: a Redis that restarts with its volume and append-only file intact is
- * the same store, so its regions must stay playable (see "Failover vs Cold Start vs Reset" in
- * design/architecture/system-architecture-redis-reset-and-recovery.md). The value proves nothing
- * about the data: the timeline scripts refuse a store that lost or rolled back a region's ticks,
- * and the fence in PostgreSQL refuses an earlier owner. The registration keeps the process IDs,
- * which are compared with the running Redis when Account's admission checks are answered.
+ * volume, append-only directory, image or configuration changes it. The run, container and pod IDs
+ * are left out on purpose: a Redis that restarts with its volume and append-only file intact is the
+ * same store, so its regions must stay playable (see "Failover vs Cold Start vs Reset" in
+ * design/architecture/system-architecture-redis-reset-and-recovery.md). So are the Deployment's
+ * generation, which also counts every stop and start, and what the services' own logins may do,
+ * which a new version may extend without touching the data. The value proves nothing about the
+ * data: the timeline scripts refuse a store that lost or rolled back a region's ticks, and the
+ * fence in PostgreSQL refuses an earlier owner. The registration keeps the process IDs, which are
+ * compared with the running Redis when Account's admission checks are answered.
  */
 final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegionIncarnationSource {
   static final String PROFILE = "firemud-first-walk-region/v1";
   private static final int READ_SECONDS = 5;
   private static final String PROCESS = "checked-live-against-world-registration";
+  private static final String SETTINGS = "not-part-of-the-store";
   private static final String SCRIPTS = "first-walk-issuer-scripts/v1";
   private static final List<String> MEMBERS = List.of("redis-coord", "redis-coord-replica");
   private final Function<Deadline, FirstWalkIssuerCohortSourceCodec.Result> world;
@@ -111,7 +114,6 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
             "pvcUid",
             "storageDirectoryIdentity",
             "aofDirectoryIdentity",
-            "aclDigest",
             "configDigest"));
     String attestation = digest(installation);
     var scripts = new LinkedHashMap<String, Object>();
@@ -125,7 +127,7 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
     var target =
         new ExpectedTargetDeploymentEvidence(
             text(primary, "deploymentUid"),
-            primary.get("deploymentGeneration").asString(),
+            SETTINGS,
             nodes,
             text(primary, "imageDigest"),
             SCRIPTS,

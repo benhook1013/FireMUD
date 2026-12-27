@@ -48,11 +48,11 @@ export class PlaySession {
     // Account issued the sign-in between send and receipt. Stop using it at the
     // earliest possible expiry, but allow for the latest when waiting out cookies.
     this.#earliestExpiry = sentAt + lifetime;
-    this.#cookieDeadline = Date.now() + lifetime + COOKIE_WINDOW_MS;
+    this.#cookieDeadline = performance.now() + lifetime + COOKIE_WINDOW_MS;
   }
 
   static async signIn(email: string, password: string): Promise<PlaySession> {
-    const sentAt = Date.now();
+    const sentAt = performance.now();
     const answer = await call<{
       bootstrapToken: string;
       expiresAt: string;
@@ -95,7 +95,7 @@ export class PlaySession {
       for (let attempt = 0; attempt < 21; attempt++) {
         // Expiry is a shortcut only before the first send. Even a lost reply
         // can leave a recorded logout that requires the exact retry (ADR 0031).
-        if (bearer && !attempted && Date.now() >= expiresAt) {
+        if (bearer && !attempted && performance.now() >= expiresAt) {
           bearer = undefined;
           waitUntil = cookieDeadline;
         }
@@ -103,15 +103,28 @@ export class PlaySession {
         if (bearer) {
           attempted = true;
           try {
-            const reply = await call<{ ended: boolean }>('/logout', {
+            const reply = await call<{
+              ended: boolean;
+              expiredWithoutIntent?: boolean;
+            }>('/logout', {
               method: 'POST',
               token: bearer,
               requestId,
               ended: deadline,
             });
-            if (typeof reply.ended !== 'boolean')
+            if (
+              typeof reply.ended !== 'boolean' ||
+              (reply.expiredWithoutIntent !== undefined &&
+                (typeof reply.expiredWithoutIntent !== 'boolean' ||
+                  (reply.expiredWithoutIntent && !reply.ended)))
+            )
               throw new PlayError('UNREACHABLE');
-            if (reply.ended) bearer = undefined;
+            if (reply.ended) {
+              bearer = undefined;
+              // Account proved expiry, no retained intent and no still-acceptable cookie.
+              // Keep the existing conservative local window as well.
+              if (reply.expiredWithoutIntent) waitUntil = cookieDeadline;
+            }
           } catch (error) {
             if (
               !(error instanceof PlayError) ||
@@ -140,7 +153,7 @@ export class PlaySession {
         }
         if (refusal) throw refusal;
         if (!bearer) {
-          const remaining = waitUntil - Date.now();
+          const remaining = waitUntil - performance.now();
           if (remaining > 0)
             await new Promise((resolve) => setTimeout(resolve, remaining));
           return;

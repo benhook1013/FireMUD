@@ -210,29 +210,12 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
     if (authenticatedDirectText(session)) {
       TextCommand command = parser.parse(message.getPayload());
       if (command.type() == TextCommandType.NOOP) return;
-      if ((command.type() == TextCommandType.MOVE || command.type() == TextCommandType.LOOK)
-          && authenticatedSessions.receiveRegional(
-              session,
-              command,
-              resolveLocaleTag(session),
-              result -> {
-                try {
-                  sendProtocolMessage(
-                      session,
-                      outputProjector.projectCommandResponse(
-                          session,
-                          command,
-                          result,
-                          result.outputs(),
-                          resolveLocaleTag(session),
-                          settingsResolver.presentation(null),
-                          null));
-                  return true;
-                } catch (IOException gone) {
-                  return false;
-                }
-              },
-              () -> reportMoveWait(session))) return;
+      if (authenticatedSessions.receiveRegional(
+          session,
+          command,
+          resolveLocaleTag(session),
+          result -> sendRegional(session, command, result),
+          () -> reportMoveWait(session))) return;
       var interpretation = authenticatedReceiver.receive(session, command);
       try {
         sendProtocolMessage(
@@ -245,9 +228,16 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
                 resolveLocaleTag(session),
                 settingsResolver.presentation(null),
                 null));
+        if (command.type() == TextCommandType.PLAY && interpretation.commandResult().accepted()) {
+          authenticatedSessions.observeRegional(
+              session, result -> sendRegional(session, null, result));
+        }
       } finally {
         if (command.type() == TextCommandType.LOGOUT && interpretation.commandResult().accepted())
           authenticatedSessions.close(session, new CloseStatus(1000, "logout"));
+        else if (command.type() == TextCommandType.LOGIN
+            && authenticatedSessions.refusedTooManyLogins(session))
+          authenticatedSessions.close(session, new CloseStatus(1008, "policy_violation"));
       }
       return;
     }
@@ -501,6 +491,31 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
     }
     return interpretation.outputs().stream()
         .allMatch(output -> output.kind() == PlayerOutputKind.PROMPT);
+  }
+
+  /** Direct text uses a single frame. A failed command does not suppress the room's lines. */
+  private boolean sendRegional(
+      WebSocketSession session, TextCommand command, TextCommandInterpretationResult result) {
+    var locale = resolveLocaleTag(session);
+    var presentation = settingsResolver.presentation(null);
+    var lines = new java.util.StringJoiner("\n");
+    var outputs = result.outputs();
+    if (command != null) {
+      // Only the first line belongs to this command. An unsolicited line has no command label.
+      lines.add(
+          outputProjector.projectCommandResponse(
+              session, command, result, List.of(outputs.getFirst()), locale, presentation, null));
+      outputs = outputs.subList(1, outputs.size());
+    }
+    for (var output : outputs) {
+      lines.add(outputProjector.renderClassicPlayerOutput(output, locale, presentation));
+    }
+    try {
+      sendProtocolMessage(session, lines.toString());
+      return true;
+    } catch (IOException gone) {
+      return false;
+    }
   }
 
   private boolean reportMoveWait(WebSocketSession session) {

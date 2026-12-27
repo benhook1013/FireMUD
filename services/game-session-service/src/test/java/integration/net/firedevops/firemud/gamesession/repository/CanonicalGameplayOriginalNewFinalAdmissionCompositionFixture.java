@@ -122,6 +122,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private Server server;
   private volatile boolean originReceivingEnabled;
   private volatile long sessionDurationMillis = 120_000L;
+  private volatile ConnectedAdmissions connected = java.util.Set::of;
 
   public static CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture open(
       DriverManagerDataSource accountDataSource,
@@ -706,6 +707,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     return admission;
   }
 
+  /** The only admissions whose players count as connected to teardown owners composed from now. */
+  public void connectedPlayers(UUID... transitionIds) {
+    connected = () -> java.util.Set.of(transitionIds);
+  }
+
   /**
    * Start after the caller retained its intent and disappeared. Only the 5,000 other FINALs are
    * projections: one indexed PostgreSQL read per unknown outcome and no artificial network delay.
@@ -764,7 +770,10 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       long start = System.nanoTime();
       if (bounded) {
         new AdmittedTeardownSweep(
-                duty -> released.get() == 0 ? claims.claim(duty, CLOCK.millis()) : null,
+                duty ->
+                    released.get() == 0
+                        ? claims.claim(duty, CLOCK.millis(), java.util.Set.of())
+                        : null,
                 (duty, selected) -> {
                   if (!selected.equals(id))
                     throw new AssertionError("Expected the admitted logout");
@@ -849,6 +858,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         tags,
         binding.currentIssuerSource(),
         account,
+        connected,
         clock);
   }
 
@@ -950,14 +960,17 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   public Set<String> servingIndexImage() {
     var commands = administration.sync();
     Set<String> image = new java.util.TreeSet<>();
-    for (byte[] key : commands.keys("session:game:index:account:*")) {
+    for (byte[] key :
+        commands.keys("session:game:index:account:????????-????-????-????-????????????")) {
+      String index = new String(key, StandardCharsets.US_ASCII);
       commands
           .smembers(key)
-          .forEach(member -> image.add("account:" + new String(member, StandardCharsets.UTF_8)));
+          .forEach(member -> image.add(index + "=" + new String(member, StandardCharsets.UTF_8)));
     }
     for (byte[] key : commands.keys("tick:*:session-binding:*")) {
       image.add(
-          "region:"
+          new String(key, StandardCharsets.US_ASCII)
+              + "="
               + new String(commands.hget(key, ascii("session_id")), StandardCharsets.US_ASCII));
     }
     return image;

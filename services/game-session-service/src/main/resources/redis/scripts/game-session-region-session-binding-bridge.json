@@ -1,14 +1,15 @@
 {
-  "scriptId": "game-session.region-session-binding-bridge.v2",
+  "scriptId": "game-session.region-session-binding-bridge.v3",
   "resourcePath": "redis/lua/game-session-region-session-binding-bridge.lua",
-  "sha256": "b92ae9a4756af58674d5ea75c6f3901b02236db5d4cc0981633e0cb35fa275de",
+  "sha256": "954b8ae8eec236a4bb6766b5ef1d660c12328e0519e51ac4d8cd6c6770d3b863",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",
   "keys": [
     {"name": "regionLease", "ownedPrefix": "tick-executor-lease:", "hashTagDeclaration": "REQUIRED"},
     {"name": "regionMeta", "ownedPrefix": "tick:", "hashTagDeclaration": "REQUIRED"},
-    {"name": "regionSessionBinding", "ownedPrefix": "tick:", "hashTagDeclaration": "REQUIRED"}
+    {"name": "regionSessionBinding", "ownedPrefix": "tick:", "hashTagDeclaration": "REQUIRED"},
+    {"name": "retiredSessionBindings", "ownedPrefix": "tick:", "hashTagDeclaration": "REQUIRED"}
   ],
   "arguments": [
     {"name": "schema"},
@@ -31,8 +32,8 @@
   ],
   "resetSensitivity": "REGION",
   "lossClass": "STAGED_EFFECT_OR_RETRY",
-  "tailLossBehavior": "The script requires the same live opaque region lease and an already-established separate tick metadata epoch. It never initializes or resets metadata. A new SQL operation requires a lease- and epoch-checked absent binding preimage; a retained operation may retry only absence or its exact session and binding generation. A different or malformed region binding is preserved and refused. The v2 caller loads exact v2 bytes and accepts only the v2 argument contract. The stored binding format remains readable by older code. Transfer-sensitive creating APPLY requires the v2 caller and its deadline; v1 is outside that rollout and rollback path.",
-  "compatibilityLevel": "COMPATIBLE",
-  "supportedCoexistence": [{"callerVersion": "v2", "payloadVersion": "none"}],
+  "tailLossBehavior": "The script requires the same live opaque region lease and an already-established separate tick metadata epoch. It never initializes or resets metadata. A new SQL operation requires a lease- and epoch-checked absent binding preimage; a retained operation may retry only absence or its exact session and binding generation. A different or malformed region binding is preserved and refused. Only v3 writers check the persistent retirement set. Fence older callers and reconcile the region before resuming after loss.",
+  "compatibilityLevel": "REQUIRES_REGION_RESET",
+  "supportedCoexistence": [{"callerVersion": "v3", "payloadVersion": "none"}],
   "legacyPayloadShape": null
 }

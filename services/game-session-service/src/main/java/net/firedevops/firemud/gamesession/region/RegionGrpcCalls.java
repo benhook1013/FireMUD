@@ -5,11 +5,17 @@ import io.grpc.ManagedChannel;
 import java.util.ArrayList;
 import java.util.List;
 import javax.net.ssl.SSLException;
+import net.firedevops.firemud.common.command.MovePlanChecks;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
+import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchRequest;
+import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchResponse;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionResponse;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamelogic.v1.RegionPlanningServiceGrpc;
@@ -26,6 +32,9 @@ final class RegionGrpcCalls implements RegionCalls, AutoCloseable {
   private final RegionPlanningServiceGrpc.RegionPlanningServiceBlockingStub logic;
   private final RegionMovesServiceGrpc.RegionMovesServiceBlockingStub world;
   private final RegionMovesServiceGrpc.RegionMovesServiceBlockingStub recovery;
+
+  private final RegionItemsServiceGrpc.RegionItemsServiceBlockingStub entity;
+  private final RegionItemsServiceGrpc.RegionItemsServiceBlockingStub itemRecovery;
 
   RegionGrpcCalls(
       ServiceEndpointsProperties endpoints,
@@ -44,8 +53,11 @@ final class RegionGrpcCalls implements RegionCalls, AutoCloseable {
                   open(factory, tls, endpoints.getGameLogicService()))
               .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
               .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer));
+      entity = items(open(factory, tls, endpoints.getEntityManagementService()), prefix);
+      itemRecovery = items(open(factory, tls, endpoints.getEntityManagementService()), prefix);
       world = moves(open(factory, tls, endpoints.getWorldManagementService()), prefix);
       recovery = moves(open(factory, tls, endpoints.getWorldManagementService()), prefix);
+      MovePlanChecks.prepareCodecs(RegionBatch::prepareMemberJson);
     } catch (SSLException | RuntimeException failure) {
       close();
       throw failure;
@@ -67,6 +79,28 @@ final class RegionGrpcCalls implements RegionCalls, AutoCloseable {
     return RegionMovesServiceGrpc.newBlockingStub(channel)
         .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
         .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer));
+  }
+
+  private static RegionItemsServiceGrpc.RegionItemsServiceBlockingStub items(
+      ManagedChannel channel, String prefix) {
+    var peer = prefix + "entity-management-service";
+    return RegionItemsServiceGrpc.newBlockingStub(channel)
+        .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
+        .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer));
+  }
+
+  @Override
+  public ApplyItemBatchResponse applyItems(
+      ApplyItemBatchRequest request, Deadline deadline, boolean recovering) {
+    check();
+    return (recovering ? itemRecovery : entity).withDeadline(deadline).applyItemBatch(request);
+  }
+
+  @Override
+  public RegionItemsServiceSettleRegionResponse settleItems(
+      RegionItemsServiceSettleRegionRequest request, Deadline deadline) {
+    check();
+    return itemRecovery.withDeadline(deadline).settleRegion(request);
   }
 
   private static void check() {

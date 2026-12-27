@@ -223,8 +223,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
 
   @Test
   @SuppressWarnings({"unchecked", "rawtypes"})
-  void missingPhysicalValueAfterPossibleDispatchRefusesWithoutFreshScriptAttempt()
-      throws Exception {
+  void missingPhysicalValueAfterRecordedOpenRefusesWithoutFreshScriptAttempt() throws Exception {
     UUID requestId = UUID.randomUUID();
     UUID callerContextId = UUID.randomUUID();
     UUID initializerId = UUID.randomUUID();
@@ -246,18 +245,17 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
             BigInteger.valueOf(8),
             BigInteger.valueOf(4),
             DIGEST,
-            CanonicalGameplayAccountInitialBarrierInitializerRepository.State.DISPATCH_POSSIBLE,
+            CanonicalGameplayAccountInitialBarrierInitializerRepository.State.OPEN_INSTALLED,
             DIGEST,
             DIGEST,
             DIGEST,
             1_000L,
             1_100L,
             31_000L,
-            null,
+            DIGEST,
             DIGEST);
 
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
-    when(repository.beginOrRead(any(), any(), any(), any())).thenReturn(snapshot);
     when(repository.readTargetWithPending(accountId, tenantId, namespaceId))
         .thenReturn(Optional.of(snapshot));
     when(repository.readCurrent(requestId)).thenReturn(snapshot);
@@ -312,14 +310,16 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     assertThat(proof)
         .isEqualTo(
             new CanonicalGameplayAccountInitialOpenProof.Refused(
-                CanonicalGameplayAccountInitialOpenProof.Reason.REMOTE_OUTCOME_UNCERTAIN));
-    verify(repository).beginOrRead(eq(original), any(), eq(tenantId), eq(namespaceId));
+                CanonicalGameplayAccountInitialOpenProof.Reason
+                    .PHYSICAL_VALUE_MISSING_OR_CONFLICTING));
+    verify(repository, org.mockito.Mockito.never()).recordDispatchPossible(any(), any());
     verify(commands).type(any(byte[].class));
     verifyNoInteractions(catalog);
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"absent", "own pending", "earlier LOGIN pending"})
+  @ValueSource(
+      strings = {"absent", "own pending", "earlier LOGIN pending", "deadline during claim"})
   @SuppressWarnings({"unchecked", "rawtypes"})
   void possibleDispatchIsPersistedBeforeEvalAndMissingAfterwardNeverGetsAFreshCreate(String target)
       throws Exception {
@@ -330,7 +330,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     UUID tenantId = UUID.randomUUID();
     UUID namespaceId = UUID.randomUUID();
     var original = new InitialGameplayLoginAttemptCoordinates(requestId, callerContextId, 17L);
-    boolean retainedPending = !"absent".equals(target);
+    boolean expires = "deadline during claim".equals(target);
+    boolean retainedPending = !"absent".equals(target) && !expires;
     boolean laterLogin = "earlier LOGIN pending".equals(target);
     var never =
         snapshot(
@@ -367,7 +368,13 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
 
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
     when(repository.beginOrRead(any(), any(), any(), any())).thenReturn(never);
-    when(repository.recordDispatchPossible(requestId, before)).thenReturn(possible);
+    when(repository.recordDispatchPossible(requestId, before))
+        .thenAnswer(ignored -> {
+          if (expires) {
+            when(before.observationDeadline()).thenReturn(Deadline.after(0, TimeUnit.NANOSECONDS));
+          }
+          return possible;
+        });
     when(repository.readTargetWithPending(accountId, tenantId, namespaceId))
         .thenReturn(retainedPending ? Optional.of(never) : Optional.empty());
     when(repository.readCurrent(requestId))
@@ -439,7 +446,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     verify(repository, org.mockito.Mockito.times(laterLogin ? 0 : 1))
         .beginOrRead(any(), any(), any(), any());
     verify(repository).recordDispatchPossible(requestId, before);
-    verify(commands).evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
+    verify(commands, org.mockito.Mockito.times(expires ? 0 : 1))
+        .evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
   }
 
   @ParameterizedTest

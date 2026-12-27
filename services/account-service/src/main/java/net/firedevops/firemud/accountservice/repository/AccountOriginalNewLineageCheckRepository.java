@@ -40,8 +40,6 @@ final class AccountOriginalNewLineageCheckRepository {
         admitted.status <> 'COMMITTED'
           OR admitted.confirmation_readback_sha256 IS NULL
           OR admitted.caller_workload <> ?
-          OR admitted.confirmed_continuity_expires_at_ms <= ?
-          OR admitted.expires_at_epoch_second <= ?
           OR token.state <> 'ACTIVE'
           OR current_fence.issuance_fence > admitted.issuance_fence
           OR issuer.generation > (admitted.tuple ->> 'issuerAuthGeneration')::bigint
@@ -103,7 +101,7 @@ final class AccountOriginalNewLineageCheckRepository {
     this.dsl = Objects.requireNonNull(dsl);
   }
 
-  Result check(List<OriginalNewLineage> lineages, String callerWorkload, long nowMillis) {
+  Result check(List<OriginalNewLineage> lineages, String callerWorkload) {
     var remaining =
         lineages.stream()
             .collect(
@@ -121,8 +119,6 @@ final class AccountOriginalNewLineageCheckRepository {
             QUERY,
             remaining.keySet().toArray(UUID[]::new),
             callerWorkload,
-            nowMillis,
-            Math.floorDiv(nowMillis, 1_000L),
             CHECKPOINTS_PER_LINEAGE,
             GameSessionAccountDelegationProfile.ISSUER);
     for (Record row : rows) {

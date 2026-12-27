@@ -21,9 +21,10 @@ final class CanonicalGameplayCapacityEvidenceBudget {
 
   /**
    * Every finished admission keeps its charge, so this is how many times players can enter the
-   * disposable first-walk world in all. A budget can't be changed later.
+   * first-walk world in all. A budget can't be changed later. Each admission leaves about 21 KB in
+   * Coordination Redis, so a full budget holds about 210 MB of the 512 MiB playable-dev gives it.
    */
-  private static final int FIRST_WALK_ADMISSIONS = 4096;
+  private static final int FIRST_WALK_ADMISSIONS = 10_000;
 
   private CanonicalGameplayCapacityEvidenceBudget() {}
 

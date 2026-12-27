@@ -17,7 +17,7 @@ public final class CanonicalGameplayRegionLeaseRedisScriptContribution
   public static final String BOUNDED_ACQUIRE_ID = "game-session.region-lease-acquire-bounded.v1";
   public static final String RENEW_ID = "game-session.region-lease-renew.v2";
   public static final String READ_ID = "game-session.region-lease-read.v1";
-  public static final String TIMELINE_INITIALIZE_ID = "game-session.region-timeline-initialize.v4";
+  public static final String TIMELINE_INITIALIZE_ID = "game-session.region-timeline-initialize.v5";
   public static final String ACQUIRE_PATH = "redis/lua/game-session-region-lease-acquire.lua";
   public static final String BOUNDED_ACQUIRE_PATH =
       "redis/lua/game-session-region-lease-acquire-bounded.lua";

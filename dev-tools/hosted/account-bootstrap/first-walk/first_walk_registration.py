@@ -7,6 +7,7 @@ restores it.
 import json
 import re
 import time
+from contextlib import contextmanager
 from hashlib import sha256
 
 import first_walk_layout as layout
@@ -79,17 +80,17 @@ def installed_scripts():
 
 
 class RedisReader:
-    """Reads as the metadata-only observer; its password goes through standard input."""
+    """Reads as the metadata-only observer, or as another reader; the password goes through standard input."""
 
-    def __init__(self, cluster, keys, member):
-        self._cluster, self._keys, self._member = cluster, keys, member
+    def __init__(self, cluster, keys, member, user=OBSERVER):
+        self._cluster, self._keys, self._member, self._user = cluster, keys, member, user
 
     def __call__(self, *command):
         return self._cluster.exec(
             self._member, "sh", "-ec", 'IFS= read -r REDISCLI_AUTH; export REDISCLI_AUTH; exec redis-cli --raw "$@"',
             "redis", "--no-auth-warning", "--tls", "--cacert", f"{REDIS_ROOT}/ca.crt", "--sni", self._member,
-            "-h", "127.0.0.1", "-p", "6380", "--user", OBSERVER, *command,
-            body=self._keys.password(f"coord/{OBSERVER}") + "\n",
+            "-h", "127.0.0.1", "-p", "6380", "--user", self._user, *command,
+            body=self._keys.password(f"coord/{self._user}") + "\n",
         ).replace("\r", "").strip()
 
     def info(self, section):
@@ -138,6 +139,14 @@ def _redis_member(cluster, keys, base_config, member, row, pod, volume):
         "deploymentGeneration": row["deploymentGeneration"], "redisVersion": server["redis_version"],
         "redisBuildId": server["redis_build_id"],
     }
+
+
+def processes(cluster):
+    """Which process each registered workload runs as, in one cheap read."""
+    return sorted(
+        (pod["metadata"]["labels"]["app"], pod["metadata"]["uid"], status.get("containerID"))
+        for pod in cluster.items("pods") if pod["metadata"].get("labels", {}).get("app") in _COVERED
+        for status in pod["status"].get("containerStatuses", ()))
 
 
 def observe(cluster, keys, base_config, *, installation_id, artifact_id):
@@ -249,6 +258,15 @@ class Registration:
         except NotApplied:
             pass  # World's final answer: there is no such registration with that revision.
         return self.operators.read_registration(sent_digest) or self.operators.read_registration()
+
+    @contextmanager
+    def everything_stops(self):
+        """For the one change that stops World before anything else, also when World can't answer any more."""
+        self._revoking = True
+        try:
+            yield
+        finally:
+            self._revoking = False
 
     def revoke_before_change(self):
         """Runs before every cluster change. Cheap when World says nothing is registered."""

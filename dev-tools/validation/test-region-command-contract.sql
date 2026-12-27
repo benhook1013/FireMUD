@@ -7,7 +7,7 @@ CREATE SCHEMA contract_session;
 SET LOCAL search_path = contract_session;
 CREATE TABLE existing_data AS SELECT 42 AS value;
 -- Load the tables, indexes and retry guards. The fixture sets its own cutoff.
-\set session_ddl `awk '/^INSERT INTO gs_command_cutoff/ {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1094__region_commands.sql`
+\set session_ddl `awk '/^INSERT INTO gs_command_cutoff/ {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1094__region_commands.sql; awk '/^DO / && ++n==2 {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1095__region_actions.sql`
 SELECT replace(:'session_ddl', '${serviceSchema}', current_schema()) \gexec
 
 -- Adjacent 15-minute pieces using the high 48 bits of UUIDv7.
@@ -337,8 +337,8 @@ RESET ROLE;
 CREATE SCHEMA contract_world;
 SET LOCAL search_path = contract_world;
 CREATE TABLE existing_data AS SELECT 42 AS value;
--- The remaining migration installs protections and catalog entries on the full World schema.
-\set world_ddl `awk '/^REVOKE ALL ON world_move_region/ {exit} {print}' services/world-management-service/src/main/resources/db/migration/V1081__region_move_answers.sql`
+-- Only the answer table belongs in this isolated schema. The index change and catalog need World.
+\set world_ddl `awk '/^CREATE TABLE world_move_region /,/^[)];/' services/world-management-service/src/main/resources/db/migration/V1081__region_move_answers.sql`
 SELECT :'world_ddl' \gexec
 
 DO $test$

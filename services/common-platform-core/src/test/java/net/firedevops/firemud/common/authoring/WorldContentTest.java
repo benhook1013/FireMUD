@@ -1,0 +1,259 @@
+package net.firedevops.firemud.common.authoring;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import net.firedevops.firemud.common.authoring.WorldContent.Direction;
+import net.firedevops.firemud.common.authoring.WorldContent.InvalidWorldContentException;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+class WorldContentTest {
+  private static final String SOURCE = WorldContentFixture.twoRoomsJson();
+
+  @Test
+  void readsRoomsWaysStartAndTopicsAndItsOwnCanonicalDocument() {
+    var content = WorldContent.parse(SOURCE.getBytes(StandardCharsets.UTF_8));
+
+    assertThat(content.start()).isEqualTo("hall");
+    assertThat(content.zones()).isEqualTo(Map.of("house", "Test House"));
+    assertThat(content.rooms().keySet()).containsExactly("garden", "hall");
+    assertThat(content.rooms().get("hall").exits()).isEqualTo(Map.of(Direction.EAST, "garden"));
+    assertThat(content.topics().get("garden").aliases()).containsExactly("lawn");
+    var again = WorldContent.parse(content.canonicalJson());
+    assertThat(again).isEqualTo(content);
+    assertThat(again.canonicalJson()).isEqualTo(content.canonicalJson());
+    assertThat(content.toString()).doesNotContain("Test");
+  }
+
+  @Test
+  void ignoresOnlyWhatTheEngineDoesNotUseYet() {
+    var planned =
+        SOURCE
+            .replaceFirst("\\{", "{\"step\": 1, \"things\": {}, \"people\": {}, \"defaults\": {},")
+            .replace("\"exits\": {\"east\"", "\"features\": [\"x\"], \"exits\": {\"east\"");
+    assertThat(WorldContent.parse(planned)).isEqualTo(WorldContentFixture.twoRooms());
+  }
+
+  /** The install tool works this out by itself, and its own test expects the same value. */
+  @Test
+  void theInstallToolsExampleWorldHasTheDigestThatToolExpects() throws Exception {
+    var example = Path.of("../../dev-tools/hosted/account-bootstrap/first-walk/example-world.json");
+    assertThat(WorldContent.parse(Files.readAllBytes(example)).manifest().sourceDigest())
+        .isEqualTo("sha256:d35a5f3138ec9579656edac8e3158a1a658653e7805237df7e46be5c31ac604c");
+  }
+
+  /** Each refusal names the key and the rule. None repeats the text of the world. */
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      quoteCharacter = '`',
+      value = {
+        "\"start\": \"hall\"|\"start\": \"attic\"|start: must be the key of a room",
+        "\"start\": \"hall\"|\"start\": \"hall\", \"start\": \"hall\"|the file is not JSON with unique names",
+        "\"start\": \"hall\"|\"start\": \"hall\", \"people\": {\"a\": {}}|people: not supported yet, so it must be empty",
+        "\"start\": \"hall\"|\"start\": \"hall\", \"Test\": 1|the file: holds an unknown field",
+        "{\"west\": \"hall\"}|{\"west\": \"attic\"}|room garden: exit west leads to no room",
+        "{\"east\": \"garden\"}|{\"north\": \"garden\"}|room garden: exit west does not lead back",
+        "{\"east\": \"garden\"}|{\"in\": \"garden\"}|room hall: exits use north, south, east, west, up and down",
+        "\"name\": \"Test Hall\"|\"name\": \" \"|room hall: name is missing",
+        "\"name\": \"Test Hall\"|\"name\": \"Test\\u001b[2J\"|room hall: name holds a control character",
+        "\"zone\": \"house\"|\"zone\": \"yard\"|room garden: zone must be the key of a zone",
+        "[\"lawn\"]|[\"n\"]|topic garden: n is a command",
+        "[\"lawn\"]|[\"garden\"]|topic garden: garden names two topics",
+        "[\"lawn\"]|[\"Test Lawn\"]|topic garden: an alias is not a lower-case word",
+        "\"hall\": {|\"Test Hall\": {|rooms: keys use lower-case letters, digits and single hyphens",
+      })
+  void refusesByKeyAndRuleWithoutRepeatingTheText(String from, String to, String rule) {
+    assertThat(SOURCE).contains(from);
+    assertRefused(SOURCE.replace(from, to), rule);
+  }
+
+  @Test
+  void readsWhatStartsWhereAndKeepsItOutOfTheHeader() {
+    var content = WorldContentFixture.twoRoomsWithThings();
+    var things = content.things();
+
+    assertThat(things.things().keySet()).containsExactly("bag", "cloak", "coin", "lamp");
+    assertThat(things.things().get("coin").plural()).isEqualTo("copper coins");
+    assertThat(things.things().get("coin").starts()).isEqualTo(Map.of("hall", 10));
+    assertThat(things.things().get("bag").holds()).isEqualTo(5);
+    assertThat(WorldContent.parse(content.canonicalJson())).isEqualTo(content);
+    assertThat(WorldThings.fromStored(things.canonicalBytes()).digest()).isEqualTo(things.digest());
+
+    var header = content.manifest();
+    assertThat(header.canonicalJson()).contains(things.digest()).doesNotContain("lamp");
+    assertThat(WorldManifest.parse(header.canonicalJson())).isEqualTo(header);
+    assertThat(header).isNotEqualTo(WorldContentFixture.twoRooms().manifest());
+    var spaced =
+        (new String(things.canonicalBytes(), StandardCharsets.UTF_8) + " ")
+            .getBytes(StandardCharsets.UTF_8);
+    assertThatThrownBy(() -> WorldThings.fromStored(spaced))
+        .hasMessage("Stored things are not canonical");
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      quoteCharacter = '`',
+      value = {
+        "{\"hall\": 10}|{\"attic\": 10}|thing coin: starts in an unknown room",
+        "{\"hall\": 10}|{\"hall\": 0}|thing coin: starts in hall must be a number from 1 to 1000000",
+        "{\"hall\": 10}|{\"hall\": 1.5}|thing coin: starts in hall must be a number from 1 to 1000000",
+        "\"stacks\": true|\"stacks\": true, \"holds\": 2|thing coin: a thing that stacks can't hold things or be worn",
+        "\"stacks\": true|\"stacks\": true, \"worn\": \"back\"|thing coin: a thing that stacks can't hold things or be worn",
+        "\"plural\": \"copper coins\",||thing coin: a thing that stacks needs a plural",
+        "\"holds\": 5|\"holds\": 201|thing bag: holds must be a number from 1 to 200",
+        "\"holds\": 5|\"holds\": 5, \"room\": \"hall\"|thing bag: a thing fixed in a room is not supported yet",
+        "\"holds\": 5|\"holds\": 5, \"carry\": false|the file is not JSON with unique names",
+        "\"holds\": 5|\"holds\": 5, \"weight\": 2|thing bag: holds an unknown field",
+        "[\"lamp\"]|[]|thing lamp: names must list 1 to 20 words",
+        "a brass lamp|a brass l\u00e4mp|thing lamp: name uses a character outside plain ASCII",
+        "\"lamp\": {|\"Lamp\": {|things: keys use lower-case letters, digits and single hyphens",
+      })
+  void refusesAThingByKeyAndRuleWithoutRepeatingItsText(String from, String to, String rule) {
+    String source = WorldContentFixture.twoRoomsWithThingsJson();
+    assertThat(source).contains(from);
+    assertRefused(source.replace(from, to == null ? "" : to), rule);
+  }
+
+  @Test
+  void refusesMoreThingsThanARoomOrALaunchCanTake() {
+    String source = WorldContentFixture.twoRoomsWithThingsJson();
+    assertRefused(
+        source.replace("\"carry\": true, \"starts\": {\"hall\": 1}", "\"starts\": {}"),
+        "thing lamp: carry must be true");
+    // The coins are one stack, and the other three things are already there.
+    assertThat(
+            WorldContent.parse(source.replaceFirst("\\{\"hall\": 1\\}", "{\"hall\": 197}"))
+                .things()
+                .things()
+                .get("lamp")
+                .starts())
+        .containsEntry("hall", 197);
+    assertRefused(
+        source.replaceFirst("\\{\"hall\": 1\\}", "{\"hall\": 198}"),
+        "room hall: more than 200 things start here");
+  }
+
+  @Test
+  void aZoneBelongsToExactlyOneNamedOrDefaultRegion() {
+    assertThat(WorldContentFixture.twoRooms().regions()).containsOnlyKeys("region");
+    String declaration = "\"regions\":{\"ridge\":{\"name\":\"Test\",\"zones\":[\"house\"]}},";
+    String file = SOURCE.replace("\"start\":", declaration + "\"start\":");
+    var named = WorldContent.parse(file);
+    assertThat(named.manifest().regions()).containsExactlyEntriesOf(Map.of("ridge", "Test"));
+    assertRefused(file.replace("[\"house\"]", "[]"), "region ridge: list at least one zone");
+    assertRefused(file.replace("[\"house\"]", "[\"field\"]"), "region ridge: unknown zone field");
+    assertRefused(
+        file.replace(
+            "\"ridge\":", "\"plain\":{\"name\":\"Test\",\"zones\":[\"house\"]},\"ridge\":"),
+        "region ridge: zone house is listed twice");
+  }
+
+  @Test
+  void boundariesKeepSourceExitsInBoundedDigestCheckedParts() {
+    var content = WorldContentFixture.regional(2000);
+    var header = content.manifest();
+    assertThat(header.parts().size()).isGreaterThan(40);
+    assertThat(header.parts().stream().mapToInt(WorldManifest.Part::bytes).max().orElseThrow())
+        .isGreaterThan(260000);
+    System.out.printf(
+        "WORLD_SIZE source=%d header=%d parts=%d maxPart=%d exits=%d%n",
+        content.canonicalJson().getBytes(StandardCharsets.UTF_8).length,
+        header.canonicalJson().getBytes(StandardCharsets.UTF_8).length,
+        header.parts().size(),
+        header.parts().stream().mapToInt(WorldManifest.Part::bytes).max().orElseThrow(),
+        header.exits());
+    assertThat(header.zones()).isEqualTo(40);
+    assertThat(header.regions()).containsOnlyKeys("north", "south", "region");
+    assertThat(header.canonicalJson()).doesNotContain("Meadows", "r-1999");
+    assertThat(WorldManifest.parse(header.canonicalJson())).isEqualTo(header);
+    // Independent canonical JSON encoding of this fixture, including all cross-part destinations.
+    assertThat(DevOperatorAction.sha256(header.canonicalJson().getBytes(StandardCharsets.UTF_8)))
+        .isEqualTo("sha256:f911a5e44f63496398eae076c089170718cd0101827c43ac8611328608845299");
+    var keys = new java.util.HashSet<String>();
+    var refs = new java.util.ArrayList<WorldManifest.Part>();
+    WorldManifest.split(
+        content,
+        (ref, bytes) -> {
+          refs.add(ref);
+          assertThat(bytes.length).isLessThanOrEqualTo(WorldManifest.MAX_PART_BYTES);
+          ref.verify(bytes)
+              .rooms()
+              .forEach((key, room) -> {
+                assertThat(keys.add(key)).isTrue();
+                assertThat(room.exits()).hasSize(content.rooms().get(key).exits().size());
+              });
+          bytes[0] ^= 1;
+          assertThatThrownBy(() -> ref.verify(bytes))
+              .isInstanceOf(InvalidWorldContentException.class)
+              .hasMessageNotContaining("Meadows")
+              .hasNoCause();
+        });
+    assertThat(keys).isEqualTo(content.rooms().keySet());
+    assertThat(refs).isEqualTo(header.parts());
+  }
+
+  @Test
+  void fiftyFullHelpBodiesStayOutOfTheHeader() {
+    var topics = new java.util.TreeMap<String, Object>();
+    for (int i = 0; i < 50; i++)
+      topics.put(
+          "topic-" + i,
+          Map.of("title", "Topic", "aliases", java.util.List.of(), "body", "x".repeat(4000)));
+    var json = new tools.jackson.databind.ObjectMapper();
+    var root = (tools.jackson.databind.node.ObjectNode) json.readTree(SOURCE);
+    root.set("topics", json.valueToTree(topics));
+    var content = WorldContent.parse(json.writeValueAsString(root));
+    assertThat(content.topics()).hasSize(50);
+    assertThat(content.manifest().topicsBytes()).isBetween(200000, WorldManifest.MAX_PART_BYTES);
+    assertThat(content.manifest().canonicalJson()).doesNotContain("topic-1");
+  }
+
+  @Test
+  void refusesRoomsNobodyCanReach() {
+    var apart =
+        SOURCE.replace("{\"east\": \"garden\"}", "{}").replace("{\"west\": \"hall\"}", "{}");
+    assertRefused(apart, "room garden: cannot be reached from the start");
+  }
+
+  @Test
+  void refusesMoreThanItsBounds() {
+    var topics = new StringBuilder();
+    for (int topic = 0; topic < 34; topic++) {
+      topics
+          .append(topic == 0 ? "" : ",")
+          .append("\"topic-")
+          .append(topic)
+          .append("\":{\"title\":\"t\",\"aliases\":[],\"body\":\"")
+          .append("\\n".repeat(3999) + "x")
+          .append("\"}");
+    }
+    assertRefused(
+        "{\"start\":\"a\",\"zones\":{\"z\":\"Z\"},\"rooms\":{\"a\":{\"zone\":\"z\",\"name\":\"A\","
+            + "\"description\":\"A\",\"exits\":{}}},\"topics\":{"
+            + topics
+            + "}}",
+        "topics: larger than 262144 canonical bytes");
+    assertThatThrownBy(() -> WorldContent.parse(new byte[WorldContent.MAX_FILE_BYTES + 1]))
+        .isInstanceOf(InvalidWorldContentException.class);
+    assertThatThrownBy(() -> WorldContent.parse(new byte[] {(byte) 0xff}))
+        .isInstanceOf(InvalidWorldContentException.class)
+        .hasMessage("the file is not UTF-8 text");
+  }
+
+  private static void assertRefused(String source, String rule) {
+    assertThatThrownBy(() -> WorldContent.parse(source))
+        .isInstanceOf(InvalidWorldContentException.class)
+        .hasMessage(rule)
+        .hasNoCause()
+        .hasMessageNotContaining("Test");
+  }
+}

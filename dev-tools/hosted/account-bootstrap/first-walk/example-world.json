@@ -1,0 +1,42 @@
+{
+  "start": "schoolroom",
+  "zones": {"school": "School Grounds"},
+  "rooms": {
+    "forest-clearing": {
+      "zone": "school",
+      "name": "Forest Clearing",
+      "description": "Tall pines ring a patch of sunlit grass. A worn path leads west to the school door.",
+      "exits": {"west": "schoolroom"}
+    },
+    "schoolroom": {
+      "zone": "school",
+      "name": "Schoolroom",
+      "description": "Rows of small desks face a chalkboard. The door in the east wall opens onto tall trees.",
+      "exits": {"east": "forest-clearing"}
+    }
+  },
+  "things": {
+    "chalk": {
+      "name": "a stick of chalk",
+      "plural": "sticks of chalk",
+      "names": ["chalk", "stick"],
+      "carry": true,
+      "stacks": true,
+      "starts": {"schoolroom": 6}
+    },
+    "satchel": {
+      "name": "a canvas satchel",
+      "names": ["satchel", "bag"],
+      "carry": true,
+      "holds": 10,
+      "starts": {"schoolroom": 1}
+    }
+  },
+  "topics": {
+    "clearing": {
+      "title": "The forest clearing",
+      "aliases": ["forest"],
+      "body": "The clearing lies one step east of the school door.\nType EAST to walk there, and WEST to come back."
+    }
+  }
+}

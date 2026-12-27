@@ -41,6 +41,7 @@ public final class BrowserPlayFixture {
     var context = mock(ContextClaims.class);
     when(connection.connectContext()).thenReturn(Optional.of(context));
     when(connection.isCurrent()).thenReturn(true);
+    when(connection.touch()).thenReturn(true);
     when(connection.beginCommand()).thenReturn(true);
     when(connection.permits(any())).thenReturn(true);
     when(connection.withLogin(any()))
@@ -74,7 +75,8 @@ public final class BrowserPlayFixture {
             null,
             null,
             null,
-            beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class));
+            beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class),
+            null);
   }
 
   public CommandEnqueueResult worlds() {

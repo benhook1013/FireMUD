@@ -28,7 +28,7 @@ class OrdinaryDevRegionIncarnationSourceTest {
   private static final JsonMapper JSON = JsonMapper.builder().build();
 
   @Test
-  void aRestartedRedisWithItsStorageIntactKeepsTheIncarnation() throws Exception {
+  void aStoppedAndUpdatedRedisWithItsStorageIntactKeepsTheIncarnation() throws Exception {
     var scope = scope();
     var first = OrdinaryDevRegionIncarnationSource.evidence(scope, registered(1, root -> {}));
     var again =
@@ -40,6 +40,8 @@ class OrdinaryDevRegionIncarnationSourceTest {
                   root.withObject("/gameSession").put("podUid", UUID.randomUUID().toString());
                   for (String member : List.of("redis-coord", "redis-coord-replica")) {
                     root.withObject("/redis/" + member)
+                        .put("deploymentGeneration", 9)
+                        .put("aclDigest", "sha256:" + "8".repeat(64))
                         .put("runId", (member.equals("redis-coord") ? "e" : "f").repeat(40))
                         .put(
                             "containerId",
@@ -60,7 +62,6 @@ class OrdinaryDevRegionIncarnationSourceTest {
         "storageDirectoryIdentity",
         "aofDirectoryIdentity",
         "configDigest",
-        "aclDigest",
         "coordOpsRoAclDigest",
         "imageDigest",
         "deploymentUid",

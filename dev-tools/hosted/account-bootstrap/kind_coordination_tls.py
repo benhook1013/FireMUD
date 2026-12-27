@@ -20,6 +20,7 @@ REPLICA_HOST = "redis-coord-replica"
 # The finite migration driver and the runtime fixture must use the same
 # protected Redis process, including its TLS port and server incarnation.
 REDIS_PORT = 6380
+REDIS_MAXMEMORY = 512 * 1024 * 1024  # Half of what each container may use. Full means refused, never evicted.
 ENDPOINT = f"{PRIMARY_HOST}:{REDIS_PORT}"
 REPLICA_PRINCIPAL = "coord_replica"
 OWNER_PRINCIPAL = "coord_fixture_owner"
@@ -38,8 +39,10 @@ _ORIGINAL_NEW_TENANT_SET_KEYS = (
     f"~session:game:index:tenant:{_TENANT_TAG_GLOB}",
 )
 _ORIGINAL_NEW_ACCOUNT_MEMBER_KEY = f"~session:game:index:account:{_UUID_GLOB}"
+_RETIRED_ACCOUNT_MEMBERS = f"~session:game:index:account:retired:{{{_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY[1:]}}}"
 _REGION_TAG_GLOB = "{r1-" + "-".join((_HEX * 32,) * 3) + "}"
 _REGION_LEASE_KEY = f"~tick-executor-lease:{_REGION_TAG_GLOB}"
+_RETIRED_REGION_BINDINGS = f"~tick:{_REGION_TAG_GLOB}:retired-session-bindings"
 _REGION_META_KEY = f"~tick:{_REGION_TAG_GLOB}:meta"
 _REGION_PENDING_MOVEMENT_KEY = f"~tick:{_REGION_TAG_GLOB}:pending-movement"
 _REGION_BINDING_KEYS = tuple(
@@ -55,6 +58,7 @@ BASE_CONFIG_SHA256 = "1a49d22e5a1e7572e5a06f14c9c73975fe7f1dce258ddaf8a6117ae201
 
 ACCOUNT_PREFIX = "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_"
 GAME_SESSION_PREFIX = "FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_COORDINATION_"
+_LOGIN_CONTEXT_KEYS = "~session:game:initial-context:v1:*"
 _CLIENTS = {
     "account_coord_app": ("account-service", ACCOUNT_PREFIX, (
         "~session:auth:token:*",
@@ -63,9 +67,7 @@ _CLIENTS = {
         "~session:auth:generation:tenant:*",
         "~session:auth:generation:membership:*",
     )),
-    "gamesession_coord_app": ("game-session-service", GAME_SESSION_PREFIX, (
-        "~session:game:initial-context:v1:*",
-    )),
+    "gamesession_coord_app": ("game-session-service", GAME_SESSION_PREFIX, (_LOGIN_CONTEXT_KEYS,)),
 }
 # Same named LOGIN command and key grants as docker-compose.pre-v1-login.override.yml.
 _COMMANDS = (
@@ -280,7 +282,8 @@ def game_session_selectors(*, initial_account_barrier, original_new_provisional,
             f" ({string_keys} {tenant_set_keys} +evalsha)"
             f" ({string_keys} +type +pttl +get +set)"
             f" ({tenant_set_keys} +type +pttl +sismember +sadd)"
-            f" ({_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY} +evalsha +type +pttl +sismember +sadd)"
+            f" ({_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY} {_RETIRED_ACCOUNT_MEMBERS} +evalsha +type +pttl +sismember)"
+            f" ({_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY} +sadd)"
         )
     if original_new_final:
         # Outer EVALSHA must authorize all keys in one selector. Scope each
@@ -288,7 +291,8 @@ def game_session_selectors(*, initial_account_barrier, original_new_provisional,
         region_bindings = " ".join(_REGION_BINDING_KEYS)
         account_barrier = f"~{_INITIAL_ACCOUNT_BARRIER_GLOB}"
         selectors += (
-            f" ({_REGION_LEASE_KEY} {_REGION_META_KEY} {region_bindings} +evalsha +time)"
+            f" ({_REGION_LEASE_KEY} {_REGION_META_KEY} {region_bindings} {_RETIRED_REGION_BINDINGS} +evalsha +time)"
+            f" ({_RETIRED_REGION_BINDINGS} +type +pttl +sismember)"
             f" ({_REGION_LEASE_KEY} +type +pttl +get +set +pexpire)"
             f" ({_REGION_META_KEY} +type +pttl +hget +hset)"
             f" ({region_bindings} +type +pttl +hlen +hget +hset)"
@@ -300,11 +304,14 @@ def game_session_selectors(*, initial_account_barrier, original_new_provisional,
         )
     if admission_ended:
         # Ending an admitted session or an expired attempt removes its indexes, region binding
-        # and issuer fields. The session key itself is only replaced by a closed marker.
+        # and issuer fields. The session key itself is only replaced by a closed marker. A LOGIN
+        # that Account finished for good loses its closed context.
         selectors += (
             f" ({_ORIGINAL_NEW_STRING_KEYS[1]} {' '.join(_REGION_BINDING_KEYS)} +del)"
             f" ({tenant_set_keys} {_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY} +srem)"
+            f" ({_RETIRED_ACCOUNT_MEMBERS} {_RETIRED_REGION_BINDINGS} +sadd)"
             f" (~{issuer_key} +hdel)"
+            f" ({_LOGIN_CONTEXT_KEYS} +del)"
             f" ({string_keys} {tenant_set_keys} {_CAPACITY_EXECUTION_KEY} +evalsha_ro)"
         )
     if movement:
@@ -345,6 +352,7 @@ def server_config(base, *, protected_mode):
         f"tls-cert-file {REDIS_ROOT / 'tls.crt'}\ntls-key-file {REDIS_ROOT / 'tls.key'}\n"
         f"tls-ca-cert-file {REDIS_ROOT / 'ca.crt'}\ntls-auth-clients no\ntls-replication yes\n"
         f"tls-protocols \"TLSv1.2 TLSv1.3\"\naclfile {REDIS_ROOT / 'users.acl'}\n"
+        f"maxmemory {REDIS_MAXMEMORY}\nmaxmemory-policy noeviction\n"
     ).encode()
 
 

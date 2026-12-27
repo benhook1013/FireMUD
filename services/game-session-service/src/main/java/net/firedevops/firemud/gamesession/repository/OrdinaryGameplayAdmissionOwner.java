@@ -28,6 +28,7 @@ import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.Cap
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayRuntimeActorReference.AssignmentOrigin;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
+import net.firedevops.firemud.gamesession.region.PostgresRegionCommands.Placement;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
@@ -121,7 +122,17 @@ public final class OrdinaryGameplayAdmissionOwner {
       CanonicalInitialPlayerLocationRequest placement,
       CanonicalGameplayRegionLeaseOwner.Installation regionInstallation,
       long observedRoom,
-      Supplier<TenantCapacityAdmission.Request> capacityRequest) {}
+      Supplier<TenantCapacityAdmission.Request> capacityRequest,
+      Placement place) {
+    PreparedOriginal(
+        CanonicalGameplayAdmissionDecision decision,
+        CanonicalInitialPlayerLocationRequest placement,
+        CanonicalGameplayRegionLeaseOwner.Installation regionInstallation,
+        long observedRoom,
+        Supplier<TenantCapacityAdmission.Request> capacityRequest) {
+      this(decision, placement, regionInstallation, observedRoom, capacityRequest, null);
+    }
+  }
 
   public Attempt begin(CurrentJoin join) {
     return new Attempt(this, join);
@@ -206,7 +217,8 @@ public final class OrdinaryGameplayAdmissionOwner {
 
   /**
    * Waits for one of the few completion turns, so that more players than that can type PLAY in the
-   * same moment. A caller that gets no turn in time has changed nothing and can repeat its PLAY.
+   * same moment. A caller that gets no turn in time has completed nothing; its prepared attempt
+   * stays and the next PLAY repeats it.
    */
   <T> T inTurn(long waitMillis, Supplier<T> completion) {
     try {
@@ -263,24 +275,16 @@ public final class OrdinaryGameplayAdmissionOwner {
     Objects.requireNonNull(attempt);
     synchronized (attempt) {
       if (attempt.owner != this) return false;
-      if (attempt.result == null && preparation.settledWithoutAdmission(attempt.transitionId)) {
-        return true;
-      }
+      // An admitted player plays until LOGOUT or the end of the connection, not until a time.
+      if (attempt.result != null) return false;
+      if (preparation.settledWithoutAdmission(attempt.transitionId)) return true;
       if (!attempt.leaseObserved) return false;
       long now = clock.millis();
       if (now <= 0) return false;
-      long upperBound = attempt.latestPossibleContinuityExpiry;
-      if (attempt.result != null) {
-        long actualExpiry = attempt.result.continuityExpiresAtMillis();
-        if (!attempt.transitionId.equals(attempt.result.transitionId())
-            || actualExpiry <= 0
-            || actualExpiry > upperBound) return false;
-        return now >= actualExpiry;
-      }
       // No guessed FINAL status: every valid eventual original FINAL admits strictly before its
       // immutable lease expires, and its canonical continuity duration is at most 300 seconds.
       // Use that maximum, not this instance's configured duration, to cover an exact owner retry.
-      return now >= upperBound;
+      return now >= attempt.latestPossibleContinuityExpiry;
     }
   }
 
@@ -326,6 +330,8 @@ public final class OrdinaryGameplayAdmissionOwner {
         inTurn(
             completionWaitMillis(attempt),
             () -> {
+              // The connection may have closed while this waited for its turn.
+              requireBound(attempt, scope, joinRequestId, login, current);
               finishUnresolvedFinal(attempt, login);
               return null;
             });
@@ -365,9 +371,10 @@ public final class OrdinaryGameplayAdmissionOwner {
 
   /**
    * A fresh final owner read, a still OPEN issuer and an ACTIVE Account lineage are required on
-   * every use. Once admitted, final canonical-session continuity (not the initial LOGIN or short
-   * JOIN scope expiry) bounds the session; a started, finished or unreadable issuer cutoff and a
-   * revoked, stale or unreadable lineage refuse even on the same socket.
+   * every use. A player who stays connected may play for as long as these hold: neither the initial
+   * LOGIN, the short JOIN scope nor the resume window ends an admission in use. A started, finished
+   * or unreadable issuer cutoff and a revoked, stale or unreadable lineage refuse even on the same
+   * socket.
    */
   public VerifiedAdmission requireAdmitted(
       Admitted admitted,
@@ -385,14 +392,14 @@ public final class OrdinaryGameplayAdmissionOwner {
     if (!original.transitionId().equals(attempt.transitionId)
         || !original.finalSessionSha256().equals(actual.result().canonicalSessionSha256())
         || original.continuityExpiresAtMillis() != actual.result().continuityExpiresAtMillis()
-        || clock.millis() >= original.continuityExpiresAtMillis()
         || !actual.identity().equals(attempt.prepared.decision().candidate())) {
       throw unavailable();
     }
-    requireIssuerOpen(attempt.target, actual, original.continuityExpiresAtMillis());
+    requireIssuerOpen(attempt.target, actual);
     // Retained Game Session state cannot show an Account revocation, so ask Account every time.
+    long askedAt = System.nanoTime();
     leases.requireActiveOriginalNewLineage(original.lineage());
-    if (clock.millis() >= original.continuityExpiresAtMillis()) throw unavailable();
+    admitted.confirmedAtNanos = askedAt;
     requireBound(attempt, scope, joinRequestId, login, current);
     return new VerifiedAdmission(actual.identity(), original);
   }
@@ -404,10 +411,8 @@ public final class OrdinaryGameplayAdmissionOwner {
    */
   private void requireIssuerOpen(
       CanonicalPlayableTarget target,
-      CanonicalGameplayOriginalNewFinalAdmissionReadRepository.OrdinaryAdmissionRead actual,
-      long continuityExpiresAtMillis) {
-    long cutoff =
-        Math.min(Math.addExact(clock.millis(), ISSUER_READ_MILLIS), continuityExpiresAtMillis);
+      CanonicalGameplayOriginalNewFinalAdmissionReadRepository.OrdinaryAdmissionRead actual) {
+    long cutoff = Math.addExact(clock.millis(), ISSUER_READ_MILLIS);
     var open =
         owners
             .issuerBarrier(target)
@@ -682,6 +687,7 @@ public final class OrdinaryGameplayAdmissionOwner {
   public static final class Admitted {
     private final Attempt attempt;
     private final CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result;
+    private volatile long confirmedAtNanos;
 
     private Admitted(
         Attempt attempt,
@@ -690,9 +696,17 @@ public final class OrdinaryGameplayAdmissionOwner {
       this.result = result;
     }
 
+    public UUID transitionId() {
+      return result.transitionId();
+    }
+
     AdmittedSessions.Binding binding() {
       var decision = attempt.prepared.decision();
       return new AdmittedSessions.Binding(decision.candidate(), decision.bindingGeneration());
+    }
+
+    Placement place() {
+      return Objects.requireNonNull(attempt.prepared.place());
     }
 
     long observedRoom() {
@@ -713,6 +727,10 @@ public final class OrdinaryGameplayAdmissionOwner {
 
     long continuityExpiresAtMillis() {
       return result.continuityExpiresAtMillis();
+    }
+
+    long confirmedAtNanos() {
+      return confirmedAtNanos;
     }
   }
 

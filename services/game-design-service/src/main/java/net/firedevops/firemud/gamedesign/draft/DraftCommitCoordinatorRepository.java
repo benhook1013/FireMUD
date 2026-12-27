@@ -23,6 +23,8 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
+import net.firedevops.firemud.common.authoring.WorldHelpTopics;
+import net.firedevops.firemud.common.authoring.WorldThings;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
 import org.jooq.DSLContext;
@@ -54,6 +56,59 @@ public class DraftCommitCoordinatorRepository {
           .thenComparing(AppliedEpoch::scopeId);
 
   private final DSLContext dsl;
+
+  /** Keeps one reviewed part of this commit that belongs to Game Design. */
+  public void stagePart(DraftCommitBinding binding, String digest, byte[] canonical) {
+    var world = binding.world().orElseThrow();
+    if (digest.equals(world.topicsDigest())) {
+      insertPart("game_design_help_part", digest, canonical);
+      readTopics(binding);
+    } else if (digest.equals(world.thingsDigest())) {
+      insertPart("game_design_things_part", digest, canonical);
+      readThings(binding);
+    } else {
+      throw new IllegalArgumentException("The reviewed commit names no such part");
+    }
+  }
+
+  private void insertPart(String table, String digest, byte[] canonical) {
+    dsl.execute(
+        "INSERT INTO " + table + "(digest,content) VALUES (?,?) ON CONFLICT DO NOTHING",
+        digest,
+        canonical);
+  }
+
+  public WorldHelpTopics readTopics(DraftCommitBinding binding) {
+    if (binding.world().isEmpty()) return WorldHelpTopics.empty();
+    var world = binding.world().orElseThrow();
+    var result =
+        WorldHelpTopics.fromStored(
+            readPart("game_design_help_part", world.topicsDigest(), world.topicsBytes()));
+    if (!result.digest().equals(world.topicsDigest()))
+      throw new IllegalStateException("HELP part differs from reviewed digest");
+    return result;
+  }
+
+  public WorldThings readThings(DraftCommitBinding binding) {
+    if (binding.world().isEmpty()) return WorldThings.empty();
+    var world = binding.world().orElseThrow();
+    var result =
+        WorldThings.fromStored(
+            readPart("game_design_things_part", world.thingsDigest(), world.thingsBytes()));
+    if (!result.digest().equals(world.thingsDigest()))
+      throw new IllegalStateException("Things part differs from reviewed digest");
+    return result;
+  }
+
+  private byte[] readPart(String table, String digest, int length) {
+    byte[] bytes =
+        dsl.fetchSingle("SELECT content FROM " + table + " WHERE digest=?", digest)
+            .get(0, byte[].class);
+    if (bytes.length != length)
+      throw new IllegalStateException("Reviewed part differs from its declared size");
+    return bytes;
+  }
+
   private final GameDesignDraftTerminalOutcomeRepository terminalOutcomes;
 
   @SuppressFBWarnings(

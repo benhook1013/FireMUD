@@ -1,6 +1,7 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
 import static net.firedevops.firemud.worldmanagement.tenant.OrdinaryFirstWalkCluster.Ordered.ASSIGNED;
+import static net.firedevops.firemud.worldmanagement.tenant.OrdinaryFirstWalkCluster.Ordered.NAME_TAKEN;
 import static net.firedevops.firemud.worldmanagement.tenant.OrdinaryFirstWalkCluster.Ordered.PLAYER_NOT_ELIGIBLE;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.completeBinding;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.controlledSource;
@@ -39,16 +40,21 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -64,8 +70,13 @@ import net.firedevops.firemud.common.account.startsession.GrpcAccountInitialAdmi
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionSettlementClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionWorldParticipationSettlementClient;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
+import net.firedevops.firemud.common.authoring.WorldContent;
+import net.firedevops.firemud.common.authoring.WorldManifest;
+import net.firedevops.firemud.common.authoring.WorldThings;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorClient;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
@@ -91,8 +102,12 @@ import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceGrpcCodec;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.common.world.GrpcWorldOriginalStartSessionActivationTerminalReadClient;
 import net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminalReadClient;
+import net.firedevops.firemud.entitymanagement.items.RegionItemRepository;
+import net.firedevops.firemud.entitymanagement.items.RegionItemsRpc;
+import net.firedevops.firemud.entitymanagement.items.WorldItemSetup;
 import net.firedevops.firemud.gamedesign.v1.AuthoredWorldSourceReadServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.GameDesignServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.GameDesignStartSessionLaunchDescriptorServiceGrpc;
@@ -122,9 +137,15 @@ import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionCanonicalIni
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.Database;
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.PublishedWorld;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.transaction.TransactionExecution;
+import org.springframework.transaction.TransactionExecutionListener;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -144,6 +165,7 @@ import tools.jackson.databind.json.JsonMapper;
 class OrdinaryDevLaunchOwnerCrossServiceTest {
   private static final String NAMESPACE = OrdinaryFirstWalkLaunchRequest.NAMESPACE;
   private static final String ACCOUNT_SERVICE = "account-service";
+  private static final String ENTITY_SERVICE = "entity-management-service";
   private static final String GAME_DESIGN = "game-design-service";
   private static final String GAME_SESSION = "game-session-service";
   private static final String WORLD_SERVICE = "world-management-service";
@@ -329,6 +351,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     PARTICIPATION_TAKEN_BUT_WORLD_NEVER_PREPARED(
         "AcquireStartSessionWorldParticipation", true, false),
     WORLD_PREPARED_BUT_ACTIVATION_NEVER_RETAINED("PrepareCanonicalWorldInstance", true, false),
+    ITEMS_PLACED_BUT_ACTIVATION_NEVER_RETAINED("SetUpWorldItems", true, false),
     ACTIVATION_RETAINED_BUT_NEVER_PROTECTED(
         "AcquireOriginalStartSessionActivationProtection", false, true),
     ACTIVATION_PROTECTED_BUT_WORLD_NEVER_FINISHED(
@@ -349,7 +372,12 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
   @Test
   void launchResumesAfterALostReplyAtEveryRemoteStepAndAcrossRestarts() throws Exception {
     var channels = new LossyChannels();
-    try (var launch = new Composition(temporary, channels)) {
+    try (var launch =
+        new Composition(
+            temporary,
+            channels,
+            Duration.ofMinutes(5),
+            Optional.of(WorldContentFixture.regionalWithThings(100)))) {
       channels.loseFirstReplies();
       OrdinaryFirstWalkLaunchResult result = null;
       boolean restarted = false;
@@ -375,6 +403,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       assertThat(channels.lost).containsAll(REMOTE_STEPS);
       launch.assertCommitted(result);
       assertThat(launch.owner().continueRetained(launch.request)).isEqualTo(result);
+      // Asking Entity again placed nothing twice: a lamp, a stack of coins, a bag and a cloak.
+      assertThat(count(launch.entity, "entity_item_setup")).isOne();
+      assertThat(count(launch.entity, "entity_item")).isEqualTo(4L);
     }
   }
 
@@ -464,6 +495,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           "GetCompleteLaunchBinding",
           "ReadCurrentFirstWalkIssuerCohort",
           "PrepareCanonicalWorldInstance",
+          "ReadPublishedThings",
+          "ReadPreparedRooms",
+          "SetUpWorldItems",
           "ActivateOriginalStartSessionProtected",
           "AcquireCanonicalInitialAdmissionHold",
           "SettleCanonicalInitialAdmissionHold",
@@ -492,13 +526,51 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    *       completed tenant creation and initial Draft, which are fixtures.
    * </ul>
    *
+   * <p>The world is as large as a content file may make it, and a record that repeated it would be
+   * too large to send.
+   *
    * <p>The character is ordered through Account's real operator listener: the creator signs in, and
    * a separate account that has joined receives it.
    */
-  @Test
-  void aCharacterWalksToTheNextRoomAndIsStillThereAfterARestart() throws Exception {
-    try (var launch = new Composition(temporary, new LossyChannels())) {
-      var launched = launch.owner().launch(launch.claim, launch.request);
+  @ParameterizedTest
+  @ValueSource(ints = {100, 500, 2000})
+  void aCharacterWalksToTheNextRoomAndIsStillThereAfterARestart(int rooms) throws Exception {
+    var content = WorldContentFixture.regionalWithThings(rooms);
+    try (var launch =
+        new Composition(
+            temporary, new LossyChannels(), Duration.ofMinutes(5), Optional.of(content))) {
+      var binding = launch.published.captured().request().plan().binding();
+      assertThat(binding.world()).contains(content.manifest());
+      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part")))
+          .isEqualTo(content.manifest().parts().size());
+      launch.work.report("published", rooms);
+      verifyRegionRead(launch.world, binding);
+      OrdinaryFirstWalkLaunchResult launched;
+      try (var sample = new WorldContentFixture.Sample("launch", content)) {
+        launched = launch.owner().launch(launch.claim, launch.request);
+      }
+      launch.work.verify(content.manifest());
+      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("room_instance")))
+          .isEqualTo(rooms);
+      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("room_instance_exit")))
+          .isEqualTo(content.manifest().exits());
+      assertThat(
+              launch
+                  .world
+                  .dsl()
+                  .fetchSingle(
+                      """
+                      SELECT count(*) FROM room_instance a JOIN room_instance_exit x ON x.from_room_instance_record_id=a.id
+                      JOIN room_instance b ON x.to_room_instance_record_id=b.id
+                      WHERE x.direction='EAST' AND a.zone_instance_id<>b.zone_instance_id AND
+                      ((a.name=? AND b.name=? AND a.region_instance_id=b.region_instance_id)
+                      OR (a.name=? AND b.name='Room 2' AND a.region_instance_id<>b.region_instance_id))
+                      """,
+                      "Selected start",
+                      "Selected destination",
+                      "Selected destination")
+                  .get(0, Integer.class))
+          .isEqualTo(2);
       launch.assertCommitted(launched);
       launch.restartGameSession();
       launch.issuer.settleFirstWalkLaunch(launched);
@@ -510,40 +582,236 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         var order = UUID.randomUUID();
         // The creator can never play, and nobody else can before JOIN. Neither uses the order up.
         for (var refused : List.of(cluster.accounts().creator(), first)) {
-          assertThat(cluster.assign(order, refused.accountId())).isEqualTo(PLAYER_NOT_ELIGIBLE);
+          assertThat(cluster.assign(order, refused.accountId(), "Ash"))
+              .isEqualTo(PLAYER_NOT_ELIGIBLE);
         }
         String world;
         try (var player = cluster.connect()) {
           world = signIn(player, first);
           assertThat(player.type("JOIN " + world)).startsWith("OK");
-          assertThat(cluster.assign(order, first.accountId())).isEqualTo(ASSIGNED);
+          assertThat(cluster.assign(order, first.accountId(), "Ash")).isEqualTo(ASSIGNED);
           assertThat(player.type("PLAY " + world)).startsWith("OK");
-          assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
+          assertThat(player.type("LOOK"))
+              .contains(FIRST_ROOM, "EAST", "On the ground: ")
+              .contains("a brass lamp", "10 copper coins", "a canvas bag", "a wool cloak");
+          assertThat(player.type("GET LAMP")).startsWith("OK").contains("You pick up");
+          assertThat(player.type("GET 3 COINS")).contains("You pick up 3 copper coins.");
+          assertThat(player.type("LOOK"))
+              .contains("7 copper coins", "a canvas bag")
+              .doesNotContain("lamp");
           assertThat(player.type("MOVE NORTH")).startsWith("ERROR").contains("MOVE_NOT_APPLIED");
           assertThat(player.type("LOOK")).contains(FIRST_ROOM);
           assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
-          assertThat(player.type("LOOK")).contains(SECOND_ROOM);
+          assertThat(player.type("DROP COIN")).contains("You drop a copper coin.");
+          assertThat(player.type("LOOK")).contains(SECOND_ROOM, "On the ground: a copper coin");
+          if (rooms == 2000)
+            assertThat(tablesHoldingTheWorld())
+                .containsExactly("room", "room_instance", "world_draft_part");
           assertThat(cluster.numericTickInstances()).isZero();
           cluster.restartGameSession();
         }
+        var second = cluster.accounts().player(PASSWORD);
         // A clean restart releases the old grant. A retry loop would hide a leaked lease.
         try (var returning = cluster.connect()) {
           signIn(returning, first);
           assertThat(returning.type("JOIN " + world)).startsWith("OK");
           assertThat(returning.type("PLAY " + world)).startsWith("OK");
-          assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
-          var second = cluster.accounts().player(PASSWORD);
-          try (var other = playing(cluster, second, world, true)) {
+          assertThat(returning.type("LOOK")).contains(SECOND_ROOM, "On the ground: a copper coin");
+          assertThat(returning.type("INVENTORY"))
+              .contains("You are carrying", "a brass lamp", "2 copper coins");
+          try (var other = playing(cluster, second, world, "Bryn")) {
             assertThat(other.type("LOOK")).contains(FIRST_ROOM);
             assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
           }
           assertThat(returning.type("LOGOUT")).startsWith("OK");
         }
-        try (var returning = playing(cluster, first, world, false)) {
+        // Leaving together must not refuse either player.
+        for (int round = 0; round < 3; round++) {
+          try (var one = playing(cluster, first, world, null);
+              var two = playing(cluster, second, world, null);
+              var leaving = Executors.newFixedThreadPool(2)) {
+            assertThat(one.type("LOOK")).contains(SECOND_ROOM);
+            assertThat(two.type("LOOK")).contains(FIRST_ROOM);
+            var answers =
+                leaving.invokeAll(
+                    List.<Callable<String>>of(() -> one.type("LOGOUT"), () -> two.type("LOGOUT")));
+            for (var answer : answers) assertThat(answer.get()).startsWith("OK");
+          }
+        }
+        try (var returning = playing(cluster, first, world, null)) {
           assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
         }
       }
     }
+  }
+
+  /**
+   * Count work inside the real owner transactions, including triggers and index-only scans. Each
+   * size gets the same allowance per place and a fixed allowance for the operation. A nested scan
+   * of every previous row per place will exceed it regardless of machine speed.
+   */
+  private static final class WorldWork implements TransactionExecutionListener {
+    private record Sample(long writes, long reads) {}
+
+    private final Database database;
+    private final Map<TransactionExecution, Map<String, Sample>> baselines =
+        new ConcurrentHashMap<>();
+    private final Map<String, Long> reads = new ConcurrentHashMap<>();
+    private final Map<String, Long> writes = new ConcurrentHashMap<>();
+
+    WorldWork(Database database) {
+      this.database = database;
+    }
+
+    @Override
+    public void afterBegin(TransactionExecution transaction, Throwable failure) {
+      // A pooled backend can still have unflushed counts from the previous transaction.
+      if (failure == null) baselines.put(transaction, sample());
+    }
+
+    @Override
+    public void afterRollback(TransactionExecution transaction, Throwable failure) {
+      baselines.remove(transaction);
+    }
+
+    @Override
+    public void beforeCommit(TransactionExecution transaction) {
+      var start = baselines.remove(transaction);
+      sample()
+          .forEach((table, end) -> {
+            reads.merge(table, end.reads() - start.get(table).reads(), Long::sum);
+            writes.merge(table, end.writes() - start.get(table).writes(), Long::sum);
+          });
+    }
+
+    private Map<String, Sample> sample() {
+      var result = new java.util.HashMap<String, Sample>();
+      for (var row :
+          database
+              .dsl()
+              .fetch(
+                  """
+                  SELECT relname, n_tup_ins, seq_tup_read + idx_tup_fetch +
+                      (SELECT coalesce(sum(pg_stat_get_xact_tuples_returned(indexrelid)), 0)
+                       FROM pg_index WHERE indrelid = s.relid) AS reads
+                  FROM pg_stat_xact_user_tables s
+                  WHERE schemaname = current_schema() AND relname IN (
+                      'room', 'room_exit', 'world_design_aggregate_epoch',
+                      'world_authored_topology_identity', 'world_region_draft_execution_manifest',
+                      'world_draft_part_place', 'world_draft_part_transition', 'world_draft_part_activation',
+                      'world_canonical_frozen_topology', 'room_instance', 'room_instance_exit',
+                      'world_canonical_instance_topology_identity',
+                      'world_canonical_instance_preparation_execution_manifest')
+                  """)) {
+        String table = row.get(0, String.class);
+        result.put(table, new Sample(row.get(1, Long.class), row.get(2, Long.class)));
+      }
+      return result;
+    }
+
+    void report(String phase, int rooms) {
+      System.out.printf(
+          "WORLD_READS %s rooms=%d %s%n", phase, rooms, new java.util.TreeMap<>(reads));
+    }
+
+    void verify(WorldManifest manifest) {
+      database.manager().getTransactionExecutionListeners().remove(this);
+      int rooms = manifest.rooms();
+      report("launched", rooms);
+      assertThat(writes)
+          .containsEntry("world_draft_part_place", (long) rooms + manifest.exits())
+          .containsEntry("world_draft_part_transition", 3L * (rooms + manifest.exits()))
+          .containsEntry("world_draft_part_activation", 1L)
+          .containsEntry("room", (long) rooms)
+          .containsEntry("room_exit", (long) manifest.exits())
+          .containsEntry("world_canonical_frozen_topology", 1L)
+          .containsEntry("room_instance", (long) rooms)
+          .containsEntry("room_instance_exit", (long) manifest.exits());
+      long places = (long) rooms + manifest.exits() + manifest.zones();
+      assertThat(reads.get("room")).isGreaterThanOrEqualTo((long) rooms);
+      assertThat(reads.values().stream().mapToLong(Long::longValue).sum())
+          .as("World heap and index rows read for %s places: %s", places, reads)
+          .isLessThanOrEqualTo(5000L + 256L * places);
+    }
+  }
+
+  /** Observe the actual SQL result sets, including any unwanted read before filtering. */
+  private static void verifyRegionRead(Database database, DraftCommitBinding binding) {
+    var reads = new ArrayList<String>();
+    var listener =
+        new org.jooq.ExecuteListener() {
+          private static final long serialVersionUID = 1L;
+
+          @Override
+          public void recordEnd(org.jooq.ExecuteContext ctx) {
+            if (ctx.record() != null && ctx.record().field("content") != null)
+              reads.add(DevOperatorAction.sha256(ctx.record().get("content", byte[].class)));
+          }
+        };
+    var dsl = org.jooq.impl.DSL.using(database.dsl().configuration().deriveAppending(listener));
+    var destinations = new ArrayList<String>();
+    new WorldDraftParts(dsl)
+        .readRegion(
+            binding,
+            "north",
+            (ref, part) -> {
+              if (part.rooms().containsKey("r-1")) {
+                var destination = part.rooms().get("r-1").exits().get("east");
+                destinations.add(destination.region() + "/" + destination.room());
+              }
+            });
+    assertThat(destinations).containsExactly("south/r-2");
+    assertThat(reads)
+        .containsExactlyElementsOf(
+            binding.world().orElseThrow().parts().stream()
+                .filter(p -> p.region().equals("north"))
+                .map(p -> p.digest())
+                .toList());
+  }
+
+  /** Retain the original large-value check and independently bound the actual stored byte count. */
+  private static List<String> tablesHoldingTheWorld() throws Exception {
+    var tables = new ArrayList<String>();
+    for (var postgres : List.of(WORLD, GS, ACCOUNT)) {
+      try (var connection =
+              DriverManager.getConnection(
+                  postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+          var columns =
+              connection
+                  .createStatement()
+                  .executeQuery(
+                      "SELECT format('%I.%I', table_schema, table_name) AS place, table_name,"
+                          + " quote_ident(column_name) AS value, data_type FROM"
+                          + " information_schema.columns JOIN information_schema.tables USING"
+                          + " (table_schema, table_name) WHERE table_type = 'BASE TABLE' AND"
+                          + " data_type IN ('text', 'character varying', 'bytea', 'json', 'jsonb')"
+                          + " AND table_schema NOT IN ('pg_catalog', 'information_schema') AND"
+                          + " table_name NOT LIKE '%_runtime_family_catalog_epoch'")) {
+        while (columns.next()) {
+          boolean bytes = "bytea".equals(columns.getString("data_type"));
+          String value = columns.getString("value") + (bytes ? "" : "::text");
+          // One value never holds the world, and a copy split over many values still shows a
+          // room's own text. Encoded copies would need far more than one value may hold.
+          try (var held =
+              connection
+                  .createStatement()
+                  .executeQuery(
+                      "SELECT max(octet_length(%1$s)), count(*) FILTER (WHERE position(%2$s in %1$s) > 0) FROM %3$s"
+                          .formatted(
+                              value,
+                              bytes ? "'Meadows '::bytea" : "'Meadows '",
+                              columns.getString("place")))) {
+            held.next();
+            String table = columns.getString("table_name");
+            if (held.getLong(2) > 0) tables.add(table);
+            assertThat(held.getLong(1))
+                .as("%s.%s", columns.getString("place"), columns.getString("value"))
+                .isLessThanOrEqualTo(262144L);
+          }
+        }
+      }
+    }
+    return tables.stream().distinct().sorted().toList();
   }
 
   /**
@@ -567,7 +835,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         try (var browser = cluster.browser(account, PASSWORD)) {
           world = browser.world();
           browser.join();
-          assertThat(cluster.assign(UUID.randomUUID(), account.accountId())).isEqualTo(ASSIGNED);
+          assertThat(cluster.assign(UUID.randomUUID(), account.accountId(), "Ash"))
+              .isEqualTo(ASSIGNED);
           var cookie = browser.connectCookie();
           try (var player = browser.open(cookie)) {
             // At once, because a token that has also expired is refused as expired.
@@ -583,9 +852,119 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           }
           browser.logOut();
         }
-        try (var telnet = playing(cluster, account, world, false)) {
+        try (var telnet = playing(cluster, account, world, null)) {
           assertThat(telnet.type("LOOK")).contains(SECOND_ROOM);
         }
+      }
+    }
+  }
+
+  /**
+   * Three players in the same launched world: two over Telnet's listener and one in a browser. The
+   * things they share come from the world's content file.
+   */
+  @Test
+  @ExtendWith(OutputCaptureExtension.class)
+  void threePlayersTalkAndShareThingsAlsoAcrossRestarts(CapturedOutput logs) throws Exception {
+    try (var launch =
+        new Composition(
+            temporary,
+            new LossyChannels(),
+            Duration.ofMinutes(5),
+            Optional.of(WorldContentFixture.regionalWithThings(100)))) {
+      var launched = launch.owner().launch(launch.claim, launch.request);
+      launch.assertCommitted(launched);
+      launch.restartGameSession();
+      launch.issuer.settleFirstWalkLaunch(launched);
+      try (var cluster = launch.cluster()) {
+        cluster.answerForGameDesign(launch.gameDesignAnswers.services());
+        cluster.withBrowser().start();
+        cluster.openIssuer();
+        String world;
+        var accounts = new ArrayList<Player>();
+        for (var name : List.of("Ash", "Bryn", "Cyd")) {
+          var account = cluster.accounts().player(PASSWORD);
+          accounts.add(account);
+          joined(cluster, account).close();
+          assertThat(cluster.assign(UUID.randomUUID(), account.accountId(), name))
+              .isEqualTo(ASSIGNED);
+        }
+        try (var page = cluster.browser(accounts.get(1), PASSWORD)) {
+          world = page.world();
+        }
+        Callable<OrdinaryFirstWalkCluster.Connection> ashOverTelnet =
+            () -> joined(cluster, accounts.get(0));
+        try (var ash = new OrdinaryFirstWalkPlayer("Ash", world, ashOverTelnet);
+            var bryn =
+                new OrdinaryFirstWalkPlayer(
+                    "Bryn", world, () -> inBrowser(cluster, accounts.get(1)));
+            var cyd =
+                new OrdinaryFirstWalkPlayer("Cyd", world, () -> joined(cluster, accounts.get(2)));
+            var ashAgain = new OrdinaryFirstWalkPlayer("Ash again", world, ashOverTelnet)) {
+          try {
+            var walk = new OrdinaryFirstWalkThings(ash, bryn, cyd);
+            for (var player : List.of(ash, bryn, cyd)) player.enter();
+            for (var player : List.of(ash, bryn, cyd)) player.forget();
+            walk.walk();
+            cluster.stopEntity();
+            walk.refuseUnsealedItem();
+            cluster.startEntity();
+            walk.whileCoinsMove(() -> {
+              cluster.restartGameSession();
+              return null;
+            });
+            walk.enterAgain();
+            walk.countTheCoins();
+            walk.whileCoinsMove(() -> {
+              cluster.stopEntity();
+              walk.typeWhileEntityIsAway();
+              TimeUnit.SECONDS.sleep(10);
+              cluster.startEntity();
+              return null;
+            });
+            walk.entityIsBack();
+            walk.countTheCoins();
+            walk.playFromAnotherConnection(ashAgain);
+            ashAgain.type("LOGOUT");
+            ashAgain.reads("Logged out");
+            OrdinaryFirstWalkTelnet.returnThroughProxy(
+                temporary, accounts.get(0).email(), PASSWORD, world, bryn);
+            OrdinaryFirstWalkThings.requireNothingLostOrMade(launch.entity.dsl());
+          } finally {
+            var transcripts = Path.of("build/reports/launched-things-walk");
+            for (var player : List.of(ash, bryn, cyd, ashAgain)) player.save(transcripts);
+          }
+        }
+      }
+    }
+    assertThat(logs.getAll().lines()).anyMatch(line -> line.contains("GameSessionService"));
+    assertThat(logs.getAll().lines().filter(OrdinaryFirstWalkThings.SPOKEN.asPredicate()))
+        .as("speech in a log")
+        .isEmpty();
+  }
+
+  private static OrdinaryFirstWalkCluster.Connection joined(
+      OrdinaryFirstWalkCluster cluster, Player account) throws Exception {
+    var player = cluster.connect();
+    try {
+      assertThat(player.type("JOIN " + signIn(player, account))).startsWith("OK");
+      return player;
+    } catch (Throwable failure) {
+      player.close();
+      throw failure;
+    }
+  }
+
+  private static OrdinaryFirstWalkCluster.Connection inBrowser(
+      OrdinaryFirstWalkCluster cluster, Player account) throws Exception {
+    try (var page = cluster.browser(account, PASSWORD)) {
+      var player = page.open(page.connectCookie());
+      try {
+        assertThat(player.type("LOGIN")).startsWith("OK");
+        return player;
+      } catch (Throwable failure) {
+        player.close();
+        throw failure;
       }
     }
   }
@@ -594,7 +973,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    * Signs in and plays again until the region has passed from the stopped process to the new one.
    */
   private static OrdinaryFirstWalkCluster.Connection playing(
-      OrdinaryFirstWalkCluster cluster, Player account, String world, boolean needsCharacter)
+      OrdinaryFirstWalkCluster cluster, Player account, String world, String newCharacter)
       throws Exception {
     long end = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
     while (true) {
@@ -603,9 +982,12 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       try {
         signIn(player, account);
         assertThat(player.type("JOIN " + world)).startsWith("OK");
-        if (needsCharacter) {
-          assertThat(cluster.assign(UUID.randomUUID(), account.accountId())).isEqualTo(ASSIGNED);
-          needsCharacter = false;
+        if (newCharacter != null) {
+          var order = UUID.randomUUID();
+          // The first player's name is taken however it is written; that doesn't use the order up.
+          assertThat(cluster.assign(order, account.accountId(), "aSH")).isEqualTo(NAME_TAKEN);
+          assertThat(cluster.assign(order, account.accountId(), newCharacter)).isEqualTo(ASSIGNED);
+          newCharacter = null;
         }
         answer = player.type("PLAY " + world);
         if (answer.startsWith("OK")) return player;
@@ -640,7 +1022,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     private final LossyChannels channels;
     private final LoopbackMtlsTestPki.Pki pki;
     private final Database world;
+    private final WorldWork work;
     private final Database gameSession;
+    private final Database entity;
     private final AccountControlUiOriginalOrderFixture account;
     private final AccountOriginalStartSessionAuthorizationProofFixture issuer;
     private final Duration attemptLifetime;
@@ -657,8 +1041,17 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       this(directory, channels, Duration.ofMinutes(5));
     }
 
-    /** {@code attemptLifetime} bounds Account's authorization and Game Session's original lease. */
     private Composition(Path directory, LossyChannels channels, Duration attemptLifetime)
+        throws Exception {
+      this(directory, channels, attemptLifetime, Optional.empty());
+    }
+
+    /** {@code attemptLifetime} bounds Account's authorization and Game Session's original lease. */
+    private Composition(
+        Path directory,
+        LossyChannels channels,
+        Duration attemptLifetime,
+        Optional<WorldContent> further)
         throws Exception {
       this.attemptLifetime = attemptLifetime;
       this.directory = directory;
@@ -667,7 +1060,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         pki =
             LoopbackMtlsTestPki.createInProcess(
                 "Ordinary launch test CA",
-                List.of(ACCOUNT_SERVICE, GAME_DESIGN, GAME_SESSION, WORLD_SERVICE).stream()
+                List.of(ACCOUNT_SERVICE, GAME_DESIGN, GAME_SESSION, WORLD_SERVICE, ENTITY_SERVICE)
+                    .stream()
                     .flatMap(service ->
                         List.of(
                             new IdentitySpec(service + "-server", uri(service), true),
@@ -689,11 +1083,15 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                     creation,
                     true));
         world = open(database(WORLD, WORLD_SERVICE, true, true));
+        work = new WorldWork(world);
+        if (further.isPresent()) world.manager().addListener(work);
         gameSession = open(database(GS, GAME_SESSION, true));
+        entity = open(database(WORLD, ENTITY_SERVICE, true));
         issuer =
             new AccountOriginalStartSessionAuthorizationProofFixture(
                 account, directory.resolve("issuer"), NAMESPACE, attemptLifetime);
-        published = publishWorld(world, issuer.creatorAccountId(), source, "PRESEEDED_ONLY");
+        published =
+            publishWorld(world, issuer.creatorAccountId(), source, "PRESEEDED_ONLY", further);
         var set = published.publishedSet();
         request =
             new OrdinaryFirstWalkLaunchRequest(
@@ -718,13 +1116,34 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         var accountAuthority = new ServiceEndpointsProperties();
         var worldRuntime = new ServiceEndpointsProperties();
         var worldRegistration = new ServiceEndpointsProperties();
+        var items = new ServiceEndpointsProperties();
+        items.setEntityManagementService(
+            "localhost:"
+                + start(
+                        server(
+                            ENTITY_SERVICE,
+                            0,
+                            RegionItemsRpc.bind(
+                                entity.dsl(),
+                                new RegionItemRepository(entity.dsl(), entity.manager(), 100, 200),
+                                new WorldItemSetup(entity.dsl(), entity.manager(), 200))))
+                    .getPort());
         endpoints =
             new OrdinaryDevLaunchOwnerManualFactory.Endpoints(
-                gameDesign, worldRuntime, worldRegistration, accountProtections, accountAuthority);
+                gameDesign,
+                worldRuntime,
+                worldRegistration,
+                accountProtections,
+                accountAuthority,
+                items);
         int worldPort = freePort();
         worldRuntime.setWorldManagementService("localhost:" + worldPort);
 
-        gameDesignAnswers = new ControlledGameDesign(published, creation);
+        gameDesignAnswers =
+            new ControlledGameDesign(
+                published,
+                creation,
+                further.map(WorldContent::things).orElseGet(WorldThings::empty));
         gameDesign.setGameDesignService(
             "localhost:" + start(server(GAME_DESIGN, 0, gameDesignAnswers.services())).getPort());
         accountAuthority.setAccountService(
@@ -800,6 +1219,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           directory.resolve("c"),
           world,
           gameSession,
+          entity,
           WORLD,
           GS,
           ACCOUNT,
@@ -1245,7 +1665,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
   }
 
   /** Controlled Game Design answers for one published world, over its real wire contracts. */
-  private record ControlledGameDesign(PublishedWorld world, FreshTenantCreationEvidence creation) {
+  private record ControlledGameDesign(
+      PublishedWorld world, FreshTenantCreationEvidence creation, WorldThings things) {
     private List<ServerServiceDefinition> services() {
       return List.of(
           ServerServiceDefinition.builder(AuthoredWorldSourceReadServiceGrpc.SERVICE_NAME)
@@ -1282,6 +1703,11 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                   answer(wire ->
                       PublishedRealmEntryPolicyReadGrpcCodec.toResponse(
                           PublishedRealmEntryPolicyReadGrpcCodec.fromRequest(wire), policies())))
+              .addMethod(
+                  PublishedRealmEntryPolicyServiceGrpc.getReadPublishedThingsMethod(),
+                  answer(wire ->
+                      PublishedRealmEntryPolicyReadGrpcCodec.toResponse(
+                          PublishedRealmEntryPolicyReadGrpcCodec.fromRequest(wire), things)))
               .build(),
           ServerServiceDefinition.builder(
                   GameDesignStartSessionTemplateAssociationReadServiceGrpc.SERVICE_NAME)

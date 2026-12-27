@@ -28,16 +28,43 @@ for conventions on schema evolution and error handling. See each service's
     - [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse)
     - [AccountGameplayAdmissionOriginalAckReceiptEvidence](#account-v1-AccountGameplayAdmissionOriginalAckReceiptEvidence)
     - [AcquireGameplayAdmissionLeaseRequest](#account-v1-AcquireGameplayAdmissionLeaseRequest)
+    - [CheckOriginalNewGameplayLineagesRequest](#account-v1-CheckOriginalNewGameplayLineagesRequest)
+    - [CheckOriginalNewGameplayLineagesResponse](#account-v1-CheckOriginalNewGameplayLineagesResponse)
     - [ConfirmOriginalNewGameplayAdmissionRequest](#account-v1-ConfirmOriginalNewGameplayAdmissionRequest)
     - [FinalizeGameplayAdmissionLeaseRequest](#account-v1-FinalizeGameplayAdmissionLeaseRequest)
     - [IssueOriginalNewGameplayCredentialRequest](#account-v1-IssueOriginalNewGameplayCredentialRequest)
     - [OriginalNewAdmissionConfirmationResponse](#account-v1-OriginalNewAdmissionConfirmationResponse)
     - [OriginalNewGameplayCredentialResult](#account-v1-OriginalNewGameplayCredentialResult)
+    - [OriginalNewGameplayLineageIdentity](#account-v1-OriginalNewGameplayLineageIdentity)
+    - [ReadActiveOriginalNewGameplayLineageRequest](#account-v1-ReadActiveOriginalNewGameplayLineageRequest)
+    - [ReadActiveOriginalNewGameplayLineageResponse](#account-v1-ReadActiveOriginalNewGameplayLineageResponse)
     - [ReadGameplayAdmissionLeaseRequest](#account-v1-ReadGameplayAdmissionLeaseRequest)
+    - [SettleExpiredGameplayAdmissionLeaseRequest](#account-v1-SettleExpiredGameplayAdmissionLeaseRequest)
+    - [SettleExpiredGameplayAdmissionLeaseResponse](#account-v1-SettleExpiredGameplayAdmissionLeaseResponse)
+    - [WatchAuthorityChangesRequest](#account-v1-WatchAuthorityChangesRequest)
+    - [WatchAuthorityChangesResponse](#account-v1-WatchAuthorityChangesResponse)
 
     - [AccountGameplayAdmissionLeaseState](#account-v1-AccountGameplayAdmissionLeaseState)
+    - [WatchAuthorityChangesResponse.Kind](#account-v1-WatchAuthorityChangesResponse-Kind)
 
     - [AccountGameplayAdmissionLeaseService](#account-v1-AccountGameplayAdmissionLeaseService)
+
+- [account/v1/account_issuer_authority_source.proto](#account_v1_account_issuer_authority_source-proto)
+    - [AccountIssuerAuthoritySourceSnapshot](#account-v1-AccountIssuerAuthoritySourceSnapshot)
+    - [ExactIssuerAuthorityEventReadback](#account-v1-ExactIssuerAuthorityEventReadback)
+    - [ReadCurrentIssuerAuthoritySourceRequest](#account-v1-ReadCurrentIssuerAuthoritySourceRequest)
+    - [ReadExactIssuerAuthorityEventRequest](#account-v1-ReadExactIssuerAuthorityEventRequest)
+
+    - [AccountIssuerAuthoritySourceService](#account-v1-AccountIssuerAuthoritySourceService)
+
+- [account/v1/account_public_jwks_read.proto](#account_v1_account_public_jwks_read-proto)
+    - [AccountPublicJwksSourceIdentity](#account-v1-AccountPublicJwksSourceIdentity)
+    - [GetCurrentAccountPublicJwksRequest](#account-v1-GetCurrentAccountPublicJwksRequest)
+    - [GetCurrentAccountPublicJwksResponse](#account-v1-GetCurrentAccountPublicJwksResponse)
+
+    - [GetCurrentAccountPublicJwksResponse.Disposition](#account-v1-GetCurrentAccountPublicJwksResponse-Disposition)
+
+    - [AccountPublicJwksReadService](#account-v1-AccountPublicJwksReadService)
 
 - [account/v1/account_service.proto](#account_v1_account_service-proto)
     - [AuthenticateRequest](#account-v1-AuthenticateRequest)
@@ -52,6 +79,7 @@ for conventions on schema evolution and error handling. See each service's
     - [ExportAccountResponse](#account-v1-ExportAccountResponse)
     - [ExportTenantDataRequest](#account-v1-ExportTenantDataRequest)
     - [ExportTenantDataResponse](#account-v1-ExportTenantDataResponse)
+    - [FirstPartyConnectLogin](#account-v1-FirstPartyConnectLogin)
     - [GameplayLoginSourceContext](#account-v1-GameplayLoginSourceContext)
     - [GetProfileRequest](#account-v1-GetProfileRequest)
     - [GetProfileResponse](#account-v1-GetProfileResponse)
@@ -103,6 +131,15 @@ for conventions on schema evolution and error handling. See each service's
 
     - [AccountActorStagingEligibilityService](#account-v1-AccountActorStagingEligibilityService)
 
+- [account/v1/browser_sign_in.proto](#account_v1_browser_sign_in-proto)
+    - [BrowserBootstrap](#account-v1-BrowserBootstrap)
+    - [IssuePlayerBootstrapRequest](#account-v1-IssuePlayerBootstrapRequest)
+    - [IssuePlayerBootstrapResponse](#account-v1-IssuePlayerBootstrapResponse)
+
+    - [BrowserSignInRefusal](#account-v1-BrowserSignInRefusal)
+
+    - [AccountBrowserSignInService](#account-v1-AccountBrowserSignInService)
+
 - [account/v1/character_create_source_service.proto](#account_v1_character_create_source_service-proto)
     - [ReadOriginalCharacterCreateProtectionRequest](#account-v1-ReadOriginalCharacterCreateProtectionRequest)
     - [ReadOriginalCharacterCreateProtectionResponse](#account-v1-ReadOriginalCharacterCreateProtectionResponse)
@@ -111,6 +148,54 @@ for conventions on schema evolution and error handling. See each service's
 
     - [CharacterCreateSourceService](#account-v1-CharacterCreateSourceService)
 
+- [account/v1/control_ui_authentication.proto](#account_v1_control_ui_authentication-proto)
+    - [AuthLoginRequest](#account-v1-AuthLoginRequest)
+    - [AuthLoginResponse](#account-v1-AuthLoginResponse)
+
+    - [AccountControlUiAuthLoginStatus](#account-v1-AccountControlUiAuthLoginStatus)
+    - [AccountControlUiCredentialTransportClass](#account-v1-AccountControlUiCredentialTransportClass)
+
+    - [AccountControlUiAuthenticationService](#account-v1-AccountControlUiAuthenticationService)
+
+- [account/v1/dev_human_authoring_operator.proto](#account_v1_dev_human_authoring_operator-proto)
+    - [DevHumanAcceptCreatorTermsRequest](#account-v1-DevHumanAcceptCreatorTermsRequest)
+    - [DevHumanAcceptCreatorTermsResponse](#account-v1-DevHumanAcceptCreatorTermsResponse)
+    - [DevHumanAssignPreseededRequest](#account-v1-DevHumanAssignPreseededRequest)
+    - [DevHumanAssignPreseededResponse](#account-v1-DevHumanAssignPreseededResponse)
+    - [DevHumanClaimFirstWalkLaunchRequest](#account-v1-DevHumanClaimFirstWalkLaunchRequest)
+    - [DevHumanClaimFirstWalkLaunchResponse](#account-v1-DevHumanClaimFirstWalkLaunchResponse)
+    - [DevHumanCommitReviewedDraftRequest](#account-v1-DevHumanCommitReviewedDraftRequest)
+    - [DevHumanCommitReviewedDraftResponse](#account-v1-DevHumanCommitReviewedDraftResponse)
+    - [DevHumanDeliverInitialDraftSourceRequest](#account-v1-DevHumanDeliverInitialDraftSourceRequest)
+    - [DevHumanDeliverInitialDraftSourceResponse](#account-v1-DevHumanDeliverInitialDraftSourceResponse)
+    - [DevHumanInitialDraftRequest](#account-v1-DevHumanInitialDraftRequest)
+    - [DevHumanInitialDraftResponse](#account-v1-DevHumanInitialDraftResponse)
+    - [DevHumanPrepareReviewedDraftRequest](#account-v1-DevHumanPrepareReviewedDraftRequest)
+    - [DevHumanPrepareReviewedDraftResponse](#account-v1-DevHumanPrepareReviewedDraftResponse)
+    - [DevHumanPrimary](#account-v1-DevHumanPrimary)
+    - [DevHumanPublishCommittedDraftRequest](#account-v1-DevHumanPublishCommittedDraftRequest)
+    - [DevHumanPublishCommittedDraftResponse](#account-v1-DevHumanPublishCommittedDraftResponse)
+    - [DevHumanReadCreatorTermsRequest](#account-v1-DevHumanReadCreatorTermsRequest)
+    - [DevHumanReadCreatorTermsResponse](#account-v1-DevHumanReadCreatorTermsResponse)
+    - [DevHumanReadPreseededReceiptRequest](#account-v1-DevHumanReadPreseededReceiptRequest)
+    - [DevHumanRegisterHumanRequest](#account-v1-DevHumanRegisterHumanRequest)
+    - [DevHumanRegisterHumanResponse](#account-v1-DevHumanRegisterHumanResponse)
+    - [DevHumanTenantRequest](#account-v1-DevHumanTenantRequest)
+    - [DevHumanTenantResponse](#account-v1-DevHumanTenantResponse)
+
+    - [DevHumanAssignPreseededResponse.Refusal](#account-v1-DevHumanAssignPreseededResponse-Refusal)
+    - [DevHumanInitialDraftResponse.Refusal](#account-v1-DevHumanInitialDraftResponse-Refusal)
+
+    - [DevHumanAuthoringOperatorService](#account-v1-DevHumanAuthoringOperatorService)
+
+- [account/v1/dev_operator_custody.proto](#account_v1_dev_operator_custody-proto)
+    - [DevOperatorCustodyRequest](#account-v1-DevOperatorCustodyRequest)
+    - [DevOperatorCustodyResponse](#account-v1-DevOperatorCustodyResponse)
+    - [ReadPreseededOperationRequest](#account-v1-ReadPreseededOperationRequest)
+    - [ReadPreseededOperationResponse](#account-v1-ReadPreseededOperationResponse)
+
+    - [DevOperatorCustodyService](#account-v1-DevOperatorCustodyService)
+
 - [account/v1/draft_commit_order_service.proto](#account_v1_draft_commit_order_service-proto)
     - [ReadHeldOriginalCommitOrderRequest](#account-v1-ReadHeldOriginalCommitOrderRequest)
     - [ReadHeldOriginalCommitOrderResponse](#account-v1-ReadHeldOriginalCommitOrderResponse)
@@ -118,6 +203,14 @@ for conventions on schema evolution and error handling. See each service's
     - [HeldOriginalCommitOrderStatus](#account-v1-HeldOriginalCommitOrderStatus)
 
     - [AccountDraftCommitOrderReadService](#account-v1-AccountDraftCommitOrderReadService)
+
+- [account/v1/first_walk_launch_authorization.proto](#account_v1_first_walk_launch_authorization-proto)
+    - [AuthorizeFirstWalkLaunchRequest](#account-v1-AuthorizeFirstWalkLaunchRequest)
+    - [AuthorizeFirstWalkLaunchResponse](#account-v1-AuthorizeFirstWalkLaunchResponse)
+    - [SettleFirstWalkLaunchRequest](#account-v1-SettleFirstWalkLaunchRequest)
+    - [SettleFirstWalkLaunchResponse](#account-v1-SettleFirstWalkLaunchResponse)
+
+    - [FirstWalkLaunchAuthorizationService](#account-v1-FirstWalkLaunchAuthorizationService)
 
 - [account/v1/game_logic_intake_authorization.proto](#account_v1_game_logic_intake_authorization-proto)
     - [ReadHeldGameLogicIntakeAuthorizationRequest](#account-v1-ReadHeldGameLogicIntakeAuthorizationRequest)
@@ -154,12 +247,15 @@ for conventions on schema evolution and error handling. See each service's
     - [GetCurrentReadinessReceiverMetadataResponse](#account-v1-GetCurrentReadinessReceiverMetadataResponse)
     - [ReadinessProbeCoordinates](#account-v1-ReadinessProbeCoordinates)
     - [ReadinessReceiverLocalIdentity](#account-v1-ReadinessReceiverLocalIdentity)
+    - [ReceiveOwnPodReadinessProbeRequest](#account-v1-ReceiveOwnPodReadinessProbeRequest)
+    - [ReceiveOwnPodReadinessProbeResponse](#account-v1-ReceiveOwnPodReadinessProbeResponse)
 
     - [GetCurrentReadinessProbeOwnerResponse.ProbeState](#account-v1-GetCurrentReadinessProbeOwnerResponse-ProbeState)
     - [ReadinessProbeCoordinates.ExpectedActiveState](#account-v1-ReadinessProbeCoordinates-ExpectedActiveState)
     - [ReadinessProbeCoordinates.ExpectedOutcome](#account-v1-ReadinessProbeCoordinates-ExpectedOutcome)
     - [ReadinessProbeCoordinates.ProbeKind](#account-v1-ReadinessProbeCoordinates-ProbeKind)
 
+    - [AccountFixtureJwtReadinessReceiverService](#account-v1-AccountFixtureJwtReadinessReceiverService)
     - [AccountJwtReadinessProbeOwnerService](#account-v1-AccountJwtReadinessProbeOwnerService)
 
 - [account/v1/jwt_signer_materialization.proto](#account_v1_jwt_signer_materialization-proto)
@@ -206,6 +302,14 @@ for conventions on schema evolution and error handling. See each service's
     - [RefundPaymentResponse](#account-v1-RefundPaymentResponse)
 
     - [PaymentService](#account-v1-PaymentService)
+
+- [account/v1/player_admission_entitlement_read.proto](#account_v1_player_admission_entitlement_read-proto)
+    - [PlayerAdmissionEntitlementReadResponseBinding](#account-v1-PlayerAdmissionEntitlementReadResponseBinding)
+    - [PlayerAdmissionEntitlementReadSelectors](#account-v1-PlayerAdmissionEntitlementReadSelectors)
+    - [ReadPlayerAdmissionEntitlementRequest](#account-v1-ReadPlayerAdmissionEntitlementRequest)
+    - [ReadPlayerAdmissionEntitlementResponse](#account-v1-ReadPlayerAdmissionEntitlementResponse)
+
+    - [AccountPlayerAdmissionEntitlementReadService](#account-v1-AccountPlayerAdmissionEntitlementReadService)
 
 - [account/v1/publication_authorization_service.proto](#account_v1_publication_authorization_service-proto)
     - [ReadHeldPublicationAuthorizationRequest](#account-v1-ReadHeldPublicationAuthorizationRequest)
@@ -283,6 +387,12 @@ for conventions on schema evolution and error handling. See each service's
 
     - [AccountStartSessionAdmissionProtectionService](#account-v1-AccountStartSessionAdmissionProtectionService)
 
+- [account/v1/start_session_admission_protection_settlement.proto](#account_v1_start_session_admission_protection_settlement-proto)
+    - [SettleOriginalStartSessionAdmissionProtectionRequest](#account-v1-SettleOriginalStartSessionAdmissionProtectionRequest)
+    - [SettleOriginalStartSessionAdmissionProtectionResponse](#account-v1-SettleOriginalStartSessionAdmissionProtectionResponse)
+
+    - [AccountStartSessionAdmissionProtectionSettlementService](#account-v1-AccountStartSessionAdmissionProtectionSettlementService)
+
 - [account/v1/start_session_operator_authorization.proto](#account_v1_start_session_operator_authorization-proto)
     - [AuthorityEvidenceBundleReference](#account-v1-AuthorityEvidenceBundleReference)
     - [IssueHumanOperatorAuthorizationReferenceRequest](#account-v1-IssueHumanOperatorAuthorizationReferenceRequest)
@@ -314,6 +424,32 @@ for conventions on schema evolution and error handling. See each service's
 
     - [AccountStartSessionWorldParticipationSettlementService](#account-v1-AccountStartSessionWorldParticipationSettlementService)
 
+- [account/v1/tenant_capacity_admission.proto](#account_v1_tenant_capacity_admission-proto)
+    - [CommitTenantCapacityAdmissionRequest](#account-v1-CommitTenantCapacityAdmissionRequest)
+    - [CommitTenantCapacityAdmissionResponse](#account-v1-CommitTenantCapacityAdmissionResponse)
+    - [RetireFinalizedTenantCapacityRequest](#account-v1-RetireFinalizedTenantCapacityRequest)
+    - [RetireFinalizedTenantCapacityResponse](#account-v1-RetireFinalizedTenantCapacityResponse)
+    - [TenantCapacityAdmissionAttempt](#account-v1-TenantCapacityAdmissionAttempt)
+    - [TenantCapacityAdmissionCommitment](#account-v1-TenantCapacityAdmissionCommitment)
+    - [TenantCapacityAdmissionRefusal](#account-v1-TenantCapacityAdmissionRefusal)
+    - [TenantCapacityPlayerContext](#account-v1-TenantCapacityPlayerContext)
+    - [TenantCapacityShape](#account-v1-TenantCapacityShape)
+    - [TenantCapacityWorldContext](#account-v1-TenantCapacityWorldContext)
+
+    - [TenantCapacityAdmissionRefusal.Code](#account-v1-TenantCapacityAdmissionRefusal-Code)
+
+- [account/v1/tenant_creation_authorization_service.proto](#account_v1_tenant_creation_authorization_service-proto)
+    - [ResolveCurrentTenantCreationAuthorizationRequest](#account-v1-ResolveCurrentTenantCreationAuthorizationRequest)
+    - [ResolveCurrentTenantCreationAuthorizationResponse](#account-v1-ResolveCurrentTenantCreationAuthorizationResponse)
+
+    - [TenantCreationCurrentAuthorizationReadService](#account-v1-TenantCreationCurrentAuthorizationReadService)
+
+- [account/v1/tenant_operation_entitlement_read.proto](#account_v1_tenant_operation_entitlement_read-proto)
+    - [ReadTenantOperationEntitlementRequest](#account-v1-ReadTenantOperationEntitlementRequest)
+    - [ReadTenantOperationEntitlementResponse](#account-v1-ReadTenantOperationEntitlementResponse)
+
+    - [AccountTenantOperationEntitlementReadService](#account-v1-AccountTenantOperationEntitlementReadService)
+
 - [account/v1/virtual_currency_service.proto](#account_v1_virtual_currency_service-proto)
     - [AddCurrencyRequest](#account-v1-AddCurrencyRequest)
     - [AddCurrencyResponse](#account-v1-AddCurrencyResponse)
@@ -323,6 +459,12 @@ for conventions on schema evolution and error handling. See each service's
     - [SpendCurrencyResponse](#account-v1-SpendCurrencyResponse)
 
     - [VirtualCurrencyService](#account-v1-VirtualCurrencyService)
+
+- [automation-scripting/v1/automation_runtime_family_catalog_read.proto](#automation-scripting_v1_automation_runtime_family_catalog_read-proto)
+    - [ReadAutomationRuntimeFamilyCatalogRequest](#automation_scripting-v1-ReadAutomationRuntimeFamilyCatalogRequest)
+    - [ReadAutomationRuntimeFamilyCatalogResponse](#automation_scripting-v1-ReadAutomationRuntimeFamilyCatalogResponse)
+
+    - [AutomationRuntimeFamilyCatalogReadService](#automation_scripting-v1-AutomationRuntimeFamilyCatalogReadService)
 
 - [automation-scripting/v1/automation_scripting_service.proto](#automation-scripting_v1_automation_scripting_service-proto)
     - [AddFormationMemberRequest](#automation_scripting-v1-AddFormationMemberRequest)
@@ -430,6 +572,13 @@ for conventions on schema evolution and error handling. See each service's
 
     - [AutomationSelectedSourceIntakeTerminalReadService](#automation_scripting-v1-AutomationSelectedSourceIntakeTerminalReadService)
 
+- [entity-management/v1/account_bootstrap_roster_read.proto](#entity-management_v1_account_bootstrap_roster_read-proto)
+    - [AccountBootstrapRosterActor](#entity_management-v1-AccountBootstrapRosterActor)
+    - [AccountBootstrapRosterReadRequest](#entity_management-v1-AccountBootstrapRosterReadRequest)
+    - [AccountBootstrapRosterReadResponse](#entity_management-v1-AccountBootstrapRosterReadResponse)
+
+    - [AccountBootstrapRosterReadService](#entity_management-v1-AccountBootstrapRosterReadService)
+
 - [entity-management/v1/canonical_gameplay_roster_recovery.proto](#entity-management_v1_canonical_gameplay_roster_recovery-proto)
     - [CanonicalGameplayRosterRecoveryRequest](#entity_management-v1-CanonicalGameplayRosterRecoveryRequest)
     - [CanonicalGameplayRosterRecoveryResponse](#entity_management-v1-CanonicalGameplayRosterRecoveryResponse)
@@ -498,6 +647,10 @@ for conventions on schema evolution and error handling. See each service's
     - [QueryActorStateResponse](#entity_management-v1-QueryActorStateResponse)
     - [QueryInventoryRequest](#entity_management-v1-QueryInventoryRequest)
     - [QueryInventoryResponse](#entity_management-v1-QueryInventoryResponse)
+    - [ReadRunOwnedFixtureActorReceiptRequest](#entity_management-v1-ReadRunOwnedFixtureActorReceiptRequest)
+    - [ReadRunOwnedFixtureActorReceiptResponse](#entity_management-v1-ReadRunOwnedFixtureActorReceiptResponse)
+    - [ReadRunOwnedFixtureGroundRequest](#entity_management-v1-ReadRunOwnedFixtureGroundRequest)
+    - [ReadRunOwnedFixtureGroundResponse](#entity_management-v1-ReadRunOwnedFixtureGroundResponse)
     - [RemoveEquipmentRequest](#entity_management-v1-RemoveEquipmentRequest)
     - [RemoveEquipmentResponse](#entity_management-v1-RemoveEquipmentResponse)
     - [RoomEntity](#entity_management-v1-RoomEntity)
@@ -523,6 +676,13 @@ for conventions on schema evolution and error handling. See each service's
 
     - [CanonicalGameplayRosterService](#entity_management-v1-CanonicalGameplayRosterService)
     - [EntityManagementService](#entity_management-v1-EntityManagementService)
+    - [RunOwnedFixtureLookEntityService](#entity_management-v1-RunOwnedFixtureLookEntityService)
+
+- [entity-management/v1/entity_runtime_family_catalog_read.proto](#entity-management_v1_entity_runtime_family_catalog_read-proto)
+    - [ReadEntityRuntimeFamilyCatalogRequest](#entity_management-v1-ReadEntityRuntimeFamilyCatalogRequest)
+    - [ReadEntityRuntimeFamilyCatalogResponse](#entity_management-v1-ReadEntityRuntimeFamilyCatalogResponse)
+
+    - [EntityRuntimeFamilyCatalogReadService](#entity_management-v1-EntityRuntimeFamilyCatalogReadService)
 
 - [entity-management/v1/entity_selected_source_intake_command.proto](#entity-management_v1_entity_selected_source_intake_command-proto)
     - [RetainSelectedEntitySourceRequest](#entity_management-v1-RetainSelectedEntitySourceRequest)
@@ -548,8 +708,12 @@ for conventions on schema evolution and error handling. See each service's
 - [entity-management/v1/preseeded_actor_assignment.proto](#entity-management_v1_preseeded_actor_assignment-proto)
     - [AssignPreseededActorRequest](#entity_management-v1-AssignPreseededActorRequest)
     - [AssignPreseededActorResponse](#entity_management-v1-AssignPreseededActorResponse)
+    - [OrdinaryDevPreseededActorAssignmentOutcome](#entity_management-v1-OrdinaryDevPreseededActorAssignmentOutcome)
+    - [OrdinaryDevPreseededActorAssignmentReceipt](#entity_management-v1-OrdinaryDevPreseededActorAssignmentReceipt)
+    - [OrdinaryDevPreseededActorAssignmentRefusal](#entity_management-v1-OrdinaryDevPreseededActorAssignmentRefusal)
     - [PreseededActorAssignmentCorePayload](#entity_management-v1-PreseededActorAssignmentCorePayload)
     - [PreseededActorAssignmentExpectedTarget](#entity_management-v1-PreseededActorAssignmentExpectedTarget)
+    - [PreseededActorAssignmentFixturePolicySeal](#entity_management-v1-PreseededActorAssignmentFixturePolicySeal)
     - [ReadPreseededActorAssignmentReceiptRequest](#entity_management-v1-ReadPreseededActorAssignmentReceiptRequest)
     - [ReadPreseededActorAssignmentReceiptResponse](#entity_management-v1-ReadPreseededActorAssignmentReceiptResponse)
     - [ReadPreseededActorRuntimeReferenceRequest](#entity_management-v1-ReadPreseededActorRuntimeReferenceRequest)
@@ -559,6 +723,38 @@ for conventions on schema evolution and error handling. See each service's
     - [PreseededActorAssignmentReceiptStatus](#entity_management-v1-PreseededActorAssignmentReceiptStatus)
 
     - [CanonicalPreseededActorAssignmentService](#entity_management-v1-CanonicalPreseededActorAssignmentService)
+    - [OrdinaryDevPreseededActorAssignmentService](#entity_management-v1-OrdinaryDevPreseededActorAssignmentService)
+
+- [entity-management/v1/region_items.proto](#entity-management_v1_region_items-proto)
+    - [ApplyItemBatchRequest](#entity_management-v1-ApplyItemBatchRequest)
+    - [ApplyItemBatchResponse](#entity_management-v1-ApplyItemBatchResponse)
+    - [ItemAnswer](#entity_management-v1-ItemAnswer)
+    - [ItemBatch](#entity_management-v1-ItemBatch)
+    - [ItemBatchAnswers](#entity_management-v1-ItemBatchAnswers)
+    - [ItemFact](#entity_management-v1-ItemFact)
+    - [ItemFacts](#entity_management-v1-ItemFacts)
+    - [ItemKind](#entity_management-v1-ItemKind)
+    - [ItemMutation](#entity_management-v1-ItemMutation)
+    - [ReadCarriedRequest](#entity_management-v1-ReadCarriedRequest)
+    - [ReadCarriedResponse](#entity_management-v1-ReadCarriedResponse)
+    - [ReadItemFactsRequest](#entity_management-v1-ReadItemFactsRequest)
+    - [ReadItemFactsResponse](#entity_management-v1-ReadItemFactsResponse)
+    - [RegionItemsServiceSettleRegionRequest](#entity_management-v1-RegionItemsServiceSettleRegionRequest)
+    - [RegionItemsServiceSettleRegionResponse](#entity_management-v1-RegionItemsServiceSettleRegionResponse)
+    - [SealedItem](#entity_management-v1-SealedItem)
+    - [SetUpWorldItemsRequest](#entity_management-v1-SetUpWorldItemsRequest)
+    - [SetUpWorldItemsResponse](#entity_management-v1-SetUpWorldItemsResponse)
+    - [StartingItem](#entity_management-v1-StartingItem)
+
+    - [ItemFact.Holder](#entity_management-v1-ItemFact-Holder)
+
+    - [RegionItemsService](#entity_management-v1-RegionItemsService)
+
+- [entity-management/v1/region_look.proto](#entity-management_v1_region_look-proto)
+    - [ReadLookEntitiesRequest](#entity_management-v1-ReadLookEntitiesRequest)
+    - [ReadLookEntitiesResponse](#entity_management-v1-ReadLookEntitiesResponse)
+
+    - [RegionLookService](#entity_management-v1-RegionLookService)
 
 - [game-design/v1/authored_initial_actor_core_read.proto](#game-design_v1_authored_initial_actor_core_read-proto)
     - [ReadAuthoredInitialActorCoreProjection](#game_design-v1-ReadAuthoredInitialActorCoreProjection)
@@ -566,6 +762,29 @@ for conventions on schema evolution and error handling. See each service's
     - [ReadAuthoredInitialActorCoreResponse](#game_design-v1-ReadAuthoredInitialActorCoreResponse)
 
     - [GameDesignAuthoredInitialActorCoreReadService](#game_design-v1-GameDesignAuthoredInitialActorCoreReadService)
+
+- [game-design/v1/dev_initial_draft_creation.proto](#game-design_v1_dev_initial_draft_creation-proto)
+    - [DevInitialDraftCreationRpcRequest](#gamedesign-v1-DevInitialDraftCreationRpcRequest)
+    - [DevInitialDraftCreationRpcResponse](#gamedesign-v1-DevInitialDraftCreationRpcResponse)
+    - [DevInitialDraftOutcomeRpcResponse](#gamedesign-v1-DevInitialDraftOutcomeRpcResponse)
+    - [DevInitialDraftSourceDeliveryRequest](#gamedesign-v1-DevInitialDraftSourceDeliveryRequest)
+    - [DevInitialDraftSourceDeliveryResponse](#gamedesign-v1-DevInitialDraftSourceDeliveryResponse)
+
+    - [DevInitialDraftCreationService](#gamedesign-v1-DevInitialDraftCreationService)
+    - [DevInitialDraftSourceDeliveryService](#gamedesign-v1-DevInitialDraftSourceDeliveryService)
+
+- [game-design/v1/dev_reviewed_draft.proto](#game-design_v1_dev_reviewed_draft-proto)
+    - [DevCommittedDraftPublishRequest](#gamedesign-v1-DevCommittedDraftPublishRequest)
+    - [DevCommittedDraftPublishResponse](#gamedesign-v1-DevCommittedDraftPublishResponse)
+    - [DevReviewedDraftCommitRequest](#gamedesign-v1-DevReviewedDraftCommitRequest)
+    - [DevReviewedDraftCommitResponse](#gamedesign-v1-DevReviewedDraftCommitResponse)
+    - [DevReviewedDraftProposalRequest](#gamedesign-v1-DevReviewedDraftProposalRequest)
+    - [DevReviewedDraftProposalResponse](#gamedesign-v1-DevReviewedDraftProposalResponse)
+    - [StageWorldPartRequest](#gamedesign-v1-StageWorldPartRequest)
+    - [StageWorldPartResponse](#gamedesign-v1-StageWorldPartResponse)
+
+    - [DevReviewedDraftPhaseService](#gamedesign-v1-DevReviewedDraftPhaseService)
+    - [DevReviewedDraftProposalService](#gamedesign-v1-DevReviewedDraftProposalService)
 
 - [game-design/v1/draft_terminal_service.proto](#game-design_v1_draft_terminal_service-proto)
     - [ReadGameDesignDraftTerminalOutcomeRequest](#game_design-v1-ReadGameDesignDraftTerminalOutcomeRequest)
@@ -684,6 +903,7 @@ for conventions on schema evolution and error handling. See each service's
     - [VersionAssetPurgeWorkflowStatus](#gamedesign-v1-VersionAssetPurgeWorkflowStatus)
     - [VersionStateSnapshot](#gamedesign-v1-VersionStateSnapshot)
     - [WorldDesignMutationRevision](#gamedesign-v1-WorldDesignMutationRevision)
+    - [WorldPendingLaunchReadScope](#gamedesign-v1-WorldPendingLaunchReadScope)
     - [WorldTopologySettingsOverride](#gamedesign-v1-WorldTopologySettingsOverride)
 
     - [ArtifactState](#gamedesign-v1-ArtifactState)
@@ -712,6 +932,10 @@ for conventions on schema evolution and error handling. See each service's
 - [game-design/v1/published_realm_entry_policy_service.proto](#game-design_v1_published_realm_entry_policy_service-proto)
     - [ListPublishedRealmEntryPoliciesRequest](#game_design-v1-ListPublishedRealmEntryPoliciesRequest)
     - [ListPublishedRealmEntryPoliciesResponse](#game_design-v1-ListPublishedRealmEntryPoliciesResponse)
+    - [ReadPublishedHelpTopicsRequest](#game_design-v1-ReadPublishedHelpTopicsRequest)
+    - [ReadPublishedHelpTopicsResponse](#game_design-v1-ReadPublishedHelpTopicsResponse)
+    - [ReadPublishedThingsRequest](#game_design-v1-ReadPublishedThingsRequest)
+    - [ReadPublishedThingsResponse](#game_design-v1-ReadPublishedThingsResponse)
     - [ResolvePublishedRealmEntryPolicyRequest](#game_design-v1-ResolvePublishedRealmEntryPolicyRequest)
     - [ResolvePublishedRealmEntryPolicyResponse](#game_design-v1-ResolvePublishedRealmEntryPolicyResponse)
 
@@ -744,12 +968,20 @@ for conventions on schema evolution and error handling. See each service's
     - [GameDesignStartSessionTemplateAssociationReadService](#game_design-v1-GameDesignStartSessionTemplateAssociationReadService)
 
 - [game-design/v1/tenant_identity_service.proto](#game-design_v1_tenant_identity_service-proto)
+    - [CreateAuthorizedTenantRequest](#gamedesign-v1-CreateAuthorizedTenantRequest)
+    - [CreateAuthorizedTenantResponse](#gamedesign-v1-CreateAuthorizedTenantResponse)
     - [ResolveAuthoredWorldSourceRequest](#gamedesign-v1-ResolveAuthoredWorldSourceRequest)
     - [ResolveAuthoredWorldSourceResponse](#gamedesign-v1-ResolveAuthoredWorldSourceResponse)
     - [ResolveFreshTenantCreationRequest](#gamedesign-v1-ResolveFreshTenantCreationRequest)
     - [ResolveFreshTenantCreationResponse](#gamedesign-v1-ResolveFreshTenantCreationResponse)
+    - [ResolveOriginalTenantCreationOutcomeRequest](#gamedesign-v1-ResolveOriginalTenantCreationOutcomeRequest)
+    - [ResolveOriginalTenantCreationOutcomeResponse](#gamedesign-v1-ResolveOriginalTenantCreationOutcomeResponse)
+
+    - [OriginalTenantCreationOutcome](#gamedesign-v1-OriginalTenantCreationOutcome)
 
     - [AuthoredWorldSourceReadService](#gamedesign-v1-AuthoredWorldSourceReadService)
+    - [OriginalTenantCreationOutcomeReadService](#gamedesign-v1-OriginalTenantCreationOutcomeReadService)
+    - [TenantCreationService](#gamedesign-v1-TenantCreationService)
     - [TenantIdentityService](#gamedesign-v1-TenantIdentityService)
 
 - [game-logic/v1/game_logic_service.proto](#game-logic_v1_game_logic_service-proto)
@@ -769,6 +1001,10 @@ for conventions on schema evolution and error handling. See each service's
     - [PickupVisibleRoomItemRequest](#game_logic-v1-PickupVisibleRoomItemRequest)
     - [PingRequest](#game_logic-v1-PingRequest)
     - [PingResponse](#game_logic-v1-PingResponse)
+    - [PlanCanonicalMoveRequest](#game_logic-v1-PlanCanonicalMoveRequest)
+    - [PlanCanonicalMoveResponse](#game_logic-v1-PlanCanonicalMoveResponse)
+    - [ResolveRunOwnedFixtureLookRequest](#game_logic-v1-ResolveRunOwnedFixtureLookRequest)
+    - [ResolveRunOwnedFixtureLookResponse](#game_logic-v1-ResolveRunOwnedFixtureLookResponse)
     - [RoomAmbientState](#game_logic-v1-RoomAmbientState)
     - [RoomEntity](#game_logic-v1-RoomEntity)
     - [SendCommunicationRequest](#game_logic-v1-SendCommunicationRequest)
@@ -783,6 +1019,7 @@ for conventions on schema evolution and error handling. See each service's
     - [HazardState](#game_logic-v1-HazardState)
 
     - [GameLogicService](#game_logic-v1-GameLogicService)
+    - [RunOwnedFixtureLookService](#game_logic-v1-RunOwnedFixtureLookService)
 
 - [game-logic/v1/gameplay_rule_intake_service.proto](#game-logic_v1_gameplay_rule_intake_service-proto)
     - [RetainGameplayRuleIntakeRequest](#game_logic-v1-RetainGameplayRuleIntakeRequest)
@@ -795,6 +1032,18 @@ for conventions on schema evolution and error handling. See each service's
     - [ReadGameplayRuleIntakeTerminalResponse](#game_logic-v1-ReadGameplayRuleIntakeTerminalResponse)
 
     - [GameLogicGameplayRuleIntakeTerminalReadService](#game_logic-v1-GameLogicGameplayRuleIntakeTerminalReadService)
+
+- [game-logic/v1/region_planning.proto](#game-logic_v1_region_planning-proto)
+    - [MovePlan](#game_logic-v1-MovePlan)
+    - [PlanMovesRequest](#game_logic-v1-PlanMovesRequest)
+    - [PlanMovesResponse](#game_logic-v1-PlanMovesResponse)
+    - [ResolveInventoryRequest](#game_logic-v1-ResolveInventoryRequest)
+    - [ResolveInventoryResponse](#game_logic-v1-ResolveInventoryResponse)
+    - [ResolveRegionLookRequest](#game_logic-v1-ResolveRegionLookRequest)
+    - [ResolveRegionLookResponse](#game_logic-v1-ResolveRegionLookResponse)
+    - [SpeechPlan](#game_logic-v1-SpeechPlan)
+
+    - [RegionPlanningService](#game_logic-v1-RegionPlanningService)
 
 - [game-session/v1/account_initial_admission_settlement_read.proto](#game-session_v1_account_initial_admission_settlement_read-proto)
     - [GetAccountInitialAdmissionSettlementRequest](#game_session-v1-GetAccountInitialAdmissionSettlementRequest)
@@ -811,6 +1060,10 @@ for conventions on schema evolution and error handling. See each service's
     - [GetOriginalNewNeverAdmittedDecisionResponse](#game_session-v1-GetOriginalNewNeverAdmittedDecisionResponse)
     - [GetPublishedRealmAdmissionOwnerReadRequest](#game_session-v1-GetPublishedRealmAdmissionOwnerReadRequest)
     - [GetPublishedRealmAdmissionOwnerReadResponse](#game_session-v1-GetPublishedRealmAdmissionOwnerReadResponse)
+    - [ListVisiblePublicProductionAdmissionTargetsRequest](#game_session-v1-ListVisiblePublicProductionAdmissionTargetsRequest)
+    - [ListVisiblePublicProductionAdmissionTargetsResponse](#game_session-v1-ListVisiblePublicProductionAdmissionTargetsResponse)
+    - [ResolvePublishedRealmAdmissionTargetRequest](#game_session-v1-ResolvePublishedRealmAdmissionTargetRequest)
+    - [ResolvePublishedRealmAdmissionTargetResponse](#game_session-v1-ResolvePublishedRealmAdmissionTargetResponse)
 
     - [CanonicalGameplayAdmissionDecisionStatus](#game_session-v1-CanonicalGameplayAdmissionDecisionStatus)
     - [CanonicalGameplayAdmissionOriginKind](#game_session-v1-CanonicalGameplayAdmissionOriginKind)
@@ -824,6 +1077,7 @@ for conventions on schema evolution and error handling. See each service's
     - [CanonicalGameplayRosterRetirementConfirmationRequest](#game_session-v1-CanonicalGameplayRosterRetirementConfirmationRequest)
     - [CanonicalGameplayRosterRetirementConfirmationResponse](#game_session-v1-CanonicalGameplayRosterRetirementConfirmationResponse)
     - [CanonicalGameplayRosterSelectionInput](#game_session-v1-CanonicalGameplayRosterSelectionInput)
+    - [FixtureActorAssignmentPolicySeal](#game_session-v1-FixtureActorAssignmentPolicySeal)
     - [GetCanonicalGameplayRosterOwnerReadRequest](#game_session-v1-GetCanonicalGameplayRosterOwnerReadRequest)
     - [GetCanonicalGameplayRosterOwnerReadResponse](#game_session-v1-GetCanonicalGameplayRosterOwnerReadResponse)
     - [GetCanonicalGameplayRosterReferenceRequest](#game_session-v1-GetCanonicalGameplayRosterReferenceRequest)
@@ -834,6 +1088,11 @@ for conventions on schema evolution and error handling. See each service's
     - [CanonicalGameplayRosterReferenceState](#game_session-v1-CanonicalGameplayRosterReferenceState)
 
     - [CanonicalGameplayRosterOwnerReadService](#game_session-v1-CanonicalGameplayRosterOwnerReadService)
+
+- [game-session/v1/canonical_movement_dispatch_read.proto](#game-session_v1_canonical_movement_dispatch_read-proto)
+    - [CanonicalMovementDispatch](#game_session-v1-CanonicalMovementDispatch)
+
+    - [CanonicalMovementDispatchReadService](#game_session-v1-CanonicalMovementDispatchReadService)
 
 - [game-session/v1/character_create_public_source_service.proto](#game-session_v1_character_create_public_source_service-proto)
     - [CharacterCreatePublicCatalog](#game_session-v1-CharacterCreatePublicCatalog)
@@ -854,6 +1113,22 @@ for conventions on schema evolution and error handling. See each service's
     - [ReadOriginalCharacterCreateTargetProtectionRequest](#game_session-v1-ReadOriginalCharacterCreateTargetProtectionRequest)
 
     - [CharacterCreateTargetService](#game_session-v1-CharacterCreateTargetService)
+
+- [game-session/v1/current_private_playtest_lifecycle_read.proto](#game-session_v1_current_private_playtest_lifecycle_read-proto)
+    - [ReadCurrentPrivatePlaytestLifecycleRequest](#game_session-v1-ReadCurrentPrivatePlaytestLifecycleRequest)
+    - [ReadCurrentPrivatePlaytestLifecycleResponse](#game_session-v1-ReadCurrentPrivatePlaytestLifecycleResponse)
+
+    - [CurrentPrivatePlaytestLifecycleReadService](#game_session-v1-CurrentPrivatePlaytestLifecycleReadService)
+
+- [game-session/v1/first_walk_launch.proto](#game-session_v1_first_walk_launch-proto)
+    - [LaunchFirstWalkRealmRequest](#game_session-v1-LaunchFirstWalkRealmRequest)
+    - [LaunchFirstWalkRealmResponse](#game_session-v1-LaunchFirstWalkRealmResponse)
+    - [ReadFirstWalkLaunchReceiptRequest](#game_session-v1-ReadFirstWalkLaunchReceiptRequest)
+    - [ReadFirstWalkLaunchReceiptResponse](#game_session-v1-ReadFirstWalkLaunchReceiptResponse)
+    - [ResolveExpiredFirstWalkLaunchRequest](#game_session-v1-ResolveExpiredFirstWalkLaunchRequest)
+
+    - [FirstWalkLaunchOperatorService](#game_session-v1-FirstWalkLaunchOperatorService)
+    - [FirstWalkLaunchReceiptReadService](#game_session-v1-FirstWalkLaunchReceiptReadService)
 
 - [game-session/v1/game_session_service.proto](#game-session_v1_game_session_service-proto)
     - [AccountPresenceEntry](#game_session-v1-AccountPresenceEntry)
@@ -964,6 +1239,7 @@ for conventions on schema evolution and error handling. See each service's
     - [ValidateBuiltInCommandAliasResponse](#game_session-v1-ValidateBuiltInCommandAliasResponse)
     - [ValidateInstanceCutoverCompatibilityRequest](#game_session-v1-ValidateInstanceCutoverCompatibilityRequest)
     - [ValidateInstanceCutoverCompatibilityResponse](#game_session-v1-ValidateInstanceCutoverCompatibilityResponse)
+    - [VerifyPendingWorldLaunchReadResponse](#game_session-v1-VerifyPendingWorldLaunchReadResponse)
 
     - [AccountPresenceActivityState](#game_session-v1-AccountPresenceActivityState)
     - [AccountRecentPresenceDisposition](#game_session-v1-AccountRecentPresenceDisposition)
@@ -993,6 +1269,19 @@ for conventions on schema evolution and error handling. See each service's
 
     - [GameSessionJwtReadinessReceiverService](#game_session-v1-GameSessionJwtReadinessReceiverService)
 
+- [game-session/v1/ordinary_dev_assignment_operator.proto](#game-session_v1_ordinary_dev_assignment_operator-proto)
+    - [AssignPreseededOperationRequest](#game_session-v1-AssignPreseededOperationRequest)
+    - [AssignPreseededOperationResponse](#game_session-v1-AssignPreseededOperationResponse)
+
+    - [OrdinaryDevAssignmentOperatorService](#game_session-v1-OrdinaryDevAssignmentOperatorService)
+
+- [game-session/v1/original_new_capacity_execution_read.proto](#game-session_v1_original_new_capacity_execution_read-proto)
+    - [ReadHistoricalOriginalNewCapacityFinalResponse](#game_session-v1-ReadHistoricalOriginalNewCapacityFinalResponse)
+    - [ReadOriginalNewCapacityExecutionRequest](#game_session-v1-ReadOriginalNewCapacityExecutionRequest)
+    - [ReadOriginalNewCapacityExecutionResponse](#game_session-v1-ReadOriginalNewCapacityExecutionResponse)
+
+    - [OriginalNewCapacityExecutionReadService](#game_session-v1-OriginalNewCapacityExecutionReadService)
+
 - [game-session/v1/original_new_final_admission_read.proto](#game-session_v1_original_new_final_admission_read-proto)
     - [ReadOriginalNewFinalAdmissionRequest](#game_session-v1-ReadOriginalNewFinalAdmissionRequest)
     - [ReadOriginalNewFinalAdmissionResponse](#game_session-v1-ReadOriginalNewFinalAdmissionResponse)
@@ -1004,6 +1293,44 @@ for conventions on schema evolution and error handling. See each service's
     - [ReadOriginalStartSessionCurrentAttemptResponse](#game_session-v1-ReadOriginalStartSessionCurrentAttemptResponse)
 
     - [OriginalStartSessionCurrentAttemptReadService](#game_session-v1-OriginalStartSessionCurrentAttemptReadService)
+
+- [game-session/v1/private_preparation_protection.proto](#game-session_v1_private_preparation_protection-proto)
+    - [AcquirePrivatePreparationProtectionRequest](#game_session-v1-AcquirePrivatePreparationProtectionRequest)
+    - [PrivatePreparationProtectionResponse](#game_session-v1-PrivatePreparationProtectionResponse)
+    - [ReadCurrentPrivatePreparationProtectionRequest](#game_session-v1-ReadCurrentPrivatePreparationProtectionRequest)
+
+    - [PrivatePreparationProtectionService](#game_session-v1-PrivatePreparationProtectionService)
+
+- [game-session/v1/private_world_preparation_read.proto](#game-session_v1_private_world_preparation_read-proto)
+    - [ReadPrivateWorldPreparationBuildResponse](#game_session-v1-ReadPrivateWorldPreparationBuildResponse)
+    - [ReadPrivateWorldPreparationRequest](#game_session-v1-ReadPrivateWorldPreparationRequest)
+    - [ReadPrivateWorldPreparationResponse](#game_session-v1-ReadPrivateWorldPreparationResponse)
+
+    - [PrivateWorldPreparationReadService](#game_session-v1-PrivateWorldPreparationReadService)
+
+- [game-session/v1/region_command.proto](#game-session_v1_region_command-proto)
+    - [ActorPlace](#game_session-v1-ActorPlace)
+    - [BrokenPathNotice](#game_session-v1-BrokenPathNotice)
+    - [CommandHolder](#game_session-v1-CommandHolder)
+    - [CommandNoticeEntry](#game_session-v1-CommandNoticeEntry)
+    - [CommandRegion](#game_session-v1-CommandRegion)
+    - [CommandTurn](#game_session-v1-CommandTurn)
+    - [ConnectedActor](#game_session-v1-ConnectedActor)
+    - [ForwardedCommand](#game_session-v1-ForwardedCommand)
+    - [ForwardedCommandGroup](#game_session-v1-ForwardedCommandGroup)
+    - [LineRecipient](#game_session-v1-LineRecipient)
+    - [LookFloor](#game_session-v1-LookFloor)
+    - [LookProof](#game_session-v1-LookProof)
+    - [LookRead](#game_session-v1-LookRead)
+    - [LookWorkSpan](#game_session-v1-LookWorkSpan)
+    - [ObserverEntry](#game_session-v1-ObserverEntry)
+    - [PickedMove](#game_session-v1-PickedMove)
+    - [PlayerAction](#game_session-v1-PlayerAction)
+    - [RegionOwner](#game_session-v1-RegionOwner)
+    - [RegionalLine](#game_session-v1-RegionalLine)
+    - [TickNoticePayload](#game_session-v1-TickNoticePayload)
+
+    - [PlayerAction.Kind](#game_session-v1-PlayerAction-Kind)
 
 - [logging-admin/v1/logging_admin_service.proto](#logging-admin_v1_logging_admin_service-proto)
     - [ApplyModerationActionRequest](#logging_admin-v1-ApplyModerationActionRequest)
@@ -1089,6 +1416,19 @@ for conventions on schema evolution and error handling. See each service's
 
     - [SocialGroupsService](#social_groups-v1-SocialGroupsService)
 
+- [social-groups/v1/social_runtime_family_catalog_read.proto](#social-groups_v1_social_runtime_family_catalog_read-proto)
+    - [ReadSocialRuntimeFamilyCatalogRequest](#social_groups-v1-ReadSocialRuntimeFamilyCatalogRequest)
+    - [ReadSocialRuntimeFamilyCatalogResponse](#social_groups-v1-ReadSocialRuntimeFamilyCatalogResponse)
+
+    - [SocialRuntimeFamilyCatalogReadService](#social_groups-v1-SocialRuntimeFamilyCatalogReadService)
+
+- [spring-cloud-gateway/v1/connect_token_replay_operator.proto](#spring-cloud-gateway_v1_connect_token_replay_operator-proto)
+    - [ReadReplayAdmissionRequest](#gateway-v1-ReadReplayAdmissionRequest)
+    - [ReopenReplayAdmissionRequest](#gateway-v1-ReopenReplayAdmissionRequest)
+    - [ReplayAdmission](#gateway-v1-ReplayAdmission)
+
+    - [ConnectTokenReplayOperatorService](#gateway-v1-ConnectTokenReplayOperatorService)
+
 - [spring-cloud-gateway/v1/gateway_management_service.proto](#spring-cloud-gateway_v1_gateway_management_service-proto)
     - [PingRequest](#gateway-v1-PingRequest)
     - [PingResponse](#gateway-v1-PingResponse)
@@ -1108,6 +1448,7 @@ for conventions on schema evolution and error handling. See each service's
     - [TcpProxyService](#tcp_proxy-v1-TcpProxyService)
 
 - [world-management/v1/canonical_initial_player_location.proto](#world-management_v1_canonical_initial_player_location-proto)
+    - [CanonicalCurrentPlacedPlayerLocationResponse](#world_management-v1-CanonicalCurrentPlacedPlayerLocationResponse)
     - [CanonicalInitialPlayerLocationLifecycleConsequence](#world_management-v1-CanonicalInitialPlayerLocationLifecycleConsequence)
     - [CanonicalInitialPlayerLocationRegionResponse](#world_management-v1-CanonicalInitialPlayerLocationRegionResponse)
     - [CanonicalInitialPlayerLocationRequest](#world_management-v1-CanonicalInitialPlayerLocationRequest)
@@ -1117,6 +1458,13 @@ for conventions on schema evolution and error handling. See each service's
     - [CanonicalInitialPlayerLocationOutcome](#world_management-v1-CanonicalInitialPlayerLocationOutcome)
 
     - [CanonicalInitialPlayerLocationService](#world_management-v1-CanonicalInitialPlayerLocationService)
+
+- [world-management/v1/canonical_player_movement.proto](#world-management_v1_canonical_player_movement-proto)
+    - [CanonicalWorldMovementReceipt](#world_management-v1-CanonicalWorldMovementReceipt)
+    - [CanonicalWorldMovementRoute](#world_management-v1-CanonicalWorldMovementRoute)
+    - [ReadCanonicalMovementRouteRequest](#world_management-v1-ReadCanonicalMovementRouteRequest)
+
+    - [CanonicalPlayerMovementService](#world_management-v1-CanonicalPlayerMovementService)
 
 - [world-management/v1/character_create_lifecycle_service.proto](#world-management_v1_character_create_lifecycle_service-proto)
     - [AcquireCharacterCreateLifecycleProtectionRequest](#world_management-v1-AcquireCharacterCreateLifecycleProtectionRequest)
@@ -1159,6 +1507,25 @@ for conventions on schema evolution and error handling. See each service's
 
     - [WorldPublicationTerminalReadService](#world_management-v1-WorldPublicationTerminalReadService)
 
+- [world-management/v1/region_moves.proto](#world-management_v1_region_moves-proto)
+    - [ApplyMoveBatchRequest](#world_management-v1-ApplyMoveBatchRequest)
+    - [ApplyMoveBatchResponse](#world_management-v1-ApplyMoveBatchResponse)
+    - [LookRoomSnapshot](#world_management-v1-LookRoomSnapshot)
+    - [MoveAnswer](#world_management-v1-MoveAnswer)
+    - [MoveBatch](#world_management-v1-MoveBatch)
+    - [MoveBatchAnswers](#world_management-v1-MoveBatchAnswers)
+    - [MoveRoute](#world_management-v1-MoveRoute)
+    - [MoveRouteAnswer](#world_management-v1-MoveRouteAnswer)
+    - [ReadLookRoomRequest](#world_management-v1-ReadLookRoomRequest)
+    - [ReadLookRoomResponse](#world_management-v1-ReadLookRoomResponse)
+    - [ReadMoveRoutesRequest](#world_management-v1-ReadMoveRoutesRequest)
+    - [ReadMoveRoutesResponse](#world_management-v1-ReadMoveRoutesResponse)
+    - [SealedMove](#world_management-v1-SealedMove)
+    - [SettleRegionRequest](#world_management-v1-SettleRegionRequest)
+    - [SettleRegionResponse](#world_management-v1-SettleRegionResponse)
+
+    - [RegionMovesService](#world_management-v1-RegionMovesService)
+
 - [world-management/v1/selected_owner_world_inventory_read.proto](#world-management_v1_selected_owner_world_inventory_read-proto)
     - [ReadSelectedOwnerWorldInventoryRequest](#world_management-v1-ReadSelectedOwnerWorldInventoryRequest)
     - [ReadSelectedOwnerWorldInventoryResponse](#world_management-v1-ReadSelectedOwnerWorldInventoryResponse)
@@ -1168,8 +1535,13 @@ for conventions on schema evolution and error handling. See each service's
 - [world-management/v1/world_authored_version_identity_service.proto](#world-management_v1_world_authored_version_identity_service-proto)
     - [AssociateAuthoredWorldVersionRequest](#world_management-v1-AssociateAuthoredWorldVersionRequest)
     - [AssociateAuthoredWorldVersionResponse](#world_management-v1-AssociateAuthoredWorldVersionResponse)
+    - [VerifyMountedAuthoringTargetRequest](#world_management-v1-VerifyMountedAuthoringTargetRequest)
+    - [VerifyMountedAuthoringTargetResponse](#world_management-v1-VerifyMountedAuthoringTargetResponse)
+
+    - [AuthoredWorldVersionAssociationMode](#world_management-v1-AuthoredWorldVersionAssociationMode)
 
     - [WorldAuthoredVersionIdentityService](#world_management-v1-WorldAuthoredVersionIdentityService)
+    - [WorldMountedAuthoringTargetService](#world_management-v1-WorldMountedAuthoringTargetService)
 
 - [world-management/v1/world_canonical_initial_admission_hold.proto](#world-management_v1_world_canonical_initial_admission_hold-proto)
     - [AcquireCanonicalInitialAdmissionHoldRequest](#world_management-v1-AcquireCanonicalInitialAdmissionHoldRequest)
@@ -1178,6 +1550,8 @@ for conventions on schema evolution and error handling. See each service's
     - [ReadCanonicalInitialAdmissionHoldIdentityResponse](#world_management-v1-ReadCanonicalInitialAdmissionHoldIdentityResponse)
     - [ReadCanonicalInitialAdmissionHoldStateRequest](#world_management-v1-ReadCanonicalInitialAdmissionHoldStateRequest)
     - [ReadCanonicalInitialAdmissionHoldStateResponse](#world_management-v1-ReadCanonicalInitialAdmissionHoldStateResponse)
+    - [SettleCanonicalInitialAdmissionHoldRequest](#world_management-v1-SettleCanonicalInitialAdmissionHoldRequest)
+    - [SettleCanonicalInitialAdmissionHoldResponse](#world_management-v1-SettleCanonicalInitialAdmissionHoldResponse)
 
     - [WorldCanonicalInitialAdmissionHoldService](#world_management-v1-WorldCanonicalInitialAdmissionHoldService)
 
@@ -1188,6 +1562,9 @@ for conventions on schema evolution and error handling. See each service's
     - [WorldCanonicalInstanceActivationService](#world_management-v1-WorldCanonicalInstanceActivationService)
 
 - [world-management/v1/world_canonical_instance_lifecycle_read.proto](#world-management_v1_world_canonical_instance_lifecycle_read-proto)
+    - [FixtureStartRegion](#world_management-v1-FixtureStartRegion)
+    - [ReadRunOwnedFixtureStartRoomRequest](#world_management-v1-ReadRunOwnedFixtureStartRoomRequest)
+    - [ReadRunOwnedFixtureStartRoomResponse](#world_management-v1-ReadRunOwnedFixtureStartRoomResponse)
     - [ReadWorldCanonicalInstanceLifecycleRequest](#world_management-v1-ReadWorldCanonicalInstanceLifecycleRequest)
     - [ReadWorldCanonicalInstanceLifecycleResponse](#world_management-v1-ReadWorldCanonicalInstanceLifecycleResponse)
 
@@ -1200,6 +1577,21 @@ for conventions on schema evolution and error handling. See each service's
     - [ReadCanonicalPlayerAdmissionHoldResponse](#world_management-v1-ReadCanonicalPlayerAdmissionHoldResponse)
 
     - [WorldCanonicalPlayerAdmissionHoldService](#world_management-v1-WorldCanonicalPlayerAdmissionHoldService)
+
+- [world-management/v1/world_first_walk_registration.proto](#world-management_v1_world_first_walk_registration-proto)
+    - [FirstWalkInstallationState](#world_management-v1-FirstWalkInstallationState)
+    - [FirstWalkRegistrationIdentity](#world_management-v1-FirstWalkRegistrationIdentity)
+    - [ReadCurrentFirstWalkInstanceRequest](#world_management-v1-ReadCurrentFirstWalkInstanceRequest)
+    - [ReadCurrentFirstWalkInstanceResponse](#world_management-v1-ReadCurrentFirstWalkInstanceResponse)
+    - [ReadCurrentFirstWalkIssuerCohortRequest](#world_management-v1-ReadCurrentFirstWalkIssuerCohortRequest)
+    - [ReadCurrentFirstWalkIssuerCohortResponse](#world_management-v1-ReadCurrentFirstWalkIssuerCohortResponse)
+    - [ReadFirstWalkInstallationRequest](#world_management-v1-ReadFirstWalkInstallationRequest)
+    - [RegisterFirstWalkInstallationRequest](#world_management-v1-RegisterFirstWalkInstallationRequest)
+    - [RevokeFirstWalkInstallationRequest](#world_management-v1-RevokeFirstWalkInstallationRequest)
+
+    - [WorldFirstWalkInstallationOperatorService](#world_management-v1-WorldFirstWalkInstallationOperatorService)
+    - [WorldFirstWalkInstanceReadService](#world_management-v1-WorldFirstWalkInstanceReadService)
+    - [WorldFirstWalkIssuerCohortReadService](#world_management-v1-WorldFirstWalkIssuerCohortReadService)
 
 - [world-management/v1/world_management_service.proto](#world-management_v1_world_management_service-proto)
     - [AcquireInitialAdmissionBindHoldRequest](#world_management-v1-AcquireInitialAdmissionBindHoldRequest)
@@ -1240,13 +1632,19 @@ for conventions on schema evolution and error handling. See each service's
     - [PrepareCanonicalWorldInstanceResponse](#world_management-v1-PrepareCanonicalWorldInstanceResponse)
     - [PrepareWorldInstanceRequest](#world_management-v1-PrepareWorldInstanceRequest)
     - [PrepareWorldInstanceResponse](#world_management-v1-PrepareWorldInstanceResponse)
+    - [PreparedRoom](#world_management-v1-PreparedRoom)
     - [ReadAuthoredWorldSourceIntakeByIdRequest](#world_management-v1-ReadAuthoredWorldSourceIntakeByIdRequest)
     - [ReadAuthoredWorldSourceIntakeByIdResponse](#world_management-v1-ReadAuthoredWorldSourceIntakeByIdResponse)
     - [ReadAuthoredWorldSourceIntakeRequest](#world_management-v1-ReadAuthoredWorldSourceIntakeRequest)
     - [ReadAuthoredWorldSourceIntakeResponse](#world_management-v1-ReadAuthoredWorldSourceIntakeResponse)
+    - [ReadPreparedRoomsRequest](#world_management-v1-ReadPreparedRoomsRequest)
+    - [ReadPreparedRoomsResponse](#world_management-v1-ReadPreparedRoomsResponse)
+    - [ReadRunOwnedFixtureLookRoomRequest](#world_management-v1-ReadRunOwnedFixtureLookRoomRequest)
+    - [ReadRunOwnedFixtureLookRoomResponse](#world_management-v1-ReadRunOwnedFixtureLookRoomResponse)
     - [ReadWorldStartSessionExecutionTerminalRequest](#world_management-v1-ReadWorldStartSessionExecutionTerminalRequest)
     - [ReadWorldStartSessionExecutionTerminalResponse](#world_management-v1-ReadWorldStartSessionExecutionTerminalResponse)
     - [RegionDesignMutation](#world_management-v1-RegionDesignMutation)
+    - [ResolveExpiredWorldStartSessionExecutionRequest](#world_management-v1-ResolveExpiredWorldStartSessionExecutionRequest)
     - [RoomAmbientState](#world_management-v1-RoomAmbientState)
     - [RoomAmbientStatePatch](#world_management-v1-RoomAmbientStatePatch)
     - [RoomDesignMutation](#world_management-v1-RoomDesignMutation)
@@ -1283,6 +1681,7 @@ for conventions on schema evolution and error handling. See each service's
     - [WorldInboundSourceFamily](#world_management-v1-WorldInboundSourceFamily)
     - [WorldInstanceLifecycleStatus](#world_management-v1-WorldInstanceLifecycleStatus)
 
+    - [RunOwnedFixtureLookWorldService](#world_management-v1-RunOwnedFixtureLookWorldService)
     - [WorldAuthoredSourceIntakeService](#world_management-v1-WorldAuthoredSourceIntakeService)
     - [WorldCanonicalInstancePreparationService](#world_management-v1-WorldCanonicalInstancePreparationService)
     - [WorldManagementService](#world_management-v1-WorldManagementService)
@@ -1291,6 +1690,8 @@ for conventions on schema evolution and error handling. See each service's
 - [world-management/v1/world_original_draft_graph_apply_service.proto](#world-management_v1_world_original_draft_graph_apply_service-proto)
     - [ApplyOriginalDraftGraphRequest](#world_management-v1-ApplyOriginalDraftGraphRequest)
     - [ApplyOriginalDraftGraphResponse](#world_management-v1-ApplyOriginalDraftGraphResponse)
+    - [StageWorldPartRequest](#world_management-v1-StageWorldPartRequest)
+    - [StageWorldPartResponse](#world_management-v1-StageWorldPartResponse)
 
     - [WorldOriginalDraftGraphApplyService](#world_management-v1-WorldOriginalDraftGraphApplyService)
 
@@ -1307,9 +1708,14 @@ for conventions on schema evolution and error handling. See each service's
 - [world-management/v1/world_published_start_location_read.proto](#world-management_v1_world_published_start_location_read-proto)
     - [ReadWorldPublishedStartLocationRequest](#world_management-v1-ReadWorldPublishedStartLocationRequest)
     - [ReadWorldPublishedStartLocationResponse](#world_management-v1-ReadWorldPublishedStartLocationResponse)
-    - [WorldPublishedStartLocationAffectedTuple](#world_management-v1-WorldPublishedStartLocationAffectedTuple)
 
     - [WorldPublishedStartLocationReadService](#world_management-v1-WorldPublishedStartLocationReadService)
+
+- [world-management/v1/world_runtime_family_catalog_read.proto](#world-management_v1_world_runtime_family_catalog_read-proto)
+    - [ReadWorldRuntimeFamilyCatalogRequest](#world_management-v1-ReadWorldRuntimeFamilyCatalogRequest)
+    - [ReadWorldRuntimeFamilyCatalogResponse](#world_management-v1-ReadWorldRuntimeFamilyCatalogResponse)
+
+    - [WorldRuntimeFamilyCatalogReadService](#world_management-v1-WorldRuntimeFamilyCatalogReadService)
 
 - [world-management/v1/world_selected_draft_publication_freeze_service.proto](#world-management_v1_world_selected_draft_publication_freeze_service-proto)
     - [BeginVersionPublicationFreezeRequest](#world_management-v1-BeginVersionPublicationFreezeRequest)
@@ -1485,6 +1891,39 @@ every owner. These fields do not authorize or allocate a lease.
 
 
 
+<a name="account-v1-CheckOriginalNewGameplayLineagesRequest"></a>
+
+### CheckOriginalNewGameplayLineagesRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| lineage | [OriginalNewGameplayLineageIdentity](#account-v1-OriginalNewGameplayLineageIdentity) | repeated | One to 500 distinct lineages. |
+
+
+
+
+
+
+<a name="account-v1-CheckOriginalNewGameplayLineagesResponse"></a>
+
+### CheckOriginalNewGameplayLineagesResponse
+Positions refer to the request. A position in neither list is unknown, never ACTIVE.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| active_position | [uint32](#uint32) | repeated |  |
+| ended_position | [uint32](#uint32) | repeated |  |
+
+
+
+
+
+
 <a name="account-v1-ConfirmOriginalNewGameplayAdmissionRequest"></a>
 
 ### ConfirmOriginalNewGameplayAdmissionRequest
@@ -1496,6 +1935,9 @@ every owner. These fields do not authorize or allocate a lease.
 | schema_version | [uint32](#uint32) | repeated |  |
 | presented_initial_gsa_compact_jwt | [string](#string) | repeated |  |
 | original_lease_evidence_utf8 | [bytes](#bytes) | repeated |  |
+| committed_capacity_request | [CommitTenantCapacityAdmissionRequest](#account-v1-CommitTenantCapacityAdmissionRequest) | repeated | Present only for a retained Game Session COMMITTED replay. This is a read selector. |
+| expected_reservation_uuid | [string](#string) | repeated |  |
+| expected_reservation_fence | [string](#string) | repeated |  |
 
 
 
@@ -1553,6 +1995,7 @@ only the authenticated caller; it is not the credential this operation produces.
 | admission_at_ms | [string](#string) | repeated |  |
 | continuity_expires_at_ms | [string](#string) | repeated |  |
 | confirmation_readback_sha256 | [string](#string) | repeated |  |
+| committed_capacity_result | [CommitTenantCapacityAdmissionResponse](#account-v1-CommitTenantCapacityAdmissionResponse) | repeated | Present exactly when committed_capacity_request was supplied and qualified. |
 
 
 
@@ -1585,6 +2028,60 @@ codec and recipient keep diagnostics redacted; the opaque handle is never client
 
 
 
+<a name="account-v1-OriginalNewGameplayLineageIdentity"></a>
+
+### OriginalNewGameplayLineageIdentity
+Exact non-secret identity of one confirmed original lineage. It carries no JWT or rebind handle.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| lineage_uuid | [string](#string) | repeated |  |
+| original_lease_uuid | [string](#string) | repeated |  |
+| original_lease_fence | [string](#string) | repeated |  |
+| original_lease_sha256 | [string](#string) | repeated |  |
+| token_sha256 | [string](#string) | repeated |  |
+| token_generation | [string](#string) | repeated |  |
+| issuance_fence | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-ReadActiveOriginalNewGameplayLineageRequest"></a>
+
+### ReadActiveOriginalNewGameplayLineageRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| lineage | [OriginalNewGameplayLineageIdentity](#account-v1-OriginalNewGameplayLineageIdentity) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-ReadActiveOriginalNewGameplayLineageResponse"></a>
+
+### ReadActiveOriginalNewGameplayLineageResponse
+Returned only for a lineage that is currently ACTIVE, echoing its exact identity. A revoked,
+superseded, expired or mismatched lineage is FAILED_PRECONDITION; unknown state is UNAVAILABLE.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| lineage | [OriginalNewGameplayLineageIdentity](#account-v1-OriginalNewGameplayLineageIdentity) | repeated |  |
+
+
+
+
+
+
 <a name="account-v1-ReadGameplayAdmissionLeaseRequest"></a>
 
 ### ReadGameplayAdmissionLeaseRequest
@@ -1596,6 +2093,70 @@ Read is exact-operation recovery; it neither renews nor recreates a lease.
 | schema_version | [uint32](#uint32) | repeated |  |
 | presented_initial_gsa_compact_jwt | [string](#string) | repeated | Transient credential input, bounded by the existing GSA profile; never echoed in a response. |
 | original_lease_evidence_utf8 | [bytes](#bytes) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-SettleExpiredGameplayAdmissionLeaseRequest"></a>
+
+### SettleExpiredGameplayAdmissionLeaseRequest
+The settlement UUID is the identity of Game Session&#39;s retained never-admitted decision.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| original_lease_evidence_utf8 | [bytes](#bytes) | repeated |  |
+| transition_uuid | [string](#string) | repeated |  |
+| settlement_uuid | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-SettleExpiredGameplayAdmissionLeaseResponse"></a>
+
+### SettleExpiredGameplayAdmissionLeaseResponse
+Durable: this exact attempt can never be confirmed or charged, and any units it still reserved are
+released. Units already quarantined stay held for their own remediation.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| original_lease_sha256 | [string](#string) | repeated |  |
+| transition_uuid | [string](#string) | repeated |  |
+| settlement_uuid | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-WatchAuthorityChangesRequest"></a>
+
+### WatchAuthorityChangesRequest
+
+
+
+
+
+
+
+<a name="account-v1-WatchAuthorityChangesResponse"></a>
+
+### WatchAuthorityChangesResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| kind | [WatchAuthorityChangesResponse.Kind](#account-v1-WatchAuthorityChangesResponse-Kind) |  |  |
+| outbox_stream_key | [string](#string) |  | Present only on a change. The sequence is a positive decimal integer. |
+| outbox_sequence | [string](#string) |  |  |
 
 
 
@@ -1618,6 +2179,19 @@ Read is exact-operation recovery; it neither renews nor recreates a lease.
 
 
 
+<a name="account-v1-WatchAuthorityChangesResponse-Kind"></a>
+
+### WatchAuthorityChangesResponse.Kind
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| KIND_UNSPECIFIED | 0 |  |
+| KIND_READY | 1 |  |
+| KIND_CHANGE | 2 |  |
+
+
+
 
 
 
@@ -1631,12 +2205,224 @@ Game Session certificate is the workload identity; no generic service JWT is acc
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | AbortNeverAdmittedGameplayAdmissionLease | [AbortNeverAdmittedGameplayAdmissionLeaseRequest](#account-v1-AbortNeverAdmittedGameplayAdmissionLeaseRequest) | [AbortNeverAdmittedGameplayAdmissionLeaseResponse](#account-v1-AbortNeverAdmittedGameplayAdmissionLeaseResponse) |  |
+| SettleExpiredGameplayAdmissionLease | [SettleExpiredGameplayAdmissionLeaseRequest](#account-v1-SettleExpiredGameplayAdmissionLeaseRequest) | [SettleExpiredGameplayAdmissionLeaseResponse](#account-v1-SettleExpiredGameplayAdmissionLeaseResponse) | Settles an expired attempt that Game Session has durably excluded from FINAL. The workload identity and the exact original lease and transition authorize it; no login credential does. |
 | AcquireGameplayAdmissionLease | [AcquireGameplayAdmissionLeaseRequest](#account-v1-AcquireGameplayAdmissionLeaseRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) |  |
 | FinalizeGameplayAdmissionLease | [FinalizeGameplayAdmissionLeaseRequest](#account-v1-FinalizeGameplayAdmissionLeaseRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) |  |
 | ReadGameplayAdmissionLease | [ReadGameplayAdmissionLeaseRequest](#account-v1-ReadGameplayAdmissionLeaseRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) |  |
 | AbortGameplayAdmissionLease | [AbortGameplayAdmissionLeaseRequest](#account-v1-AbortGameplayAdmissionLeaseRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) |  |
 | IssueOriginalNewGameplayCredential | [IssueOriginalNewGameplayCredentialRequest](#account-v1-IssueOriginalNewGameplayCredentialRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) | Issues the first purpose-bound credential only after Account&#39;s original COMMITTED lease and independent original-ACK receipt have been re-read. The returned handle is internal to Game Session and is never forwarded to a player client. |
 | ConfirmOriginalNewGameplayAdmission | [ConfirmOriginalNewGameplayAdmissionRequest](#account-v1-ConfirmOriginalNewGameplayAdmissionRequest) | [OriginalNewAdmissionConfirmationResponse](#account-v1-OriginalNewAdmissionConfirmationResponse) | Requests exact recovery of the final Account confirmation. Account performs the protected original-final-admission read itself; this request carries no proof or timestamps. |
+| ReadActiveOriginalNewGameplayLineage | [ReadActiveOriginalNewGameplayLineageRequest](#account-v1-ReadActiveOriginalNewGameplayLineageRequest) | [ReadActiveOriginalNewGameplayLineageResponse](#account-v1-ReadActiveOriginalNewGameplayLineageResponse) | Read-only currentness check for one confirmed original lineage. The workload certificate is the only caller authentication because the initial LOGIN may expire before the session does. Success means ACTIVE at the time of the read; it renews, repairs and admits nothing. |
+| CheckOriginalNewGameplayLineages | [CheckOriginalNewGameplayLineagesRequest](#account-v1-CheckOriginalNewGameplayLineagesRequest) | [CheckOriginalNewGameplayLineagesResponse](#account-v1-CheckOriginalNewGameplayLineagesResponse) | Background recheck of many admitted lineages from one Account read. Each lineage is answered at most once: ACTIVE, ENDED, or left out because Account could not tell this time. Like the single read, it renews, repairs and admits nothing. |
+| WatchAuthorityChanges | [WatchAuthorityChangesRequest](#account-v1-WatchAuthorityChangesRequest) | [WatchAuthorityChangesResponse](#account-v1-WatchAuthorityChangesResponse) stream | READY starts a fresh local check, including after Account reconnects to PostgreSQL. A change is only a hint to ask CheckOriginalNewGameplayLineages. |
+
+
+
+
+
+<a name="account_v1_account_issuer_authority_source-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## account/v1/account_issuer_authority_source.proto
+
+
+
+<a name="account-v1-AccountIssuerAuthoritySourceSnapshot"></a>
+
+### AccountIssuerAuthoritySourceSnapshot
+Closed issuer source carrier. Decimal counters remain strings to preserve exact precision.
+Sequence zero is the original enrollment checkpoint and has no source_event. Positive
+sequences carry the unchanged canonical issuer variant of the Account authority source event.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| target_namespace | [string](#string) |  |  |
+| caller_workload | [string](#string) |  |  |
+| reconciliation_operation_id | [string](#string) |  |  |
+| issuer_id | [string](#string) |  |  |
+| issuer_auth_generation | [string](#string) |  |  |
+| source_version | [string](#string) |  |  |
+| outbox_stream_key | [string](#string) |  |  |
+| last_committed_outbox_sequence | [string](#string) |  |  |
+| source_event | [bytes](#bytes) | optional |  |
+
+
+
+
+
+
+<a name="account-v1-ExactIssuerAuthorityEventReadback"></a>
+
+### ExactIssuerAuthorityEventReadback
+The current snapshot and the selected canonical issuer event come from one owner transaction.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| current_snapshot | [AccountIssuerAuthoritySourceSnapshot](#account-v1-AccountIssuerAuthoritySourceSnapshot) |  |  |
+| selected_event | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="account-v1-ReadCurrentIssuerAuthoritySourceRequest"></a>
+
+### ReadCurrentIssuerAuthoritySourceRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| target_namespace | [string](#string) |  |  |
+| reconciliation_operation_id | [string](#string) |  |  |
+| issuer_id | [string](#string) |  |  |
+| expected_source | [AccountIssuerAuthoritySourceSnapshot](#account-v1-AccountIssuerAuthoritySourceSnapshot) | optional |  |
+
+
+
+
+
+
+<a name="account-v1-ReadExactIssuerAuthorityEventRequest"></a>
+
+### ReadExactIssuerAuthorityEventRequest
+Selects one immutable retained event at an exact positive issuer stream position.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| target_namespace | [string](#string) |  |  |
+| reconciliation_operation_id | [string](#string) |  |  |
+| issuer_id | [string](#string) |  |  |
+| outbox_sequence | [string](#string) |  |  |
+| expected_event_id | [string](#string) |  |  |
+| expected_event_digest | [string](#string) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="account-v1-AccountIssuerAuthoritySourceService"></a>
+
+### AccountIssuerAuthoritySourceService
+Private issuer source reads. Account authenticates the exact same-namespace Game Session
+mTLS workload before opening its bounded issuer-source snapshot.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadCurrentIssuerAuthoritySource | [ReadCurrentIssuerAuthoritySourceRequest](#account-v1-ReadCurrentIssuerAuthoritySourceRequest) | [AccountIssuerAuthoritySourceSnapshot](#account-v1-AccountIssuerAuthoritySourceSnapshot) |  |
+| ReadExactIssuerAuthorityEvent | [ReadExactIssuerAuthorityEventRequest](#account-v1-ReadExactIssuerAuthorityEventRequest) | [ExactIssuerAuthorityEventReadback](#account-v1-ExactIssuerAuthorityEventReadback) |  |
+
+
+
+
+
+<a name="account_v1_account_public_jwks_read-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## account/v1/account_public_jwks_read.proto
+
+
+
+<a name="account-v1-AccountPublicJwksSourceIdentity"></a>
+
+### AccountPublicJwksSourceIdentity
+Exact identity derived by Account&#39;s protected receipt-backed current publication source.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| environment_id | [string](#string) |  |  |
+| cluster_id | [string](#string) |  |  |
+| cluster_incarnation_uid | [string](#string) |  |  |
+| namespace | [string](#string) |  |  |
+| namespace_uid | [string](#string) |  |  |
+| config_map_uid | [string](#string) |  |  |
+| binding_revision | [string](#string) |  |  |
+| api_server_origin | [string](#string) |  |  |
+| serving_ca_sha256 | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="account-v1-GetCurrentAccountPublicJwksRequest"></a>
+
+### GetCurrentAccountPublicJwksRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+
+
+
+
+
+
+<a name="account-v1-GetCurrentAccountPublicJwksResponse"></a>
+
+### GetCurrentAccountPublicJwksResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| source_identity | [AccountPublicJwksSourceIdentity](#account-v1-AccountPublicJwksSourceIdentity) |  |  |
+| public_jwks | [bytes](#bytes) |  |  |
+| disposition | [GetCurrentAccountPublicJwksResponse.Disposition](#account-v1-GetCurrentAccountPublicJwksResponse-Disposition) |  |  |
+| committed_recovery_eligible | [bool](#bool) | optional | Presence is mandatory on SNAPSHOT and forbidden on PREPARED_DENY. |
+
+
+
+
+
+
+
+
+<a name="account-v1-GetCurrentAccountPublicJwksResponse-Disposition"></a>
+
+### GetCurrentAccountPublicJwksResponse.Disposition
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| UNSPECIFIED | 0 |  |
+| SNAPSHOT | 1 |  |
+| PREPARED_DENY | 2 |  |
+
+
+
+
+
+
+
+<a name="account-v1-AccountPublicJwksReadService"></a>
+
+### AccountPublicJwksReadService
+Private, read-only same-namespace Game Session workload boundary. No key selector, signing,
+registry, rotation/readiness-plan, or admission authority is accepted or returned.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| GetCurrentPublicJwks | [GetCurrentAccountPublicJwksRequest](#account-v1-GetCurrentAccountPublicJwksRequest) | [GetCurrentAccountPublicJwksResponse](#account-v1-GetCurrentAccountPublicJwksResponse) |  |
 
 
 
@@ -1661,6 +2447,7 @@ Game Session certificate is the workload identity; no generic service JWT is acc
 | email | [string](#string) |  |  |
 | request_id | [string](#string) |  |  |
 | source_context | [GameplayLoginSourceContext](#account-v1-GameplayLoginSourceContext) |  |  |
+| connect_login | [FirstPartyConnectLogin](#account-v1-FirstPartyConnectLogin) |  | Present only for FIRST_PARTY_WEB, with empty email and password: the bare LOGIN of a browser socket that Gateway admitted with this already consumed connect token. |
 
 
 
@@ -1853,6 +2640,22 @@ Result of a CreateAccount call.
 | account_json | [string](#string) |  |  |
 | profile_json | [string](#string) |  |  |
 | error | [shared.v1.ErrorDetail](#shared-v1-ErrorDetail) |  |  |
+
+
+
+
+
+
+<a name="account-v1-FirstPartyConnectLogin"></a>
+
+### FirstPartyConnectLogin
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| connect_token_jti | [string](#string) |  |  |
+| account_id | [string](#string) |  |  |
 
 
 
@@ -2121,6 +2924,7 @@ exact catalog/pointer evidence. Account re-resolves the target before issuance.
 | membership_authority_generation | [uint64](#uint64) |  |  |
 | replayed | [bool](#bool) |  |  |
 | error | [shared.v1.ErrorDetail](#shared-v1-ErrorDetail) |  |  |
+| gameplay_admission_allowed | [bool](#bool) |  | Exact current membership flag. A successful membership receipt may be non-admitting; this field and success never replace the separate current gameplay admission checks. |
 
 
 
@@ -2391,6 +3195,8 @@ Basic ping response containing a greeting and optional error details.
 | ----- | ---- | ----- | ----------- |
 | success | [bool](#bool) |  |  |
 | error | [shared.v1.ErrorDetail](#shared-v1-ErrorDetail) |  |  |
+| account_id | [string](#string) |  | Successful writes echo the exact persisted Account UUID and tenant selector. |
+| tenant_id | [string](#string) |  |  |
 
 
 
@@ -2449,14 +3255,15 @@ Basic ping response containing a greeting and optional error details.
 <a name="account-v1-GameplayLoginTransportClass"></a>
 
 ### GameplayLoginTransportClass
-Credential-bearing LOGIN accepts only the authenticated TCP Proxy branch.
-FIRST_PARTY_WEB remains bootstrap-backed and cannot present credentials here.
+Credential-bearing LOGIN accepts the authenticated TCP Proxy branch and the
+private run-owned WebSocket proof transport. FIRST_PARTY_WEB uses bootstrap.
 
 | Name | Number | Description |
 | ---- | ------ | ----------- |
 | GAMEPLAY_LOGIN_TRANSPORT_CLASS_UNSPECIFIED | 0 |  |
 | GAMEPLAY_LOGIN_TRANSPORT_CLASS_TRUSTED_TCP_PROXY | 1 |  |
 | GAMEPLAY_LOGIN_TRANSPORT_CLASS_FIRST_PARTY_WEB | 2 |  |
+| GAMEPLAY_LOGIN_TRANSPORT_CLASS_RUN_OWNED_FIXTURE_WEBSOCKET | 3 |  |
 
 
 
@@ -2471,6 +3278,7 @@ FIRST_PARTY_WEB remains bootstrap-backed and cannot present credentials here.
 | INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_PENDING | 1 |  |
 | INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_RETIRED | 2 |  |
 | INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_NO_TOKEN | 3 | No registry-bound/exposed usable issuance exists or can later be created for this attempt. This does not claim that transient token bytes were never signed. |
+| INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_EXPIRED | 4 | The guarded lifetime has elapsed. This makes no claim about prior issuance. |
 
 
 
@@ -2484,6 +3292,7 @@ FIRST_PARTY_WEB remains bootstrap-backed and cannot present credentials here.
 | INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_UNSPECIFIED | 0 |  |
 | INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_PHYSICAL_TOKEN_DENIAL | 1 |  |
 | INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_NO_ISSUANCE_BINDING | 2 |  |
+| INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_GUARD_WINDOW_ELAPSED | 3 |  |
 
 
 
@@ -2498,6 +3307,10 @@ FIRST_PARTY_WEB remains bootstrap-backed and cannot present credentials here.
 
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
+| CommitTenantCapacityAdmission | [CommitTenantCapacityAdmissionRequest](#account-v1-CommitTenantCapacityAdmissionRequest) | [CommitTenantCapacityAdmissionResponse](#account-v1-CommitTenantCapacityAdmissionResponse) | Strict capacity owner. Available only through an explicitly composed bounded mTLS receiver. |
+| ReadTenantCapacityAdmissionOutcome | [CommitTenantCapacityAdmissionRequest](#account-v1-CommitTenantCapacityAdmissionRequest) | [CommitTenantCapacityAdmissionResponse](#account-v1-CommitTenantCapacityAdmissionResponse) | Private read-only reconciliation of an exact retained admission outcome. An unavailable outcome does not prove the original attempt did not commit. |
+| ReadTenantCapacityAdmissionReservation | [CommitTenantCapacityAdmissionRequest](#account-v1-CommitTenantCapacityAdmissionRequest) | [CommitTenantCapacityAdmissionResponse](#account-v1-CommitTenantCapacityAdmissionResponse) | Private Game Session read of the exact retained reservation. |
+| RetireFinalizedTenantCapacity | [RetireFinalizedTenantCapacityRequest](#account-v1-RetireFinalizedTenantCapacityRequest) | [RetireFinalizedTenantCapacityResponse](#account-v1-RetireFinalizedTenantCapacityResponse) | Private Game Session delivery of one terminal receipt; retires its finalized used units once. |
 | Ping | [PingRequest](#account-v1-PingRequest) | [PingResponse](#account-v1-PingResponse) |  |
 | CreateAccount | [CreateAccountRequest](#account-v1-CreateAccountRequest) | [CreateAccountResponse](#account-v1-CreateAccountResponse) |  |
 | Authenticate | [AuthenticateRequest](#account-v1-AuthenticateRequest) | [AuthenticateResponse](#account-v1-AuthenticateResponse) |  |
@@ -2512,13 +3325,13 @@ FIRST_PARTY_WEB remains bootstrap-backed and cannot present credentials here.
 | GetProfile | [GetProfileRequest](#account-v1-GetProfileRequest) | [GetProfileResponse](#account-v1-GetProfileResponse) |  |
 | ListPresenceVisibilityPolicies | [ListPresenceVisibilityPoliciesRequest](#account-v1-ListPresenceVisibilityPoliciesRequest) | [ListPresenceVisibilityPoliciesResponse](#account-v1-ListPresenceVisibilityPoliciesResponse) |  |
 | UpdateProfile | [UpdateProfileRequest](#account-v1-UpdateProfileRequest) | [UpdateProfileResponse](#account-v1-UpdateProfileResponse) |  |
-| ExportAccount | [ExportAccountRequest](#account-v1-ExportAccountRequest) | [ExportAccountResponse](#account-v1-ExportAccountResponse) |  |
-| ExportTenantData | [ExportTenantDataRequest](#account-v1-ExportTenantDataRequest) | [ExportTenantDataResponse](#account-v1-ExportTenantDataResponse) |  |
+| ExportAccount | [ExportAccountRequest](#account-v1-ExportAccountRequest) | [ExportAccountResponse](#account-v1-ExportAccountResponse) | Deferred: non-OK FAILED_PRECONDITION with ErrorDetail status trailers; no response. |
+| ExportTenantData | [ExportTenantDataRequest](#account-v1-ExportTenantDataRequest) | [ExportTenantDataResponse](#account-v1-ExportTenantDataResponse) | Deferred: non-OK FAILED_PRECONDITION with ErrorDetail status trailers; no response. |
 | DeleteAccount | [DeleteAccountRequest](#account-v1-DeleteAccountRequest) | [DeleteAccountResponse](#account-v1-DeleteAccountResponse) |  |
 | RequestPasswordReset | [RequestPasswordResetRequest](#account-v1-RequestPasswordResetRequest) | [RequestPasswordResetResponse](#account-v1-RequestPasswordResetResponse) |  |
 | CompletePasswordReset | [CompletePasswordResetRequest](#account-v1-CompletePasswordResetRequest) | [CompletePasswordResetResponse](#account-v1-CompletePasswordResetResponse) |  |
-| LinkExternalAccount | [LinkExternalAccountRequest](#account-v1-LinkExternalAccountRequest) | [LinkExternalAccountResponse](#account-v1-LinkExternalAccountResponse) |  |
-| RequestEmailVerification | [RequestEmailVerificationRequest](#account-v1-RequestEmailVerificationRequest) | [RequestEmailVerificationResponse](#account-v1-RequestEmailVerificationResponse) |  |
+| LinkExternalAccount | [LinkExternalAccountRequest](#account-v1-LinkExternalAccountRequest) | [LinkExternalAccountResponse](#account-v1-LinkExternalAccountResponse) | Deferred: non-OK FAILED_PRECONDITION with ErrorDetail status trailers; no response. |
+| RequestEmailVerification | [RequestEmailVerificationRequest](#account-v1-RequestEmailVerificationRequest) | [RequestEmailVerificationResponse](#account-v1-RequestEmailVerificationResponse) | Deferred: non-OK FAILED_PRECONDITION with ErrorDetail status trailers; no response. |
 | VerifyEmail | [VerifyEmailRequest](#account-v1-VerifyEmailRequest) | [VerifyEmailResponse](#account-v1-VerifyEmailResponse) |  |
 
 
@@ -2648,6 +3461,98 @@ Read-only Account evidence for non-admitting, public-production actor staging.
 
 
 
+<a name="account_v1_browser_sign_in-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## account/v1/browser_sign_in.proto
+
+
+
+<a name="account-v1-BrowserBootstrap"></a>
+
+### BrowserBootstrap
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| account_id | [string](#string) |  |  |
+| bootstrap_token | [string](#string) |  |  |
+| issued_at | [string](#string) |  |  |
+| expires_at | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="account-v1-IssuePlayerBootstrapRequest"></a>
+
+### IssuePlayerBootstrapRequest
+Exactly one decoded value for each field, including the verified HTTP address.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| account_identifier | [string](#string) | repeated |  |
+| secret | [string](#string) | repeated |  |
+| canonical_client_address | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-IssuePlayerBootstrapResponse"></a>
+
+### IssuePlayerBootstrapResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| bootstrap | [BrowserBootstrap](#account-v1-BrowserBootstrap) |  |  |
+| refusal | [BrowserSignInRefusal](#account-v1-BrowserSignInRefusal) |  |  |
+
+
+
+
+
+
+
+
+<a name="account-v1-BrowserSignInRefusal"></a>
+
+### BrowserSignInRefusal
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| BROWSER_SIGN_IN_REFUSAL_UNSPECIFIED | 0 |  |
+| BROWSER_SIGN_IN_REFUSAL_INVALID_CREDENTIALS | 1 |  |
+| BROWSER_SIGN_IN_REFUSAL_ACCOUNT_LOCKED | 2 |  |
+| BROWSER_SIGN_IN_REFUSAL_RETRY_LATER | 3 |  |
+| BROWSER_SIGN_IN_REFUSAL_ABUSE_CONTROL_UNAVAILABLE | 4 |  |
+
+
+
+
+
+
+
+<a name="account-v1-AccountBrowserSignInService"></a>
+
+### AccountBrowserSignInService
+One HTTP sign-in attested by the Gateway workload. Never replay a credential check.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| IssuePlayerBootstrap | [IssuePlayerBootstrapRequest](#account-v1-IssuePlayerBootstrapRequest) | [IssuePlayerBootstrapResponse](#account-v1-IssuePlayerBootstrapResponse) |  |
+
+
+
+
+
 <a name="account_v1_character_create_source_service-proto"></a>
 <p align="right"><a href="#top">Top</a></p>
 
@@ -2754,6 +3659,746 @@ This API supplies original Account source readback, never Entity terminal/releas
 
 
 
+<a name="account_v1_control_ui_authentication-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## account/v1/control_ui_authentication.proto
+
+
+
+<a name="account-v1-AuthLoginRequest"></a>
+
+### AuthLoginRequest
+Repeated scalar members let the shared closed codec validate decoded value counts.
+It does not count individual wire occurrences that contribute no values.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| target_namespace | [string](#string) | repeated |  |
+| request_id | [string](#string) | repeated |  |
+| caller_context_id | [string](#string) | repeated |  |
+| email | [string](#string) | repeated |  |
+| secret | [string](#string) | repeated | Transient primary credential. Never persist, log, echo, or include in an error. |
+| canonical_client_address | [string](#string) | repeated | Gateway-derived source, accepted only from the authenticated Gateway workload. |
+| transport_class | [AccountControlUiCredentialTransportClass](#account-v1-AccountControlUiCredentialTransportClass) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-AuthLoginResponse"></a>
+
+### AuthLoginResponse
+Account echoes stable request context, never the primary credential.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| target_namespace | [string](#string) | repeated |  |
+| request_id | [string](#string) | repeated |  |
+| caller_context_id | [string](#string) | repeated |  |
+| status | [AccountControlUiAuthLoginStatus](#account-v1-AccountControlUiAuthLoginStatus) | repeated |  |
+| account_id | [string](#string) | repeated | Present exactly once only for SUCCESS. |
+| auth_token | [string](#string) | repeated | Compact Control-UI JWT. Present exactly once only for SUCCESS. |
+| expires_at_epoch_seconds | [int64](#int64) | repeated | Whole UTC epoch seconds. Present exactly once only for SUCCESS. |
+| retry_after_millis | [int64](#int64) | repeated | Positive exact milliseconds, required for RETRY_LATER, optional for ABUSE_UNAVAILABLE only. |
+
+
+
+
+
+
+
+
+<a name="account-v1-AccountControlUiAuthLoginStatus"></a>
+
+### AccountControlUiAuthLoginStatus
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| ACCOUNT_CONTROL_UI_AUTH_LOGIN_STATUS_UNSPECIFIED | 0 |  |
+| ACCOUNT_CONTROL_UI_AUTH_LOGIN_STATUS_SUCCESS | 1 |  |
+| ACCOUNT_CONTROL_UI_AUTH_LOGIN_STATUS_DENIED | 2 |  |
+| ACCOUNT_CONTROL_UI_AUTH_LOGIN_STATUS_RETRY_LATER | 3 |  |
+| ACCOUNT_CONTROL_UI_AUTH_LOGIN_STATUS_ABUSE_UNAVAILABLE | 4 |  |
+
+
+
+<a name="account-v1-AccountControlUiCredentialTransportClass"></a>
+
+### AccountControlUiCredentialTransportClass
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| ACCOUNT_CONTROL_UI_CREDENTIAL_TRANSPORT_CLASS_UNSPECIFIED | 0 |  |
+| ACCOUNT_CONTROL_UI_CREDENTIAL_TRANSPORT_CLASS_HTTP | 1 |  |
+
+
+
+
+
+
+
+<a name="account-v1-AccountControlUiAuthenticationService"></a>
+
+### AccountControlUiAuthenticationService
+Workload-authenticated Control-UI login handoff from Gateway to Account.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| AuthLogin | [AuthLoginRequest](#account-v1-AuthLoginRequest) | [AuthLoginResponse](#account-v1-AuthLoginResponse) |  |
+
+
+
+
+
+<a name="account_v1_dev_human_authoring_operator-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## account/v1/dev_human_authoring_operator.proto
+
+
+
+<a name="account-v1-DevHumanAcceptCreatorTermsRequest"></a>
+
+### DevHumanAcceptCreatorTermsRequest
+Each shown value is repeated, so an answer to an older screen is refused.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| primary | [DevHumanPrimary](#account-v1-DevHumanPrimary) | repeated |  |
+| acceptance_request_id | [string](#string) | repeated |  |
+| creator_party_id | [string](#string) | repeated |  |
+| terms_version_id | [string](#string) | repeated |  |
+| document_digest | [string](#string) | repeated |  |
+| operator_legal_identity | [string](#string) | repeated |  |
+| operator_identity_version | [int64](#int64) | repeated |  |
+| adult_statement_digest | [string](#string) | repeated |  |
+| confirms_adult_statement | [bool](#bool) | repeated |  |
+| accepts_terms | [bool](#bool) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanAcceptCreatorTermsResponse"></a>
+
+### DevHumanAcceptCreatorTermsResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| acceptance_request_id | [string](#string) | repeated |  |
+| acceptance_evidence_id | [string](#string) | repeated |  |
+| creator_party_id | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanAssignPreseededRequest"></a>
+
+### DevHumanAssignPreseededRequest
+The fixed first-walk choice, the creator&#39;s transient primary sign-in and the original operation
+id. The player is an account of this installation. Account derives the tenant, version, creator,
+assignment id and target from owner records.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| operator_operation_id | [string](#string) | repeated |  |
+| character_name | [string](#string) | repeated | 2 to 20 ASCII letters. Shown to other players and typed by them, so it is one word. |
+| primary_email | [string](#string) | repeated |  |
+| primary_secret | [string](#string) | repeated |  |
+| player_account_id | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanAssignPreseededResponse"></a>
+
+### DevHumanAssignPreseededResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| operator_operation_id | [string](#string) | repeated |  |
+| outcome | [string](#string) | repeated |  |
+| committed_receipt | [bytes](#bytes) | repeated |  |
+| committed_receipt_digest | [string](#string) | repeated |  |
+| refusal | [DevHumanAssignPreseededResponse.Refusal](#account-v1-DevHumanAssignPreseededResponse-Refusal) | repeated | Alone with the operation id. Nothing was ordered: the player has not joined or may not play, or another character of this world has the name in any letter case. The same operation id may be ordered again after the player&#39;s JOIN or with another name. |
+
+
+
+
+
+
+<a name="account-v1-DevHumanClaimFirstWalkLaunchRequest"></a>
+
+### DevHumanClaimFirstWalkLaunchRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| primary | [DevHumanPrimary](#account-v1-DevHumanPrimary) | repeated |  |
+| initial_draft_receipt | [bytes](#bytes) | repeated |  |
+| canonical_launch_request | [bytes](#bytes) | repeated | Canonical ordinary-first-walk-launch-request/v1 of the published world. |
+
+
+
+
+
+
+<a name="account-v1-DevHumanClaimFirstWalkLaunchResponse"></a>
+
+### DevHumanClaimFirstWalkLaunchResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| operator_operation_id | [string](#string) | repeated |  |
+| valid_before_epoch_millis | [int64](#int64) | repeated |  |
+| outcome | [string](#string) | repeated | HELD or COMMITTED. |
+
+
+
+
+
+
+<a name="account-v1-DevHumanCommitReviewedDraftRequest"></a>
+
+### DevHumanCommitReviewedDraftRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| primary | [DevHumanPrimary](#account-v1-DevHumanPrimary) | repeated |  |
+| initial_draft_receipt | [bytes](#bytes) | repeated |  |
+| commit_operation_id | [string](#string) | repeated |  |
+| reviewed_draft_digest | [string](#string) | repeated |  |
+| world_content | [bytes](#bytes) | repeated | The same content that was prepared. |
+
+
+
+
+
+
+<a name="account-v1-DevHumanCommitReviewedDraftResponse"></a>
+
+### DevHumanCommitReviewedDraftResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| commit_operation_id | [string](#string) | repeated |  |
+| outcome | [string](#string) | repeated | COMMITTED, ABORTED, or UNRESOLVED. Retry UNRESOLVED with the same operation id. |
+| commit_id | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanDeliverInitialDraftSourceRequest"></a>
+
+### DevHumanDeliverInitialDraftSourceRequest
+Explicit subsequent phase: the same actual human creator and exact committed receipt.
+No caller-selected target or new owner identity; original delivery correlations are deterministic.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| primary | [DevHumanPrimary](#account-v1-DevHumanPrimary) | repeated |  |
+| initial_draft_receipt | [bytes](#bytes) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanDeliverInitialDraftSourceResponse"></a>
+
+### DevHumanDeliverInitialDraftSourceResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| world_identity_receipt | [bytes](#bytes) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanInitialDraftRequest"></a>
+
+### DevHumanInitialDraftRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| primary | [DevHumanPrimary](#account-v1-DevHumanPrimary) | repeated |  |
+| initial_draft_request | [bytes](#bytes) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanInitialDraftResponse"></a>
+
+### DevHumanInitialDraftResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| initial_draft_receipt | [bytes](#bytes) | repeated | Exactly one receipt OR one NOT_APPLIED refusal, never both. A refused original will never create a Draft; a new request needs new operation ids. |
+| refusal | [DevHumanInitialDraftResponse.Refusal](#account-v1-DevHumanInitialDraftResponse-Refusal) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanPrepareReviewedDraftRequest"></a>
+
+### DevHumanPrepareReviewedDraftRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| primary | [DevHumanPrimary](#account-v1-DevHumanPrimary) | repeated |  |
+| initial_draft_receipt | [bytes](#bytes) | repeated |  |
+| commit_operation_id | [string](#string) | repeated |  |
+| world_content | [bytes](#bytes) | repeated | One built content file: zones, rooms, exits, start and HELP topics, as UTF-8 JSON. |
+
+
+
+
+
+
+<a name="account-v1-DevHumanPrepareReviewedDraftResponse"></a>
+
+### DevHumanPrepareReviewedDraftResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| commit_operation_id | [string](#string) | repeated |  |
+| reviewed_draft | [bytes](#bytes) | repeated | Exact canonical Draft commit binding, including every room, exit and entry rule. |
+| reviewed_draft_digest | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanPrimary"></a>
+
+### DevHumanPrimary
+Repeated fields retain duplicate occurrence visibility. Human primary inputs are transient.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| request_id | [string](#string) | repeated |  |
+| caller_context_id | [string](#string) | repeated |  |
+| email | [string](#string) | repeated |  |
+| secret | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanPublishCommittedDraftRequest"></a>
+
+### DevHumanPublishCommittedDraftRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| primary | [DevHumanPrimary](#account-v1-DevHumanPrimary) | repeated |  |
+| initial_draft_receipt | [bytes](#bytes) | repeated |  |
+| commit_operation_id | [string](#string) | repeated |  |
+| publish_operation_id | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanPublishCommittedDraftResponse"></a>
+
+### DevHumanPublishCommittedDraftResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| publish_operation_id | [string](#string) | repeated |  |
+| outcome | [string](#string) | repeated | PUBLISHED, ABORTED, or UNRESOLVED. Retry UNRESOLVED with the same operation id. |
+| publish_request_id | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanReadCreatorTermsRequest"></a>
+
+### DevHumanReadCreatorTermsRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| primary | [DevHumanPrimary](#account-v1-DevHumanPrimary) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanReadCreatorTermsResponse"></a>
+
+### DevHumanReadCreatorTermsResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| account_id | [string](#string) | repeated |  |
+| creator_party_id | [string](#string) | repeated | Use this party for CreateTenant once the terms are accepted. |
+| terms_version_id | [string](#string) | repeated |  |
+| document_digest | [string](#string) | repeated |  |
+| document | [bytes](#bytes) | repeated |  |
+| operator_legal_identity | [string](#string) | repeated |  |
+| operator_identity_version | [int64](#int64) | repeated |  |
+| adult_statement | [string](#string) | repeated |  |
+| adult_statement_digest | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanReadPreseededReceiptRequest"></a>
+
+### DevHumanReadPreseededReceiptRequest
+Reads one settled receipt. It takes no sign-in and issues no grant.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| operator_operation_id | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanRegisterHumanRequest"></a>
+
+### DevHumanRegisterHumanRequest
+The secret is transient: only Account&#39;s ordinary salted verifier is stored.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| operation_id | [string](#string) | repeated |  |
+| username | [string](#string) | repeated |  |
+| email | [string](#string) | repeated |  |
+| secret | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanRegisterHumanResponse"></a>
+
+### DevHumanRegisterHumanResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| operation_id | [string](#string) | repeated |  |
+| account_id | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanTenantRequest"></a>
+
+### DevHumanTenantRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| primary | [DevHumanPrimary](#account-v1-DevHumanPrimary) | repeated |  |
+| reauthentication_secret | [string](#string) | repeated |  |
+| request_id | [string](#string) | repeated |  |
+| creation_operation_id | [string](#string) | repeated |  |
+| game_design_creation_request_id | [string](#string) | repeated |  |
+| policy_operation_id | [string](#string) | repeated |  |
+| reauthentication_request_id | [string](#string) | repeated |  |
+| expected_creator_account_id | [string](#string) | repeated |  |
+| source_game_tenant_key | [string](#string) | repeated |  |
+| name | [string](#string) | repeated |  |
+| description | [string](#string) | repeated | zero occurrences is null |
+| creator_party_id | [string](#string) | repeated |  |
+| consent_operation_id | [string](#string) | repeated |  |
+| consent_statement_version | [int32](#int32) | repeated |  |
+| affirmative_consent | [bool](#bool) | repeated |  |
+| draft_operator_operation_id | [string](#string) | repeated |  |
+| draft_target_operation_id | [string](#string) | repeated |  |
+| draft_notes | [string](#string) | repeated |  |
+| source_registration_request_id | [string](#string) | repeated |  |
+| tenant_slug | [string](#string) | repeated |  |
+| world_slug | [string](#string) | repeated |  |
+| world_display_name | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-DevHumanTenantResponse"></a>
+
+### DevHumanTenantResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| creation_operation_id | [string](#string) | repeated |  |
+| state | [string](#string) | repeated |  |
+| initial_draft_request | [bytes](#bytes) | repeated | Exact canonical initial Draft request only for a real COMPLETED tenant; no bearer. |
+
+
+
+
+
+
+
+
+<a name="account-v1-DevHumanAssignPreseededResponse-Refusal"></a>
+
+### DevHumanAssignPreseededResponse.Refusal
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| REFUSAL_UNSPECIFIED | 0 |  |
+| PLAYER_NOT_ELIGIBLE | 1 |  |
+| NAME_TAKEN | 2 |  |
+
+
+
+<a name="account-v1-DevHumanInitialDraftResponse-Refusal"></a>
+
+### DevHumanInitialDraftResponse.Refusal
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| REFUSAL_UNSPECIFIED | 0 |  |
+| NOT_APPLIED | 1 |  |
+
+
+
+
+
+
+
+<a name="account-v1-DevHumanAuthoringOperatorService"></a>
+
+### DevHumanAuthoringOperatorService
+Explicit private dedicated operator mTLS listener only. No credential is returned.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| RegisterHuman | [DevHumanRegisterHumanRequest](#account-v1-DevHumanRegisterHumanRequest) | [DevHumanRegisterHumanResponse](#account-v1-DevHumanRegisterHumanResponse) | Registers one person of this installation, its creator or a player, through Account&#39;s own registration rules. The same operation id and details return the original account. It refuses taken details, and any new person once the installation has eight accounts. |
+| ReadCreatorTerms | [DevHumanReadCreatorTermsRequest](#account-v1-DevHumanReadCreatorTermsRequest) | [DevHumanReadCreatorTermsResponse](#account-v1-DevHumanReadCreatorTermsResponse) | Signs the creator in and returns the installer&#39;s exact terms and adult statement to show. |
+| AcceptCreatorTerms | [DevHumanAcceptCreatorTermsRequest](#account-v1-DevHumanAcceptCreatorTermsRequest) | [DevHumanAcceptCreatorTermsResponse](#account-v1-DevHumanAcceptCreatorTermsResponse) | Records the signed-in creator&#39;s explicit answer. The same acceptance id returns its original. |
+| CreateTenant | [DevHumanTenantRequest](#account-v1-DevHumanTenantRequest) | [DevHumanTenantResponse](#account-v1-DevHumanTenantResponse) |  |
+| CreateInitialDraft | [DevHumanInitialDraftRequest](#account-v1-DevHumanInitialDraftRequest) | [DevHumanInitialDraftResponse](#account-v1-DevHumanInitialDraftResponse) |  |
+| DeliverInitialDraftSource | [DevHumanDeliverInitialDraftSourceRequest](#account-v1-DevHumanDeliverInitialDraftSourceRequest) | [DevHumanDeliverInitialDraftSourceResponse](#account-v1-DevHumanDeliverInitialDraftSourceResponse) | After exact World target mount; never creates a Draft, grant or Version. |
+| PrepareReviewedDraft | [DevHumanPrepareReviewedDraftRequest](#account-v1-DevHumanPrepareReviewedDraftRequest) | [DevHumanPrepareReviewedDraftResponse](#account-v1-DevHumanPrepareReviewedDraftResponse) | Returns the complete proposal for review. Reserves nothing and changes no owner. |
+| CommitReviewedDraft | [DevHumanCommitReviewedDraftRequest](#account-v1-DevHumanCommitReviewedDraftRequest) | [DevHumanCommitReviewedDraftResponse](#account-v1-DevHumanCommitReviewedDraftResponse) | Commits only the exact reviewed proposal. The same operation id recovers its original result. |
+| PublishCommittedDraft | [DevHumanPublishCommittedDraftRequest](#account-v1-DevHumanPublishCommittedDraftRequest) | [DevHumanPublishCommittedDraftResponse](#account-v1-DevHumanPublishCommittedDraftResponse) | Publishes a committed Draft; never implied by a commit. The same operation id and the same primary request id continue an interrupted publication. |
+| ClaimFirstWalkLaunch | [DevHumanClaimFirstWalkLaunchRequest](#account-v1-DevHumanClaimFirstWalkLaunchRequest) | [DevHumanClaimFirstWalkLaunchResponse](#account-v1-DevHumanClaimFirstWalkLaunchResponse) | Holds the creator&#39;s permission for one exact launch for at most 30 seconds. It launches nothing: Game Session&#39;s LaunchFirstWalkRealm must start within that time. |
+| AssignPreseeded | [DevHumanAssignPreseededRequest](#account-v1-DevHumanAssignPreseededRequest) | [DevHumanAssignPreseededResponse](#account-v1-DevHumanAssignPreseededResponse) | The one authored first-walk character. The original creator orders it for a player who has already joined the world. Registered only when the published-realm source is supplied. |
+| ReadPreseededReceipt | [DevHumanReadPreseededReceiptRequest](#account-v1-DevHumanReadPreseededReceiptRequest) | [DevHumanAssignPreseededResponse](#account-v1-DevHumanAssignPreseededResponse) |  |
+
+
+
+
+
+<a name="account_v1_dev_operator_custody-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## account/v1/dev_operator_custody.proto
+
+
+
+<a name="account-v1-DevOperatorCustodyRequest"></a>
+
+### DevOperatorCustodyRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| rpc_request_id | [string](#string) |  |  |
+| target_operation_id | [string](#string) |  |  |
+| request_digest | [string](#string) |  |  |
+| action | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="account-v1-DevOperatorCustodyResponse"></a>
+
+### DevOperatorCustodyResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| rpc_request_id | [string](#string) |  |  |
+| action | [bytes](#bytes) |  |  |
+| token_jti | [string](#string) |  |  |
+| authority_digest | [string](#string) |  |  |
+| valid_before_epoch_millis | [uint64](#uint64) |  |  |
+| grant_digest | [string](#string) |  |  |
+| outcome | [string](#string) |  |  |
+| receipt_digest | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="account-v1-ReadPreseededOperationRequest"></a>
+
+### ReadPreseededOperationRequest
+Operation-only read selector: retain duplicate occurrences for strict validation.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| operator_operation_id | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-ReadPreseededOperationResponse"></a>
+
+### ReadPreseededOperationResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| operator_operation_id | [string](#string) |  |  |
+| original_action | [bytes](#bytes) |  |  |
+| original_owner_request | [bytes](#bytes) |  |  |
+| original_grant_digest | [string](#string) |  |  |
+| original_valid_before_epoch_millis | [uint64](#uint64) |  |  |
+| outcome | [string](#string) |  |  |
+| committed_receipt | [bytes](#bytes) |  |  |
+| committed_receipt_digest | [string](#string) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="account-v1-DevOperatorCustodyService"></a>
+
+### DevOperatorCustodyService
+Private target-owner custody only. Claim remains in the authenticated Account creator path.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadDraft | [DevOperatorCustodyRequest](#account-v1-DevOperatorCustodyRequest) | [DevOperatorCustodyResponse](#account-v1-DevOperatorCustodyResponse) |  |
+| CurrentDraft | [DevOperatorCustodyRequest](#account-v1-DevOperatorCustodyRequest) | [DevOperatorCustodyResponse](#account-v1-DevOperatorCustodyResponse) |  |
+| SettleDraft | [DevOperatorCustodyRequest](#account-v1-DevOperatorCustodyRequest) | [DevOperatorCustodyResponse](#account-v1-DevOperatorCustodyResponse) |  |
+| ReadPreseeded | [DevOperatorCustodyRequest](#account-v1-DevOperatorCustodyRequest) | [DevOperatorCustodyResponse](#account-v1-DevOperatorCustodyResponse) |  |
+| CurrentPreseeded | [DevOperatorCustodyRequest](#account-v1-DevOperatorCustodyRequest) | [DevOperatorCustodyResponse](#account-v1-DevOperatorCustodyResponse) |  |
+| SettlePreseeded | [DevOperatorCustodyRequest](#account-v1-DevOperatorCustodyRequest) | [DevOperatorCustodyResponse](#account-v1-DevOperatorCustodyResponse) |  |
+| ReadPreseededOperation | [ReadPreseededOperationRequest](#account-v1-ReadPreseededOperationRequest) | [ReadPreseededOperationResponse](#account-v1-ReadPreseededOperationResponse) | Only exact same-install Game Session workload; read existing original, never claim or renew. |
+
+
+
+
+
 <a name="account_v1_draft_commit_order_service-proto"></a>
 <p align="right"><a href="#top">Top</a></p>
 
@@ -2826,6 +4471,102 @@ This service is intentionally not runtime-registered here.
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | ReadHeldOriginalCommitOrder | [ReadHeldOriginalCommitOrderRequest](#account-v1-ReadHeldOriginalCommitOrderRequest) | [ReadHeldOriginalCommitOrderResponse](#account-v1-ReadHeldOriginalCommitOrderResponse) |  |
+
+
+
+
+
+<a name="account_v1_first_walk_launch_authorization-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## account/v1/first_walk_launch_authorization.proto
+
+
+
+<a name="account-v1-AuthorizeFirstWalkLaunchRequest"></a>
+
+### AuthorizeFirstWalkLaunchRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| operator_operation_id | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="account-v1-AuthorizeFirstWalkLaunchResponse"></a>
+
+### AuthorizeFirstWalkLaunchResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| operator_operation_id | [string](#string) |  |  |
+| canonical_launch_request | [bytes](#bytes) |  | The canonical request the creator&#39;s operation was claimed for. |
+| operator_authorization_reference | [string](#string) |  | Transient one-time reference; never logged or stored by the caller. |
+| original_account_post_authorization_tuple | [bytes](#bytes) |  | The playable-dev launch version of postAuthorizationExecutionTuple. |
+
+
+
+
+
+
+<a name="account-v1-SettleFirstWalkLaunchRequest"></a>
+
+### SettleFirstWalkLaunchRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| operator_operation_id | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="account-v1-SettleFirstWalkLaunchResponse"></a>
+
+### SettleFirstWalkLaunchResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| operator_operation_id | [string](#string) |  |  |
+| receipt_digest | [string](#string) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="account-v1-FirstWalkLaunchAuthorizationService"></a>
+
+### FirstWalkLaunchAuthorizationService
+Private playable-dev Game Session peer only. The caller names one held LAUNCH_FIRST_WALK operator
+operation and supplies no actor, credential or action: Account reads those from its own custody.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| AuthorizeFirstWalkLaunch | [AuthorizeFirstWalkLaunchRequest](#account-v1-AuthorizeFirstWalkLaunchRequest) | [AuthorizeFirstWalkLaunchResponse](#account-v1-AuthorizeFirstWalkLaunchResponse) | Issues, or returns again exactly, the one StartSession authorization of a still-current hold. |
+| SettleFirstWalkLaunch | [SettleFirstWalkLaunchRequest](#account-v1-SettleFirstWalkLaunchRequest) | [SettleFirstWalkLaunchResponse](#account-v1-SettleFirstWalkLaunchResponse) | Settles the hold only from the terminal launch receipt that Account reads back itself. |
 
 
 
@@ -3304,6 +5045,39 @@ independent current inventory but must not echo this whole message as owner evid
 
 
 
+<a name="account-v1-ReceiveOwnPodReadinessProbeRequest"></a>
+
+### ReceiveOwnPodReadinessProbeRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| exact_probe | [GetCurrentReadinessProbeOwnerRequest](#account-v1-GetCurrentReadinessProbeOwnerRequest) |  |  |
+| compact_jwt | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="account-v1-ReceiveOwnPodReadinessProbeResponse"></a>
+
+### ReceiveOwnPodReadinessProbeResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| verified_owner | [GetCurrentReadinessProbeOwnerResponse](#account-v1-GetCurrentReadinessProbeOwnerResponse) |  |  |
+| verified_kid | [string](#string) |  |  |
+| observed_at_epoch_seconds | [int64](#int64) |  |  |
+
+
+
+
+
+
 
 
 <a name="account-v1-GetCurrentReadinessProbeOwnerResponse-ProbeState"></a>
@@ -3365,6 +5139,16 @@ independent current inventory but must not echo this whole message as owner evid
 
 
 
+
+
+<a name="account-v1-AccountFixtureJwtReadinessReceiverService"></a>
+
+### AccountFixtureJwtReadinessReceiverService
+Explicit fixture-only registration. No application auto-registration.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReceiveOwnPodReadinessProbe | [ReceiveOwnPodReadinessProbeRequest](#account-v1-ReceiveOwnPodReadinessProbeRequest) | [ReceiveOwnPodReadinessProbeResponse](#account-v1-ReceiveOwnPodReadinessProbeResponse) |  |
 
 
 <a name="account-v1-AccountJwtReadinessProbeOwnerService"></a>
@@ -4035,6 +5819,99 @@ Unregistered original creator producer. Environment authority is Account-owned.
 | CreateSubscription | [CreateSubscriptionRequest](#account-v1-CreateSubscriptionRequest) | [CreateSubscriptionResponse](#account-v1-CreateSubscriptionResponse) |  |
 | CreateDonation | [CreateDonationRequest](#account-v1-CreateDonationRequest) | [CreateDonationResponse](#account-v1-CreateDonationResponse) |  |
 | RefundPayment | [RefundPaymentRequest](#account-v1-RefundPaymentRequest) | [RefundPaymentResponse](#account-v1-RefundPaymentResponse) |  |
+
+
+
+
+
+<a name="account_v1_player_admission_entitlement_read-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## account/v1/player_admission_entitlement_read.proto
+
+
+
+<a name="account-v1-PlayerAdmissionEntitlementReadResponseBinding"></a>
+
+### PlayerAdmissionEntitlementReadResponseBinding
+Response comparison binding, independent of the credential-bearing version 1 request.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| target | [game_session.v1.ResolvePublishedRealmAdmissionTargetRequest](#game_session-v1-ResolvePublishedRealmAdmissionTargetRequest) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-PlayerAdmissionEntitlementReadSelectors"></a>
+
+### PlayerAdmissionEntitlementReadSelectors
+Comparison selectors only. Account verifies the credential subject and retained scope, and
+selects the current paid/demo source itself. Repeated members each require exactly one value.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| target | [game_session.v1.ResolvePublishedRealmAdmissionTargetRequest](#game_session-v1-ResolvePublishedRealmAdmissionTargetRequest) | repeated |  |
+| connect_scope_id | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-ReadPlayerAdmissionEntitlementRequest"></a>
+
+### ReadPlayerAdmissionEntitlementRequest
+Credential travels only on this exact trusted mTLS method and must never be logged or persisted.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| selectors | [PlayerAdmissionEntitlementReadSelectors](#account-v1-PlayerAdmissionEntitlementReadSelectors) | repeated |  |
+| initial_login_jwt | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-ReadPlayerAdmissionEntitlementResponse"></a>
+
+### ReadPlayerAdmissionEntitlementResponse
+Evidence is exact bounded RFC 8785 UTF-8 and carries the verified scope token hash.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_evidence | [bytes](#bytes) | repeated |  |
+| binding | [PlayerAdmissionEntitlementReadResponseBinding](#account-v1-PlayerAdmissionEntitlementReadResponseBinding) | repeated |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="account-v1-AccountPlayerAdmissionEntitlementReadService"></a>
+
+### AccountPlayerAdmissionEntitlementReadService
+Manually composed Account read for exact same-namespace Game Session over workload mTLS.
+This point-in-time PLAYER_ADMISSION value supplies neither capacity nor a later World hold.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadPlayerAdmissionEntitlement | [ReadPlayerAdmissionEntitlementRequest](#account-v1-ReadPlayerAdmissionEntitlementRequest) | [ReadPlayerAdmissionEntitlementResponse](#account-v1-ReadPlayerAdmissionEntitlementResponse) |  |
 
 
 
@@ -4832,6 +6709,71 @@ values; the transport does not create or infer authority from either byte string
 
 
 
+<a name="account_v1_start_session_admission_protection_settlement-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## account/v1/start_session_admission_protection_settlement.proto
+
+
+
+<a name="account-v1-SettleOriginalStartSessionAdmissionProtectionRequest"></a>
+
+### SettleOriginalStartSessionAdmissionProtectionRequest
+Each repeated field must occur exactly once. Repetition preserves duplicate scalar occurrences
+so the closed receiver can reject them after parsing.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| target_namespace | [string](#string) | repeated |  |
+| settlement_request_id | [string](#string) | repeated |  |
+| account_protection_id | [string](#string) | repeated |  |
+| account_protection_fence | [string](#string) | repeated | Canonical positive unsigned-decimal text bounded by a positive signed Java long. |
+
+
+
+
+
+
+<a name="account-v1-SettleOriginalStartSessionAdmissionProtectionResponse"></a>
+
+### SettleOriginalStartSessionAdmissionProtectionResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| settlement_request_id | [string](#string) | repeated |  |
+| settlement_evidence_canonical_bytes | [bytes](#bytes) | repeated | Complete immutable Account settlement: the exact protection and Game Session terminal. |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="account-v1-AccountStartSessionAdmissionProtectionSettlementService"></a>
+
+### AccountStartSessionAdmissionProtectionSettlementService
+Standalone, unregistered Game Session-to-Account settlement of one original admission
+protection. The request is lookup-only: it carries no terminal, currentness claim, or release
+instruction. Account reads the exact terminal from Game Session itself.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| SettleOriginalStartSessionAdmissionProtection | [SettleOriginalStartSessionAdmissionProtectionRequest](#account-v1-SettleOriginalStartSessionAdmissionProtectionRequest) | [SettleOriginalStartSessionAdmissionProtectionResponse](#account-v1-SettleOriginalStartSessionAdmissionProtectionResponse) |  |
+
+
+
+
+
 <a name="account_v1_start_session_operator_authorization-proto"></a>
 <p align="right"><a href="#top">Top</a></p>
 
@@ -5255,6 +7197,384 @@ lookup-only: it supplies no terminal result, currentness claim, or release instr
 
 
 
+<a name="account_v1_tenant_capacity_admission-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## account/v1/tenant_capacity_admission.proto
+
+
+
+<a name="account-v1-CommitTenantCapacityAdmissionRequest"></a>
+
+### CommitTenantCapacityAdmissionRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| attempt | [TenantCapacityAdmissionAttempt](#account-v1-TenantCapacityAdmissionAttempt) | repeated |  |
+| capacity_delta | [int64](#int64) | optional | Mandatory presence. Proto JSON is a canonical base-10 decimal string, not a JSON number. |
+
+
+
+
+
+
+<a name="account-v1-CommitTenantCapacityAdmissionResponse"></a>
+
+### CommitTenantCapacityAdmissionResponse
+Exactly one commitment or one produced domain refusal. Transport/pre-domain failure is non-OK.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| commitment | [TenantCapacityAdmissionCommitment](#account-v1-TenantCapacityAdmissionCommitment) | repeated |  |
+| refusal | [TenantCapacityAdmissionRefusal](#account-v1-TenantCapacityAdmissionRefusal) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-RetireFinalizedTenantCapacityRequest"></a>
+
+### RetireFinalizedTenantCapacityRequest
+Immutable Game Session terminal receipt for one admitted binding. The authenticated caller, not
+this content, supplies authority. Account replays the same receipt without a second decrement.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| attempt | [CommitTenantCapacityAdmissionRequest](#account-v1-CommitTenantCapacityAdmissionRequest) | repeated |  |
+| reservation | [CommitTenantCapacityAdmissionResponse](#account-v1-CommitTenantCapacityAdmissionResponse) | repeated |  |
+| receipt_id | [string](#string) | repeated |  |
+| transition_id | [string](#string) | repeated |  |
+| candidate_digest | [string](#string) | repeated |  |
+| selected_owner_id | [string](#string) | repeated |  |
+| selected_owner_fence | [int64](#int64) | repeated |  |
+| binding_generation | [string](#string) | repeated |  |
+| final_session_sha256 | [string](#string) | repeated |  |
+| lease_id | [string](#string) | repeated |  |
+| lease_fence | [string](#string) | repeated |  |
+| lease_evidence_sha256 | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-RetireFinalizedTenantCapacityResponse"></a>
+
+### RetireFinalizedTenantCapacityResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| receipt_id | [string](#string) | repeated |  |
+| receipt_digest | [string](#string) | repeated |  |
+| reservation_id | [string](#string) | repeated |  |
+| retired_units | [int64](#int64) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-TenantCapacityAdmissionAttempt"></a>
+
+### TenantCapacityAdmissionAttempt
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| tenant_id | [string](#string) | repeated |  |
+| request_id | [string](#string) | repeated |  |
+| admission_id | [string](#string) | repeated |  |
+| admission_attempt_id | [string](#string) | repeated |  |
+| capacity_rearm_fence | [int64](#int64) | repeated |  |
+| target_namespace | [string](#string) | repeated |  |
+| player_context | [TenantCapacityPlayerContext](#account-v1-TenantCapacityPlayerContext) | repeated | Exactly one typed alternative, never a caller-supplied workload identity. |
+| world_context | [TenantCapacityWorldContext](#account-v1-TenantCapacityWorldContext) | repeated |  |
+| operation | [string](#string) | repeated |  |
+| prior_shape | [TenantCapacityShape](#account-v1-TenantCapacityShape) | repeated |  |
+| requested_shape | [TenantCapacityShape](#account-v1-TenantCapacityShape) | repeated |  |
+| canonical_account_evidence | [bytes](#bytes) | repeated | Exact existing Account canonical bundle; content parsing cannot register its authority. |
+| mutation_digest | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-TenantCapacityAdmissionCommitment"></a>
+
+### TenantCapacityAdmissionCommitment
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| tenant_id | [string](#string) | repeated |  |
+| request_id | [string](#string) | repeated |  |
+| admission_id | [string](#string) | repeated |  |
+| admission_attempt_id | [string](#string) | repeated |  |
+| capacity_rearm_fence | [int64](#int64) | repeated |  |
+| mutation_digest | [string](#string) | repeated |  |
+| reservation_id | [string](#string) | repeated |  |
+| reservation_fence | [int64](#int64) | repeated |  |
+| expires_at | [string](#string) | repeated |  |
+| state | [string](#string) | repeated |  |
+| snapshot_identity | [string](#string) | repeated |  |
+| evaluation_identity | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-TenantCapacityAdmissionRefusal"></a>
+
+### TenantCapacityAdmissionRefusal
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| tenant_id | [string](#string) | repeated |  |
+| request_id | [string](#string) | repeated |  |
+| admission_id | [string](#string) | repeated |  |
+| admission_attempt_id | [string](#string) | repeated |  |
+| capacity_rearm_fence | [int64](#int64) | repeated |  |
+| mutation_digest | [string](#string) | repeated |  |
+| snapshot_identity | [string](#string) | repeated |  |
+| evaluation_identity | [string](#string) | repeated |  |
+| code | [TenantCapacityAdmissionRefusal.Code](#account-v1-TenantCapacityAdmissionRefusal-Code) | repeated |  |
+| durable_denial_id | [string](#string) | repeated | Exactly one receipt is required for CAPACITY_QUOTA_EXCEEDED and CAPACITY_EVALUATION_EXPIRED. It must be absent for TENANT_BILLING_BLOCKED. |
+
+
+
+
+
+
+<a name="account-v1-TenantCapacityPlayerContext"></a>
+
+### TenantCapacityPlayerContext
+Exact PlayerExecutionContext content with strict singleton multiplicity preserved on this wire.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| account_id | [string](#string) | repeated |  |
+| tenant_id | [string](#string) | repeated |  |
+| playable_state_namespace_id | [string](#string) | repeated |  |
+| game_instance_id | [string](#string) | repeated |  |
+| character_id | [string](#string) | repeated |  |
+| session_id | [string](#string) | repeated |  |
+| realm_id | [string](#string) | repeated |  |
+| request_id | [string](#string) | repeated |  |
+| playable_state_scope | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-TenantCapacityShape"></a>
+
+### TenantCapacityShape
+Singleton repeated envelopes preserve multiplicity for the strict bounded codec.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| active_sessions | [int64](#int64) | repeated |  |
+| concurrent_game_instances | [int64](#int64) | repeated |  |
+| storage_bytes | [int64](#int64) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-TenantCapacityWorldContext"></a>
+
+### TenantCapacityWorldContext
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| tenant_id | [string](#string) | repeated |  |
+| operation_id | [string](#string) | repeated |  |
+| lifecycle_id | [string](#string) | repeated |  |
+| game_instance_id | [string](#string) | repeated |  |
+| owner_id | [string](#string) | repeated |  |
+| owner_fence | [int64](#int64) | repeated |  |
+
+
+
+
+
+
+
+
+<a name="account-v1-TenantCapacityAdmissionRefusal-Code"></a>
+
+### TenantCapacityAdmissionRefusal.Code
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| CODE_UNSPECIFIED | 0 |  |
+| TENANT_BILLING_BLOCKED | 1 |  |
+| CAPACITY_QUOTA_EXCEEDED | 2 |  |
+| CAPACITY_EVALUATION_EXPIRED | 3 |  |
+
+
+
+
+
+
+
+
+
+
+<a name="account_v1_tenant_creation_authorization_service-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## account/v1/tenant_creation_authorization_service.proto
+
+
+
+<a name="account-v1-ResolveCurrentTenantCreationAuthorizationRequest"></a>
+
+### ResolveCurrentTenantCreationAuthorizationRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| read_request_id | [string](#string) |  |  |
+| target_namespace | [string](#string) |  |  |
+| creation_request_id | [string](#string) |  |  |
+| account_authorization_operation_id | [string](#string) |  |  |
+| initiating_account_id | [string](#string) |  |  |
+| creation_request_digest | [string](#string) |  |  |
+| account_authorization_digest | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="account-v1-ResolveCurrentTenantCreationAuthorizationResponse"></a>
+
+### ResolveCurrentTenantCreationAuthorizationResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| read_request_id | [string](#string) |  |  |
+| target_namespace | [string](#string) |  |  |
+| creation_request_id | [string](#string) |  |  |
+| account_authorization_operation_id | [string](#string) |  |  |
+| initiating_account_id | [string](#string) |  |  |
+| creation_request_digest | [string](#string) |  |  |
+| account_authorization_digest | [string](#string) |  |  |
+| valid_before_epoch_millis | [int64](#int64) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="account-v1-TenantCreationCurrentAuthorizationReadService"></a>
+
+### TenantCreationCurrentAuthorizationReadService
+Private Account-owned current-authority read for one exact original tenant-creation binding.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ResolveCurrentTenantCreationAuthorization | [ResolveCurrentTenantCreationAuthorizationRequest](#account-v1-ResolveCurrentTenantCreationAuthorizationRequest) | [ResolveCurrentTenantCreationAuthorizationResponse](#account-v1-ResolveCurrentTenantCreationAuthorizationResponse) |  |
+
+
+
+
+
+<a name="account_v1_tenant_operation_entitlement_read-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## account/v1/tenant_operation_entitlement_read.proto
+
+
+
+<a name="account-v1-ReadTenantOperationEntitlementRequest"></a>
+
+### ReadTenantOperationEntitlementRequest
+Repeated transport members must each have exactly one value. This preserves duplicate scalar
+occurrences for closed-schema validation instead of protobuf&#39;s singular last-value-wins parsing.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) | repeated |  |
+| target_namespace | [string](#string) | repeated |  |
+| tenant_id | [string](#string) | repeated |  |
+| request_id | [string](#string) | repeated |  |
+| source_kind | [string](#string) | repeated | Exactly PAID_HOSTING or NON_PAID_DEMO. No default, inference, or fallback. |
+
+
+
+
+
+
+<a name="account-v1-ReadTenantOperationEntitlementResponse"></a>
+
+### ReadTenantOperationEntitlementResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| request | [ReadTenantOperationEntitlementRequest](#account-v1-ReadTenantOperationEntitlementRequest) | repeated |  |
+| canonical_evidence | [bytes](#bytes) | repeated | Exactly one existing strict canonical TENANT_OPERATION value, bounded to 64 KiB. Its callerWorkload is derived from the authenticated peer, never request data. |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="account-v1-AccountTenantOperationEntitlementReadService"></a>
+
+### AccountTenantOperationEntitlementReadService
+Private Account owner read for exact same-namespace World Management over workload mTLS.
+Explicit eligibility source selection creates neither capacity nor player admission authority.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadTenantOperationEntitlement | [ReadTenantOperationEntitlementRequest](#account-v1-ReadTenantOperationEntitlementRequest) | [ReadTenantOperationEntitlementResponse](#account-v1-ReadTenantOperationEntitlementResponse) |  |
+
+
+
+
+
 <a name="account_v1_virtual_currency_service-proto"></a>
 <p align="right"><a href="#top">Top</a></p>
 
@@ -5372,13 +7692,71 @@ lookup-only: it supplies no terminal result, currentness claim, or release instr
 <a name="account-v1-VirtualCurrencyService"></a>
 
 ### VirtualCurrencyService
-
+These deferred methods currently fail before domain execution with non-OK
+FAILED_PRECONDITION and bounded ErrorDetail status trailers, without a response.
 
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | GetBalance | [GetBalanceRequest](#account-v1-GetBalanceRequest) | [GetBalanceResponse](#account-v1-GetBalanceResponse) |  |
 | AddCurrency | [AddCurrencyRequest](#account-v1-AddCurrencyRequest) | [AddCurrencyResponse](#account-v1-AddCurrencyResponse) |  |
 | SpendCurrency | [SpendCurrencyRequest](#account-v1-SpendCurrencyRequest) | [SpendCurrencyResponse](#account-v1-SpendCurrencyResponse) |  |
+
+
+
+
+
+<a name="automation-scripting_v1_automation_runtime_family_catalog_read-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## automation-scripting/v1/automation_runtime_family_catalog_read.proto
+
+
+
+<a name="automation_scripting-v1-ReadAutomationRuntimeFamilyCatalogRequest"></a>
+
+### ReadAutomationRuntimeFamilyCatalogRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_request_bytes | [bytes](#bytes) | repeated | Exactly one closed bounded frame; repeated preserves duplicate-wire refusal. |
+
+
+
+
+
+
+<a name="automation_scripting-v1-ReadAutomationRuntimeFamilyCatalogResponse"></a>
+
+### ReadAutomationRuntimeFamilyCatalogResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_response_bytes | [bytes](#bytes) | repeated | Exactly one complete immutable correlated snapshot; never partial or paginated. |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="automation_scripting-v1-AutomationRuntimeFamilyCatalogReadService"></a>
+
+### AutomationRuntimeFamilyCatalogReadService
+Manual unregistered source read only. Not owner enrollment, FRESH materialization,
+actor authorization, runtime admission or activation.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadAutomationRuntimeFamilyCatalog | [ReadAutomationRuntimeFamilyCatalogRequest](#automation_scripting-v1-ReadAutomationRuntimeFamilyCatalogRequest) | [ReadAutomationRuntimeFamilyCatalogResponse](#automation_scripting-v1-ReadAutomationRuntimeFamilyCatalogResponse) |  |
 
 
 
@@ -7440,6 +9818,84 @@ Standalone and unregistered. Only the same-namespace Account workload may read.
 
 
 
+<a name="entity-management_v1_account_bootstrap_roster_read-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## entity-management/v1/account_bootstrap_roster_read.proto
+
+
+
+<a name="entity_management-v1-AccountBootstrapRosterActor"></a>
+
+### AccountBootstrapRosterActor
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| character_uuid | [string](#string) |  |  |
+| display_name | [string](#string) |  |  |
+| level | [int32](#int32) | optional | Existing Entity-owned persisted level from the same eligible actor row, including real zero. |
+
+
+
+
+
+
+<a name="entity_management-v1-AccountBootstrapRosterReadRequest"></a>
+
+### AccountBootstrapRosterReadRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| request_uuid | [string](#string) |  |  |
+| canonical_account_uuid | [string](#string) |  |  |
+| target_namespace | [string](#string) |  |  |
+| expected_target | [CanonicalGameplayRosterTarget](#entity_management-v1-CanonicalGameplayRosterTarget) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-AccountBootstrapRosterReadResponse"></a>
+
+### AccountBootstrapRosterReadResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| request | [AccountBootstrapRosterReadRequest](#entity_management-v1-AccountBootstrapRosterReadRequest) |  | Complete exact request echo, including every source digest and target counter. |
+| actors | [AccountBootstrapRosterActor](#entity_management-v1-AccountBootstrapRosterActor) | repeated | At most 100 persisted eligible actors, ordered by canonical UUID text. |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="entity_management-v1-AccountBootstrapRosterReadService"></a>
+
+### AccountBootstrapRosterReadService
+Manually composed and unregistered non-admitting Account discovery. This transient
+projection creates no original selection, roster snapshot, retention or session.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadAccountBootstrapRoster | [AccountBootstrapRosterReadRequest](#entity_management-v1-AccountBootstrapRosterReadRequest) | [AccountBootstrapRosterReadResponse](#entity_management-v1-AccountBootstrapRosterReadResponse) | Exact same-workload-namespace Account mTLS is required before request decoding. Only independently current public-production SHARED PRESEEDED_ONLY targets are supported. A valid empty persisted roster succeeds; unsupported, stale and unavailable sources never become an empty success. Failures use non-OK status. |
+
+
+
+
+
 <a name="entity-management_v1_canonical_gameplay_roster_recovery-proto"></a>
 <p align="right"><a href="#top">Top</a></p>
 
@@ -8615,6 +11071,69 @@ Immutable identity and content digest of one exact roster snapshot.
 
 
 
+<a name="entity_management-v1-ReadRunOwnedFixtureActorReceiptRequest"></a>
+
+### ReadRunOwnedFixtureActorReceiptRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_receipt_selector | [bytes](#bytes) |  | Exact canonical ReadPreseededActorAssignmentReceiptRequest bytes. The separate assignment proto imports this file, so do not introduce a cycle. |
+
+
+
+
+
+
+<a name="entity_management-v1-ReadRunOwnedFixtureActorReceiptResponse"></a>
+
+### ReadRunOwnedFixtureActorReceiptResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_receipt | [bytes](#bytes) |  | Exact canonical ReadPreseededActorAssignmentReceiptResponse bytes. |
+
+
+
+
+
+
+<a name="entity_management-v1-ReadRunOwnedFixtureGroundRequest"></a>
+
+### ReadRunOwnedFixtureGroundRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| room | [shared.v1.RoomInstanceRef](#shared-v1-RoomInstanceRef) |  |  |
+| world_fixture_lifecycle | [bytes](#bytes) |  | Complete WorldRunOwnedFixtureLifecycleEvidence from the authenticated World owner. |
+
+
+
+
+
+
+<a name="entity_management-v1-ReadRunOwnedFixtureGroundResponse"></a>
+
+### ReadRunOwnedFixtureGroundResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| room | [shared.v1.RoomInstanceRef](#shared-v1-RoomInstanceRef) |  |  |
+| entity_snapshot_id | [string](#string) |  |  |
+| empty_ground_verified | [bool](#bool) |  |  |
+
+
+
+
+
+
 <a name="entity_management-v1-RemoveEquipmentRequest"></a>
 
 ### RemoveEquipmentRequest
@@ -9040,6 +11559,73 @@ UNAVAILABLE. No partial success is returned.
 | ValidateEntityUpgradeMappings | [ValidateEntityUpgradeMappingsRequest](#entity_management-v1-ValidateEntityUpgradeMappingsRequest) | [ValidateEntityUpgradeMappingsResponse](#entity_management-v1-ValidateEntityUpgradeMappingsResponse) |  |
 
 
+<a name="entity_management-v1-RunOwnedFixtureLookEntityService"></a>
+
+### RunOwnedFixtureLookEntityService
+Verifies physical room-ground absence within an exact run-owned fixture.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadRunOwnedFixtureGround | [ReadRunOwnedFixtureGroundRequest](#entity_management-v1-ReadRunOwnedFixtureGroundRequest) | [ReadRunOwnedFixtureGroundResponse](#entity_management-v1-ReadRunOwnedFixtureGroundResponse) |  |
+| ReadRunOwnedFixtureActorReceipt | [ReadRunOwnedFixtureActorReceiptRequest](#entity_management-v1-ReadRunOwnedFixtureActorReceiptRequest) | [ReadRunOwnedFixtureActorReceiptResponse](#entity_management-v1-ReadRunOwnedFixtureActorReceiptResponse) | Installed-only, exact Game Logic peer; proves the same committed actor receipt used by World placement without granting general receipt authority. |
+
+
+
+
+
+<a name="entity-management_v1_entity_runtime_family_catalog_read-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## entity-management/v1/entity_runtime_family_catalog_read.proto
+
+
+
+<a name="entity_management-v1-ReadEntityRuntimeFamilyCatalogRequest"></a>
+
+### ReadEntityRuntimeFamilyCatalogRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_request_bytes | [bytes](#bytes) | repeated | Exactly one closed frame; repeated preserves duplicate wire occurrences for refusal. |
+
+
+
+
+
+
+<a name="entity_management-v1-ReadEntityRuntimeFamilyCatalogResponse"></a>
+
+### ReadEntityRuntimeFamilyCatalogResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_response_bytes | [bytes](#bytes) | repeated | Exactly one complete bounded frame. No empty, partial or paginated success. |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="entity_management-v1-EntityRuntimeFamilyCatalogReadService"></a>
+
+### EntityRuntimeFamilyCatalogReadService
+Manual, unregistered Entity-local schema evidence, not a runtime manifest or admission.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadEntityRuntimeFamilyCatalog | [ReadEntityRuntimeFamilyCatalogRequest](#entity_management-v1-ReadEntityRuntimeFamilyCatalogRequest) | [ReadEntityRuntimeFamilyCatalogResponse](#entity_management-v1-ReadEntityRuntimeFamilyCatalogResponse) |  |
+
+
 
 
 
@@ -9330,6 +11916,63 @@ resolved by Entity&#39;s Account and Game Session owner readers before persisten
 
 
 
+<a name="entity_management-v1-OrdinaryDevPreseededActorAssignmentOutcome"></a>
+
+### OrdinaryDevPreseededActorAssignmentOutcome
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| committed | [OrdinaryDevPreseededActorAssignmentReceipt](#entity_management-v1-OrdinaryDevPreseededActorAssignmentReceipt) |  |  |
+| refused | [OrdinaryDevPreseededActorAssignmentRefusal](#entity_management-v1-OrdinaryDevPreseededActorAssignmentRefusal) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-OrdinaryDevPreseededActorAssignmentReceipt"></a>
+
+### OrdinaryDevPreseededActorAssignmentReceipt
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| intent | [AssignPreseededActorRequest](#entity_management-v1-AssignPreseededActorRequest) |  |  |
+| character_uuid | [string](#string) |  |  |
+| published_owner_proof_digest | [string](#string) |  |  |
+| account_staging_evidence_digest | [string](#string) |  |  |
+| account_authority_snapshot_digest | [string](#string) |  |  |
+| membership_authority_generation | [int64](#int64) |  |  |
+| original_grant_digest | [string](#string) |  | Digest of the actual original Account order, durably written with this Entity assignment. |
+
+
+
+
+
+
+<a name="entity_management-v1-OrdinaryDevPreseededActorAssignmentRefusal"></a>
+
+### OrdinaryDevPreseededActorAssignmentRefusal
+Permanent proof that this assignment did not create an actor and never will.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| intent | [AssignPreseededActorRequest](#entity_management-v1-AssignPreseededActorRequest) |  |  |
+| original_grant_digest | [string](#string) |  | The exact original Account order that expired before any assignment committed. |
+| expired_grant_epoch_millis | [int64](#int64) |  |  |
+
+
+
+
+
+
 <a name="entity_management-v1-PreseededActorAssignmentCorePayload"></a>
 
 ### PreseededActorAssignmentCorePayload
@@ -9366,6 +12009,23 @@ remains bounded opaque text here; the assignment digest does not parse or normal
 | playable_state_namespace_uuid | [string](#string) |  |  |
 | published_release_bundle_ref | [string](#string) |  |  |
 | playable_state_scope | [PlayableStateScope](#entity_management-v1-PlayableStateScope) |  |  |
+| fixture_policy_seal | [PreseededActorAssignmentFixturePolicySeal](#entity_management-v1-PreseededActorAssignmentFixturePolicySeal) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-PreseededActorAssignmentFixturePolicySeal"></a>
+
+### PreseededActorAssignmentFixturePolicySeal
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| operation_uuid | [string](#string) |  |  |
+| evidence_digest | [string](#string) |  |  |
 
 
 
@@ -9412,6 +12072,7 @@ current Account eligibility, PLAY authority, or runtime activation.
 | expected_target | [PreseededActorAssignmentExpectedTarget](#entity_management-v1-PreseededActorAssignmentExpectedTarget) |  |  |
 | core_payload | [PreseededActorAssignmentCorePayload](#entity_management-v1-PreseededActorAssignmentCorePayload) |  |  |
 | status | [PreseededActorAssignmentReceiptStatus](#entity_management-v1-PreseededActorAssignmentReceiptStatus) |  |  |
+| fixture_game_session_owner_proof_digest | [string](#string) |  |  |
 
 
 
@@ -9458,6 +12119,7 @@ Receipt provenance is immutable; this projection alone grants no placement or ad
 | expected_target | [PreseededActorAssignmentExpectedTarget](#entity_management-v1-PreseededActorAssignmentExpectedTarget) |  |  |
 | published_owner_proof_digest | [string](#string) |  |  |
 | core_payload | [PreseededActorAssignmentCorePayload](#entity_management-v1-PreseededActorAssignmentCorePayload) |  |  |
+| fixture_game_session_owner_proof_digest | [string](#string) |  |  |
 
 
 
@@ -9506,6 +12168,457 @@ PRESEEDED_ONLY actor; it does not authorize PLAY or runtime activation.
 | AssignPreseededActor | [AssignPreseededActorRequest](#entity_management-v1-AssignPreseededActorRequest) | [AssignPreseededActorResponse](#entity_management-v1-AssignPreseededActorResponse) |  |
 | ReadPreseededActorAssignmentReceipt | [ReadPreseededActorAssignmentReceiptRequest](#entity_management-v1-ReadPreseededActorAssignmentReceiptRequest) | [ReadPreseededActorAssignmentReceiptResponse](#entity_management-v1-ReadPreseededActorAssignmentReceiptResponse) |  |
 | ReadPreseededActorRuntimeReference | [ReadPreseededActorRuntimeReferenceRequest](#entity_management-v1-ReadPreseededActorRuntimeReferenceRequest) | [ReadPreseededActorRuntimeReferenceResponse](#entity_management-v1-ReadPreseededActorRuntimeReferenceResponse) | Exact same-namespace Game Session purpose; never allocates a missing projection. |
+
+
+<a name="entity_management-v1-OrdinaryDevPreseededActorAssignmentService"></a>
+
+### OrdinaryDevPreseededActorAssignmentService
+Ordinary fixed dev world only. The write needs a held Account operator order, not a
+run-owned fixture grant. The read is the Account owner&#39;s distinct settlement-only purpose.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| AssignPreseededActor | [AssignPreseededActorRequest](#entity_management-v1-AssignPreseededActorRequest) | [AssignPreseededActorResponse](#entity_management-v1-AssignPreseededActorResponse) |  |
+| ReadAssignmentReceipt | [AssignPreseededActorRequest](#entity_management-v1-AssignPreseededActorRequest) | [OrdinaryDevPreseededActorAssignmentReceipt](#entity_management-v1-OrdinaryDevPreseededActorAssignmentReceipt) |  |
+| ResolveExpiredAssignment | [AssignPreseededActorRequest](#entity_management-v1-AssignPreseededActorRequest) | [OrdinaryDevPreseededActorAssignmentOutcome](#entity_management-v1-OrdinaryDevPreseededActorAssignmentOutcome) | Account only. After the original order expired, either finds the committed assignment or records a permanent refusal that also blocks every later write. |
+| ReadAssignmentOutcome | [AssignPreseededActorRequest](#entity_management-v1-AssignPreseededActorRequest) | [OrdinaryDevPreseededActorAssignmentOutcome](#entity_management-v1-OrdinaryDevPreseededActorAssignmentOutcome) | Account only. Returns what is already recorded; absence is NOT_FOUND and decides nothing. |
+
+
+
+
+
+<a name="entity-management_v1_region_items-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## entity-management/v1/region_items.proto
+
+
+
+<a name="entity_management-v1-ApplyItemBatchRequest"></a>
+
+### ApplyItemBatchRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| batch | [ItemBatch](#entity_management-v1-ItemBatch) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-ApplyItemBatchResponse"></a>
+
+### ApplyItemBatchResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| stored | [ItemBatchAnswers](#entity_management-v1-ItemBatchAnswers) |  |  |
+| not_owner | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+| digest_conflict | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+| stale_tick | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-ItemAnswer"></a>
+
+### ItemAnswer
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| ordinal | [int32](#int32) | optional |  |
+| effect_id | [string](#string) |  |  |
+| command_id | [string](#string) |  |  |
+| applied | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+| refused_reason | [string](#string) |  |  |
+| never | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-ItemBatch"></a>
+
+### ItemBatch
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| turn | [game_session.v1.CommandTurn](#game_session-v1-CommandTurn) |  |  |
+| batch_id | [string](#string) |  |  |
+| members | [SealedItem](#entity_management-v1-SealedItem) | repeated |  |
+| digest | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-ItemBatchAnswers"></a>
+
+### ItemBatchAnswers
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| batch_id | [string](#string) |  |  |
+| digest | [string](#string) |  |  |
+| answers | [ItemAnswer](#entity_management-v1-ItemAnswer) | repeated |  |
+
+
+
+
+
+
+<a name="entity_management-v1-ItemFact"></a>
+
+### ItemFact
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| item_id | [string](#string) |  |  |
+| version | [int64](#int64) |  |  |
+| kind | [ItemKind](#entity_management-v1-ItemKind) |  |  |
+| quantity | [int32](#int32) |  |  |
+| holder | [ItemFact.Holder](#entity_management-v1-ItemFact-Holder) |  |  |
+| container_id | [string](#string) |  |  |
+| worn_where | [string](#string) |  |  |
+| unusable | [bool](#bool) |  | Carried from an earlier game version, and the current one has no such kind. The holder keeps it and can take it off, nothing more. |
+
+
+
+
+
+
+<a name="entity_management-v1-ItemFacts"></a>
+
+### ItemFacts
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| command_id | [string](#string) |  |  |
+| items | [ItemFact](#entity_management-v1-ItemFact) | repeated |  |
+| unreadable | [bool](#bool) |  | This actor&#39;s records can&#39;t be read. Refuse only this command. |
+
+
+
+
+
+
+<a name="entity_management-v1-ItemKind"></a>
+
+### ItemKind
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| kind_id | [string](#string) |  |  |
+| name | [string](#string) |  |  |
+| plural | [string](#string) |  |  |
+| words | [string](#string) | repeated |  |
+| stacks | [bool](#bool) |  |  |
+| can_carry | [bool](#bool) |  |  |
+| holds | [int32](#int32) |  |  |
+| worn_where | [string](#string) |  |  |
+| game_version_id | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-ItemMutation"></a>
+
+### ItemMutation
+The enclosing pick binds the action, actor, place and command.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| kind_id | [string](#string) |  |  |
+| quantity | [int32](#int32) |  |  |
+| item_id | [string](#string) |  |  |
+| expected_version | [int64](#int64) | optional |  |
+| expected_holder | [ItemFact.Holder](#entity_management-v1-ItemFact-Holder) |  |  |
+| container_id | [string](#string) |  |  |
+| container_version | [int64](#int64) | optional |  |
+| container_holder | [ItemFact.Holder](#entity_management-v1-ItemFact-Holder) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-ReadCarriedRequest"></a>
+
+### ReadCarriedRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| read | [game_session.v1.LookRead](#game_session-v1-LookRead) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-ReadCarriedResponse"></a>
+
+### ReadCarriedResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| proof | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
+| items | [ItemFact](#entity_management-v1-ItemFact) | repeated |  |
+
+
+
+
+
+
+<a name="entity_management-v1-ReadItemFactsRequest"></a>
+
+### ReadItemFactsRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| turn | [game_session.v1.CommandTurn](#game_session-v1-CommandTurn) |  |  |
+| moves | [game_session.v1.PickedMove](#game_session-v1-PickedMove) | repeated | Item actions only. Include accessible contents only for TAKE. |
+
+
+
+
+
+
+<a name="entity_management-v1-ReadItemFactsResponse"></a>
+
+### ReadItemFactsResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| turn | [game_session.v1.CommandTurn](#game_session-v1-CommandTurn) |  |  |
+| facts | [ItemFacts](#entity_management-v1-ItemFacts) | repeated |  |
+
+
+
+
+
+
+<a name="entity_management-v1-RegionItemsServiceSettleRegionRequest"></a>
+
+### RegionItemsServiceSettleRegionRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| installing | [game_session.v1.RegionOwner](#game_session-v1-RegionOwner) |  |  |
+| open_batch | [ItemBatch](#entity_management-v1-ItemBatch) |  |  |
+| nothing_for_entity | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-RegionItemsServiceSettleRegionResponse"></a>
+
+### RegionItemsServiceSettleRegionResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| settled | [ItemBatchAnswers](#entity_management-v1-ItemBatchAnswers) |  |  |
+| installed_without_items | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+| stale_owner | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+| conflicting_request | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-SealedItem"></a>
+
+### SealedItem
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| ordinal | [int32](#int32) | optional |  |
+| effect_id | [string](#string) |  |  |
+| move | [game_session.v1.PickedMove](#game_session-v1-PickedMove) |  |  |
+| mutation | [ItemMutation](#entity_management-v1-ItemMutation) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-SetUpWorldItemsRequest"></a>
+
+### SetUpWorldItemsRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| tenant_id | [string](#string) |  |  |
+| game_instance_id | [string](#string) |  |  |
+| game_version_id | [string](#string) |  |  |
+| kinds | [ItemKind](#entity_management-v1-ItemKind) | repeated |  |
+| ground | [StartingItem](#entity_management-v1-StartingItem) | repeated |  |
+
+
+
+
+
+
+<a name="entity_management-v1-SetUpWorldItemsResponse"></a>
+
+### SetUpWorldItemsResponse
+
+
+
+
+
+
+
+<a name="entity_management-v1-StartingItem"></a>
+
+### StartingItem
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| room_instance_id | [int64](#int64) |  |  |
+| kind | [int32](#int32) |  | Position in the request&#39;s kinds. |
+| quantity | [int32](#int32) |  |  |
+
+
+
+
+
+
+
+
+<a name="entity_management-v1-ItemFact-Holder"></a>
+
+### ItemFact.Holder
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| HOLDER_UNSPECIFIED | 0 |  |
+| HOLDER_CARRIED | 1 |  |
+| HOLDER_GROUND | 2 |  |
+| HOLDER_CONTAINER | 3 |  |
+
+
+
+
+
+
+
+<a name="entity_management-v1-RegionItemsService"></a>
+
+### RegionItemsService
+Only Game Logic reads. Only Game Session sets up, applies and settles.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadItemFacts | [ReadItemFactsRequest](#entity_management-v1-ReadItemFactsRequest) | [ReadItemFactsResponse](#entity_management-v1-ReadItemFactsResponse) |  |
+| ReadCarried | [ReadCarriedRequest](#entity_management-v1-ReadCarriedRequest) | [ReadCarriedResponse](#entity_management-v1-ReadCarriedResponse) |  |
+| ApplyItemBatch | [ApplyItemBatchRequest](#entity_management-v1-ApplyItemBatchRequest) | [ApplyItemBatchResponse](#entity_management-v1-ApplyItemBatchResponse) |  |
+| SetUpWorldItems | [SetUpWorldItemsRequest](#entity_management-v1-SetUpWorldItemsRequest) | [SetUpWorldItemsResponse](#entity_management-v1-SetUpWorldItemsResponse) | Once for every new world, before it opens. The same request again changes nothing. |
+| SettleRegion | [RegionItemsServiceSettleRegionRequest](#entity_management-v1-RegionItemsServiceSettleRegionRequest) | [RegionItemsServiceSettleRegionResponse](#entity_management-v1-RegionItemsServiceSettleRegionResponse) |  |
+
+
+
+
+
+<a name="entity-management_v1_region_look-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## entity-management/v1/region_look.proto
+
+
+
+<a name="entity_management-v1-ReadLookEntitiesRequest"></a>
+
+### ReadLookEntitiesRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| read | [game_session.v1.LookRead](#game_session-v1-LookRead) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-ReadLookEntitiesResponse"></a>
+
+### ReadLookEntitiesResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| proof | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
+| entities | [RoomEntity](#entity_management-v1-RoomEntity) | repeated |  |
+| ground | [RoomGroundInventoryItem](#entity_management-v1-RoomGroundInventoryItem) | repeated |  |
+| items | [ItemFact](#entity_management-v1-ItemFact) | repeated |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="entity_management-v1-RegionLookService"></a>
+
+### RegionLookService
+Entity owns this read. Only Game Logic may request it.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadLookEntities | [ReadLookEntitiesRequest](#entity_management-v1-ReadLookEntitiesRequest) | [ReadLookEntitiesResponse](#entity_management-v1-ReadLookEntitiesResponse) |  |
 
 
 
@@ -9586,6 +12699,314 @@ rechecks the original Account operation. This read is evidence, not admission.
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | ReadAuthoredInitialActorCore | [ReadAuthoredInitialActorCoreRequest](#game_design-v1-ReadAuthoredInitialActorCoreRequest) | [ReadAuthoredInitialActorCoreResponse](#game_design-v1-ReadAuthoredInitialActorCoreResponse) |  |
+
+
+
+
+
+<a name="game-design_v1_dev_initial_draft_creation-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## game-design/v1/dev_initial_draft_creation.proto
+
+
+
+<a name="gamedesign-v1-DevInitialDraftCreationRpcRequest"></a>
+
+### DevInitialDraftCreationRpcRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| rpc_request_id | [string](#string) |  |  |
+| canonical_request | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-DevInitialDraftCreationRpcResponse"></a>
+
+### DevInitialDraftCreationRpcResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| rpc_request_id | [string](#string) |  |  |
+| canonical_receipt | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-DevInitialDraftOutcomeRpcResponse"></a>
+
+### DevInitialDraftOutcomeRpcResponse
+Exactly one of the two canonical results is present.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| rpc_request_id | [string](#string) |  |  |
+| canonical_receipt | [bytes](#bytes) |  |  |
+| canonical_refusal | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-DevInitialDraftSourceDeliveryRequest"></a>
+
+### DevInitialDraftSourceDeliveryRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| canonical_initial_receipt | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-DevInitialDraftSourceDeliveryResponse"></a>
+
+### DevInitialDraftSourceDeliveryResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| initial_receipt_digest | [string](#string) |  |  |
+| world_association | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="gamedesign-v1-DevInitialDraftCreationService"></a>
+
+### DevInitialDraftCreationService
+Explicit unregistered same-namespace Account-only ordinary dev owner receiver.
+No creator bearer, fixture token, generic authorization or public operation.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| CreateInitialDraft | [DevInitialDraftCreationRpcRequest](#gamedesign-v1-DevInitialDraftCreationRpcRequest) | [DevInitialDraftCreationRpcResponse](#gamedesign-v1-DevInitialDraftCreationRpcResponse) |  |
+| ReadInitialDraftReceipt | [DevInitialDraftCreationRpcRequest](#gamedesign-v1-DevInitialDraftCreationRpcRequest) | [DevInitialDraftCreationRpcResponse](#gamedesign-v1-DevInitialDraftCreationRpcResponse) | Absent exact receipt is unresolved (NOT_FOUND), not a definitive negative terminal. |
+| ResolveExpiredInitialDraft | [DevInitialDraftCreationRpcRequest](#gamedesign-v1-DevInitialDraftCreationRpcRequest) | [DevInitialDraftOutcomeRpcResponse](#gamedesign-v1-DevInitialDraftOutcomeRpcResponse) | After the Account grant expired: returns the committed receipt, or durably refuses the request so it can never be applied later. A current grant is refused with FAILED_PRECONDITION. |
+| ReadInitialDraftOutcome | [DevInitialDraftCreationRpcRequest](#gamedesign-v1-DevInitialDraftCreationRpcRequest) | [DevInitialDraftOutcomeRpcResponse](#gamedesign-v1-DevInitialDraftOutcomeRpcResponse) | Reads the retained receipt or refusal. NOT_FOUND is still unresolved. |
+
+
+<a name="gamedesign-v1-DevInitialDraftSourceDeliveryService"></a>
+
+### DevInitialDraftSourceDeliveryService
+Separate explicitly enabled Account-workload source delivery. No new Draft or grant is created.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| DeliverInitialDraftSource | [DevInitialDraftSourceDeliveryRequest](#gamedesign-v1-DevInitialDraftSourceDeliveryRequest) | [DevInitialDraftSourceDeliveryResponse](#gamedesign-v1-DevInitialDraftSourceDeliveryResponse) |  |
+
+
+
+
+
+<a name="game-design_v1_dev_reviewed_draft-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## game-design/v1/dev_reviewed_draft.proto
+
+
+
+<a name="gamedesign-v1-DevCommittedDraftPublishRequest"></a>
+
+### DevCommittedDraftPublishRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| publish_operation_id | [string](#string) |  |  |
+| canonical_initial_receipt | [bytes](#bytes) |  |  |
+| canonical_account_binding | [bytes](#bytes) |  | Account&#39;s original authorization for the commit it already settled as COMMITTED. |
+
+
+
+
+
+
+<a name="gamedesign-v1-DevCommittedDraftPublishResponse"></a>
+
+### DevCommittedDraftPublishResponse
+Acknowledgement only. Account decides the outcome from its own durable settlement.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| publish_operation_id | [string](#string) |  |  |
+| request_digest | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-DevReviewedDraftCommitRequest"></a>
+
+### DevReviewedDraftCommitRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| canonical_initial_receipt | [bytes](#bytes) |  |  |
+| canonical_account_binding | [bytes](#bytes) |  | Account&#39;s reserved original authorization, which embeds the exact reviewed proposal. |
+
+
+
+
+
+
+<a name="gamedesign-v1-DevReviewedDraftCommitResponse"></a>
+
+### DevReviewedDraftCommitResponse
+Acknowledgement only. Account settles from the independent durable owner readbacks.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| commit_operation_id | [string](#string) |  |  |
+| request_digest | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-DevReviewedDraftProposalRequest"></a>
+
+### DevReviewedDraftProposalRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| commit_operation_id | [string](#string) |  |  |
+| canonical_initial_receipt | [bytes](#bytes) |  |  |
+| canonical_world_manifest | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-DevReviewedDraftProposalResponse"></a>
+
+### DevReviewedDraftProposalResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| commit_operation_id | [string](#string) |  |  |
+| initial_receipt_digest | [string](#string) |  |  |
+| canonical_draft_binding | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-StageWorldPartRequest"></a>
+
+### StageWorldPartRequest
+Game Design accepts HELP and zone parts. Zone fields match the World staging call.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_draft_binding | [bytes](#bytes) |  | HELP and the first zone part open their respective receiver&#39;s upload. |
+| digest | [string](#string) |  |  |
+| canonical_part | [bytes](#bytes) |  |  |
+| commit_id | [string](#string) |  |  |
+| binding_digest | [string](#string) |  |  |
+| tenant_id | [string](#string) |  |  |
+| version_id | [string](#string) |  |  |
+| game_design_version_row_id | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-StageWorldPartResponse"></a>
+
+### StageWorldPartResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| digest | [string](#string) |  |  |
+| commit_id | [string](#string) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="gamedesign-v1-DevReviewedDraftPhaseService"></a>
+
+### DevReviewedDraftPhaseService
+Explicit private playable-dev Account-only receiver. The creator credential travels only in
+protected metadata bound to this method, operation and request digest.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| CommitReviewedDraft | [DevReviewedDraftCommitRequest](#gamedesign-v1-DevReviewedDraftCommitRequest) | [DevReviewedDraftCommitResponse](#gamedesign-v1-DevReviewedDraftCommitResponse) |  |
+| PublishCommittedDraft | [DevCommittedDraftPublishRequest](#gamedesign-v1-DevCommittedDraftPublishRequest) | [DevCommittedDraftPublishResponse](#gamedesign-v1-DevCommittedDraftPublishResponse) | Publishes only the Version this exact committed operation produced. |
+
+
+<a name="gamedesign-v1-DevReviewedDraftProposalService"></a>
+
+### DevReviewedDraftProposalService
+Explicit private playable-dev Account-only receiver that proposes one world from its content file.
+Preparing is read-only. Staging binds immutable content only and grants no authority.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| StageWorldPart | [StageWorldPartRequest](#gamedesign-v1-StageWorldPartRequest) | [StageWorldPartResponse](#gamedesign-v1-StageWorldPartResponse) |  |
+| PrepareReviewedDraft | [DevReviewedDraftProposalRequest](#gamedesign-v1-DevReviewedDraftProposalRequest) | [DevReviewedDraftProposalResponse](#gamedesign-v1-DevReviewedDraftProposalResponse) |  |
 
 
 
@@ -10260,6 +13681,7 @@ Complete immutable registration receipt, without another RPC&#39;s transient rea
 | control_plane_request_id | [string](#string) |  |  |
 | expected_request_digest | [string](#string) |  |  |
 | expected_result_digest | [string](#string) |  |  |
+| world_pending_operation | [WorldPendingLaunchReadScope](#gamedesign-v1-WorldPendingLaunchReadScope) |  | Only GetCompleteLaunchBinding uses this original pending World-operation selector. |
 
 
 
@@ -11679,6 +15101,27 @@ Complete immutable registration receipt, without another RPC&#39;s transient rea
 
 
 
+<a name="gamedesign-v1-WorldPendingLaunchReadScope"></a>
+
+### WorldPendingLaunchReadScope
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| game_instance_uuid | [string](#string) |  |  |
+| launch_descriptor_id | [string](#string) |  |  |
+| release_attestation_evidence_digest | [string](#string) |  |  |
+| post_authorization_execution_tuple | [bytes](#bytes) |  |  |
+| owner_mutation_id | [string](#string) |  |  |
+| owner_attempt_id | [string](#string) |  |  |
+| owner_fence | [int64](#int64) |  |  |
+
+
+
+
+
+
 <a name="gamedesign-v1-WorldTopologySettingsOverride"></a>
 
 ### WorldTopologySettingsOverride
@@ -12037,6 +15480,77 @@ Explicit composition only; no runtime publication or lifecycle authority is enab
 
 
 
+<a name="game_design-v1-ReadPublishedHelpTopicsRequest"></a>
+
+### ReadPublishedHelpTopicsRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| target_namespace | [string](#string) |  |  |
+| read_request_id | [string](#string) |  |  |
+| canonical_tenant_id | [string](#string) |  |  |
+| canonical_version_id | [string](#string) |  |  |
+| help_topics_digest | [string](#string) |  | From the publication&#39;s own selection, in the published realm policy evidence. |
+
+
+
+
+
+
+<a name="game_design-v1-ReadPublishedHelpTopicsResponse"></a>
+
+### ReadPublishedHelpTopicsResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| request | [ReadPublishedHelpTopicsRequest](#game_design-v1-ReadPublishedHelpTopicsRequest) |  |  |
+| help_topics | [bytes](#bytes) |  | Canonical JSON whose SHA-256 is the requested digest. |
+
+
+
+
+
+
+<a name="game_design-v1-ReadPublishedThingsRequest"></a>
+
+### ReadPublishedThingsRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| target_namespace | [string](#string) |  |  |
+| read_request_id | [string](#string) |  |  |
+| canonical_tenant_id | [string](#string) |  |  |
+| canonical_version_id | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="game_design-v1-ReadPublishedThingsResponse"></a>
+
+### ReadPublishedThingsResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| request | [ReadPublishedThingsRequest](#game_design-v1-ReadPublishedThingsRequest) |  |  |
+| things | [bytes](#bytes) |  | Canonical JSON whose SHA-256 the version&#39;s selected commit names. |
+
+
+
+
+
+
 <a name="game_design-v1-ResolvePublishedRealmEntryPolicyRequest"></a>
 
 ### ResolvePublishedRealmEntryPolicyRequest
@@ -12089,6 +15603,8 @@ Exact same-namespace Game Session workload only; explicit composition, not runti
 | ----------- | ------------ | ------------- | ------------|
 | ResolvePublishedRealmEntryPolicy | [ResolvePublishedRealmEntryPolicyRequest](#game_design-v1-ResolvePublishedRealmEntryPolicyRequest) | [ResolvePublishedRealmEntryPolicyResponse](#game_design-v1-ResolvePublishedRealmEntryPolicyResponse) |  |
 | ListPublishedRealmEntryPolicies | [ListPublishedRealmEntryPoliciesRequest](#game_design-v1-ListPublishedRealmEntryPoliciesRequest) | [ListPublishedRealmEntryPoliciesResponse](#game_design-v1-ListPublishedRealmEntryPoliciesResponse) |  |
+| ReadPublishedHelpTopics | [ReadPublishedHelpTopicsRequest](#game_design-v1-ReadPublishedHelpTopicsRequest) | [ReadPublishedHelpTopicsResponse](#game_design-v1-ReadPublishedHelpTopicsResponse) | The HELP topics that one publication names by digest; callers keep them, as they never change. |
+| ReadPublishedThings | [ReadPublishedThingsRequest](#game_design-v1-ReadPublishedThingsRequest) | [ReadPublishedThingsResponse](#game_design-v1-ReadPublishedThingsResponse) | The things that one published version starts with. The launch sets them up. |
 
 
 
@@ -12420,6 +15936,55 @@ descriptor mutation, World preparation, or admission.
 
 
 
+<a name="gamedesign-v1-CreateAuthorizedTenantRequest"></a>
+
+### CreateAuthorizedTenantRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| create_request_id | [string](#string) |  |  |
+| target_namespace | [string](#string) |  |  |
+| creation_request_id | [string](#string) |  |  |
+| account_authorization_operation_id | [string](#string) |  |  |
+| initiating_account_id | [string](#string) |  |  |
+| creation_request_digest | [string](#string) |  |  |
+| account_authorization_digest | [string](#string) |  |  |
+| source_game_tenant_key | [string](#string) |  |  |
+| name | [string](#string) |  |  |
+| description | [string](#string) | optional |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-CreateAuthorizedTenantResponse"></a>
+
+### CreateAuthorizedTenantResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| create_request_id | [string](#string) |  |  |
+| target_namespace | [string](#string) |  |  |
+| creation_request_id | [string](#string) |  |  |
+| account_authorization_operation_id | [string](#string) |  |  |
+| initiating_account_id | [string](#string) |  |  |
+| creation_request_digest | [string](#string) |  |  |
+| account_authorization_digest | [string](#string) |  |  |
+| status | [OriginalTenantCreationOutcome](#gamedesign-v1-OriginalTenantCreationOutcome) |  |  |
+| created_receipt | [ResolveFreshTenantCreationResponse](#gamedesign-v1-ResolveFreshTenantCreationResponse) |  |  |
+
+
+
+
+
+
 <a name="gamedesign-v1-ResolveAuthoredWorldSourceRequest"></a>
 
 ### ResolveAuthoredWorldSourceRequest
@@ -12506,6 +16071,66 @@ descriptor mutation, World preparation, or admission.
 
 
 
+<a name="gamedesign-v1-ResolveOriginalTenantCreationOutcomeRequest"></a>
+
+### ResolveOriginalTenantCreationOutcomeRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| read_request_id | [string](#string) |  |  |
+| target_namespace | [string](#string) |  |  |
+| creation_request_id | [string](#string) |  |  |
+| account_authorization_operation_id | [string](#string) |  |  |
+| initiating_account_id | [string](#string) |  |  |
+| creation_request_digest | [string](#string) |  |  |
+| account_authorization_digest | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="gamedesign-v1-ResolveOriginalTenantCreationOutcomeResponse"></a>
+
+### ResolveOriginalTenantCreationOutcomeResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| read_request_id | [string](#string) |  |  |
+| target_namespace | [string](#string) |  |  |
+| creation_request_id | [string](#string) |  |  |
+| account_authorization_operation_id | [string](#string) |  |  |
+| initiating_account_id | [string](#string) |  |  |
+| creation_request_digest | [string](#string) |  |  |
+| account_authorization_digest | [string](#string) |  |  |
+| outcome | [OriginalTenantCreationOutcome](#gamedesign-v1-OriginalTenantCreationOutcome) |  |  |
+| created_receipt | [ResolveFreshTenantCreationResponse](#gamedesign-v1-ResolveFreshTenantCreationResponse) |  |  |
+| evidence_digest | [string](#string) |  |  |
+
+
+
+
+
+
+
+
+<a name="gamedesign-v1-OriginalTenantCreationOutcome"></a>
+
+### OriginalTenantCreationOutcome
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| ORIGINAL_TENANT_CREATION_OUTCOME_UNSPECIFIED | 0 |  |
+| ORIGINAL_TENANT_CREATION_OUTCOME_CREATED | 1 |  |
+| ORIGINAL_TENANT_CREATION_OUTCOME_NOT_CREATED | 2 |  |
+
 
 
 
@@ -12520,6 +16145,27 @@ Standalone, unregistered exact authored-world source read; no mutation or admiss
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | ResolveAuthoredWorldSource | [ResolveAuthoredWorldSourceRequest](#gamedesign-v1-ResolveAuthoredWorldSourceRequest) | [ResolveAuthoredWorldSourceResponse](#gamedesign-v1-ResolveAuthoredWorldSourceResponse) |  |
+
+
+<a name="gamedesign-v1-OriginalTenantCreationOutcomeReadService"></a>
+
+### OriginalTenantCreationOutcomeReadService
+Standalone, unregistered read of one committed terminal Account-bound creation outcome.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ResolveOriginalTenantCreationOutcome | [ResolveOriginalTenantCreationOutcomeRequest](#gamedesign-v1-ResolveOriginalTenantCreationOutcomeRequest) | [ResolveOriginalTenantCreationOutcomeResponse](#gamedesign-v1-ResolveOriginalTenantCreationOutcomeResponse) |  |
+
+
+<a name="gamedesign-v1-TenantCreationService"></a>
+
+### TenantCreationService
+Standalone private Account-only dispatch for an exact, currently authorized original.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| CreateAuthorizedTenant | [CreateAuthorizedTenantRequest](#gamedesign-v1-CreateAuthorizedTenantRequest) | [CreateAuthorizedTenantResponse](#gamedesign-v1-CreateAuthorizedTenantResponse) |  |
+| CloseOriginalTenantCreation | [ResolveOriginalTenantCreationOutcomeRequest](#gamedesign-v1-ResolveOriginalTenantCreationOutcomeRequest) | [.google.protobuf.Empty](#google-protobuf-Empty) | Explicit terminal exclusion of future creation. Acknowledgment is not outcome evidence. |
 
 
 <a name="gamedesign-v1-TenantIdentityService"></a>
@@ -12855,6 +16501,76 @@ Read-only exact Account/Game Session workload handoff for owner-created tenant e
 
 
 
+<a name="game_logic-v1-PlanCanonicalMoveRequest"></a>
+
+### PlanCanonicalMoveRequest
+Game Session supplies the route it read from the authenticated World owner for the admitted
+actor. Game Session freezes the exact source and destination and owns dispatch and recovery.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| canonical_tenant_uuid | [string](#string) |  |  |
+| canonical_game_instance_uuid | [string](#string) |  |  |
+| playable_state_namespace_uuid | [string](#string) |  |  |
+| playable_state_scope | [entity_management.v1.PlayableStateScope](#entity_management-v1-PlayableStateScope) |  |  |
+| character_uuid | [string](#string) |  |  |
+| operational_region_uuid | [string](#string) |  |  |
+| direction | [string](#string) |  |  |
+| route | [world_management.v1.CanonicalWorldMovementRoute](#world_management-v1-CanonicalWorldMovementRoute) |  |  |
+
+
+
+
+
+
+<a name="game_logic-v1-PlanCanonicalMoveResponse"></a>
+
+### PlanCanonicalMoveResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| to_room_instance_id | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="game_logic-v1-ResolveRunOwnedFixtureLookRequest"></a>
+
+### ResolveRunOwnedFixtureLookRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| room | [world_management.v1.ReadRunOwnedFixtureLookRoomRequest](#world_management-v1-ReadRunOwnedFixtureLookRoomRequest) |  |  |
+
+
+
+
+
+
+<a name="game_logic-v1-ResolveRunOwnedFixtureLookResponse"></a>
+
+### ResolveRunOwnedFixtureLookResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| look | [LookResult](#game_logic-v1-LookResult) |  |  |
+
+
+
+
+
+
 <a name="game_logic-v1-RoomAmbientState"></a>
 
 ### RoomAmbientState
@@ -13056,6 +16772,7 @@ Read-only exact Account/Game Session workload handoff for owner-created tenant e
 | ResolveLook | [LookRequest](#game_logic-v1-LookRequest) | [LookResult](#game_logic-v1-LookResult) |  |
 | SendCommunication | [SendCommunicationRequest](#game_logic-v1-SendCommunicationRequest) | [SendCommunicationResponse](#game_logic-v1-SendCommunicationResponse) |  |
 | ResolveMove | [MoveRequest](#game_logic-v1-MoveRequest) | [MoveResult](#game_logic-v1-MoveResult) |  |
+| PlanCanonicalMove | [PlanCanonicalMoveRequest](#game_logic-v1-PlanCanonicalMoveRequest) | [PlanCanonicalMoveResponse](#game_logic-v1-PlanCanonicalMoveResponse) |  |
 | QueryInventory | [.entity_management.v1.QueryInventoryRequest](#entity_management-v1-QueryInventoryRequest) | [.entity_management.v1.QueryInventoryResponse](#entity_management-v1-QueryInventoryResponse) |  |
 | QueryActorState | [.entity_management.v1.QueryActorStateRequest](#entity_management-v1-QueryActorStateRequest) | [.entity_management.v1.QueryActorStateResponse](#entity_management-v1-QueryActorStateResponse) |  |
 | ListEquipment | [.entity_management.v1.ListEquipmentRequest](#entity_management-v1-ListEquipmentRequest) | [.entity_management.v1.ListEquipmentResponse](#entity_management-v1-ListEquipmentResponse) |  |
@@ -13071,6 +16788,16 @@ Read-only exact Account/Game Session workload handoff for owner-created tenant e
 | PickupVisibleRoomItem | [PickupVisibleRoomItemRequest](#game_logic-v1-PickupVisibleRoomItemRequest) | [.entity_management.v1.PickupItemFromRoomResponse](#entity_management-v1-PickupItemFromRoomResponse) |  |
 | DropCarriedItem | [DropCarriedItemRequest](#game_logic-v1-DropCarriedItemRequest) | [.entity_management.v1.DropItemToRoomResponse](#entity_management-v1-DropItemToRoomResponse) |  |
 | GetDraftDesignDigest | [GetDraftDesignDigestRequest](#game_logic-v1-GetDraftDesignDigestRequest) | [GetDraftDesignDigestResponse](#game_logic-v1-GetDraftDesignDigestResponse) |  |
+
+
+<a name="game_logic-v1-RunOwnedFixtureLookService"></a>
+
+### RunOwnedFixtureLookService
+Protected LOOK projection for an already admitted run-owned fixture session.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ResolveRunOwnedFixtureLook | [ResolveRunOwnedFixtureLookRequest](#game_logic-v1-ResolveRunOwnedFixtureLookRequest) | [ResolveRunOwnedFixtureLookResponse](#game_logic-v1-ResolveRunOwnedFixtureLookResponse) |  |
 
 
 
@@ -13197,6 +16924,173 @@ Standalone and unregistered. Only the same-namespace Account workload may read.
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | ReadGameplayRuleIntakeTerminal | [ReadGameplayRuleIntakeTerminalRequest](#game_logic-v1-ReadGameplayRuleIntakeTerminalRequest) | [ReadGameplayRuleIntakeTerminalResponse](#game_logic-v1-ReadGameplayRuleIntakeTerminalResponse) |  |
+
+
+
+
+
+<a name="game-logic_v1_region_planning-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## game-logic/v1/region_planning.proto
+
+
+
+<a name="game_logic-v1-MovePlan"></a>
+
+### MovePlan
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| move | [game_session.v1.PickedMove](#game_session-v1-PickedMove) |  |  |
+| route | [world_management.v1.MoveRoute](#world_management-v1-MoveRoute) |  |  |
+| refusal_reason | [string](#string) |  |  |
+| item | [entity_management.v1.ItemMutation](#entity_management-v1-ItemMutation) |  |  |
+| speech | [SpeechPlan](#game_logic-v1-SpeechPlan) |  |  |
+| cost | [int32](#int32) |  |  |
+| step_delay_ms | [int64](#int64) | optional |  |
+| presentation | [game_session.v1.RegionalLine](#game_session-v1-RegionalLine) |  |  |
+
+
+
+
+
+
+<a name="game_logic-v1-PlanMovesRequest"></a>
+
+### PlanMovesRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| turn | [game_session.v1.CommandTurn](#game_session-v1-CommandTurn) |  |  |
+| moves | [game_session.v1.PickedMove](#game_session-v1-PickedMove) | repeated |  |
+| actors | [game_session.v1.ConnectedActor](#game_session-v1-ConnectedActor) | repeated |  |
+
+
+
+
+
+
+<a name="game_logic-v1-PlanMovesResponse"></a>
+
+### PlanMovesResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| turn | [game_session.v1.CommandTurn](#game_session-v1-CommandTurn) |  |  |
+| plans | [MovePlan](#game_logic-v1-MovePlan) | repeated |  |
+
+
+
+
+
+
+<a name="game_logic-v1-ResolveInventoryRequest"></a>
+
+### ResolveInventoryRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| read | [game_session.v1.LookRead](#game_session-v1-LookRead) |  |  |
+
+
+
+
+
+
+<a name="game_logic-v1-ResolveInventoryResponse"></a>
+
+### ResolveInventoryResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| proof | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
+| items | [entity_management.v1.ItemFact](#entity_management-v1-ItemFact) | repeated |  |
+
+
+
+
+
+
+<a name="game_logic-v1-ResolveRegionLookRequest"></a>
+
+### ResolveRegionLookRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| player | [shared.v1.PlayerExecutionContext](#shared-v1-PlayerExecutionContext) |  |  |
+| floor | [game_session.v1.LookFloor](#game_session-v1-LookFloor) |  |  |
+| world | [game_session.v1.LookWorkSpan](#game_session-v1-LookWorkSpan) |  |  |
+| entity | [game_session.v1.LookWorkSpan](#game_session-v1-LookWorkSpan) |  |  |
+| preferred_locale | [string](#string) |  |  |
+| actors | [game_session.v1.ConnectedActor](#game_session-v1-ConnectedActor) | repeated |  |
+| others | [int32](#int32) |  |  |
+
+
+
+
+
+
+<a name="game_logic-v1-ResolveRegionLookResponse"></a>
+
+### ResolveRegionLookResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| look | [LookResult](#game_logic-v1-LookResult) |  |  |
+| world | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
+| entity | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
+
+
+
+
+
+
+<a name="game_logic-v1-SpeechPlan"></a>
+
+### SpeechPlan
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| listeners | [string](#string) | repeated |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="game_logic-v1-RegionPlanningService"></a>
+
+### RegionPlanningService
+Game Logic owns these messages. These calls are for Game Session only.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| PlanMoves | [PlanMovesRequest](#game_logic-v1-PlanMovesRequest) | [PlanMovesResponse](#game_logic-v1-PlanMovesResponse) |  |
+| ResolveInventory | [ResolveInventoryRequest](#game_logic-v1-ResolveInventoryRequest) | [ResolveInventoryResponse](#game_logic-v1-ResolveInventoryResponse) |  |
+| ResolveRegionLook | [ResolveRegionLookRequest](#game_logic-v1-ResolveRegionLookRequest) | [ResolveRegionLookResponse](#game_logic-v1-ResolveRegionLookResponse) |  |
 
 
 
@@ -13456,16 +17350,102 @@ membership, ownership, current-caller, or admission authority; GS rereads its cu
 <a name="game_session-v1-GetPublishedRealmAdmissionOwnerReadResponse"></a>
 
 ### GetPublishedRealmAdmissionOwnerReadResponse
-Complete current GS target and the existing full source response (owner proof, launch/source,
-complete published policy set). The existing source response remains independently validated
-by CanonicalGameplayRosterOwnerReadGrpcCodec. Total bound is below 4 MiB and includes target
-protobuf headroom; the Account client applies it only to this RPC.
+Complete current GS target, exactly one source (the full Human publication source or the
+run-owned fixture&#39;s retained policy source), and a mandatory fresh World ACTIVE capture of the
+same launch. Existing owner codecs independently validate every carried source. The complete
+6,422,545-byte bound includes all carriers and protobuf framing; oversized complete source
+refuses rather than dropping evidence.
 
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | schema_version | [uint32](#uint32) | repeated |  |
-| published_source | [GetCanonicalGameplayRosterOwnerReadResponse](#game_session-v1-GetCanonicalGameplayRosterOwnerReadResponse) | repeated |  |
+| published_source | [GetCanonicalGameplayRosterOwnerReadResponse](#game_session-v1-GetCanonicalGameplayRosterOwnerReadResponse) | repeated | Human variant only. Exactly one of published_source and run_owned_fixture_source is present. |
+| current_target | [CanonicalPlayableTargetEvidence](#game_session-v1-CanonicalPlayableTargetEvidence) | repeated |  |
+| world_lifecycle_evidence | [bytes](#bytes) | repeated | Required once. Human: exact WorldCanonicalInstanceLifecycleEvidence canonical bytes whose ACTIVE request/launch/publication binding matches the same owner target. Run-owned fixture: exact WorldRunOwnedFixtureLifecycleEvidence canonical bytes for the same ACTIVE launch. |
+| run_owned_fixture_source | [bytes](#bytes) | repeated | Run-owned fixture variant only: exact CanonicalGameplayRunOwnedFixtureSourceEvidence canonical bytes (owner proof plus the catalog-retained sealed fixture policy). |
+
+
+
+
+
+
+<a name="game_session-v1-ListVisiblePublicProductionAdmissionTargetsRequest"></a>
+
+### ListVisiblePublicProductionAdmissionTargetsRequest
+Closed workload-only discovery correlation. No player credential or guessed target is accepted.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| read_request_uuid | [string](#string) | repeated |  |
+| target_namespace | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="game_session-v1-ListVisiblePublicProductionAdmissionTargetsResponse"></a>
+
+### ListVisiblePublicProductionAdmissionTargetsResponse
+All current visible public SHARED PRESEEDED targets or refusal. An authenticated empty list is
+valid. The complete serialized response is bounded to exactly 4 MiB; each complete target is
+bounded to 64 KiB. No truncation or pagination, and no fresh World lifecycle/hold is implied.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| request | [ListVisiblePublicProductionAdmissionTargetsRequest](#game_session-v1-ListVisiblePublicProductionAdmissionTargetsRequest) | repeated |  |
+| current_targets | [CanonicalPlayableTargetEvidence](#game_session-v1-CanonicalPlayableTargetEvidence) | repeated |  |
+
+
+
+
+
+
+<a name="game_session-v1-ResolvePublishedRealmAdmissionTargetRequest"></a>
+
+### ResolvePublishedRealmAdmissionTargetRequest
+Exact retained public-production target plus read/account correlation. No content-version UUID,
+World epoch, private storage handle, bearer, or Account-issued scope may be supplied here.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| read_request_uuid | [string](#string) | repeated |  |
+| account_uuid | [string](#string) | repeated |  |
+| target_namespace | [string](#string) | repeated |  |
+| canonical_tenant_uuid | [string](#string) | repeated |  |
+| tenant_slug | [string](#string) | repeated |  |
+| world_slug | [string](#string) | repeated |  |
+| realm_uuid | [string](#string) | repeated |  |
+| realm_slug | [string](#string) | repeated |  |
+| playable_state_namespace_uuid | [string](#string) | repeated |  |
+| playable_state_scope | [string](#string) | repeated |  |
+| canonical_game_instance_uuid | [string](#string) | repeated |  |
+| catalog_revision | [string](#string) | repeated |  |
+| pointer_version | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="game_session-v1-ResolvePublishedRealmAdmissionTargetResponse"></a>
+
+### ResolvePublishedRealmAdmissionTargetResponse
+Point-in-time PRESEEDED_ONLY SHARED owner target, including actual version/epoch and committed
+OPEN proof. This selects a subsequent strict published read and supplies no fresh World lease.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| request | [ResolvePublishedRealmAdmissionTargetRequest](#game_session-v1-ResolvePublishedRealmAdmissionTargetRequest) | repeated |  |
 | current_target | [CanonicalPlayableTargetEvidence](#game_session-v1-CanonicalPlayableTargetEvidence) | repeated |  |
 
 
@@ -13526,6 +17506,8 @@ workload and returns existing owner evidence without claiming gameplay admission
 
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
+| ListVisiblePublicProductionAdmissionTargets | [ListVisiblePublicProductionAdmissionTargetsRequest](#game_session-v1-ListVisiblePublicProductionAdmissionTargetsRequest) | [ListVisiblePublicProductionAdmissionTargetsResponse](#game_session-v1-ListVisiblePublicProductionAdmissionTargetsResponse) | Complete point-in-time discovery from current canonical owners; no admission or World hold. |
+| ResolvePublishedRealmAdmissionTarget | [ResolvePublishedRealmAdmissionTargetRequest](#game_session-v1-ResolvePublishedRealmAdmissionTargetRequest) | [ResolvePublishedRealmAdmissionTargetResponse](#game_session-v1-ResolvePublishedRealmAdmissionTargetResponse) | Resolves only missing strict-read selectors from current owner rows; never grants admission. |
 | GetOriginalNewNeverAdmittedDecision | [GetOriginalNewNeverAdmittedDecisionRequest](#game_session-v1-GetOriginalNewNeverAdmittedDecisionRequest) | [GetOriginalNewNeverAdmittedDecisionResponse](#game_session-v1-GetOriginalNewNeverAdmittedDecisionResponse) |  |
 | GetCanonicalGameplayAdmissionDecision | [GetCanonicalGameplayAdmissionDecisionRequest](#game_session-v1-GetCanonicalGameplayAdmissionDecisionRequest) | [GetCanonicalGameplayAdmissionDecisionResponse](#game_session-v1-GetCanonicalGameplayAdmissionDecisionResponse) |  |
 | GetPublishedRealmAdmissionOwnerRead | [GetPublishedRealmAdmissionOwnerReadRequest](#game_session-v1-GetPublishedRealmAdmissionOwnerReadRequest) | [GetPublishedRealmAdmissionOwnerReadResponse](#game_session-v1-GetPublishedRealmAdmissionOwnerReadResponse) |  |
@@ -13631,6 +17613,22 @@ new authenticated request operation naming the exact menu snapshot it displayed.
 | selector | [string](#string) |  |  |
 | menu_snapshot_uuid | [string](#string) |  |  |
 | menu_snapshot_digest | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-FixtureActorAssignmentPolicySeal"></a>
+
+### FixtureActorAssignmentPolicySeal
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| operation_uuid | [string](#string) |  |  |
+| evidence_digest | [string](#string) |  |  |
 
 
 
@@ -13766,6 +17764,7 @@ guessed or stale counters. This source read is not Account membership, JOIN, PLA
 | expected_catalog_revision | [int64](#int64) |  |  |
 | expected_policy_digest | [string](#string) |  |  |
 | expected_published_release_bundle_ref | [string](#string) |  |  |
+| fixture_policy_seal | [FixtureActorAssignmentPolicySeal](#game_session-v1-FixtureActorAssignmentPolicySeal) |  | Required only in schema 2. Human publication selectors must then be absent. |
 
 
 
@@ -13786,6 +17785,7 @@ the Game Session-owned current-pointer snapshot digest.
 | game_session_owner_proof | [bytes](#bytes) |  |  |
 | published_policy_set_evidence | [bytes](#bytes) |  |  |
 | admission_pointer_snapshot_digest | [string](#string) |  |  |
+| run_owned_fixture_source_evidence | [bytes](#bytes) |  | Schema 2 carries the committed proof and pointer inside this distinct closed artifact. Fields 2-4 must be absent for that reply. |
 
 
 
@@ -13826,6 +17826,62 @@ not Account membership, PLAY admission, or actor-entry authorization.
 | GetPreseededActorAssignmentOwnerRead | [GetPreseededActorAssignmentOwnerReadRequest](#game_session-v1-GetPreseededActorAssignmentOwnerReadRequest) | [GetPreseededActorAssignmentOwnerReadResponse](#game_session-v1-GetPreseededActorAssignmentOwnerReadResponse) |  |
 | AcknowledgeCanonicalGameplayRosterRetirement | [CanonicalGameplayRosterRetirementAcknowledgementRequest](#game_session-v1-CanonicalGameplayRosterRetirementAcknowledgementRequest) | [CanonicalGameplayRosterRetirementAcknowledgementResponse](#game_session-v1-CanonicalGameplayRosterRetirementAcknowledgementResponse) |  |
 | ConfirmCanonicalGameplayRosterRetirementAcknowledgement | [CanonicalGameplayRosterRetirementConfirmationRequest](#game_session-v1-CanonicalGameplayRosterRetirementConfirmationRequest) | [CanonicalGameplayRosterRetirementConfirmationResponse](#game_session-v1-CanonicalGameplayRosterRetirementConfirmationResponse) |  |
+
+
+
+
+
+<a name="game-session_v1_canonical_movement_dispatch_read-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## game-session/v1/canonical_movement_dispatch_read.proto
+
+
+
+<a name="game_session-v1-CanonicalMovementDispatch"></a>
+
+### CanonicalMovementDispatch
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| canonical_tenant_uuid | [string](#string) |  |  |
+| canonical_game_instance_uuid | [string](#string) |  |  |
+| playable_state_namespace_uuid | [string](#string) |  |  |
+| playable_state_scope | [string](#string) |  |  |
+| character_uuid | [string](#string) |  |  |
+| operational_region_uuid | [string](#string) |  |  |
+| region_epoch | [int64](#int64) |  |  |
+| executor_fence | [int64](#int64) |  |  |
+| command_id | [string](#string) |  |  |
+| from_room_instance_id | [int64](#int64) |  |  |
+| from_location_version | [int64](#int64) |  |  |
+| to_room_instance_id | [int64](#int64) |  |  |
+| effect_uuid | [string](#string) |  |  |
+| request_digest | [string](#string) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="game_session-v1-CanonicalMovementDispatchReadService"></a>
+
+### CanonicalMovementDispatchReadService
+World checks the exact pending effect with its Game Session owner before committing a move.
+The point-in-time response does not acquire or extend the region lease.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| VerifyPendingMovementDispatch | [CanonicalMovementDispatch](#game_session-v1-CanonicalMovementDispatch) | [.google.protobuf.Empty](#google-protobuf-Empty) |  |
 
 
 
@@ -14169,6 +18225,191 @@ the retained original. Neither response supplies World lifecycle or Account auth
 | ----------- | ------------ | ------------- | ------------|
 | AcquireCharacterCreateTargetProtection | [AcquireCharacterCreateTargetProtectionRequest](#game_session-v1-AcquireCharacterCreateTargetProtectionRequest) | [CharacterCreateTargetProtection](#game_session-v1-CharacterCreateTargetProtection) |  |
 | ReadOriginalCharacterCreateTargetProtection | [ReadOriginalCharacterCreateTargetProtectionRequest](#game_session-v1-ReadOriginalCharacterCreateTargetProtectionRequest) | [CharacterCreateTargetProtection](#game_session-v1-CharacterCreateTargetProtection) |  |
+
+
+
+
+
+<a name="game-session_v1_current_private_playtest_lifecycle_read-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## game-session/v1/current_private_playtest_lifecycle_read.proto
+
+
+
+<a name="game_session-v1-ReadCurrentPrivatePlaytestLifecycleRequest"></a>
+
+### ReadCurrentPrivatePlaytestLifecycleRequest
+The single bounded canonical frame carries the read correlation and exact target selectors.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_evidence | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-ReadCurrentPrivatePlaytestLifecycleResponse"></a>
+
+### ReadCurrentPrivatePlaytestLifecycleResponse
+The closed response repeats the request correlation and represents an absent current selection
+explicitly. A present snapshot remains PREPARING and non-admissible.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_evidence | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="game_session-v1-CurrentPrivatePlaytestLifecycleReadService"></a>
+
+### CurrentPrivatePlaytestLifecycleReadService
+Separate, manually composed Account-only read of an exact current private preparation. This
+read returns source facts only; it does not authorize grants, create a player catalog, or admit
+gameplay.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadCurrentPrivatePlaytestLifecycle | [ReadCurrentPrivatePlaytestLifecycleRequest](#game_session-v1-ReadCurrentPrivatePlaytestLifecycleRequest) | [ReadCurrentPrivatePlaytestLifecycleResponse](#game_session-v1-ReadCurrentPrivatePlaytestLifecycleResponse) |  |
+
+
+
+
+
+<a name="game-session_v1_first_walk_launch-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## game-session/v1/first_walk_launch.proto
+
+
+
+<a name="game_session-v1-LaunchFirstWalkRealmRequest"></a>
+
+### LaunchFirstWalkRealmRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| operator_operation_id | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-LaunchFirstWalkRealmResponse"></a>
+
+### LaunchFirstWalkRealmResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| operator_operation_id | [string](#string) |  |  |
+| canonical_launch_receipt | [bytes](#bytes) |  | Canonical ordinary-first-walk-launch-result/v1. |
+| receipt_digest | [string](#string) |  |  |
+| issuer_anchor_digest | [string](#string) |  |  |
+| issuer_live_epoch | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-ReadFirstWalkLaunchReceiptRequest"></a>
+
+### ReadFirstWalkLaunchReceiptRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| operator_operation_id | [string](#string) |  |  |
+| request_digest | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-ReadFirstWalkLaunchReceiptResponse"></a>
+
+### ReadFirstWalkLaunchReceiptResponse
+Exactly one of the two canonical results is present.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| operator_operation_id | [string](#string) |  |  |
+| canonical_launch_receipt | [bytes](#bytes) |  |  |
+| canonical_refusal | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-ResolveExpiredFirstWalkLaunchRequest"></a>
+
+### ResolveExpiredFirstWalkLaunchRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| canonical_refusal | [bytes](#bytes) |  | Canonical ordinary-first-walk-launch-refusal/v1 naming the request and its expired grant. |
+| activation_excluded | [bool](#bool) |  | Account has established that World never activated this launch&#39;s instance and never can. |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="game_session-v1-FirstWalkLaunchOperatorService"></a>
+
+### FirstWalkLaunchOperatorService
+Loopback playable-dev install-tool listener; dedicated operator mTLS only.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| LaunchFirstWalkRealm | [LaunchFirstWalkRealmRequest](#game_session-v1-LaunchFirstWalkRealmRequest) | [LaunchFirstWalkRealmResponse](#game_session-v1-LaunchFirstWalkRealmResponse) | Launches, continues or reads back the one launch of a creator&#39;s LAUNCH_FIRST_WALK operation. Repeat it with the same operation id after an unknown outcome. |
+
+
+<a name="game_session-v1-FirstWalkLaunchReceiptReadService"></a>
+
+### FirstWalkLaunchReceiptReadService
+Private launch read listener; Account peer only. It answers only for a launch that finished or was
+refused for good.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadFirstWalkLaunchReceipt | [ReadFirstWalkLaunchReceiptRequest](#game_session-v1-ReadFirstWalkLaunchReceiptRequest) | [ReadFirstWalkLaunchReceiptResponse](#game_session-v1-ReadFirstWalkLaunchReceiptResponse) |  |
+| ResolveExpiredFirstWalkLaunch | [ResolveExpiredFirstWalkLaunchRequest](#game_session-v1-ResolveExpiredFirstWalkLaunchRequest) | [ReadFirstWalkLaunchReceiptResponse](#game_session-v1-ReadFirstWalkLaunchReceiptResponse) | After the creator&#39;s Account grant expired: returns the finished launch, or durably refuses the operation so that it can never launch. A launch that may still finish has no answer. |
 
 
 
@@ -16760,6 +21001,21 @@ Resume ticks after an authorized maintenance workflow completes.
 
 
 
+<a name="game_session-v1-VerifyPendingWorldLaunchReadResponse"></a>
+
+### VerifyPendingWorldLaunchReadResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| read_request_id | [string](#string) |  |  |
+
+
+
+
+
+
 
 
 <a name="game_session-v1-AccountPresenceActivityState"></a>
@@ -16916,6 +21172,7 @@ plus scoped tick pause/resume used for rollback safety.
 | GetGameInstanceRuntimeState | [GetGameInstanceRuntimeStateRequest](#game_session-v1-GetGameInstanceRuntimeStateRequest) | [GetGameInstanceRuntimeStateResponse](#game_session-v1-GetGameInstanceRuntimeStateResponse) |  |
 | GetInitialAdmissionBindProof | [GetInitialAdmissionBindProofRequest](#game_session-v1-GetInitialAdmissionBindProofRequest) | [GetInitialAdmissionBindProofResponse](#game_session-v1-GetInitialAdmissionBindProofResponse) | Read exact durable owner proof for a World-owned initial-admission hold. |
 | GetCanonicalGameInstanceLaunchAssociation | [GetCanonicalGameInstanceLaunchAssociationRequest](#game_session-v1-GetCanonicalGameInstanceLaunchAssociationRequest) | [GetCanonicalGameInstanceLaunchAssociationResponse](#game_session-v1-GetCanonicalGameInstanceLaunchAssociationResponse) | Read the exact Game Session-owned STARTING launch association for World composition or an operation-bound same-namespace Account request. This default-off read grants no mutation authority. |
+| VerifyPendingWorldLaunchRead | [GetCanonicalGameInstanceLaunchAssociationRequest](#game_session-v1-GetCanonicalGameInstanceLaunchAssociationRequest) | [VerifyPendingWorldLaunchReadResponse](#game_session-v1-VerifyPendingWorldLaunchReadResponse) | Private Game Design verifier; no launch evidence is returned to this caller. |
 | GetRunOwnedFixtureLaunchAssociation | [GetRunOwnedFixtureLaunchAssociationRequest](#game_session-v1-GetRunOwnedFixtureLaunchAssociationRequest) | [GetRunOwnedFixtureLaunchAssociationResponse](#game_session-v1-GetRunOwnedFixtureLaunchAssociationResponse) | Fixed default-off run-owned fixture allocation read; exact World workload only. |
 | ValidateBuiltInCommandAlias | [ValidateBuiltInCommandAliasRequest](#game_session-v1-ValidateBuiltInCommandAliasRequest) | [ValidateBuiltInCommandAliasResponse](#game_session-v1-ValidateBuiltInCommandAliasResponse) |  |
 | ListAdmissionPointers | [ListAdmissionPointersRequest](#game_session-v1-ListAdmissionPointersRequest) | [ListAdmissionPointersResponse](#game_session-v1-ListAdmissionPointersResponse) |  |
@@ -17140,6 +21397,162 @@ Isolated non-authorizing JWT readiness verification on the exact Game Session Po
 
 
 
+<a name="game-session_v1_ordinary_dev_assignment_operator-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## game-session/v1/ordinary_dev_assignment_operator.proto
+
+
+
+<a name="game_session-v1-AssignPreseededOperationRequest"></a>
+
+### AssignPreseededOperationRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| operator_operation_id | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="game_session-v1-AssignPreseededOperationResponse"></a>
+
+### AssignPreseededOperationResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| operator_operation_id | [string](#string) |  |  |
+| committed_receipt | [bytes](#bytes) |  |  |
+| committed_receipt_digest | [string](#string) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="game_session-v1-OrdinaryDevAssignmentOperatorService"></a>
+
+### OrdinaryDevAssignmentOperatorService
+Dedicated installer identity only. No user, workload or public route.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| AssignPreseededOperation | [AssignPreseededOperationRequest](#game_session-v1-AssignPreseededOperationRequest) | [AssignPreseededOperationResponse](#game_session-v1-AssignPreseededOperationResponse) |  |
+
+
+
+
+
+<a name="game-session_v1_original_new_capacity_execution_read-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## game-session/v1/original_new_capacity_execution_read.proto
+
+
+
+<a name="game_session-v1-ReadHistoricalOriginalNewCapacityFinalResponse"></a>
+
+### ReadHistoricalOriginalNewCapacityFinalResponse
+Historical positive evidence only. Carries no current owner or admission authority.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| selector | [ReadOriginalNewCapacityExecutionRequest](#game_session-v1-ReadOriginalNewCapacityExecutionRequest) | repeated |  |
+| fence_operation_id | [string](#string) | repeated |  |
+| transition_id | [string](#string) | repeated |  |
+| candidate_digest | [string](#string) | repeated |  |
+| selected_owner_id | [string](#string) | repeated |  |
+| selected_owner_fence | [int64](#int64) | repeated |  |
+| canonical_execution | [bytes](#bytes) | repeated |  |
+| final_session_sha256 | [string](#string) | repeated |  |
+| admission_at_ms | [int64](#int64) | repeated |  |
+| continuity_expires_at_ms | [int64](#int64) | repeated |  |
+| inventory_snapshot_revision | [string](#string) | repeated |  |
+| cohort_digest | [string](#string) | repeated |  |
+| barrier_target_digest | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="game_session-v1-ReadOriginalNewCapacityExecutionRequest"></a>
+
+### ReadOriginalNewCapacityExecutionRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| attempt | [account.v1.CommitTenantCapacityAdmissionRequest](#account-v1-CommitTenantCapacityAdmissionRequest) | repeated |  |
+| reservation | [account.v1.CommitTenantCapacityAdmissionResponse](#account-v1-CommitTenantCapacityAdmissionResponse) | repeated |  |
+
+
+
+
+
+
+<a name="game_session-v1-ReadOriginalNewCapacityExecutionResponse"></a>
+
+### ReadOriginalNewCapacityExecutionResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| selector | [ReadOriginalNewCapacityExecutionRequest](#game_session-v1-ReadOriginalNewCapacityExecutionRequest) | repeated |  |
+| transition_id | [string](#string) | repeated |  |
+| candidate_digest | [string](#string) | repeated |  |
+| selected_owner_id | [string](#string) | repeated |  |
+| selected_owner_fence | [int64](#int64) | repeated |  |
+| canonical_execution | [bytes](#bytes) | repeated |  |
+| disposition | [string](#string) | repeated |  |
+| physical_digest | [string](#string) | repeated |  |
+| receipt_digest | [string](#string) | repeated |  |
+| canonical_readback | [bytes](#bytes) | repeated |  |
+| current_owner_id | [string](#string) | repeated |  |
+| current_owner_fence | [int64](#int64) | repeated |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="game_session-v1-OriginalNewCapacityExecutionReadService"></a>
+
+### OriginalNewCapacityExecutionReadService
+Unregistered, bounded, exact same-namespace Account-only read. Never closes or executes.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadOriginalNewCapacityExecution | [ReadOriginalNewCapacityExecutionRequest](#game_session-v1-ReadOriginalNewCapacityExecutionRequest) | [ReadOriginalNewCapacityExecutionResponse](#game_session-v1-ReadOriginalNewCapacityExecutionResponse) |  |
+| ReadHistoricalOriginalNewCapacityFinal | [ReadOriginalNewCapacityExecutionRequest](#game_session-v1-ReadOriginalNewCapacityExecutionRequest) | [ReadHistoricalOriginalNewCapacityFinalResponse](#game_session-v1-ReadHistoricalOriginalNewCapacityFinalResponse) |  |
+
+
+
+
+
 <a name="game-session_v1_original_new_final_admission_read-proto"></a>
 <p align="right"><a href="#top">Top</a></p>
 
@@ -17269,6 +21682,564 @@ It exposes no claimant credential and grants no mutation, renewal, redemption, o
 
 
 
+<a name="game-session_v1_private_preparation_protection-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## game-session/v1/private_preparation_protection.proto
+
+
+
+<a name="game_session-v1-AcquirePrivatePreparationProtectionRequest"></a>
+
+### AcquirePrivatePreparationProtectionRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_evidence | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-PrivatePreparationProtectionResponse"></a>
+
+### PrivatePreparationProtectionResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_evidence | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-ReadCurrentPrivatePreparationProtectionRequest"></a>
+
+### ReadCurrentPrivatePreparationProtectionRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_evidence | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="game_session-v1-PrivatePreparationProtectionService"></a>
+
+### PrivatePreparationProtectionService
+Unregistered World-only source protection. No actor, expiry extension, release or admission.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| AcquirePrivatePreparationProtection | [AcquirePrivatePreparationProtectionRequest](#game_session-v1-AcquirePrivatePreparationProtectionRequest) | [PrivatePreparationProtectionResponse](#game_session-v1-PrivatePreparationProtectionResponse) |  |
+| ReadCurrentPrivatePreparationProtection | [ReadCurrentPrivatePreparationProtectionRequest](#game_session-v1-ReadCurrentPrivatePreparationProtectionRequest) | [PrivatePreparationProtectionResponse](#game_session-v1-PrivatePreparationProtectionResponse) |  |
+
+
+
+
+
+<a name="game-session_v1_private_world_preparation_read-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## game-session/v1/private_world_preparation_read.proto
+
+
+
+<a name="game_session-v1-ReadPrivateWorldPreparationBuildResponse"></a>
+
+### ReadPrivateWorldPreparationBuildResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_evidence | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-ReadPrivateWorldPreparationRequest"></a>
+
+### ReadPrivateWorldPreparationRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_evidence | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-ReadPrivateWorldPreparationResponse"></a>
+
+### ReadPrivateWorldPreparationResponse
+Complete current preparation/source/allocated-target facts; absence is a refusal, never success.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_evidence | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="game_session-v1-PrivateWorldPreparationReadService"></a>
+
+### PrivateWorldPreparationReadService
+Distinct, manually composed World-only source read. No runtime allocation or admission.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadPrivateWorldPreparation | [ReadPrivateWorldPreparationRequest](#game_session-v1-ReadPrivateWorldPreparationRequest) | [ReadPrivateWorldPreparationResponse](#game_session-v1-ReadPrivateWorldPreparationResponse) |  |
+| ReadPrivateWorldPreparationBuild | [ReadPrivateWorldPreparationRequest](#game_session-v1-ReadPrivateWorldPreparationRequest) | [ReadPrivateWorldPreparationBuildResponse](#game_session-v1-ReadPrivateWorldPreparationBuildResponse) | Exact retained publication selector; still no materialization or actor authority. |
+
+
+
+
+
+<a name="game-session_v1_region_command-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## game-session/v1/region_command.proto
+
+
+
+<a name="game_session-v1-ActorPlace"></a>
+
+### ActorPlace
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| room_instance_id | [int64](#int64) |  |  |
+| location_version | [int64](#int64) | optional |  |
+| lifecycle_epoch | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-BrokenPathNotice"></a>
+
+### BrokenPathNotice
+Route path breaks to the current holder. Advance to max(current, broken &#43; 1).
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| holder | [CommandHolder](#game_session-v1-CommandHolder) |  |  |
+| broken_path | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-CommandHolder"></a>
+
+### CommandHolder
+Capture before asking the holder. Check again under the actor lock.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| session_id | [string](#string) |  |  |
+| binding_generation | [string](#string) |  |  |
+| front_end_generation | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-CommandNoticeEntry"></a>
+
+### CommandNoticeEntry
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| command_id | [string](#string) | optional | Omit only for a path break with no answer for the current holder. Such an entry carries just holder and broken_path. |
+| holder | [CommandHolder](#game_session-v1-CommandHolder) |  | Required for CONNECTION and absent for SERVICE. |
+| state | [string](#string) |  | Terminal CommandTransitions.State name. Applied steps require a version. |
+| reason | [string](#string) |  |  |
+| result_version | [int64](#int64) | optional |  |
+| broken_path | [int64](#int64) | optional |  |
+| room_instance_id | [int64](#int64) | optional |  |
+| line | [RegionalLine](#game_session-v1-RegionalLine) |  |  |
+| line_index | [uint32](#uint32) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-CommandRegion"></a>
+
+### CommandRegion
+Game Session owns these messages. The IDs here are canonical non-nil UUIDs.
+The count spans epochs. The fence is opaque and supports equality only.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| tenant_id | [string](#string) |  |  |
+| game_instance_id | [string](#string) |  |  |
+| region_id | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-CommandTurn"></a>
+
+### CommandTurn
+Immutable correlation through pick, planning, and seal. A new pick cannot
+use an answer from a different command revision, owner or tick.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| owner | [RegionOwner](#game_session-v1-RegionOwner) |  |  |
+| tick_id | [int64](#int64) | optional |  |
+
+
+
+
+
+
+<a name="game_session-v1-ConnectedActor"></a>
+
+### ConnectedActor
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| character_id | [string](#string) |  |  |
+| name | [string](#string) |  |  |
+| room_instance_id | [int64](#int64) |  |  |
+| away | [bool](#bool) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-ForwardedCommand"></a>
+
+### ForwardedCommand
+Forwarded by the connection holder. Validate context against the binding and
+owner. The connection sequence and actor order advance separately.
+Command IDs are canonical UUIDv7. Binding generations are positive decimal strings.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| expected_owner | [RegionOwner](#game_session-v1-RegionOwner) |  |  |
+| player | [shared.v1.PlayerExecutionContext](#shared-v1-PlayerExecutionContext) |  |  |
+| binding_generation | [string](#string) |  |  |
+| front_end_generation | [int64](#int64) |  |  |
+| session_sequence | [int64](#int64) |  |  |
+| command_id | [string](#string) |  |  |
+| normalized_request | [bytes](#bytes) |  |  |
+| content_fingerprint | [bytes](#bytes) |  | 32 raw SHA-256 bytes over the versioned normalized command. |
+| path_number | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-ForwardedCommandGroup"></a>
+
+### ForwardedCommandGroup
+One outstanding group per connection generation. Commands have consecutive
+sequences. On a skipped lock or a lost reply, keep this group intact.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| commands | [ForwardedCommand](#game_session-v1-ForwardedCommand) | repeated |  |
+
+
+
+
+
+
+<a name="game_session-v1-LineRecipient"></a>
+
+### LineRecipient
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| holder | [CommandHolder](#game_session-v1-CommandHolder) |  |  |
+| region_id | [string](#string) |  | Only for a listener in another region than the one that made the line. |
+
+
+
+
+
+
+<a name="game_session-v1-LookFloor"></a>
+
+### LookFloor
+Game Session allocates both spans from one read. The participant must
+prove its own work through last_work_tick, then attest the common floor.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| region | [CommandRegion](#game_session-v1-CommandRegion) |  |  |
+| region_epoch | [int64](#int64) |  |  |
+| room_instance_id | [int64](#int64) |  |  |
+| committed_tick | [int64](#int64) | optional |  |
+
+
+
+
+
+
+<a name="game_session-v1-LookProof"></a>
+
+### LookProof
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| floor | [LookFloor](#game_session-v1-LookFloor) |  |  |
+| applied_work_tick | [int64](#int64) | optional |  |
+| served_through_tick | [int64](#int64) | optional |  |
+| component_version | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-LookRead"></a>
+
+### LookRead
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| player | [shared.v1.PlayerExecutionContext](#shared-v1-PlayerExecutionContext) |  |  |
+| floor | [LookFloor](#game_session-v1-LookFloor) |  |  |
+| work | [LookWorkSpan](#game_session-v1-LookWorkSpan) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-LookWorkSpan"></a>
+
+### LookWorkSpan
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| last_work_tick | [int64](#int64) | optional |  |
+| no_later_work_through_tick | [int64](#int64) | optional |  |
+
+
+
+
+
+
+<a name="game_session-v1-ObserverEntry"></a>
+
+### ObserverEntry
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| recipients | [uint32](#uint32) | repeated | Zero-based indexes into TickNoticePayload.connections. |
+| tick_id | [int64](#int64) |  |  |
+| ordinal | [int32](#int32) |  |  |
+| line | [RegionalLine](#game_session-v1-RegionalLine) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-PickedMove"></a>
+
+### PickedMove
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| player | [shared.v1.PlayerExecutionContext](#shared-v1-PlayerExecutionContext) |  |  |
+| command_id | [string](#string) |  |  |
+| command_revision | [int64](#int64) |  |  |
+| content_fingerprint | [bytes](#bytes) |  | 32 raw SHA-256 bytes over the versioned normalized command. |
+| binding_generation | [string](#string) |  |  |
+| actor_order | [int64](#int64) |  |  |
+| direction | [string](#string) |  | Exactly one direction or action. Non-steps also carry the actor&#39;s World token. |
+| action | [PlayerAction](#game_session-v1-PlayerAction) |  |  |
+| place | [ActorPlace](#game_session-v1-ActorPlace) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-PlayerAction"></a>
+
+### PlayerAction
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| kind | [PlayerAction.Kind](#game_session-v1-PlayerAction-Kind) |  |  |
+| text | [string](#string) |  |  |
+| target | [string](#string) |  |  |
+| item | [string](#string) |  |  |
+| container | [string](#string) |  |  |
+| quantity | [int32](#int32) | optional |  |
+
+
+
+
+
+
+<a name="game_session-v1-RegionOwner"></a>
+
+### RegionOwner
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| region | [CommandRegion](#game_session-v1-CommandRegion) |  |  |
+| region_epoch | [int64](#int64) |  |  |
+| executor_fence | [string](#string) |  |  |
+| owner_count | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-RegionalLine"></a>
+
+### RegionalLine
+Typed values. Only the recipient&#39;s Game Session renders prose.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| kind | [string](#string) |  |  |
+| actor | [string](#string) |  |  |
+| target | [string](#string) |  |  |
+| away | [bool](#bool) |  |  |
+| text | [string](#string) |  |  |
+| item | [string](#string) |  |  |
+| container | [string](#string) |  |  |
+| direction | [string](#string) |  |  |
+| reason | [string](#string) |  |  |
+| choices | [string](#string) | repeated |  |
+| observer | [bool](#bool) |  |  |
+| quantity | [int32](#int32) |  |  |
+| plural | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="game_session-v1-TickNoticePayload"></a>
+
+### TickNoticePayload
+Stored in gs_tick_notice. Group terminal results and path breaks by
+region and recipient. Delivery needs no history lookup.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| entries | [CommandNoticeEntry](#game_session-v1-CommandNoticeEntry) | repeated |  |
+| connections | [LineRecipient](#game_session-v1-LineRecipient) | repeated | A line occurs once per server, even when everyone in the room speaks. |
+| observers | [ObserverEntry](#game_session-v1-ObserverEntry) | repeated |  |
+
+
+
+
+
+
+
+
+<a name="game_session-v1-PlayerAction-Kind"></a>
+
+### PlayerAction.Kind
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| KIND_UNSPECIFIED | 0 |  |
+| KIND_SAY | 1 |  |
+| KIND_WHISPER | 2 |  |
+| KIND_TELL | 3 |  |
+| KIND_GET | 4 |  |
+| KIND_DROP | 5 |  |
+| KIND_PUT | 6 |  |
+| KIND_TAKE | 7 |  |
+| KIND_WEAR | 8 |  |
+| KIND_REMOVE | 9 |  |
+| KIND_CREATE | 10 | Internal awards only. Never accept this action from a connection. |
+
+
+
+
+
+
+
+
+
+
 <a name="logging-admin_v1_logging_admin_service-proto"></a>
 <p align="right"><a href="#top">Top</a></p>
 
@@ -17329,6 +22300,8 @@ It exposes no claimant credential and grants no mutation, renewal, redemption, o
 | payload | [bytes](#bytes) |  |  |
 | payload_digest_version | [int32](#int32) |  |  |
 | payload_digest | [string](#string) |  |  |
+| tenant_identity_version | [int32](#int32) |  | Version 1 represents platform or retained numeric tenant identity. Version 2 carries only the canonical tenant_uuid. |
+| tenant_uuid | [string](#string) |  |  |
 
 
 
@@ -17354,6 +22327,8 @@ It exposes no claimant credential and grants no mutation, renewal, redemption, o
 | payload_digest | [string](#string) |  |  |
 | status | [AccountAuditReceiptStatus](#logging_admin-v1-AccountAuditReceiptStatus) |  |  |
 | outcome | [AccountAuditReceiptOutcome](#logging_admin-v1-AccountAuditReceiptOutcome) |  |  |
+| tenant_identity_version | [int32](#int32) |  |  |
+| tenant_uuid | [string](#string) |  |  |
 
 
 
@@ -17517,6 +22492,8 @@ It exposes no claimant credential and grants no mutation, renewal, redemption, o
 | payload | [bytes](#bytes) |  |  |
 | payload_digest_version | [int32](#int32) |  |  |
 | payload_digest | [string](#string) |  |  |
+| tenant_identity_version | [int32](#int32) |  |  |
+| tenant_uuid | [string](#string) |  |  |
 
 
 
@@ -17542,6 +22519,8 @@ It exposes no claimant credential and grants no mutation, renewal, redemption, o
 | status | [AccountAuditReceiptStatus](#logging_admin-v1-AccountAuditReceiptStatus) |  |  |
 | outcome | [AccountAuditReceiptOutcome](#logging_admin-v1-AccountAuditReceiptOutcome) |  |  |
 | error | [shared.v1.ErrorDetail](#shared-v1-ErrorDetail) |  |  |
+| tenant_identity_version | [int32](#int32) |  |  |
+| tenant_uuid | [string](#string) |  |  |
 
 
 
@@ -18519,6 +23498,141 @@ Receivers validate the required subset and equality with their own authoritative
 
 
 
+<a name="social-groups_v1_social_runtime_family_catalog_read-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## social-groups/v1/social_runtime_family_catalog_read.proto
+
+
+
+<a name="social_groups-v1-ReadSocialRuntimeFamilyCatalogRequest"></a>
+
+### ReadSocialRuntimeFamilyCatalogRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_request_bytes | [bytes](#bytes) | repeated | Exactly one value; repeated so duplicate wire values remain observable. |
+
+
+
+
+
+
+<a name="social_groups-v1-ReadSocialRuntimeFamilyCatalogResponse"></a>
+
+### ReadSocialRuntimeFamilyCatalogResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_response_bytes | [bytes](#bytes) | repeated | Exactly one complete closed frame. No partial, empty or paginated success. |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="social_groups-v1-SocialRuntimeFamilyCatalogReadService"></a>
+
+### SocialRuntimeFamilyCatalogReadService
+Manually composed only. As-of Social-local schema/classification evidence, never a FRESH
+manifest, owner registry, row inventory, materialization or admission result.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadSocialRuntimeFamilyCatalog | [ReadSocialRuntimeFamilyCatalogRequest](#social_groups-v1-ReadSocialRuntimeFamilyCatalogRequest) | [ReadSocialRuntimeFamilyCatalogResponse](#social_groups-v1-ReadSocialRuntimeFamilyCatalogResponse) |  |
+
+
+
+
+
+<a name="spring-cloud-gateway_v1_connect_token_replay_operator-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## spring-cloud-gateway/v1/connect_token_replay_operator.proto
+
+
+
+<a name="gateway-v1-ReadReplayAdmissionRequest"></a>
+
+### ReadReplayAdmissionRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+
+
+
+
+
+
+<a name="gateway-v1-ReopenReplayAdmissionRequest"></a>
+
+### ReopenReplayAdmissionRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| operator_operation_id | [string](#string) |  |  |
+| expected_fence | [uint64](#uint64) |  | The fence the installer read; any other current fence refuses the request. |
+
+
+
+
+
+
+<a name="gateway-v1-ReplayAdmission"></a>
+
+### ReplayAdmission
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| open | [bool](#bool) |  |  |
+| fence | [uint64](#uint64) |  |  |
+| quarantine_until_epoch_millis | [int64](#int64) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="gateway-v1-ConnectTokenReplayOperatorService"></a>
+
+### ConnectTokenReplayOperatorService
+Dedicated installer identity only. No user, workload or public route. The installer stands in for
+the recovery coordinator that decides when browser admission may open again after a Redis reset.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadReplayAdmission | [ReadReplayAdmissionRequest](#gateway-v1-ReadReplayAdmissionRequest) | [ReplayAdmission](#gateway-v1-ReplayAdmission) |  |
+| ReopenReplayAdmission | [ReopenReplayAdmissionRequest](#gateway-v1-ReopenReplayAdmissionRequest) | [ReplayAdmission](#gateway-v1-ReplayAdmission) |  |
+
+
+
+
+
 <a name="spring-cloud-gateway_v1_gateway_management_service-proto"></a>
 <p align="right"><a href="#top">Top</a></p>
 
@@ -18745,6 +23859,27 @@ Semantics and failure expectations: - Events may be delivered more than once; th
 
 
 
+<a name="world_management-v1-CanonicalCurrentPlacedPlayerLocationResponse"></a>
+
+### CanonicalCurrentPlacedPlayerLocationResponse
+Current World location for the exact retained placement, including after a committed MOVE.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| placement_operation_uuid | [string](#string) |  |  |
+| character_uuid | [string](#string) |  |  |
+| room_instance | [shared.v1.RoomInstanceRef](#shared-v1-RoomInstanceRef) |  |  |
+| operational_region_uuid | [string](#string) |  |  |
+| lifecycle_epoch | [int64](#int64) |  |  |
+| location_version | [int64](#int64) |  |  |
+
+
+
+
+
+
 <a name="world_management-v1-CanonicalInitialPlayerLocationLifecycleConsequence"></a>
 
 ### CanonicalInitialPlayerLocationLifecycleConsequence
@@ -18770,9 +23905,8 @@ region assignment map; consumers can re-read the authenticated owner and compare
 <a name="world_management-v1-CanonicalInitialPlayerLocationRegionResponse"></a>
 
 ### CanonicalInitialPlayerLocationRegionResponse
-Fresh, read-only initial-location consequence. This remains distinct from the immutable
-placement result above and does not establish current occupancy beyond confirming that the
-actor is still in its original initial room.
+Fresh, read-only region of the room in which the placed actor is now. This remains distinct from
+the immutable placement result above. A fixture actor must still be in its original initial room.
 
 
 | Field | Type | Label | Description |
@@ -18784,7 +23918,8 @@ actor is still in its original initial room.
 | operational_region_uuid | [string](#string) |  |  |
 | private_world_instance_key | [int64](#int64) |  |  |
 | observed_runtime_room_key | [int64](#int64) |  |  |
-| lifecycle | [CanonicalInitialPlayerLocationLifecycleConsequence](#world_management-v1-CanonicalInitialPlayerLocationLifecycleConsequence) |  |  |
+| lifecycle | [CanonicalInitialPlayerLocationLifecycleConsequence](#world_management-v1-CanonicalInitialPlayerLocationLifecycleConsequence) |  | Human lifecycle consequence, present for outer schema 1. |
+| fixture_lifecycle_evidence | [bytes](#bytes) |  | Exact canonical fixture lifecycle evidence, present for outer schema 2. |
 
 
 
@@ -18795,8 +23930,9 @@ actor is still in its original initial room.
 
 ### CanonicalInitialPlayerLocationRequest
 Closed selectors for one original Entity actor origin, one World initial-admission hold, and
-its matching Game Session terminal. Schema 1 uses the PRESEEDED assignment fields; schema 2
-uses player_created_origin and requires both assignment fields empty. No supplied proof bytes.
+its matching Game Session terminal. Schema 1 selects a published PRESEEDED assignment.
+Schema 2 selects player_created_origin and requires both assignment fields empty.
+Schema 3 selects a run-owned PRESEEDED assignment through the expected target&#39;s fixture seal.
 
 
 | Field | Type | Label | Description |
@@ -18843,7 +23979,8 @@ uses player_created_origin and requires both assignment fields empty. No supplie
 | conflict_code | [string](#string) |  |  |
 | start_location | [CanonicalInitialPlayerLocationRoom](#world_management-v1-CanonicalInitialPlayerLocationRoom) |  |  |
 | private_runtime_room_key | [string](#string) |  | Private World runtime room key; not a canonical RoomInstanceRef or current occupancy. |
-| player_created_origin | [entity_management.v1.PlayerCreatedActorOrigin](#entity_management-v1-PlayerCreatedActorOrigin) |  | Present only for schema 2; schema 1 retains its original immutable assignment fields. |
+| player_created_origin | [entity_management.v1.PlayerCreatedActorOrigin](#entity_management-v1-PlayerCreatedActorOrigin) |  | Present only for schema 2. |
+| fixture_policy_seal | [entity_management.v1.PreseededActorAssignmentFixturePolicySeal](#entity_management-v1-PreseededActorAssignmentFixturePolicySeal) |  | Present only for schema 3. |
 
 
 
@@ -18896,6 +24033,94 @@ Unregistered same-namespace Game Session owner boundary for retained first place
 | PlaceInitialPlayer | [CanonicalInitialPlayerLocationRequest](#world_management-v1-CanonicalInitialPlayerLocationRequest) | [CanonicalInitialPlayerLocationResponse](#world_management-v1-CanonicalInitialPlayerLocationResponse) |  |
 | ReadInitialPlayerLocation | [CanonicalInitialPlayerLocationRequest](#world_management-v1-CanonicalInitialPlayerLocationRequest) | [CanonicalInitialPlayerLocationResponse](#world_management-v1-CanonicalInitialPlayerLocationResponse) |  |
 | ReadInitialPlayerLocationRegion | [CanonicalInitialPlayerLocationRequest](#world_management-v1-CanonicalInitialPlayerLocationRequest) | [CanonicalInitialPlayerLocationRegionResponse](#world_management-v1-CanonicalInitialPlayerLocationRegionResponse) |  |
+| ReadCurrentPlacedPlayerLocation | [CanonicalInitialPlayerLocationRequest](#world_management-v1-CanonicalInitialPlayerLocationRequest) | [CanonicalCurrentPlacedPlayerLocationResponse](#world_management-v1-CanonicalCurrentPlacedPlayerLocationResponse) |  |
+
+
+
+
+
+<a name="world-management_v1_canonical_player_movement-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## world-management/v1/canonical_player_movement.proto
+
+
+
+<a name="world_management-v1-CanonicalWorldMovementReceipt"></a>
+
+### CanonicalWorldMovementReceipt
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| effect_uuid | [string](#string) |  |  |
+| request_digest | [string](#string) |  |  |
+| to_room_instance_id | [int64](#int64) |  |  |
+| to_location_version | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-CanonicalWorldMovementRoute"></a>
+
+### CanonicalWorldMovementRoute
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| placement_operation_uuid | [string](#string) |  |  |
+| character_uuid | [string](#string) |  |  |
+| direction | [string](#string) |  |  |
+| from_room_instance_id | [int64](#int64) |  |  |
+| from_location_version | [int64](#int64) |  |  |
+| to_room_instance_id | [int64](#int64) |  |  |
+| operational_region_uuid | [string](#string) |  |  |
+| lifecycle_epoch | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-ReadCanonicalMovementRouteRequest"></a>
+
+### ReadCanonicalMovementRouteRequest
+Looks up a direction from the actor&#39;s current World room within the same region.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| placement | [CanonicalInitialPlayerLocationRequest](#world_management-v1-CanonicalInitialPlayerLocationRequest) |  |  |
+| direction | [string](#string) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="world_management-v1-CanonicalPlayerMovementService"></a>
+
+### CanonicalPlayerMovementService
+Game Session continues a frozen same-region MOVE using the World owner&#39;s exact receipt.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadMovementRoute | [ReadCanonicalMovementRouteRequest](#world_management-v1-ReadCanonicalMovementRouteRequest) | [CanonicalWorldMovementRoute](#world_management-v1-CanonicalWorldMovementRoute) |  |
+| ReadMovementReceipt | [.game_session.v1.CanonicalMovementDispatch](#game_session-v1-CanonicalMovementDispatch) | [CanonicalWorldMovementReceipt](#world_management-v1-CanonicalWorldMovementReceipt) |  |
+| CommitMovement | [.game_session.v1.CanonicalMovementDispatch](#game_session-v1-CanonicalMovementDispatch) | [CanonicalWorldMovementReceipt](#world_management-v1-CanonicalWorldMovementReceipt) |  |
 
 
 
@@ -19112,6 +24337,7 @@ Standalone authenticated World-owner read of one exact original activation termi
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | ReadOriginalStartSessionActivationTerminalEvidence | [ReadOriginalStartSessionActivationTerminalEvidenceRequest](#world_management-v1-ReadOriginalStartSessionActivationTerminalEvidenceRequest) | [ReadOriginalStartSessionActivationTerminalEvidenceResponse](#world_management-v1-ReadOriginalStartSessionActivationTerminalEvidenceResponse) |  |
+| ResolveExpiredOriginalStartSessionActivation | [ReadOriginalStartSessionActivationTerminalEvidenceRequest](#world_management-v1-ReadOriginalStartSessionActivationTerminalEvidenceRequest) | [ReadOriginalStartSessionActivationTerminalEvidenceResponse](#world_management-v1-ReadOriginalStartSessionActivationTerminalEvidenceResponse) | After the original Game Session lease ended: returns the committed terminal, or durably aborts the activation so that it can never make the instance ACTIVE. |
 
 
 
@@ -19320,6 +24546,295 @@ Standalone authenticated readback of World-owned publication terminal state.
 
 
 
+<a name="world-management_v1_region_moves-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## world-management/v1/region_moves.proto
+
+
+
+<a name="world_management-v1-ApplyMoveBatchRequest"></a>
+
+### ApplyMoveBatchRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| batch | [MoveBatch](#world_management-v1-MoveBatch) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-ApplyMoveBatchResponse"></a>
+
+### ApplyMoveBatchResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| stored | [MoveBatchAnswers](#world_management-v1-MoveBatchAnswers) |  |  |
+| not_owner | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+| digest_conflict | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+| stale_tick | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-LookRoomSnapshot"></a>
+
+### LookRoomSnapshot
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| proof | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
+| snapshot | [RoomSnapshot](#world_management-v1-RoomSnapshot) |  |  |
+| occupants | [RoomOccupant](#world_management-v1-RoomOccupant) | repeated |  |
+
+
+
+
+
+
+<a name="world_management-v1-MoveAnswer"></a>
+
+### MoveAnswer
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| ordinal | [int32](#int32) | optional |  |
+| effect_id | [string](#string) |  |  |
+| command_id | [string](#string) |  |  |
+| applied_version | [int64](#int64) |  |  |
+| refused_reason | [string](#string) |  |  |
+| never | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-MoveBatch"></a>
+
+### MoveBatch
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| turn | [game_session.v1.CommandTurn](#game_session-v1-CommandTurn) |  |  |
+| batch_id | [string](#string) |  |  |
+| members | [SealedMove](#world_management-v1-SealedMove) | repeated |  |
+| digest | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-MoveBatchAnswers"></a>
+
+### MoveBatchAnswers
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| batch_id | [string](#string) |  |  |
+| digest | [string](#string) |  |  |
+| answers | [MoveAnswer](#world_management-v1-MoveAnswer) | repeated |  |
+
+
+
+
+
+
+<a name="world_management-v1-MoveRoute"></a>
+
+### MoveRoute
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| from_room_instance_id | [int64](#int64) |  |  |
+| from_location_version | [int64](#int64) | optional |  |
+| exit_id | [int64](#int64) |  |  |
+| to_room_instance_id | [int64](#int64) |  |  |
+| lifecycle_epoch | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-MoveRouteAnswer"></a>
+
+### MoveRouteAnswer
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| move | [game_session.v1.PickedMove](#game_session-v1-PickedMove) |  |  |
+| route | [MoveRoute](#world_management-v1-MoveRoute) |  |  |
+| refusal_reason | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-ReadLookRoomRequest"></a>
+
+### ReadLookRoomRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| read | [game_session.v1.LookRead](#game_session-v1-LookRead) |  |  |
+| preferred_locale | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-ReadLookRoomResponse"></a>
+
+### ReadLookRoomResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| room | [LookRoomSnapshot](#world_management-v1-LookRoomSnapshot) |  |  |
+| corrected_room_instance_id | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-ReadMoveRoutesRequest"></a>
+
+### ReadMoveRoutesRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| turn | [game_session.v1.CommandTurn](#game_session-v1-CommandTurn) |  |  |
+| moves | [game_session.v1.PickedMove](#game_session-v1-PickedMove) | repeated |  |
+
+
+
+
+
+
+<a name="world_management-v1-ReadMoveRoutesResponse"></a>
+
+### ReadMoveRoutesResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| turn | [game_session.v1.CommandTurn](#game_session-v1-CommandTurn) |  |  |
+| answers | [MoveRouteAnswer](#world_management-v1-MoveRouteAnswer) | repeated |  |
+
+
+
+
+
+
+<a name="world_management-v1-SealedMove"></a>
+
+### SealedMove
+Only moves, in original seal order. Ordinal gaps denote local refusals.
+Game Session freezes the root effect UUIDv7 and digest before any send.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| ordinal | [int32](#int32) | optional |  |
+| effect_id | [string](#string) |  |  |
+| move | [game_session.v1.PickedMove](#game_session-v1-PickedMove) |  |  |
+| route | [MoveRoute](#world_management-v1-MoveRoute) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-SettleRegionRequest"></a>
+
+### SettleRegionRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| installing | [game_session.v1.RegionOwner](#game_session-v1-RegionOwner) |  |  |
+| open_batch | [MoveBatch](#world_management-v1-MoveBatch) |  |  |
+| nothing_for_world | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-SettleRegionResponse"></a>
+
+### SettleRegionResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| settled | [MoveBatchAnswers](#world_management-v1-MoveBatchAnswers) |  |  |
+| installed_without_moves | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+| stale_owner | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+| conflicting_request | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="world_management-v1-RegionMovesService"></a>
+
+### RegionMovesService
+World owns these contracts. Only Game Logic may read, and only Game Session
+may apply or settle. These methods have no public or player-direct route.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadMoveRoutes | [ReadMoveRoutesRequest](#world_management-v1-ReadMoveRoutesRequest) | [ReadMoveRoutesResponse](#world_management-v1-ReadMoveRoutesResponse) |  |
+| ApplyMoveBatch | [ApplyMoveBatchRequest](#world_management-v1-ApplyMoveBatchRequest) | [ApplyMoveBatchResponse](#world_management-v1-ApplyMoveBatchResponse) |  |
+| SettleRegion | [SettleRegionRequest](#world_management-v1-SettleRegionRequest) | [SettleRegionResponse](#world_management-v1-SettleRegionResponse) |  |
+| ReadLookRoom | [ReadLookRoomRequest](#world_management-v1-ReadLookRoomRequest) | [ReadLookRoomResponse](#world_management-v1-ReadLookRoomResponse) |  |
+
+
+
+
+
 <a name="world-management_v1_selected_owner_world_inventory_read-proto"></a>
 <p align="right"><a href="#top">Top</a></p>
 
@@ -19412,6 +24927,7 @@ Automation source intake. This is read-only and does not alter the Game Design p
 | expected_canonical_version_id | [string](#string) |  |  |
 | game_design_version_id | [int64](#int64) |  |  |
 | read_request_id | [string](#string) |  |  |
+| association_mode | [AuthoredWorldVersionAssociationMode](#world_management-v1-AuthoredWorldVersionAssociationMode) |  |  |
 
 
 
@@ -19436,6 +24952,54 @@ Automation source intake. This is read-only and does not alter the Game Design p
 
 
 
+<a name="world_management-v1-VerifyMountedAuthoringTargetRequest"></a>
+
+### VerifyMountedAuthoringTargetRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [int32](#int32) |  |  |
+| target_namespace | [string](#string) |  |  |
+| canonical_tenant_id | [string](#string) |  |  |
+| world_slug | [string](#string) |  |  |
+| canonical_version_id | [string](#string) |  |  |
+| game_design_version_id | [int64](#int64) |  |  |
+| read_request_id | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-VerifyMountedAuthoringTargetResponse"></a>
+
+### VerifyMountedAuthoringTargetResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| request | [VerifyMountedAuthoringTargetRequest](#world_management-v1-VerifyMountedAuthoringTargetRequest) |  |  |
+
+
+
+
+
+
+
+
+<a name="world_management-v1-AuthoredWorldVersionAssociationMode"></a>
+
+### AuthoredWorldVersionAssociationMode
+Unset keeps the ordinary associate-or-return-original behaviour.
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| AUTHORED_WORLD_VERSION_ASSOCIATION_MODE_UNSPECIFIED | 0 |  |
+| AUTHORED_WORLD_VERSION_ASSOCIATION_MODE_RETAINED_ONLY | 1 | Returns only an association World already committed; never reads Game Design or writes. |
+
 
 
 
@@ -19450,6 +25014,17 @@ Standalone, unregistered, same-namespace Game Design association construction.
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | AssociateAuthoredWorldVersion | [AssociateAuthoredWorldVersionRequest](#world_management-v1-AssociateAuthoredWorldVersionRequest) | [AssociateAuthoredWorldVersionResponse](#world_management-v1-AssociateAuthoredWorldVersionResponse) |  |
+
+
+<a name="world_management-v1-WorldMountedAuthoringTargetService"></a>
+
+### WorldMountedAuthoringTargetService
+Read-only proof of this explicit ordinary-dev listener&#39;s fixed configured authoring target.
+No source/Version lookup, allocation, mutation or authorization grant.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| VerifyMountedAuthoringTarget | [VerifyMountedAuthoringTargetRequest](#world_management-v1-VerifyMountedAuthoringTargetRequest) | [VerifyMountedAuthoringTargetResponse](#world_management-v1-VerifyMountedAuthoringTargetResponse) |  |
 
 
 
@@ -19558,6 +25133,38 @@ Standalone, unregistered, same-namespace Game Design association construction.
 
 
 
+<a name="world_management-v1-SettleCanonicalInitialAdmissionHoldRequest"></a>
+
+### SettleCanonicalInitialAdmissionHoldRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| settlement_request_id | [string](#string) |  | Fresh non-nil UUID correlation for this call, in canonical lowercase form. |
+| hold_identity_bytes | [bytes](#bytes) |  | Complete immutable World-issued hold identity bytes. |
+
+
+
+
+
+
+<a name="world_management-v1-SettleCanonicalInitialAdmissionHoldResponse"></a>
+
+### SettleCanonicalInitialAdmissionHoldResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| settlement_request_id | [string](#string) |  | Exact correlation echoed from this settlement request. |
+| owner_proof_bytes | [bytes](#bytes) |  | Complete canonical Game Session terminal that World read and settled against. |
+
+
+
+
+
+
 
 
 
@@ -19575,6 +25182,7 @@ opt-in and default-disabled; each operation authenticates the exact Game Session
 | AcquireCanonicalInitialAdmissionHold | [AcquireCanonicalInitialAdmissionHoldRequest](#world_management-v1-AcquireCanonicalInitialAdmissionHoldRequest) | [AcquireCanonicalInitialAdmissionHoldResponse](#world_management-v1-AcquireCanonicalInitialAdmissionHoldResponse) |  |
 | ReadCanonicalInitialAdmissionHoldIdentity | [ReadCanonicalInitialAdmissionHoldIdentityRequest](#world_management-v1-ReadCanonicalInitialAdmissionHoldIdentityRequest) | [ReadCanonicalInitialAdmissionHoldIdentityResponse](#world_management-v1-ReadCanonicalInitialAdmissionHoldIdentityResponse) |  |
 | ReadCanonicalInitialAdmissionHoldState | [ReadCanonicalInitialAdmissionHoldStateRequest](#world_management-v1-ReadCanonicalInitialAdmissionHoldStateRequest) | [ReadCanonicalInitialAdmissionHoldStateResponse](#world_management-v1-ReadCanonicalInitialAdmissionHoldStateResponse) |  |
+| SettleCanonicalInitialAdmissionHold | [SettleCanonicalInitialAdmissionHoldRequest](#world_management-v1-SettleCanonicalInitialAdmissionHoldRequest) | [SettleCanonicalInitialAdmissionHoldResponse](#world_management-v1-SettleCanonicalInitialAdmissionHoldResponse) | Settles one exact retained hold. World reads the Game Session terminal itself; the caller supplies no outcome, and a pending or missing terminal leaves the hold pending. |
 
 
 
@@ -19646,6 +25254,57 @@ WorldManagementService.ActivatePreparedWorldInstance operation.
 
 
 
+<a name="world_management-v1-FixtureStartRegion"></a>
+
+### FixtureStartRegion
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| private_world_instance_key | [int64](#int64) |  |  |
+| room_template_uuid | [string](#string) |  |  |
+| canonical_region_instance_uuid | [string](#string) |  |  |
+| operational_region_uuid | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-ReadRunOwnedFixtureStartRoomRequest"></a>
+
+### ReadRunOwnedFixtureStartRoomRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| lifecycle | [ReadWorldCanonicalInstanceLifecycleRequest](#world_management-v1-ReadWorldCanonicalInstanceLifecycleRequest) |  |  |
+| expected_region_lifecycle_epoch | [int64](#int64) | optional | Request the independently resolved starter region only at this exact positive ACTIVE epoch. |
+
+
+
+
+
+
+<a name="world_management-v1-ReadRunOwnedFixtureStartRoomResponse"></a>
+
+### ReadRunOwnedFixtureStartRoomResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| lifecycle | [ReadWorldCanonicalInstanceLifecycleResponse](#world_management-v1-ReadWorldCanonicalInstanceLifecycleResponse) |  |  |
+| room_instance_key | [string](#string) |  |  |
+| region | [FixtureStartRegion](#world_management-v1-FixtureStartRegion) |  | Present only when expected_region_lifecycle_epoch was supplied. |
+
+
+
+
+
+
 <a name="world_management-v1-ReadWorldCanonicalInstanceLifecycleRequest"></a>
 
 ### ReadWorldCanonicalInstanceLifecycleRequest
@@ -19690,6 +25349,7 @@ Read-only complete canonical World lifecycle owner evidence for authenticated Ga
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | ReadWorldCanonicalInstanceLifecycle | [ReadWorldCanonicalInstanceLifecycleRequest](#world_management-v1-ReadWorldCanonicalInstanceLifecycleRequest) | [ReadWorldCanonicalInstanceLifecycleResponse](#world_management-v1-ReadWorldCanonicalInstanceLifecycleResponse) |  |
+| ReadRunOwnedFixtureStartRoom | [ReadRunOwnedFixtureStartRoomRequest](#world_management-v1-ReadRunOwnedFixtureStartRoomRequest) | [ReadRunOwnedFixtureStartRoomResponse](#world_management-v1-ReadRunOwnedFixtureStartRoomResponse) | Read-only start room of the exact ACTIVE run-owned fixed fixture. |
 
 
 
@@ -19791,6 +25451,204 @@ Distinct Account-to-World player-admission hold; neither binding admission nor h
 | ----------- | ------------ | ------------- | ------------|
 | AcquireCanonicalPlayerAdmissionHold | [AcquireCanonicalPlayerAdmissionHoldRequest](#world_management-v1-AcquireCanonicalPlayerAdmissionHoldRequest) | [AcquireCanonicalPlayerAdmissionHoldResponse](#world_management-v1-AcquireCanonicalPlayerAdmissionHoldResponse) |  |
 | ReadCanonicalPlayerAdmissionHold | [ReadCanonicalPlayerAdmissionHoldRequest](#world_management-v1-ReadCanonicalPlayerAdmissionHoldRequest) | [ReadCanonicalPlayerAdmissionHoldResponse](#world_management-v1-ReadCanonicalPlayerAdmissionHoldResponse) |  |
+
+
+
+
+
+<a name="world-management_v1_world_first_walk_registration-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## world-management/v1/world_first_walk_registration.proto
+
+
+
+<a name="world_management-v1-FirstWalkInstallationState"></a>
+
+### FirstWalkInstallationState
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| present | [bool](#bool) |  | False when no matching registration exists; every other field is then empty. |
+| registration | [FirstWalkRegistrationIdentity](#world_management-v1-FirstWalkRegistrationIdentity) |  |  |
+| revoked | [bool](#bool) |  |  |
+| canonical_artifact_bytes | [bytes](#bytes) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-FirstWalkRegistrationIdentity"></a>
+
+### FirstWalkRegistrationIdentity
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| revision | [int64](#int64) |  |  |
+| artifact_digest | [string](#string) |  |  |
+| cluster_uid | [string](#string) |  |  |
+| namespace_uid | [string](#string) |  |  |
+| generation | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-ReadCurrentFirstWalkInstanceRequest"></a>
+
+### ReadCurrentFirstWalkInstanceRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_lifecycle_request_bytes | [bytes](#bytes) |  | Complete closed versioned WorldCanonicalInstanceLifecycleEvidence.Request bytes. |
+
+
+
+
+
+
+<a name="world_management-v1-ReadCurrentFirstWalkInstanceResponse"></a>
+
+### ReadCurrentFirstWalkInstanceResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_lifecycle_evidence_bytes | [bytes](#bytes) |  | Complete closed lifecycle evidence, including the exact request echo. |
+| registration | [FirstWalkRegistrationIdentity](#world_management-v1-FirstWalkRegistrationIdentity) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-ReadCurrentFirstWalkIssuerCohortRequest"></a>
+
+### ReadCurrentFirstWalkIssuerCohortRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| correlation_id | [string](#string) |  |  |
+| expected_registration | [FirstWalkRegistrationIdentity](#world_management-v1-FirstWalkRegistrationIdentity) |  | Absent only when the caller asks which registration is current. |
+
+
+
+
+
+
+<a name="world_management-v1-ReadCurrentFirstWalkIssuerCohortResponse"></a>
+
+### ReadCurrentFirstWalkIssuerCohortResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| correlation_id | [string](#string) |  |  |
+| registration | [FirstWalkRegistrationIdentity](#world_management-v1-FirstWalkRegistrationIdentity) |  |  |
+| canonical_cohort_bytes | [bytes](#bytes) |  | Closed canonical firemud-first-walk-issuer-cohort/v1 bytes. |
+| cohort_digest | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-ReadFirstWalkInstallationRequest"></a>
+
+### ReadFirstWalkInstallationRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| artifact_digest | [string](#string) |  | The exact artifact to read back after an unknown outcome; empty reads the newest registration. |
+
+
+
+
+
+
+<a name="world_management-v1-RegisterFirstWalkInstallationRequest"></a>
+
+### RegisterFirstWalkInstallationRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_artifact_bytes | [bytes](#bytes) |  | Closed canonical firemud-first-walk-installation/v1 bytes. |
+
+
+
+
+
+
+<a name="world_management-v1-RevokeFirstWalkInstallationRequest"></a>
+
+### RevokeFirstWalkInstallationRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| revision | [int64](#int64) |  |  |
+| artifact_digest | [string](#string) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="world_management-v1-WorldFirstWalkInstallationOperatorService"></a>
+
+### WorldFirstWalkInstallationOperatorService
+Loopback or private install-tool operations. The dedicated operator certificate is the only
+accepted caller; no service workload can use them.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| RegisterFirstWalkInstallation | [RegisterFirstWalkInstallationRequest](#world_management-v1-RegisterFirstWalkInstallationRequest) | [FirstWalkInstallationState](#world_management-v1-FirstWalkInstallationState) |  |
+| RevokeFirstWalkInstallation | [RevokeFirstWalkInstallationRequest](#world_management-v1-RevokeFirstWalkInstallationRequest) | [FirstWalkInstallationState](#world_management-v1-FirstWalkInstallationState) |  |
+| ReadFirstWalkInstallation | [ReadFirstWalkInstallationRequest](#world_management-v1-ReadFirstWalkInstallationRequest) | [FirstWalkInstallationState](#world_management-v1-FirstWalkInstallationState) |  |
+
+
+<a name="world_management-v1-WorldFirstWalkInstanceReadService"></a>
+
+### WorldFirstWalkInstanceReadService
+Reads World&#39;s current first-walk registration for one exact instance. Game Session in the
+dedicated playable-dev namespace is the only accepted peer.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadCurrentFirstWalkInstance | [ReadCurrentFirstWalkInstanceRequest](#world_management-v1-ReadCurrentFirstWalkInstanceRequest) | [ReadCurrentFirstWalkInstanceResponse](#world_management-v1-ReadCurrentFirstWalkInstanceResponse) |  |
+
+
+<a name="world_management-v1-WorldFirstWalkIssuerCohortReadService"></a>
+
+### WorldFirstWalkIssuerCohortReadService
+Reads the issuer cohort that World&#39;s current first-walk registration retained.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadCurrentFirstWalkIssuerCohort | [ReadCurrentFirstWalkIssuerCohortRequest](#world_management-v1-ReadCurrentFirstWalkIssuerCohortRequest) | [ReadCurrentFirstWalkIssuerCohortResponse](#world_management-v1-ReadCurrentFirstWalkIssuerCohortResponse) |  |
 
 
 
@@ -20538,6 +26396,22 @@ The committed Game Session launch-association selector and separate original ope
 
 
 
+<a name="world_management-v1-PreparedRoom"></a>
+
+### PreparedRoom
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| room_template_id | [string](#string) |  |  |
+| room_instance_id | [int64](#int64) |  |  |
+
+
+
+
+
+
 <a name="world_management-v1-ReadAuthoredWorldSourceIntakeByIdRequest"></a>
 
 ### ReadAuthoredWorldSourceIntakeByIdRequest
@@ -20624,6 +26498,74 @@ The committed Game Session launch-association selector and separate original ope
 
 
 
+<a name="world_management-v1-ReadPreparedRoomsRequest"></a>
+
+### ReadPreparedRoomsRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| target_namespace | [string](#string) |  |  |
+| canonical_tenant_id | [string](#string) |  |  |
+| canonical_game_instance_id | [string](#string) |  |  |
+| canonical_version_id | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-ReadPreparedRoomsResponse"></a>
+
+### ReadPreparedRoomsResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| request | [ReadPreparedRoomsRequest](#world_management-v1-ReadPreparedRoomsRequest) |  |  |
+| rooms | [PreparedRoom](#world_management-v1-PreparedRoom) | repeated |  |
+
+
+
+
+
+
+<a name="world_management-v1-ReadRunOwnedFixtureLookRoomRequest"></a>
+
+### ReadRunOwnedFixtureLookRoomRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| lifecycle | [ReadWorldCanonicalInstanceLifecycleRequest](#world_management-v1-ReadWorldCanonicalInstanceLifecycleRequest) |  |  |
+| expected_room_instance_key | [string](#string) |  |  |
+| preferred_locale | [string](#string) |  |  |
+| actor_placement | [CanonicalInitialPlayerLocationRequest](#world_management-v1-CanonicalInitialPlayerLocationRequest) |  | Protected installed smoke requires the real, still-current initial placement. |
+
+
+
+
+
+
+<a name="world_management-v1-ReadRunOwnedFixtureLookRoomResponse"></a>
+
+### ReadRunOwnedFixtureLookRoomResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| lifecycle | [ReadWorldCanonicalInstanceLifecycleResponse](#world_management-v1-ReadWorldCanonicalInstanceLifecycleResponse) |  |  |
+| snapshot | [RoomSnapshot](#world_management-v1-RoomSnapshot) |  |  |
+
+
+
+
+
+
 <a name="world_management-v1-ReadWorldStartSessionExecutionTerminalRequest"></a>
 
 ### ReadWorldStartSessionExecutionTerminalRequest
@@ -20678,6 +26620,22 @@ The committed Game Session launch-association selector and separate original ope
 | generator_type | [string](#string) |  |  |
 | generator_params | [string](#string) |  |  |
 | spacing_multiplier | [double](#double) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-ResolveExpiredWorldStartSessionExecutionRequest"></a>
+
+### ResolveExpiredWorldStartSessionExecutionRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| original | [ReadWorldStartSessionExecutionTerminalRequest](#world_management-v1-ReadWorldStartSessionExecutionTerminalRequest) |  |  |
+| original_attempt_evidence | [bytes](#bytes) |  | The exact ReadOriginalStartSessionCurrentAttemptResponse that Account first retained. |
 
 
 
@@ -21277,6 +27235,16 @@ counts only; nonempty member grammar remains unsupported and must be rejected by
 
 
 
+<a name="world_management-v1-RunOwnedFixtureLookWorldService"></a>
+
+### RunOwnedFixtureLookWorldService
+Protected World snapshot reads for the exact active run-owned fixture.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadRunOwnedFixtureLookRoom | [ReadRunOwnedFixtureLookRoomRequest](#world_management-v1-ReadRunOwnedFixtureLookRoomRequest) | [ReadRunOwnedFixtureLookRoomResponse](#world_management-v1-ReadRunOwnedFixtureLookRoomResponse) |  |
+
+
 <a name="world_management-v1-WorldAuthoredSourceIntakeService"></a>
 
 ### WorldAuthoredSourceIntakeService
@@ -21298,6 +27266,7 @@ Explicitly unwired Game Session-to-World canonical launch preparation transport.
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | PrepareCanonicalWorldInstance | [PrepareCanonicalWorldInstanceRequest](#world_management-v1-PrepareCanonicalWorldInstanceRequest) | [PrepareCanonicalWorldInstanceResponse](#world_management-v1-PrepareCanonicalWorldInstanceResponse) |  |
+| ReadPreparedRooms | [ReadPreparedRoomsRequest](#world_management-v1-ReadPreparedRoomsRequest) | [ReadPreparedRoomsResponse](#world_management-v1-ReadPreparedRoomsResponse) | Which runtime room a prepared instance made from each authored room. |
 
 
 <a name="world_management-v1-WorldManagementService"></a>
@@ -21331,6 +27300,7 @@ Explicitly unwired Account-authenticated read of one original StartSession World
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | ReadWorldStartSessionExecutionTerminal | [ReadWorldStartSessionExecutionTerminalRequest](#world_management-v1-ReadWorldStartSessionExecutionTerminalRequest) | [ReadWorldStartSessionExecutionTerminalResponse](#world_management-v1-ReadWorldStartSessionExecutionTerminalResponse) |  |
+| ResolveExpiredWorldStartSessionExecution | [ResolveExpiredWorldStartSessionExecutionRequest](#world_management-v1-ResolveExpiredWorldStartSessionExecutionRequest) | [ReadWorldStartSessionExecutionTerminalResponse](#world_management-v1-ReadWorldStartSessionExecutionTerminalResponse) | After the original Game Session lease ended: returns the committed terminal, or durably aborts the execution so that it can never prepare an instance. |
 
 
 
@@ -21378,6 +27348,44 @@ Explicitly unwired Account-authenticated read of one original StartSession World
 
 
 
+<a name="world_management-v1-StageWorldPartRequest"></a>
+
+### StageWorldPartRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_draft_binding | [bytes](#bytes) |  | HELP and the first zone part open their respective receiver&#39;s upload. |
+| digest | [string](#string) |  |  |
+| canonical_part | [bytes](#bytes) |  |  |
+| commit_id | [string](#string) |  |  |
+| binding_digest | [string](#string) |  |  |
+| tenant_id | [string](#string) |  |  |
+| version_id | [string](#string) |  |  |
+| game_design_version_row_id | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-StageWorldPartResponse"></a>
+
+### StageWorldPartResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| digest | [string](#string) |  |  |
+| commit_id | [string](#string) |  |  |
+
+
+
+
+
+
 
 
 
@@ -21391,6 +27399,7 @@ Unregistered Game Design-only original operation apply/recovery construction.
 
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
+| StageWorldPart | [StageWorldPartRequest](#world_management-v1-StageWorldPartRequest) | [StageWorldPartResponse](#world_management-v1-StageWorldPartResponse) | Staging is invisible until the matching original commit is applied. |
 | ApplyOriginalDraftGraph | [ApplyOriginalDraftGraphRequest](#world_management-v1-ApplyOriginalDraftGraphRequest) | [ApplyOriginalDraftGraphResponse](#world_management-v1-ApplyOriginalDraftGraphResponse) |  |
 
 
@@ -21568,7 +27577,7 @@ Exact immutable source read for the verified same-namespace Entity workload.
 | applied_commit_id | [string](#string) |  |  |
 | content_digest | [string](#string) |  |  |
 | digest_schema_version | [int32](#int32) |  |  |
-| world_affected_tuples | [WorldPublishedStartLocationAffectedTuple](#world_management-v1-WorldPublishedStartLocationAffectedTuple) | repeated |  |
+| world_affected_tuples_digest | [string](#string) |  | Digest of the complete ordered World affected set. |
 
 
 
@@ -21596,30 +27605,10 @@ Exact immutable source read for the verified same-namespace Entity workload.
 | applied_commit_id | [string](#string) |  |  |
 | content_digest | [string](#string) |  |  |
 | digest_schema_version | [int32](#int32) |  |  |
-| world_affected_tuples | [WorldPublishedStartLocationAffectedTuple](#world_management-v1-WorldPublishedStartLocationAffectedTuple) | repeated |  |
+| world_affected_tuples_digest | [string](#string) |  | Digest of the complete ordered World affected set. |
 | selector_receipt_bytes | [bytes](#bytes) |  | Exact original World receipt, Account binding, and APPLIED result bytes. |
 | original_account_binding_bytes | [bytes](#bytes) |  |  |
 | applied_result_bytes | [bytes](#bytes) |  |  |
-
-
-
-
-
-
-<a name="world_management-v1-WorldPublishedStartLocationAffectedTuple"></a>
-
-### WorldPublishedStartLocationAffectedTuple
-
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| owner | [string](#string) |  |  |
-| aggregate_type | [string](#string) |  |  |
-| aggregate_id | [string](#string) |  |  |
-| scope_type | [string](#string) |  |  |
-| scope_id | [string](#string) |  |  |
-| expected_epoch | [string](#string) |  |  |
 
 
 
@@ -21640,6 +27629,63 @@ Opt-in authenticated readback of the selector in an exact frozen World publicati
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | ReadWorldPublishedStartLocation | [ReadWorldPublishedStartLocationRequest](#world_management-v1-ReadWorldPublishedStartLocationRequest) | [ReadWorldPublishedStartLocationResponse](#world_management-v1-ReadWorldPublishedStartLocationResponse) |  |
+
+
+
+
+
+<a name="world-management_v1_world_runtime_family_catalog_read-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## world-management/v1/world_runtime_family_catalog_read.proto
+
+
+
+<a name="world_management-v1-ReadWorldRuntimeFamilyCatalogRequest"></a>
+
+### ReadWorldRuntimeFamilyCatalogRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_request_bytes | [bytes](#bytes) | repeated | Exactly one value; repeated so duplicate wire values remain observable. |
+
+
+
+
+
+
+<a name="world_management-v1-ReadWorldRuntimeFamilyCatalogResponse"></a>
+
+### ReadWorldRuntimeFamilyCatalogResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| canonical_response_bytes | [bytes](#bytes) | repeated | Exactly one complete closed frame. No partial, empty or paginated success. |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="world_management-v1-WorldRuntimeFamilyCatalogReadService"></a>
+
+### WorldRuntimeFamilyCatalogReadService
+Manually composed only. As-of World-local catalog evidence, never a FRESH manifest,
+global owner registry, materialization, actor authorization or admission result.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadWorldRuntimeFamilyCatalog | [ReadWorldRuntimeFamilyCatalogRequest](#world_management-v1-ReadWorldRuntimeFamilyCatalogRequest) | [ReadWorldRuntimeFamilyCatalogResponse](#world_management-v1-ReadWorldRuntimeFamilyCatalogResponse) |  |
 
 
 

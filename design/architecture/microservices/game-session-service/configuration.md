@@ -88,11 +88,13 @@ The [Security Architecture](../../system-architecture-security.md#authenticated-
 
 `AuthenticatedGameplayRuntimeConfiguration` is separately disabled unless `firemud.game-session.authenticated-gameplay.enabled=true`. When explicitly selected, ordinary dependency injection requires an independently delivered `InitialGameplayLoginRedisBinding`, `InitialGameplayLoginCoordinationQualification`, `AccountAsymmetricJwtVerifier` and `CanonicalPlayerRouteReadService`, together with the receiving owners' SQL, transaction and client dependencies. Missing authority fails startup rather than silently skipping composition based on component-scan order. Neither source opt-in below selects this runtime composition. No deployment enables this selector, and no production external maintenance qualifier exists, so authenticated LOGIN remains unavailable outside the first walk, whose composition below supplies its own.
 
-The admitted teardown owner is a further default-off opt-in. With both that selector and `firemud.game-session.admitted-teardown.enabled=true`, `AdmittedGameplayTeardownConfiguration` registers the [owner](./runtime-and-data.md) that LOGOUT and connection close use, together with its durable sweep, every `firemud.game-session.admitted-teardown.sweep-ms` milliseconds (default `15000`). The ordinary admission composition must supply its SQL, Coordination, script, tenant-tag, issuer and Account sources; without them startup fails. No deployment enables it.
+The admitted teardown owner is a further default-off opt-in. With both that selector and `firemud.game-session.admitted-teardown.enabled=true`, `AdmittedGameplayTeardownConfiguration` registers the [owner](./runtime-and-data.md) that LOGOUT and connection close use, together with its durable sweep, every `firemud.game-session.admitted-teardown.sweep-ms` milliseconds (default `15000`). The ordinary admission composition must supply its SQL, Coordination, script, tenant-tag, issuer and Account sources and the live connections; without them startup fails. No deployment enables it.
+
+Every authenticated direct-text connection, Telnet or browser, is closed with status 1001 `idle_timeout` when it sends no command for 15 minutes while signed in, or for two minutes while signed out, and after ten minutes signed out however much it sends. A connection whose command is still running is left alone. The check runs every `firemud.game-session.idle-connections.sweep-ms` milliseconds (default `15000`). Each connection may send 20 commands at once and then ten a second; one above that is answered `RATE_LIMIT` and not run. After the third refused `LOGIN` in a row the connection gets its answer and is closed with status 1008 `policy_violation`.
 
 The `playable-dev` first-walk PLAY composition watches Account for [changes to served admissions](./runtime-and-data.md#served-admissions-and-their-recheck) over the existing admission lease mTLS channel. It needs no extra switch. Notices wake the checker directly. `firemud.game-session.admitted-sessions.recheck-ms` (default `5000`) is the pause between periodic passes. The 25 and 50 second limits are fixed. A longer pause also delays the end of an unconfirmed session, so keep it at five seconds or less.
 
-Ordinary PLAY is another default-off opt-in. With the authenticated runtime selected and `firemud.game-session.ordinary-first-walk-admission.enabled=true`, `OrdinaryFirstWalkAdmissionConfiguration` registers the ordinary admission owner outside the `prod`, `production` and `installed-play-kind` profiles. Startup fails unless the composed `OrdinaryFirstWalkAdmission` is supplied. Only the [ordinary first walk](#ordinary-first-walk) supplies it. That composition accepts only `playable-dev`. It selects the character that Entity already assigned to the player, asks World to place it at the published start room, and takes the issuer, INITIAL barrier and region incarnation from the current first-walk registration. The same composition [settles expired attempts](./runtime-and-data.md#expired-attempts-that-never-reached-final) without a further switch. One instance serves the process, because its region custody holds the only grant of each region.
+Ordinary PLAY is another default-off opt-in. With the authenticated runtime selected and `firemud.game-session.ordinary-first-walk-admission.enabled=true`, `OrdinaryFirstWalkAdmissionConfiguration` registers the ordinary admission owner outside the `installed-play-kind` profile. Startup fails unless the composed `OrdinaryFirstWalkAdmission` is supplied. Only the [ordinary first walk](#ordinary-first-walk) supplies it. That composition accepts only `playable-dev`. It selects the character that Entity already assigned to the player, asks World to place it at the published start room, and takes the issuer, INITIAL barrier and region incarnation from the current first-walk registration. The same composition [settles expired attempts](./runtime-and-data.md#expired-attempts-that-never-reached-final) without a further switch. One instance serves the process, because its region custody holds the only grant of each region.
 
 ### Initial LOGIN protected sources
 
@@ -132,13 +134,25 @@ Letting players in needs its own settings, all together; startup refuses and nam
 | `firemud.game-session.ordinary-first-walk-admission.enabled` | `true` |
 | `firemud.game-session.authenticated-gameplay.enabled` | `true` |
 | `firemud.game-session.admitted-teardown.enabled` | `true` |
-| `firemud.game-session.account-public-jwks.enabled`, with its cache age | `true` |
+| `firemud.game-session.account-public-jwks.enabled` | `true` |
+| `firemud.game-session.account-public-jwks.maximum-cache-age-millis` | `2000` to `300000` |
 | `firemud.canonical-gameplay-roster-owner-read.enabled` | `true` |
 | `firemud.canonical-game-instance-launch-association-owner-read.enabled` | `true` |
 | `firemud.first-walk.coordination-binding-id` | The storage digest of the registered Coordination Redis, `sha256:` and 64 hex digits |
 | `firemud.services.account-service` | Its `playable-dev` cluster DNS name on port 6565 |
 
 The [browser connection](../spring-cloud-gateway/configuration.md#browser-connection) additionally needs `firemud.first-walk.browser.enabled=true`, `firemud.gameplay.authenticated-listener.enabled=true` with its port and TLS bundle, and Gateway's public key mounted at `connect-context-verification/public.pem`. Game Session trusts only that key for browser connect contexts.
+
+Turning these switches off also stops the two sweeps that finish what players already started: [expired attempts](./runtime-and-data.md#expired-attempts-that-never-reached-final) and the teardown of ended sessions. Close the public entrance first, leave Game Session running until the query below returns 0, and only then switch PLAY off.
+
+```sql
+SELECT (SELECT count(*) FROM game_session_canonical_gameplay_binding_inventory WHERE lifecycle <> 'TERMINAL')
+     + (SELECT count(*) FROM game_session_original_new_admitted_logout_intent i
+          LEFT JOIN game_session_original_new_admitted_teardown t ON t.logout_id = i.logout_id
+         WHERE t.state IS DISTINCT FROM 'RETIRED');
+```
+
+What is still open stays open, with its character occupied and its Account usage counted, until PLAY is switched on again.
 
 The generic LOGIN Coordination sources and the pre-v1 gate waivers must stay off, because this mode supplies its own. In first-walk mode the canonical route, roster and decision reads come from the private listeners instead of the generic clients.
 

@@ -4,11 +4,14 @@ import net.firedevops.firemud.gamesession.region.RegionCommands.Budget;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 
-/** Operator limits. Cadence is checked at installation and cannot change inside an epoch. */
+/**
+ * Operator limits. The target is only watched and never cuts a call off. Cadence is checked at
+ * installation and cannot change inside an epoch.
+ */
 @ConfigurationProperties("firemud.regions")
 public record RegionSettings(
     @DefaultValue("250") int intervalMs,
-    @DefaultValue("80") int callBudgetMs,
+    @DefaultValue("80") int targetMs,
     @DefaultValue("60000") int leaseMs,
     @DefaultValue("8") int workers,
     @DefaultValue("2") int perWorld,
@@ -20,7 +23,7 @@ public record RegionSettings(
     @DefaultValue("8") int effectsPerTarget) {
   public RegionSettings {
     if (intervalMs < 1
-        || callBudgetMs < 1
+        || targetMs < 1
         || leaseMs < 3
         || perWorld < 1
         || workers <= perWorld

@@ -121,9 +121,12 @@ class FirstWalkInitialAccountAttestor(InstalledInitialAccountAttestor):
         """Answer whenever a player types PLAY, until ``stopped(seconds)``.
 
         Nobody announces a PLAY typed by hand, so one check window follows another. Each ends, with its complete
-        check, once nobody has asked for a while. An answer that meets that moment waits for it.
+        check, once nobody has asked for a while. An answer that meets that moment waits for it. Its receipt covers
+        one window only: a service that stays open for months would otherwise write an ever longer one.
         """
         while True:
+            with self._changing:
+                self.window = PlayCheckWindow(self.scope.folder)
             with self.play(new_players=True):
                 while time.monotonic() - self._last_answer < _QUIET_SECONDS:
                     if stopped(1):

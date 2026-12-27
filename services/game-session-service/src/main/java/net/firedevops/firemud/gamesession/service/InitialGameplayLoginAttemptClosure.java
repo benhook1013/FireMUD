@@ -27,6 +27,12 @@ public interface InitialGameplayLoginAttemptClosure {
       InitialGameplayLoginAttemptCoordinates coordinates,
       Function<AcknowledgedClosure, T> continuation);
 
+  /**
+   * Removes what the closure left behind, once Account's terminal answer is retained. Best effort:
+   * a record that stays only takes room.
+   */
+  void forget(InitialGameplayLoginAttemptCoordinates coordinates);
+
   /** The adapter supplies this only after the exact close ACK and independent readback above. */
   record AcknowledgedClosure(InitialGameplayLoginAttemptCoordinates coordinates) {
     public AcknowledgedClosure {

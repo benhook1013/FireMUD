@@ -126,7 +126,8 @@ public final class DirectTextAuthenticatedLobbyOwner {
             transport ->
                 transaction.execute(status -> {
                   var join = repository.freezeCurrentJoin(original, verified, transport, clock);
-                  if (!join.scope().recordId().equals(selectedScopeRecordId)) throw unavailable();
+                  if (!join.scope().recordId().equals(selectedScopeRecordId))
+                    throw new SelectedScopeMismatchException();
                   return join;
                 }));
     var committed = repository.readCommittedJoin(Objects.requireNonNull(frozen));
@@ -329,6 +330,13 @@ public final class DirectTextAuthenticatedLobbyOwner {
   public static final class TargetNotPermittedException extends RuntimeException {
     public TargetNotPermittedException() {
       super("This connection may not select that realm");
+    }
+  }
+
+  /** The authoritative retained selection is not the scope whose JOIN the player requested. */
+  public static final class SelectedScopeMismatchException extends IllegalStateException {
+    public SelectedScopeMismatchException() {
+      super("The retained JOIN scope differs from the selected scope");
     }
   }
 

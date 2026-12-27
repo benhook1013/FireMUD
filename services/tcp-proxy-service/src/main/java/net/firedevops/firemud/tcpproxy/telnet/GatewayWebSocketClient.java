@@ -99,7 +99,7 @@ public final class GatewayWebSocketClient implements AutoCloseable {
       @Value("${TCP_PROXY_TLS_ENABLED:false}") boolean telnetTlsEnabled,
       @Value("${TCP_PROXY_TLS_CERT:}") String telnetCertPath,
       @Value("${firemud.tcp-proxy.protected-gameplay-readiness:false}") boolean protectedReadiness,
-      @Value("${" + FirstWalkWorkload.ENABLED + ":false}") boolean firstWalk,
+      @Value("${" + FirstWalkWorkload.ENABLED + ":false}") String firstWalk,
       Environment environment,
       MeterRegistry meterRegistry) {
     this(
@@ -115,7 +115,7 @@ public final class GatewayWebSocketClient implements AutoCloseable {
         true,
         newRetirementExecutor(),
         protectedReadiness,
-        firstWalk);
+        FirstWalkWorkload.enabled(firstWalk));
   }
 
   GatewayWebSocketClient(

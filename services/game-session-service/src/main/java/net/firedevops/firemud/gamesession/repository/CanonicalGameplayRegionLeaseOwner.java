@@ -380,9 +380,21 @@ final class CanonicalGameplayRegionLeaseOwner {
                   handoffDeadline,
                   repository -> repository.findTimelinePreparation(source))
               .orElse(null);
-      if (preparation == null) {
+      // Without an owner row no tick has run and nobody was admitted. Another attempt's
+      // unfinished start then gives its place to this one, and can no longer finish.
+      boolean replacing = preparation != null && !preparation.transitionId().equals(transitionId);
+      if (preparation == null || replacing) {
         CanonicalGameplayRegionLeaseRedisOwner.TimelineAbsenceProof absenceProof =
-            handoffRedisOwner.requireTimelineAbsent(source, incarnation);
+            replacing
+                ? handoffRedisOwner.requireReplaceableStart(
+                    source,
+                    incarnation,
+                    withTransferStatusRepository(
+                        statusRepository,
+                        transferOwner,
+                        handoffDeadline,
+                        repository -> repository.findStartLineage(source)))
+                : handoffRedisOwner.requireTimelineAbsent(source, incarnation);
         preparation =
             withTransferStatusRepository(
                 statusRepository,
@@ -407,15 +419,23 @@ final class CanonicalGameplayRegionLeaseOwner {
               incarnation)
           || preparation.phase()
               == CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INSTALLED
-          // Redis initialized but no owner row committed: held. Lost-completion recovery
-          // needs the owner row, and a fresh grant could never match the original token.
+          // Redis initialized but no owner row committed. A fresh grant could never match the
+          // original token, so only a later attempt can take this start's place.
           || preparation.phase()
               == CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
                   .REDIS_INITIALIZED) {
         throw unavailable();
       }
+      var lineage =
+          withTransferStatusRepository(
+              statusRepository,
+              transferOwner,
+              handoffDeadline,
+              repository -> repository.findStartLineage(source));
+      final UUID claimGeneration;
       try (CanonicalGameplayRegionLeaseRedisOwner.PreparedTimelineInitialization session =
-          handoffRedisOwner.prepareTimelineInitialization(preparation, leaseTtl, runtimeIdentity)) {
+          handoffRedisOwner.prepareTimelineInitialization(
+              preparation, lineage, leaseTtl, runtimeIdentity)) {
         var initializationPreparation = preparation;
         // A transfer reuses the prepared session's permit for its pre-claim reads and claim;
         // ordinary installation already runs inside its own admitted budget.
@@ -464,10 +484,16 @@ final class CanonicalGameplayRegionLeaseOwner {
                               beforeClaimEvidence,
                               session::requireBeforeRedisCutoff));
                 };
-        // The claim is single-use: any failure after it leaves INITIALIZING held.
+        // The claim is single-use: any failure after it ends this attempt's start.
         var permit =
             transferOwner == null ? claim.apply(null) : session.runWithinRetainedPermit(claim);
         grant = session.initialize(permit.orElse(null));
+        claimGeneration =
+            permit
+                .map(
+                    CanonicalGameplayRegionRuntimeStatusRepository.InitialInitializationPermit
+                        ::generation)
+                .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
       }
       handoffRedisOwner.verifyInitializedTimeline(grant, preparation);
       requireSameIncarnation(
@@ -492,6 +518,7 @@ final class CanonicalGameplayRegionLeaseOwner {
               repository ->
                   repository.markRedisInitialized(
                       redisInitializedPreparation,
+                      claimGeneration,
                       grant.tokenCorrelation(),
                       CanonicalGameplayRegionBindingBridgeProofs.initialMetaDigest(
                           redisInitializedPreparation.tenantRegionTag(),
@@ -741,10 +768,9 @@ final class CanonicalGameplayRegionLeaseOwner {
           budget -> handoffRedisOwner.forInstallation(clock, budget).requireCurrent(grant);
       boolean replacingOwner =
           prior != null && !prior.leaseTokenCorrelation().equals(grant.tokenCorrelation());
+      // The first owner and its finished start commit together.
       var handoffPreparation =
-          pending != null || replacingOwner || transferOwner != null && prior == null
-              ? preparation
-              : null;
+          pending != null || replacingOwner || prior == null ? preparation : null;
       var provisionalSource =
           transferOwner != null
               ? provisionalInstallationSource(evidence, transferSource, transferTopologyCandidate)
@@ -1590,18 +1616,28 @@ final class CanonicalGameplayRegionLeaseOwner {
 
   /**
    * Reads whether the exact grant is still live. An unreachable Redis throws, so only an actual
-   * negative read may be treated as loss.
+   * negative read may be treated as loss. The read ends by the caller's deadline.
    */
-  boolean isRegionGrantLive(Installation installation) {
+  boolean isRegionGrantLive(Installation installation, long absoluteDeadlineMillis) {
     if (Objects.requireNonNull(installation, "installation").owner != this) throw unavailable();
-    return redisOwner.isCurrent(installation.grant);
+    return isGrantLive(installation.grant, absoluteDeadlineMillis);
   }
 
   /** Reads whether an interrupted transfer still holds the exact grant it must resume with. */
-  boolean isRegionGrantLive(TransferCompletionUnconfirmed interrupted) {
+  boolean isRegionGrantLive(
+      TransferCompletionUnconfirmed interrupted, long absoluteDeadlineMillis) {
     var pending = Objects.requireNonNull(interrupted, "interrupted").pending;
     if (pending == null || pending.owner() != this) throw unavailable();
-    return redisOwner.isCurrent(pending.grant());
+    return isGrantLive(pending.grant(), absoluteDeadlineMillis);
+  }
+
+  private boolean isGrantLive(
+      CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant grant, long absoluteDeadlineMillis) {
+    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+        clock,
+        OperationDeadline.start(clock, absoluteDeadlineMillis),
+        budget -> redisOwner.forInstallation(clock, budget).isCurrent(grant),
+        null);
   }
 
   /**

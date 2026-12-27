@@ -7,6 +7,7 @@ import java.util.Objects;
 import java.util.Optional;
 import net.firedevops.firemud.common.authoring.AccountOriginalDraftOrderClient;
 import net.firedevops.firemud.common.authoring.AccountOriginalDraftOrderGrpcCodec;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Upload;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
@@ -18,6 +19,7 @@ import net.firedevops.firemud.gamedesign.draft.DraftCommitCoordinatorRepository.
 import net.firedevops.firemud.gamedesign.draft.DraftCommitCoordinatorRepository.OwnerOutcome;
 import net.firedevops.firemud.gamedesign.draft.DraftCommitCoordinatorRepository.OwnerStatus;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -64,6 +66,11 @@ public final class GameDesignWorldSourceCommitService {
     read.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     read.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     read.setReadOnly(true);
+  }
+
+  public void stage(StageWorldPartRequest wire, Upload upload) {
+    outsideSql();
+    world.stage(wire, upload);
   }
 
   /** Independent read-only terminal; never acquires original authority or dispatches owner work. */

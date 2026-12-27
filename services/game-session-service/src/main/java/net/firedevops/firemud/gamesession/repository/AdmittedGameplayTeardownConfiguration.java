@@ -38,6 +38,7 @@ class AdmittedGameplayTeardownConfiguration {
       CanonicalGameplayTenantGameplayTagRepository tags,
       CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource issuerSource,
       AccountTenantCapacityClient account,
+      ConnectedAdmissions connected,
       Clock clock) {}
 
   @Bean
@@ -55,6 +56,7 @@ class AdmittedGameplayTeardownConfiguration {
                     receipt,
                     OperationDeadline.start(
                         sources.clock(), sources.clock().millis() + ACCOUNT_LIMIT.toMillis())),
+        sources.connected(),
         sources.clock());
   }
 
@@ -68,6 +70,7 @@ class AdmittedGameplayTeardownConfiguration {
     private static final Logger LOG = LoggerFactory.getLogger(Sweep.class);
     private final CanonicalGameplayAdmittedTeardownOwner owner;
     private final AtomicBoolean running = new AtomicBoolean();
+    private final AtomicBoolean delivering = new AtomicBoolean();
 
     Sweep(CanonicalGameplayAdmittedTeardownOwner owner) {
       this.owner = Objects.requireNonNull(owner);
@@ -75,8 +78,23 @@ class AdmittedGameplayTeardownConfiguration {
 
     @Scheduled(fixedDelayString = "${firemud.game-session.admitted-teardown.sweep-ms:15000}")
     void start() {
-      if (!running.compareAndSet(false, true)) return;
-      Thread.ofVirtual().name("admitted-teardown-sweep").start(this::run);
+      if (running.compareAndSet(false, true)) {
+        Thread.ofVirtual().name("admitted-teardown-sweep").start(this::run);
+      }
+      if (delivering.compareAndSet(false, true)) {
+        Thread.ofVirtual().name("admitted-receipt-sweep").start(this::deliver);
+      }
+    }
+
+    private void deliver() {
+      try {
+        int remaining = owner.resumeReceiptDelivery();
+        if (remaining > 0) LOG.info("Admitted receipt sweep left work remaining={}", remaining);
+      } catch (RuntimeException unavailable) {
+        LOG.warn("Admitted receipt sweep is unavailable and will be repeated", unavailable);
+      } finally {
+        delivering.set(false);
+      }
     }
 
     private void run() {

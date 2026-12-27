@@ -30,7 +30,6 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  */
 final class CanonicalGameplayAdmittedTeardownRedisOwner {
   private static final String PRINCIPAL = "gamesession_coord_app";
-  private static final String ACCOUNT_INDEX = "session:game:index:account:";
   private static final int MAX_SCRIPT_BYTES = 16 * 1024;
   private static final long TIMEOUT_MILLIS = 5_000;
 
@@ -67,10 +66,27 @@ final class CanonicalGameplayAdmittedTeardownRedisOwner {
       value = "VA_PRIMITIVE_ARRAY_PASSED_TO_OBJECT_VARARG",
       justification = "SREM takes binary members, so the byte array is exactly one member.")
   void retireAccountMember(UUID accountId, String accountMember) {
-    byte[] key = ascii(ACCOUNT_INDEX + accountId);
+    byte[] key = CanonicalGameplayAccountMemberRepairRedisOwner.accountKey(accountId);
     byte[] member = ascii(accountMember);
+    fenceRetired(
+        CanonicalGameplayAccountMemberRepairRedisOwner.retiredMembersKey(accountId), member);
     connected(commands -> await(commands.srem(key, member)));
     if (!Boolean.FALSE.equals(connected(commands -> await(commands.sismember(key, member))))) {
+      throw unavailable(null);
+    }
+  }
+
+  // Redis serializes this add with the entire projection script. An earlier projection is
+  // removed below, a later one sees the fence. A crash between them leaves cleanup retryable.
+  @SuppressFBWarnings(
+      value = "VA_PRIMITIVE_ARRAY_PASSED_TO_OBJECT_VARARG",
+      justification = "SADD takes exactly one binary member.")
+  private void fenceRetired(byte[] key, byte[] member) {
+    connected(commands -> await(commands.sadd(key, member)));
+    if (!connected(
+        commands ->
+            Long.valueOf(-1L).equals(await(commands.pttl(key)))
+                && Boolean.TRUE.equals(await(commands.sismember(key, member))))) {
       throw unavailable(null);
     }
   }
@@ -92,6 +108,11 @@ final class CanonicalGameplayAdmittedTeardownRedisOwner {
               identity.tenantId(), identity.gameInstanceId(), identity.regionId(), runtimeEntityId))
     };
     byte[][] arguments = {ascii(identity.sessionId()), ascii(bindingGeneration.toString())};
+    fenceRetired(
+        ascii(
+            CanonicalGameplayRegionRedisKeys.retiredSessionBindings(
+                identity.tenantId(), identity.gameInstanceId(), identity.regionId())),
+        ascii(runtimeEntityId + ":" + identity.sessionId() + ":" + bindingGeneration));
     // The second call is the readback: only absence or a later generation returns 2.
     runTwice(
         script(

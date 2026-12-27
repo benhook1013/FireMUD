@@ -7,6 +7,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.State;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
@@ -109,7 +110,7 @@ final class OrdinaryDevProvisionalAdmissionOwner {
             assignment.captureId(),
             assignment.graphSha256(),
             assignment.preparationInputDigest());
-    account.requireInitialOpen(join, login, registration);
+    account.requireInitialOpen(join, login, registration, deadline);
     requireCurrent(join, login, current, target, registration, deadline);
     var epoch = regionEpoch(source, deadline);
     requireCurrent(join, login, current, target, registration, deadline);
@@ -119,6 +120,10 @@ final class OrdinaryDevProvisionalAdmissionOwner {
     var anchor =
         sql.transactionResult(configuration -> {
           var tx = DSL.using(configuration);
+          // Another writer may hold the inventory clock. Waiting for it ends with this PLAY.
+          tx.fetch(
+              "SELECT set_config('statement_timeout', ?, true)",
+              Math.max(1L, deadline.timeRemaining(TimeUnit.MILLISECONDS)) + "ms");
           CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
           return CanonicalGameplayIssuerBootstrapCoverageRepository
               .readInstalledAnchorForBindingPreparationInTransaction(tx, issuerState);

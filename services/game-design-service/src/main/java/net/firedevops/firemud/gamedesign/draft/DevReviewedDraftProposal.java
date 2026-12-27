@@ -1,20 +1,18 @@
 package net.firedevops.firemud.gamedesign.draft;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.stream.IntStream;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayload;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 import net.firedevops.firemud.common.automation.AutomationAuthoredSourceInventoryDeclaration;
 import net.firedevops.firemud.common.entity.EntityAuthoredSourceInventoryDeclaration;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
@@ -24,11 +22,11 @@ import net.firedevops.firemud.gamedesign.publication.TemplateConfigSource;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * The complete fixed first proposal for the playable-dev World: its rooms, one public realm that
- * accepts only assigned characters, the one game template a launch starts, and explicit
- * declarations that it authors no Entity or Automation content. The same operation over the same
- * initial Draft always yields the same bytes, so a lost reply can be recovered without storing a
- * second copy. Building it grants no authority.
+ * The complete first proposal for the playable-dev World: the rooms of its content file, one public
+ * realm that accepts only assigned characters, the one game template a launch starts, and explicit
+ * declarations that it authors no Entity or Automation content. The same operation with the same
+ * content over the same initial Draft always yields the same bytes, so a lost reply can be
+ * recovered without storing a second copy. Building it grants no authority.
  */
 public final class DevReviewedDraftProposal {
   public static final String REALM_SLUG = "main";
@@ -36,7 +34,6 @@ public final class DevReviewedDraftProposal {
   private static final String REALM_LOGICAL_REVISION = "playable-dev-main-realm";
   private static final String TEMPLATE_NAME = "Playable-dev world";
   private static final String IDENTITY_SCHEMA = "playable-dev-reviewed-draft-identity/v1";
-  private static final int WORLD_REVISIONS = 6;
   private static final ObjectMapper JSON = new ObjectMapper();
 
   private DevReviewedDraftProposal() {}
@@ -66,22 +63,15 @@ public final class DevReviewedDraftProposal {
                 AutomationAuthoredSourceInventoryDeclaration.explicitEmpty())));
     revisions.add(gameDesign(request, revisions.size(), "game-template", gameTemplate(request)));
     var world =
-        PlayableDevTwoRoomWorldInput.build(
+        PlayableDevWorldInput.build(
             DevOperatorAction.NAMESPACE,
             target,
             reviewedBase,
             commitId,
             revisions.size(),
-            new PlayableDevTwoRoomWorldInput.InputIds(
-                id(request, "region"),
-                id(request, "zone"),
-                id(request, "start-room"),
-                id(request, "east-room"),
-                id(request, "east-exit"),
-                id(request, "west-exit"),
-                IntStream.range(0, WORLD_REVISIONS)
-                    .mapToObj(index -> id(request, "world-revision-" + index))
-                    .toList()));
+            index -> id(request, "world-revision-" + index),
+            request.initial().source().worldDisplayName(),
+            request.content());
     revisions.addAll(world.revisions());
     var affected =
         new ArrayList<>(
@@ -96,7 +86,8 @@ public final class DevReviewedDraftProposal {
         commitId,
         reviewedBase.reference().canonicalValue(),
         revisions,
-        affected);
+        affected,
+        request.content());
   }
 
   private static String realmPolicy(ProposalRequest request) {
@@ -129,7 +120,7 @@ public final class DevReviewedDraftProposal {
                 RealmEntryPolicy.EntryPolicy.PRESEEDED_ONLY.name())));
   }
 
-  /** Launch must name a template; this one adds nothing to the published World and rules. */
+  /** The template carries wiring. The commit names its world and HELP by digest. */
   private static String gameTemplate(ProposalRequest request) {
     return TemplateConfigSource.createPayload(
         TEMPLATE_NAME,
@@ -182,20 +173,7 @@ public final class DevReviewedDraftProposal {
   }
 
   private static UUID id(ProposalRequest request, String label) {
-    byte[] identity =
-        String.join(
-                "\n",
-                IDENTITY_SCHEMA,
-                label,
-                request.commitOperationId().toString(),
-                request.initial().digest())
-            .getBytes(StandardCharsets.US_ASCII);
-    var hash =
-        ByteBuffer.wrap(
-            HexFormat.of()
-                .parseHex(DevOperatorAction.sha256(identity).substring("sha256:".length())));
-    return new UUID(
-        (hash.getLong() & 0xffffffffffff0fffL) | 0x8000L,
-        (hash.getLong() & 0x3fffffffffffffffL) | 0x8000000000000000L);
+    return WorldManifest.derivedId(
+        IDENTITY_SCHEMA, label, request.commitOperationId().toString(), request.initial().digest());
   }
 }

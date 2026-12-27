@@ -44,15 +44,17 @@ public final class TemplateConfigSourceValues {
   public record Config(String canonicalJson) {
     public Config {
       JsonNode root = TemplateConfigSourceJson.tree(canonicalJson);
-      fields(
-          root,
-          "schemaVersion",
-          "baseVersionId",
-          "world",
-          "entity",
-          "gameLogic",
-          "automation",
-          "supportedSettings");
+      var parts =
+          new ArrayList<>(
+              List.of(
+                  "schemaVersion",
+                  "baseVersionId",
+                  "world",
+                  "entity",
+                  "gameLogic",
+                  "automation",
+                  "supportedSettings"));
+      fields(root, parts.toArray(String[]::new));
       if (!root.path("schemaVersion").isInt() || root.path("schemaVersion").intValue() != 1)
         throw new IllegalArgumentException("Unsupported template config schemaVersion");
       uuid(text(root, "baseVersionId"));

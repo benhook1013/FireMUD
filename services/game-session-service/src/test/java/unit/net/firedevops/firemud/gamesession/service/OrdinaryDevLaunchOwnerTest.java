@@ -10,11 +10,13 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.Arrays;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionAdmissionProtectionSettlementClient;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadClient;
 import net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence;
@@ -22,6 +24,7 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.common.world.CanonicalWorldInstancePreparationClient;
 import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
 import net.firedevops.firemud.common.world.WorldOriginalStartSessionProtectedActivationClient;
@@ -78,7 +81,8 @@ class OrdinaryDevLaunchOwnerTest {
           mock(CanonicalWorldInstancePreparationClient.class),
           mock(WorldOriginalStartSessionProtectedActivationClient.class),
           mock(WorldCanonicalInitialAdmissionHoldClient.class),
-          mock(AccountStartSessionAdmissionProtectionSettlementClient.class));
+          mock(AccountStartSessionAdmissionProtectionSettlementClient.class),
+          mock(WorldStartingItems.class));
   private final OrdinaryDevLaunchOwner owner =
       new OrdinaryDevLaunchOwner(
           "playable-dev", repositories, clients, mock(PlatformTransactionManager.class));
@@ -86,6 +90,19 @@ class OrdinaryDevLaunchOwnerTest {
   @AfterEach
   void clearTransaction() {
     TransactionSynchronizationManager.setActualTransactionActive(false);
+  }
+
+  @Test
+  void startingItemsRequireEveryPublishedStartingRoomInThePreparedInstance() {
+    var tenant = UUID.randomUUID();
+    var instance = UUID.randomUUID();
+    var version = UUID.randomUUID();
+    var things = WorldContentFixture.twoRoomsWithThings().things();
+    var onlyGarden = Map.of(WorldManifest.placeId(tenant, "room", "garden"), 42L);
+    assertThatThrownBy(
+            () -> WorldStartingItems.request(tenant, instance, version, things, onlyGarden))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("World prepared no room for a published starting place");
   }
 
   @Test
@@ -105,7 +122,7 @@ class OrdinaryDevLaunchOwnerTest {
                   mock(PlatformTransactionManager.class),
                   repositories.attempts(),
                   new OrdinaryDevLaunchOwnerManualFactory.Endpoints(
-                      endpoints, endpoints, endpoints, endpoints, endpoints),
+                      endpoints, endpoints, endpoints, endpoints, endpoints, endpoints),
                   new CommonGrpcClientProperties(),
                   new GrpcChannelFactory()))
           .isInstanceOf(IllegalArgumentException.class);

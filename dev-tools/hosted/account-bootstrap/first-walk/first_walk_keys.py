@@ -38,6 +38,20 @@ _CERTIFICATE_DAYS = 365
 _CONNECT_TOKENS = "gateway:connect-token:{gateway-connect-token-replay-v1}:"
 _GATEWAY_ACL = (f"~{_CONNECT_TOKENS}* +hello +ping +client|setinfo +acl|whoami +info +eval +waitaof +time +get +set "
                 "+del +exists +pexpiretime +hget +hmget +hgetall +hset")
+# The cache keys that each service's own code uses. Every other service has none. Channels: nobody uses any.
+_CACHE_KEYS = {
+    layout.ACCOUNT: ("session:auth:account:*", "session:auth:tenant:*"),
+    layout.AUTOMATION: ("automation:*",),
+    layout.ENTITY: ("tick:lock:*", "characterGraph::*", "conflict:entity:*"),
+    layout.GAME_SESSION: (
+        "sessionctx:*", "gamesession:*", "gameplaypresence:*", "accountrecentpresence:*", "screenbuffer:*",
+        "lookcache:*", "conflict:*", "ratelimit:[0-9]*", "ipconn:*", "sessionip:*"),
+    layout.WORLD: ("room:*",),
+    layout.GATEWAY: ("request_rate_limiter.*",),
+}
+# Spring's RedisTemplate writes a key as a serialized Java string: these seven bytes, two of them its length, and then
+# the key. StringRedisTemplate writes the key alone. The services use both, also for the same key.
+_JAVA_STRING = "?" * 7
 # What Account's sign-in limit script needs, on its own keys only.
 _ABUSE_ACL = ("~ratelimit:account-credential:v1:* +hello +ping +client|setinfo +acl|whoami +script|load +evalsha "
               "+info +time +dbsize +strlen +get +set +memory|usage +del +pexpiretime")
@@ -48,7 +62,10 @@ _LEAVES = {
     "playable-dev-gateway-internal-ws": (
         (layout.service_dns("spring-cloud-gateway-mtls"),), None, layout.GATEWAY),
     "playable-dev-tcp-proxy-bridge": ((layout.service_dns(layout.TCP_PROXY),), layout.TCP_PROXY, layout.TCP_PROXY),
-    "playable-dev-telnet-server": ((layout.service_dns(layout.TCP_PROXY),), None, layout.TCP_PROXY),
+    # The proxy in front asks for a name that starts with the player's address.
+    "playable-dev-telnet-server": (
+        (layout.service_dns(layout.TCP_PROXY), f"*.{layout.TELNET_EDGE}.{layout.service_dns(layout.TCP_PROXY)}"),
+        None, layout.TCP_PROXY),
     **{f"{name}-tls": ((name, layout.service_dns(name)), None, name) for name in layout.BACKING},
     f"{layout.MATERIALIZER}-client": ((), layout.MATERIALIZER, layout.MATERIALIZER),
 }
@@ -173,6 +190,7 @@ class InstallKeys:
             "abuse-cache": secrets.token_hex(32),
             "start-session-fingerprint": secrets.token_hex(32),
             **{person: secrets.token_urlsafe(24) + "aA1!" for person in layout.PEOPLE},
+            **{"name/" + person: secrets.token_hex(5) for person in layout.PEOPLE},
             **{f"database/{name}": secrets.token_hex(32) for name in layout.DATABASES},
             **{f"cache/{name}": secrets.token_hex(32) for name in (*layout.DATABASES, layout.GATEWAY)},
             **{f"coord/{name}": secrets.token_hex(32) for name in (
@@ -193,8 +211,29 @@ class InstallKeys:
     def started(self):
         return self.root.exists()
 
+    def edge_client(self):
+        """A fresh certificate with its key, by which TCP Proxy knows the proxy in front of it."""
+        issuer = x509.load_pem_x509_certificate(self.read("workload-ca/ca.crt"))
+        issuer_key = serialization.load_pem_private_key(self.read("workload-ca/ca.key"), None)
+        key = _new_key()
+        return _certificate(layout.TELNET_EDGE, key, issuer, issuer_key, usages=[ExtendedKeyUsageOID.CLIENT_AUTH],
+                            uri=layout.workload_uri(layout.TELNET_EDGE)).public_bytes(Encoding.PEM) + _private_pem(key)
+
+    def valid_until(self):
+        """Every certificate here was made at the same moment for the same time."""
+        return x509.load_pem_x509_certificate(self.read("workload-ca/ca.crt")).not_valid_after_utc
+
     def password(self, name):
         return json.loads(self.read("passwords.json"))[name]
+
+    def account(self, person):
+        """The user name and email address of one person. Neither can be guessed from this public code."""
+        (name, email), own = layout.PEOPLE[person], self.password("name/" + person)
+        return name + own, email.replace("@", f"-{own}@")
+
+    def sign_in(self, person):
+        """The email address and password that LOGIN takes."""
+        return self.account(person)[1], self.password(person)
 
     def attestor(self):
         return serialization.load_pem_private_key(self.read("attestor/private.pem"), None)
@@ -213,7 +252,8 @@ class InstallKeys:
             users.append(migration_observer_acl(self._hash("migration-redis")))
         elif member == "redis-cache":
             users += [
-                f"user {name} reset on #{self._hash('cache/' + name)} ~* &* +@all -@admin -@dangerous +info"
+                " ".join([f"user {name} reset on #{self._hash('cache/' + name)} resetchannels",
+                          *(f"~{form}{keys}" for keys in _CACHE_KEYS.get(name, ()) for form in ("", _JAVA_STRING)), "+@all -@admin -@dangerous +info"])
                 for name in (*layout.DATABASES, layout.GATEWAY)
             ]
             users.append(f"user account_cache_app reset on #{self._hash('abuse-cache')} resetchannels {_ABUSE_ACL}")

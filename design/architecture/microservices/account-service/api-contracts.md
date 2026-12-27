@@ -379,13 +379,13 @@ The caller is the exact same-namespace Game Session workload certificate, which 
 
 Account answers ACTIVE only when all of the following hold:
 
-- the issuance is committed and confirmed, every supplied identity matches, and neither the confirmed continuity nor the bound token has expired; no refresh replaces that token yet
+- the issuance is committed and confirmed, and every supplied identity matches
 - no Account-wide security intent is pending
 - the current issuance fence, authority tuple (including applicable security and billing cutoffs) and membership baseline equal those the lineage was issued under, and the membership is active and admits gameplay
 - the durable token-identity fence is ACTIVE
-- Coordination Redis holds the exact ACTIVE registry record
+- while the bound token has not expired, Coordination Redis holds the exact ACTIVE registry record
 
-A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds, and any failure refuses the entry or fails the recheck; each of Account's SQL statements for the read stops waiting within the same limit. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
+A definite mismatch, revocation or supersession returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record while the token has not expired, returns `UNAVAILABLE`. Time alone does not end a lineage: no refresh of the bound token exists, nothing accepts that token after admission, and each revocation is recorded in the SQL state that this read compares. How long a player without a connection may return is Game Session's limit. Game Session waits at most two seconds, and any failure refuses the entry or fails the recheck; each of Account's SQL statements for the read stops waiting within the same limit. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
 
 ### Authority change notices
 
@@ -404,9 +404,11 @@ A notice only prompts a fresh [lineage check](#background-recheck-of-admitted-li
 Every admission keeps the authority generations and the event positions it was granted on. Generations only rise, and every authority change appends an event in the same transaction. One lock-free SQL statement therefore decides almost every lineage:
 
 - ACTIVE when its token fence is ACTIVE, no account-wide security change is waiting, and its issuance fence, all four generations (issuer, account, tenant, membership) and all four event positions are where they were
-- ENDED when a generation or the issuance fence has moved on, its token was revoked, an account security change is waiting, its time is over, or it is not the exact confirmed lineage
+- ENDED when a generation or the issuance fence has moved on, its token was revoked, an account security change is waiting, or it is not the exact confirmed lineage
 
 A lineage that is neither, because an event was appended without a new generation, gets the exact single read above while the caller still waits. The recheck reads Account's own records and not the Coordination Redis registry: a revocation is recorded in SQL first, and a lost registry record proves nothing about authority.
+
+The bounded first-walk implementation conservatively ends a lineage on a proven mismatch against its original authority tuple or membership baseline, including a version-only membership change. Authenticated tenant-role mutation is not available. Consequently, this check does not yet implement the accepted [ADR 0030](../../decisions/adr-0030-risk-based-active-session-revocation.md) target of preserving connected sessions across role changes that leave gameplay authority intact and refreshing their effective capabilities. Completing that owner path must distinguish non-revoking changes from every intervening revocation, including a restriction that was lifted before a check, without relaxing exact admission evidence or treating incomplete source history as authority.
 
 ### Operator Authorization References
 
@@ -580,7 +582,9 @@ With the [browser connection](../spring-cloud-gateway/configuration.md#browser-c
 
 Account commits a record for that sign-in under the same Account row lock that orders connect issuance and LOGIN. Both issuance transactions check the sign-in under this lock, including when recovering a response. The record immediately prevents further issuance and LOGIN with any still unexchanged token from this sign-in. Account deletes only this session's Redis key. Other pages' sign-ins and already established games remain independent.
 
-HTTP 202 with `data.ended=false` means logout is pending. The page can now revoke its cookie through Gateway. Account returns HTTP 200 with `data.ended=true` only after the Redis removal is acknowledged and a check under the lock proves no associated connect token remains within its lifetime plus the maximum clock skew. Account retains the proof with the current issuance fence. It revisits up to 16 pending records every five seconds if the page closes. A lost reply or HTTP 503 leaves logout unconfirmed. Repeat the same request as described in [ADR 0031](../../decisions/adr-0031-revocation-safe-session-token-rotation-and-logout.md).
+HTTP 202 with `data.ended=false` means the page cannot yet confirm its sign-in has ended. The page can now revoke its cookie through Gateway. For recorded logout, Account returns HTTP 200 with `data.ended=true` and `data.expiredWithoutIntent=false` only after the Redis removal is acknowledged and a check under the lock proves no associated connect token remains within its lifetime plus the maximum clock skew. Account retains the proof with the current issuance fence. It revisits up to 16 pending records every five seconds if the page closes. A lost reply or HTTP 503 leaves logout unconfirmed. Repeat the same request as described in [ADR 0031](../../decisions/adr-0031-revocation-safe-session-token-rotation-and-logout.md).
+
+If a first request never recorded an intent and the presented bootstrap has since expired, the same endpoint can report the separate, read-only expiry outcome: HTTP 200 with `data.ended=true` and `data.expiredWithoutIntent=true`. Account verifies the expired signature and exact persisted owner, takes the same Account lock, and proves no conflicting logout intent or still-acceptable associated connect token exists; an open cookie window returns HTTP 202. This outcome grants no authentication context, creates no logout intent or revocation evidence, and does not report a committed logout under ADR 0031. The page still clears its cookie and respects its bounded expiry window before releasing local sign-in state. Invalid signatures, wrong profiles, conflicting request identity and unavailable evidence do not establish expiry recovery.
 
 ## Runtime Membership and Entitlement API Consequences
 
