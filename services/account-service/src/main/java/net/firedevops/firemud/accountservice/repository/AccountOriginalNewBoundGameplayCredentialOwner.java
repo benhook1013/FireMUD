@@ -701,9 +701,11 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       int budgetMillis = Math.toIntExact(lineageCallerRemainingMillis(deadline));
       int priorMillis = connection.getNetworkTimeout();
       boolean shortened = priorMillis == 0 || priorMillis > budgetMillis;
+      LineageLoanState initialState = null;
       if (shortened) {
         try {
           connection.setNetworkTimeout(Runnable::run, budgetMillis);
+          initialState = LineageLoanState.read(connection);
         } catch (SQLException | RuntimeException failure) {
           discardLineageConnection(managed, connection, failure);
           throw failure;
@@ -714,18 +716,30 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
         return inWritableSerializableTransaction(
             new SingleConnectionDataSource(connection, true), read);
       } finally {
-        // Spring has committed/rolled back and reset its connection before returning here.
-        // Restore a healthy loan only; an unresponsive PostgreSQL connection must not reenter
-        // the pool, and failure to restore the original timeout is itself unavailable.
+        // Spring performs cleanup before returning, but can log and swallow a reset failure.
+        // Verify the original connection state while the response timeout is still bounded;
+        // never hand a dirty/uncertain loan back to the pool with a longer or unlimited timeout.
         if (shortened) {
           try {
-            if (!connection.isClosed()) connection.setNetworkTimeout(Runnable::run, priorMillis);
+            if (!connection.isClosed()) {
+              if (!Objects.equals(initialState, LineageLoanState.read(connection))) {
+                throw new SQLException("Original-new lineage transaction did not restore its loan");
+              }
+              connection.setNetworkTimeout(Runnable::run, priorMillis);
+            }
           } catch (SQLException | RuntimeException failure) {
             discardLineageConnection(managed, connection, failure);
             throw failure;
           }
         }
       }
+    }
+  }
+
+  private record LineageLoanState(boolean autoCommit, int isolation, boolean readOnly) {
+    private static LineageLoanState read(Connection connection) throws SQLException {
+      return new LineageLoanState(
+          connection.getAutoCommit(), connection.getTransactionIsolation(), connection.isReadOnly());
     }
   }
 

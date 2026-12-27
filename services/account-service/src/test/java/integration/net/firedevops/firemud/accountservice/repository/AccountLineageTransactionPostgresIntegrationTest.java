@@ -208,14 +208,15 @@ class AccountLineageTransactionPostgresIntegrationTest {
         pool.setConnectionTimeout(10_000);
 
         // Establish every real startup exchange and return the four connections to Hikari.
-        // Only these sockets are eligible for the blackhole; later connections stay healthy.
+        // Hikari may create a separate startup probe; select actual lineage SQL sockets below.
         var borrowed = new ArrayList<java.sql.Connection>();
         try {
           for (int i = 0; i < 4; i++) borrowed.add(pool.getConnection());
         } finally {
           for (var connection : borrowed) connection.close();
         }
-        assertThat(proxy.accepted.get()).isEqualTo(4);
+        int beforeReads = proxy.accepted.get();
+        assertThat(beforeReads).isGreaterThanOrEqualTo(4);
         var registry = mock(AccountGameplayDelegationTokenRegistry.class);
         var owner =
             new AccountOriginalNewBoundGameplayCredentialOwner(
@@ -281,7 +282,7 @@ class AccountLineageTransactionPostgresIntegrationTest {
                             .class);
               }
             });
-        assertThat(proxy.accepted.get()).isGreaterThanOrEqualTo(5);
+        assertThat(proxy.accepted.get()).isGreaterThan(beforeReads);
         assertThat(proxy.healthyAuthorityReads.get()).isPositive();
         assertThat(proxy.lateAuthorityReads.get()).isZero();
         assertThat(proxy.failure.get()).isNull();
@@ -305,6 +306,7 @@ class AccountLineageTransactionPostgresIntegrationTest {
     private final ConcurrentLinkedQueue<Socket> sockets = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean closing = new AtomicBoolean();
     private final AtomicInteger accepted = new AtomicInteger();
+    private final AtomicInteger budgetSockets = new AtomicInteger();
     private final CountDownLatch blocked = new CountDownLatch(4);
     private final CountDownLatch disconnected = new CountDownLatch(4);
     private final Thread acceptor;
@@ -342,10 +344,11 @@ class AccountLineageTransactionPostgresIntegrationTest {
                         new InetSocketAddress(target.getHost(), target.getPort()), 5_000);
                     client.setTcpNoDelay(true);
                     server.setTcpNoDelay(true);
-                    boolean selected = accepted.incrementAndGet() <= 4;
+                    accepted.incrementAndGet();
                     var dropReplies = new AtomicBoolean();
-                    workers.submit(() -> forwardRequests(client, server, selected, dropReplies));
-                    workers.submit(() -> forwardReplies(server, client, dropReplies));
+                    var finished = new AtomicBoolean();
+                    workers.submit(() -> forwardRequests(client, server, dropReplies, finished));
+                    workers.submit(() -> forwardReplies(server, client, dropReplies, finished));
                   } catch (IOException error) {
                     if (!closing.get()) failure.compareAndSet(null, error);
                   }
@@ -358,20 +361,25 @@ class AccountLineageTransactionPostgresIntegrationTest {
     }
 
     private void forwardRequests(
-        Socket client, Socket server, boolean selected, AtomicBoolean dropReplies) {
+        Socket client, Socket server, AtomicBoolean dropReplies, AtomicBoolean finished) {
       try {
         var input = client.getInputStream();
         var output = server.getOutputStream();
         byte[] bytes = new byte[8192];
         String tail = "";
+        boolean sawBudget = false;
         for (int n; (n = input.read(bytes)) >= 0; ) {
           String seen = tail + new String(bytes, 0, n, StandardCharsets.ISO_8859_1);
-          if (selected && seen.contains(BUDGET_QUERY) && dropReplies.compareAndSet(false, true)) {
-            blocked.countDown();
+          if (!sawBudget && seen.contains(BUDGET_QUERY)) {
+            sawBudget = true;
+            if (budgetSockets.incrementAndGet() <= 4) {
+              dropReplies.set(true);
+              blocked.countDown();
+            }
           }
           if (seen.contains(LINEAGE_QUERY)) {
             if (dropReplies.get()) lateAuthorityReads.incrementAndGet();
-            else if (!selected) healthyAuthorityReads.incrementAndGet();
+            else healthyAuthorityReads.incrementAndGet();
           }
           // Preserve enough preceding bytes for markers split across a TCP read.
           tail = seen.substring(Math.max(0, seen.length() - 64));
@@ -379,15 +387,18 @@ class AccountLineageTransactionPostgresIntegrationTest {
           output.flush();
         }
       } catch (IOException error) {
-        if (!closing.get() && !dropReplies.get()) failure.compareAndSet(null, error);
+        if (!closing.get() && !dropReplies.get() && !finished.get())
+          failure.compareAndSet(null, error);
       } finally {
+        finished.set(true);
         // The test retains the old blackholed upstream socket even after driver disconnect.
         if (dropReplies.get()) disconnected.countDown();
         else closeSocket(server);
       }
     }
 
-    private void forwardReplies(Socket server, Socket client, AtomicBoolean dropReplies) {
+    private void forwardReplies(
+        Socket server, Socket client, AtomicBoolean dropReplies, AtomicBoolean finished) {
       try {
         var input = server.getInputStream();
         var output = client.getOutputStream();
@@ -399,8 +410,10 @@ class AccountLineageTransactionPostgresIntegrationTest {
           }
         }
       } catch (IOException error) {
-        if (!closing.get() && !dropReplies.get()) failure.compareAndSet(null, error);
+        if (!closing.get() && !dropReplies.get() && !finished.get())
+          failure.compareAndSet(null, error);
       } finally {
+        finished.set(true);
         if (!dropReplies.get()) closeSocket(client);
       }
     }
