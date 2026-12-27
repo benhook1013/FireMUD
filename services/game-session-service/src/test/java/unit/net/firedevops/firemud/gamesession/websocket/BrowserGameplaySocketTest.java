@@ -322,6 +322,66 @@ class BrowserGameplaySocketTest {
     sessions.closeAll();
   }
 
+  @Test
+  void repeatedBareLoginPreservesInstalledBrowserLoginAndSelection() throws Exception {
+    var ingress = accepted(request(GATEWAY, context(ACCOUNT, 30_000L)));
+    var sessions = new AuthenticatedDirectTextSessions();
+    var socket = openBrowser(sessions, ingress);
+    var connection = sessions.require(socket);
+    var owner = mock(InitialGameplayLoginOwner.class);
+    var installed = mock(InitialGameplayLoginOwner.Outcome.class);
+    var rejected = mock(InitialGameplayLoginOwner.Outcome.class);
+    var original =
+        new InitialGameplayLoginAttemptCoordinates(UUID.randomUUID(), UUID.randomUUID(), 1);
+    var login = mock(CanonicalGameplayLoginResult.class);
+    var evidence = mock(CanonicalGameplayLoginResult.NonSecretEvidence.class);
+    when(login.evidence()).thenReturn(evidence);
+    when(evidence.accountId()).thenReturn(ACCOUNT);
+    when(installed.status()).thenReturn(InitialGameplayLoginOwner.Status.INSTALLED_NON_ADMITTING);
+    when(installed.coordinates()).thenReturn(original);
+    when(installed.withOwnedPrivateResult(any()))
+        .thenAnswer(invocation -> {
+          java.util.function.Function<CanonicalGameplayLoginResult, Object> action =
+              invocation.getArgument(0);
+          return action.apply(login);
+        });
+    // Model the Account exchange: the installed token's second use cannot replace the first.
+    when(rejected.status()).thenReturn(InitialGameplayLoginOwner.Status.CLEANUP_ACCOUNT_NO_TOKEN);
+    when(rejected.failureCode()).thenReturn(Optional.of("AUTH_INVALID_CREDENTIALS"));
+    when(owner.receive(any())).thenReturn(installed, rejected);
+    var beans = new StaticListableBeanFactory(Map.of("logins", owner));
+    var receiver =
+        new AuthenticatedDirectTextCommandReceiver(
+            sessions,
+            beans.getBeanProvider(InitialGameplayLoginOwner.class),
+            beans.getBeanProvider(DirectTextWorldSelectionService.class),
+            beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class));
+    var command = new TextCommand(TextCommandType.LOGIN, List.of(), "LOGIN");
+    try {
+      assertThat(receiver.receive(socket, command).commandResult().accepted()).isTrue();
+      var menu = mock(DirectTextWorldSelectionService.SelectionSnapshot.class);
+      var scope = mock(DirectTextAuthenticatedLobbyScope.class);
+      connection.menu = menu;
+      connection.selectedScope = scope;
+
+      var repeated = receiver.receive(socket, command).commandResult();
+      assertThat(repeated.accepted()).isFalse();
+      assertThat(repeated.errorCode()).isEqualTo("LOGIN_UNAVAILABLE");
+      assertThat(repeated.errorMessage()).isEqualTo("Already logged in on this connection");
+      verify(owner, times(1)).receive(any());
+      verify(installed, never()).close();
+      assertThat(connection.menu).isSameAs(menu);
+      assertThat(connection.selectedScope).isSameAs(scope);
+      assertThat(
+              connection.<Boolean>withLogin((retainedOriginal, retainedLogin) ->
+                  original.equals(retainedOriginal) && retainedLogin == login))
+          .isTrue();
+    } finally {
+      sessions.closeAll();
+    }
+    verify(installed).close();
+  }
+
   private static WebSocketSession openBrowser(
       AuthenticatedDirectTextSessions sessions, AuthenticatedDirectTextIngress ingress) {
     var socket = mock(WebSocketSession.class);
