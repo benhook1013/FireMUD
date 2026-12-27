@@ -65,7 +65,20 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
     Objects.requireNonNull(scope, "scope");
     try {
       if (!withoutEarlierWork.contains(scope)) {
-        requireNoEarlierWork(scope, budget == null ? dsl : budget.sql(dsl));
+        if (budget == null) {
+          requireNoEarlierWork(scope, dsl);
+        } else {
+          // PostgreSQL can still be waiting on a lock after the driver closes its socket.
+          budget
+              .sql(dsl)
+              .transaction(configuration -> {
+                DSLContext transaction = configuration.dsl();
+                transaction.execute("SET TRANSACTION READ ONLY");
+                budget.boundPostgresReadTransaction(transaction);
+                requireNoEarlierWork(scope, transaction);
+              });
+        }
+        withoutEarlierWork.add(scope);
       }
       Deadline deadline =
           budget == null
@@ -100,7 +113,6 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
         throw new IllegalStateException("Region has unfinished work from an earlier process");
       }
     }
-    withoutEarlierWork.add(scope);
   }
 
   static StableEvidence evidence(
