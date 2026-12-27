@@ -1,0 +1,364 @@
+package net.firedevops.firemud.common.config;
+
+import io.lettuce.core.codec.StringCodec;
+import io.lettuce.core.output.StatusOutput;
+import io.lettuce.core.protocol.AsyncCommand;
+import io.lettuce.core.protocol.Command;
+import io.lettuce.core.protocol.CommandType;
+import io.lettuce.core.protocol.RedisHandshakeHandler;
+import io.lettuce.core.resource.ClientResources;
+import io.lettuce.core.resource.NettyCustomizer;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
+import java.io.IOException;
+import java.io.StringReader;
+import java.io.UncheckedIOException;
+import java.time.Duration;
+import java.util.Properties;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.DisposableBean;
+import org.springframework.data.redis.connection.RedisConnection;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+
+/**
+ * Lets the coordination client use a server only after that server has shown that it is safe:
+ * Coordination Redis must not evict keys, and must not be the cache's process under another name
+ * (ADR 0171).
+ *
+ * <p>Every coordination connection asks its own server as the last step of its handshake, on a
+ * reconnect too, so a server that was replaced since the last check is refused before it receives a
+ * command. The check does not pin one process: a restarted server passes it again without help.
+ * Commands pay nothing for this.
+ *
+ * <p>A process that was found separate is not compared with the cache again, so coordination can
+ * reconnect to it while the cache is down. The cache may move to that process later, so every
+ * connection of the cache client checks that too, and then only the cache is refused.
+ *
+ * <p>A server that answers wrongly stops startup. One that cannot be asked yet, for example because
+ * it is still starting, is asked again in the background; until it answers, the client stays
+ * unstarted and refuses by itself.
+ */
+final class CoordinationRedisGate implements DisposableBean {
+  private static final Logger LOGGER = LoggerFactory.getLogger(CoordinationRedisGate.class);
+  private static final long RETRY_SECONDS = 2;
+
+  /** Longer than the connect timeout, because the check may have to reach the cache as well. */
+  private static final Duration CHECK_TIMEOUT = Duration.ofSeconds(20);
+
+  private final RedisProperties properties;
+  private final ClientResources resources;
+  private final ClientResources checkedResources;
+  private final ClientResources cacheResources;
+  private ScheduledExecutorService retries;
+  private volatile RuntimeException closedBecause;
+
+  /** The last process that was compared with the cache's, so that it is not compared again. */
+  private volatile String separateRunId;
+
+  CoordinationRedisGate(RedisProperties properties, ClientResources resources) {
+    this.properties = properties;
+    this.resources = resources;
+    checkedResources = checked(this::check);
+    cacheResources = checked(channel -> checkCache(info(channel)));
+  }
+
+  /** These share the event loops and metrics of the resources they come from. */
+  private ClientResources checked(Function<Channel, CompletionStage<Void>> check) {
+    return resources
+        .mutate()
+        .nettyCustomizer(
+            new NettyCustomizer() {
+              @Override
+              public void afterChannelInitialized(Channel channel) {
+                CheckedHandshake.install(channel, resources, check);
+              }
+            })
+        .build();
+  }
+
+  /** What the cache client uses in a service that has both roles. */
+  ClientResources cacheResources() {
+    return cacheResources;
+  }
+
+  /** The coordination client, started now if the servers allow it, or as soon as they do. */
+  LettuceConnectionFactory client() {
+    var client =
+        RedisRoleClients.connectionFactory(
+            "FIREMUD_REDIS_COORD", properties.getCoord(), checkedResources);
+    client.setEarlyStartup(false);
+    client.setAutoStartup(false);
+    client.afterPropertiesSet();
+    try {
+      confirm();
+      client.start();
+    } catch (UnsafeCoordinationRedisException unsafe) {
+      throw unsafe;
+    } catch (RuntimeException unavailable) {
+      closedBecause = unavailable;
+      LOGGER.warn(
+          "Coordination Redis stays closed until it can be confirmed as separate and non-evicting",
+          unavailable);
+      retries =
+          Executors.newSingleThreadScheduledExecutor(
+              Thread.ofPlatform().daemon().name("coordination-redis-gate").factory());
+      retries.scheduleWithFixedDelay(
+          () -> retry(client), RETRY_SECONDS, RETRY_SECONDS, TimeUnit.SECONDS);
+    }
+    return client;
+  }
+
+  /** Throws why the client is still closed, if it is. */
+  void requireOpen() {
+    var reason = closedBecause;
+    if (reason != null) {
+      throw new IllegalStateException("Coordination Redis is closed", reason);
+    }
+  }
+
+  @Override
+  public void destroy() {
+    if (retries != null) {
+      retries.shutdownNow();
+    }
+    checkedResources.shutdown();
+    cacheResources.shutdown();
+  }
+
+  private void retry(LettuceConnectionFactory client) {
+    try {
+      confirm();
+      client.start();
+      closedBecause = null;
+      retries.shutdown();
+      LOGGER.info("Coordination Redis is confirmed and open");
+    } catch (RuntimeException refused) {
+      closedBecause = refused;
+    }
+  }
+
+  /** Opens a checked connection and closes it again. */
+  private void confirm() {
+    try {
+      withConnection(properties.getCoord(), checkedResources, connection -> null);
+    } catch (RuntimeException refused) {
+      for (Throwable cause = refused; cause != null; cause = cause.getCause()) {
+        if (cause instanceof UnsafeCoordinationRedisException unsafe) {
+          throw unsafe;
+        }
+      }
+      throw refused;
+    }
+  }
+
+  private CompletionStage<Void> check(Channel channel) {
+    return check(
+        () -> info(channel),
+        () ->
+            CompletableFuture.supplyAsync(
+                () ->
+                    withConnection(
+                        properties.getCache(),
+                        resources,
+                        connection -> connection.serverCommands().info()),
+                Thread::startVirtualThread));
+  }
+
+  CompletionStage<Void> check(
+      Supplier<CompletionStage<Properties>> coordination,
+      Supplier<CompletionStage<Properties>> cache) {
+    return coordination
+        .get()
+        .thenCompose(server -> {
+          requireNoEviction(server);
+          if (!RedisRoleEndpoint.isConfigured(properties.getCache())
+              || properties.isEphemeralTestSharedEndpoint()
+              || required(server, "run_id").equals(separateRunId)) {
+            return CompletableFuture.completedFuture(null);
+          }
+          // Asking coordination again over the same connection shows that its process outlived the
+          // cache's answer. Without that, one process restarting in between would look like two.
+          return cache
+              .get()
+              .thenCompose(cacheServer ->
+                  coordination.get().thenAccept(still -> requireSeparate(still, cacheServer)));
+        })
+        .whenComplete((ignored, failure) -> report(failure));
+  }
+
+  /** Refuses the cache a process that coordination uses. Coordination itself is not asked. */
+  CompletionStage<Void> checkCache(CompletionStage<Properties> cache) {
+    if (properties.isEphemeralTestSharedEndpoint()) {
+      return CompletableFuture.completedFuture(null);
+    }
+    return cache.thenAccept(server -> {
+      if (required(server, "run_id").equals(separateRunId)) {
+        throw new IllegalStateException(
+            "FIREMUD_REDIS_CACHE_* now reaches the Redis process that Coordination Redis uses.");
+      }
+    });
+  }
+
+  private void requireSeparate(Properties coordination, Properties cache) {
+    requireNoEviction(coordination);
+    var runId = required(coordination, "run_id");
+    if (runId.equals(required(cache, "run_id"))) {
+      throw new UnsafeCoordinationRedisException(
+          "FIREMUD_REDIS_COORD_* and FIREMUD_REDIS_CACHE_* reach the same Redis process.");
+    }
+    separateRunId = runId;
+  }
+
+  /** Keeps the health check down while the server that answers is an unsafe one. */
+  private void report(Throwable failure) {
+    var cause = failure instanceof CompletionException ? failure.getCause() : failure;
+    if (cause instanceof UnsafeCoordinationRedisException unsafe) {
+      if (!(closedBecause instanceof UnsafeCoordinationRedisException)) {
+        LOGGER.error("Coordination Redis is refused", unsafe);
+      }
+      closedBecause = unsafe;
+    } else if (cause == null && closedBecause instanceof UnsafeCoordinationRedisException) {
+      closedBecause = null;
+    }
+  }
+
+  private static void requireNoEviction(Properties server) {
+    var policy = required(server, "maxmemory_policy");
+    if (!"noeviction".equals(policy)) {
+      throw new UnsafeCoordinationRedisException(
+          "Coordination Redis may evict keys: its maxmemory-policy is %s, not noeviction."
+              .formatted(policy));
+    }
+  }
+
+  private static <T> T withConnection(
+      RedisProperties.Role role, ClientResources resources, Function<RedisConnection, T> use) {
+    var client = RedisRoleEndpoint.of(role).connectionFactory(resources);
+    try {
+      client.afterPropertiesSet();
+      client.start();
+      try (var connection = client.getConnection()) {
+        return use.apply(connection);
+      }
+    } finally {
+      client.destroy();
+    }
+  }
+
+  /** Asks over a connection that is still in its handshake, so not through a client. */
+  private static CompletionStage<Properties> info(Channel channel) {
+    var command =
+        new AsyncCommand<>(new Command<>(CommandType.INFO, new StatusOutput<>(StringCodec.UTF8)));
+    channel
+        .writeAndFlush(command)
+        .addListener(written -> {
+          if (!written.isSuccess()) {
+            command.completeExceptionally(written.cause());
+          }
+        });
+    return command.thenApply(text -> {
+      var info = new Properties();
+      try {
+        info.load(new StringReader(text));
+      } catch (IOException e) {
+        throw new UncheckedIOException(e);
+      }
+      return info;
+    });
+  }
+
+  private static String required(Properties info, String name) {
+    var value = info == null ? null : info.getProperty(name);
+    if (value == null || value.isBlank()) {
+      throw new IllegalStateException("Redis INFO did not report " + name);
+    }
+    return value;
+  }
+
+  /**
+   * Adds a check to Lettuce's own handshake. Lettuce has no hook for this, so the check is a second
+   * handshake handler behind Lettuce's: commands reach the server only once both have finished.
+   *
+   * <p>Lettuce waits for the first handshake handler that it finds in the pipeline before it hands
+   * out a connection or calls a reconnect done. This handler stands in front to be the one found,
+   * and reports the outcome of both. It leaves the channel's events to the other two.
+   */
+  private static final class CheckedHandshake extends RedisHandshakeHandler {
+    private final CompletableFuture<Void> outcome = new CompletableFuture<>();
+
+    private CheckedHandshake(ClientResources resources) {
+      super(channel -> CompletableFuture.completedFuture(null), resources, CHECK_TIMEOUT);
+    }
+
+    static void install(
+        Channel channel,
+        ClientResources resources,
+        Function<Channel, CompletionStage<Void>> check) {
+      var pipeline = channel.pipeline();
+      var lettuce = pipeline.get(RedisHandshakeHandler.class);
+      var name = pipeline.context(lettuce).name();
+      var checking = new RedisHandshakeHandler(check::apply, resources, CHECK_TIMEOUT);
+      var both = new CheckedHandshake(resources);
+      pipeline.addAfter(name, null, checking);
+      pipeline.addBefore(name, null, both);
+      lettuce
+          .channelInitialized()
+          .whenComplete((ignored, failure) -> {
+            if (failure != null) {
+              both.outcome.completeExceptionally(failure);
+            }
+          });
+      checking
+          .channelInitialized()
+          .whenComplete((ignored, failure) -> {
+            if (failure != null) {
+              both.outcome.completeExceptionally(failure);
+            } else {
+              both.outcome.complete(null);
+            }
+          });
+    }
+
+    @Override
+    public CompletionStage<Void> channelInitialized() {
+      return outcome.minimalCompletionStage();
+    }
+
+    @Override
+    public void channelRegistered(ChannelHandlerContext ctx) {
+      ctx.fireChannelRegistered();
+    }
+
+    @Override
+    public void channelActive(ChannelHandlerContext ctx) {
+      ctx.fireChannelActive();
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) {
+      ctx.fireChannelInactive();
+    }
+
+    @Override
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+      ctx.fireExceptionCaught(cause);
+    }
+  }
+
+  private static final class UnsafeCoordinationRedisException extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    UnsafeCoordinationRedisException(String message) {
+      super(message);
+    }
+  }
+}
