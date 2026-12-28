@@ -11,9 +11,11 @@ import static net.firedevops.firemud.gamelogic.combat.FightTestSupport.STING;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
 import net.firedevops.firemud.gamelogic.combat.FightTestSupport.Fight;
@@ -220,15 +222,17 @@ class FightSimulationTest {
     return fight.log.stream()
         .filter(entry -> !name(entry.outcome()).isEmpty())
         .map(entry ->
-            "%s %s %d/%d"
-                .formatted(
-                    new DecimalFormat("0.##").format((double) entry.tick() / ticksPerSecond),
-                    name(entry.outcome()),
-                    // The log holds end-of-tick health, but a blow comes after the action.
-                    isStrike(entry.outcome())
-                        ? entry.playerHealth()
-                        : entry.playerHealth() + strikeDamage(fight, entry),
-                    entry.creatureHealth()))
+            String.format(
+                Locale.ROOT,
+                "%s %s %d/%d",
+                new DecimalFormat("0.##", DecimalFormatSymbols.getInstance(Locale.ROOT))
+                    .format((double) entry.tick() / ticksPerSecond),
+                name(entry.outcome()),
+                // The log holds end-of-tick health, but a blow comes after the action.
+                isStrike(entry.outcome())
+                    ? entry.playerHealth()
+                    : entry.playerHealth() + strikeDamage(fight, entry),
+                entry.creatureHealth()))
         .collect(Collectors.joining(", "));
   }
 

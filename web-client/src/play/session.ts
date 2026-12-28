@@ -35,6 +35,26 @@ interface RealmRow {
   connectScopeId: string;
 }
 
+interface RealmRequest {
+  connectScopeId: string;
+  requestId: string;
+}
+
+const RETRYABLE_JOIN = new Set([
+  'UNREACHABLE',
+  'AUTH_UNAVAILABLE',
+  'ENTITLEMENT_UNAVAILABLE',
+  'ADMISSION_POINTER_UNAVAILABLE',
+]);
+
+function sameRealm(a: Realm, b: Realm): boolean {
+  return (
+    a.tenantSlug === b.tenantSlug &&
+    a.worldSlug === b.worldSlug &&
+    a.realmSlug === b.realmSlug
+  );
+}
+
 /** Holds the sign-in in memory only, until `end`. */
 export class PlaySession {
   readonly #token: string;
@@ -42,6 +62,7 @@ export class PlaySession {
   readonly #cookieDeadline: number;
   readonly #ended = new AbortController();
   #connectRequestId?: string;
+  #pendingJoin: { realm: Realm; request: RealmRequest } | null = null;
 
   private constructor(token: string, sentAt: number, lifetime: number) {
     this.#token = token;
@@ -75,6 +96,7 @@ export class PlaySession {
 
   /** Stops every open call and refuses new ones, so a late answer cannot replace the cookie. */
   end(): void {
+    this.#pendingJoin = null;
     this.#ended.abort();
   }
 
@@ -190,28 +212,50 @@ export class PlaySession {
    * Has Account set the connect cookie. The page itself never sees the token, and other tabs can
    * replace the cookie, so the page keeps this request id to show which token is its own.
    */
-  requestConnectCookie(realm: Realm): Promise<string> {
-    return this.#onRealm('/connect-token', realm);
+  async requestConnectCookie(realm: Realm): Promise<string> {
+    // A connect cookie is always a fresh, one-use request, never a JOIN retry.
+    const request = await this.#freshRealmRequest(realm);
+    // Remember the proof before sending. A Set-Cookie can arrive before the JSON reply.
+    this.#ended.signal.throwIfAborted();
+    this.#connectRequestId = request.requestId;
+    await this.#call('/connect-token', request);
+    return request.requestId;
   }
 
-  async join(realm: Realm): Promise<void> {
-    await this.#onRealm('/bootstrap/join', realm);
+  /** Replay only an explicitly confirmed, still unresolved JOIN for the same target. */
+  async join(realm: Realm, confirmed: boolean): Promise<void> {
+    if (this.#pendingJoin && !sameRealm(this.#pendingJoin.realm, realm)) {
+      this.#pendingJoin = null;
+    }
+    if (!this.#pendingJoin) {
+      if (!confirmed) return;
+      const request = await this.#freshRealmRequest(realm);
+      this.#ended.signal.throwIfAborted();
+      this.#pendingJoin = { realm, request };
+    }
+    const pending = this.#pendingJoin;
+    try {
+      await this.#call('/bootstrap/join', pending.request);
+      this.#pendingJoin = null;
+    } catch (failure) {
+      // Account retains the exact PENDING operation on authority failures and lost
+      // replies. An invalid/expired scope or a definitive refusal ends this attempt.
+      if (failure instanceof PlayError && !RETRYABLE_JOIN.has(failure.code)) {
+        this.#pendingJoin = null;
+      }
+      throw failure;
+    }
   }
 
-  /** Scopes are short-lived, so every action starts from a fresh one. */
-  async #onRealm(path: string, realm: Realm): Promise<string> {
+  async #freshRealmRequest(realm: Realm): Promise<RealmRequest> {
     const current = (await this.#realmRows(realm)).find(
       (row) => row.realmSlug === realm.realmSlug
     );
     if (!current) throw new PlayError('REALM_UNAVAILABLE');
-    const requestId = crypto.randomUUID();
-    // Remember the proof before sending. A Set-Cookie can arrive before the JSON reply.
-    if (path === '/connect-token') this.#connectRequestId = requestId;
-    await this.#call(path, {
+    return {
       connectScopeId: current.connectScopeId,
-      requestId,
-    });
-    return requestId;
+      requestId: crypto.randomUUID(),
+    };
   }
 
   #realmRows(world: {
