@@ -97,7 +97,9 @@ Prove that losing the lease before fence installation or between installation an
 
 For region execution, prove that a successor settles and finishes any open batch in its original epoch before new work or an epoch change. Ordinary handoff preserves the epoch and committed progress.
 
-Prove that reset advances the epoch, invalidates the prior fence and sets the PostgreSQL tick watermark to `-1`. Reject writes with the old epoch or fence. After recovery release, verify that the first commit under the revalidated lease and current fence advances the watermark exactly once from `-1` to `0`. Exercise both a batch finish and a fenced empty tick. Neither path requires a Redis staging baseline.
+For regional-command execution, prove that reset advances the epoch, invalidates the prior fence and sets the PostgreSQL tick watermark to `-1`. Reject writes with the old epoch or fence. After recovery release, verify that the first commit under the revalidated lease and current fence advances the watermark exactly once from `-1` to `0`. Exercise both a batch finish and a fenced empty tick. Neither path requires a Redis staging baseline.
+
+For the legacy Redis staging executor, retain proof of reset ordering, including the separate fenced Redis `current_tick_id = -1` and `current_tick_state = APPLIED` baseline and the first exact `-1 → 0` (`APPLIED → STAGED`) fenced staging CAS after recovery release. The PostgreSQL watermark and Redis staging baseline remain distinct, as specified by the [canonical reset consequences](../system-architecture-redis-reset-and-recovery.md#canonical-reset-sequence-boundary).
 
 ## Reversibility and Revisit Triggers
 

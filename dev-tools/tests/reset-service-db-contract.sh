@@ -22,30 +22,95 @@ mkdir "$TMP_DIR/bin" "$TMP_DIR/left"
 cat >"$TMP_DIR/bin/docker" <<'SH'
 #!/usr/bin/env bash
 arguments="$*"
-if [[ -n "${FAKE_RESET_TRACE:-}" ]]; then
-  printf 'docker %s\n' "$arguments" >>"$FAKE_RESET_TRACE"
-  if [[ "$arguments" == *" ps -q "* ]]; then echo synthetic-running-service; exit 0; fi
-fi
-if [[ "$arguments" == *" ps -q "* && "$FAKE_FAULT" == "ps" ]]; then exit 1; fi
-if [[ "$arguments" == *" restart postgres" ]]; then echo restart >>"$FAKE_CHANGES"; fi
-# These administrative commands must not be fed the dump.
-if [[ "$arguments" == *" up -d "* || "$arguments" == *" restart postgres" ]]; then
-  [[ -z "$(cat)" ]] || exit 2
-fi
-while [[ $# -gt 0 && "$1" != "exec" ]]; do shift; done
-[[ $# -gt 0 ]] || exit 0
-# Compose exec: -T postgres [sh -ec <script> sh] <client> <arguments...>
-shift 3
-if [[ "$1" == "sh" ]]; then
-  # Exercise the actual container shell and its independent DB setting.
-  POSTGRES_USER=compose_user POSTGRES_DB=compose_default exec "$@"
-fi
-[[ "$1" != "pg_isready" ]] || exit 0
-exec "$@"
+if [[ -n "${FAKE_RESET_TRACE:-}" ]]; then printf 'docker %s\n' "$arguments" >>"$FAKE_RESET_TRACE"; fi
+container="$(printf 'a%.0s' {1..64})"
+service_container="$(printf 'd%.0s' {1..64})"
+case "$1 $2" in
+  "context show") echo fixture-context; exit 0 ;;
+  "context inspect") echo unix:///fixture/docker.sock; exit 0 ;;
+esac
+[[ "$1 $2" == "--context fixture-context" ]] || exit 2
+shift 2
+case "$1" in
+  inspect)
+    if [[ "${@: -1}" == "$container" ]]; then
+      if [[ "$*" == *NetworkSettings.Networks* ]]; then echo "172.20.0.2 "; else
+        echo "$container|true|$COMPOSE_PROJECT_NAME|postgres"; fi
+    else
+      [[ "${@: -1}" == "$service_container" ]] || exit 2
+      if [[ "$*" == *Config.Entrypoint* ]]; then echo standard
+      elif [[ "$*" == *.Mounts* ]]; then :
+      elif [[ "$*" == *Config.Env* ]]; then
+        printf '%s\n' "FIREMUD_POSTGRES_HOST=postgres" "FIREMUD_POSTGRES_PORT=5432" \
+          "FIREMUD_POSTGRES_DB=$FIREMUD_POSTGRES_DB" "FIREMUD_POSTGRES_USER=$FIREMUD_POSTGRES_USER" \
+          "FIREMUD_POSTGRES_DATABASE=$FIREMUD_POSTGRES_DB" "FIREMUD_POSTGRES_USERNAME=$FIREMUD_POSTGRES_USER" "SERVICE_SCHEMA=account_service"
+      else
+        echo "$service_container|$(cat "$FAKE_SERVICE_RUNNING")|$COMPOSE_PROJECT_NAME|$(cat "$FAKE_SERVICE_NAME")"
+      fi
+    fi
+    exit 0 ;;
+  port)
+    [[ "$2 $3" == "$container 5432/tcp" ]] || exit 2
+    echo "0.0.0.0:$FIREMUD_POSTGRES_PORT"; exit 0 ;;
+  stop | start)
+    [[ "$2" == "$service_container" ]] || exit 2
+    if [[ "$1" == stop ]]; then echo false >"$FAKE_SERVICE_RUNNING"; else echo true >"$FAKE_SERVICE_RUNNING"; fi
+    exit 0 ;;
+  restart)
+    [[ "$2" == "$container" ]] || exit 2
+    echo restart >>"$FAKE_CHANGES"
+    echo "$(( $(cat "$FAKE_RUN") + 1 ))" >"$FAKE_RUN"
+    [[ -z "$(cat)" ]] || exit 2
+    exit 0 ;;
+  exec)
+    if [[ "$2" == "$service_container" ]]; then
+      [[ "$3 $4 $5" == "getent ahosts postgres" ]] || exit 2
+      echo "172.20.0.2 STREAM postgres"; exit 0
+    fi
+    [[ "$2 $3" == "-i $container" ]] || exit 2
+    shift 3
+    # Exercise only the fixed client-selection shell against synthetic clients.
+    if [[ "$*" == *'test "$POSTGRES_USER" = "$1"'* ]]; then
+      [[ "${@: -1}" == "$FIREMUD_POSTGRES_USER" ]] || exit 2
+      exit 0
+    fi
+    [[ "$1 $2" == "sh -ec" ]] || exit 2
+    FAKE_INSIDE_COMPOSE=1 POSTGRES_USER="$FIREMUD_POSTGRES_USER" POSTGRES_DB="$FAKE_EXPECT_DB" exec "$@" ;;
+  compose)
+    shift
+    while [[ "$1" == "-f" ]]; do shift 2; done
+    [[ "$1 $2" == "-p $COMPOSE_PROJECT_NAME" ]] || exit 2
+    shift 2
+    case "$1" in
+      ps)
+        if [[ "${@: -1}" == postgres ]]; then echo "$container"; exit 0; fi
+        [[ "$FAKE_FAULT" != "ps" ]] || exit 1
+        if [[ -n "${FAKE_RESET_TRACE:-}" ]]; then
+          echo "${@: -1}" >"$FAKE_SERVICE_NAME"
+          if [[ "$(cat "$FAKE_SERVICE_RUNNING")" == true || " $* " == *" -a "* ]]; then
+            echo "$service_container"
+          fi
+        fi ;;
+      *) exit 2 ;;
+    esac ;;
+  *) exit 2 ;;
+esac
 SH
 cat >"$TMP_DIR/bin/psql" <<'SH'
 #!/usr/bin/env bash
-if [[ -n "${FAKE_REMOTE_TRACE:-}" && " $* " == *" -h "* ]]; then
+if [[ "$*" == *'pg_control_system()'* ]]; then
+  database= user=
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -d) database="$2"; shift ;;
+      -U) user="$2"; shift ;;
+    esac
+    shift
+  done
+  printf '100|10|%s|%s|%s\n' "$database" "$user" "$(cat "$FAKE_RUN")"
+  exit 0
+fi
+if [[ -n "${FAKE_REMOTE_TRACE:-}" && -z "${FAKE_INSIDE_COMPOSE:-}" && " $* " == *" -h "* ]]; then
   echo psql >>"$FAKE_REMOTE_TRACE"
 fi
 case "$*" in
@@ -70,7 +135,7 @@ case "$*" in
   *)
     [[ "$*" == *"-X -v ON_ERROR_STOP=1 --single-transaction -f -"* ]] || exit 2
     expected="${FAKE_EXPECT_DB}"
-    if [[ " $* " == *" -h "* ]]; then expected="${FIREMUD_POSTGRES_DB:-firemud}"; fi
+    if [[ -z "${FAKE_INSIDE_COMPOSE:-}" && " $* " == *" -h "* ]]; then expected="${FIREMUD_POSTGRES_DB:-firemud}"; fi
     [[ " $* " == *" -d $expected "* ]] || { echo "Expected restore database $expected, got $*" >&2; exit 2; }
     cmp - "$FAKE_DUMP" || exit 2
     echo restore >>"$FAKE_CHANGES"
@@ -80,7 +145,7 @@ esac
 SH
 cat >"$TMP_DIR/bin/pg_restore" <<'SH'
 #!/usr/bin/env bash
-if [[ -n "${FAKE_REMOTE_TRACE:-}" && " $* " == *" -h "* ]]; then
+if [[ -n "${FAKE_REMOTE_TRACE:-}" && -z "${FAKE_INSIDE_COMPOSE:-}" && " $* " == *" -h "* ]]; then
   echo pg_restore >>"$FAKE_REMOTE_TRACE"
 fi
 if [[ "$1" == "--list" ]]; then
@@ -89,9 +154,9 @@ if [[ "$1" == "--list" ]]; then
 fi
 [[ "$*" == *"--single-transaction --clean --if-exists"* ]] || exit 2
 expected="${FAKE_EXPECT_DB}"
-if [[ " $* " == *" -h "* ]]; then expected="${FIREMUD_POSTGRES_DB:-firemud}"; fi
+if [[ -z "${FAKE_INSIDE_COMPOSE:-}" && " $* " == *" -h "* ]]; then expected="${FIREMUD_POSTGRES_DB:-firemud}"; fi
 [[ " $* " == *" -d $expected "* ]] || { echo "Expected restore database $expected, got $*" >&2; exit 2; }
-if [[ " $* " == *" -h "* ]]; then
+if [[ -z "${FAKE_INSIDE_COMPOSE:-}" && " $* " == *" -h "* ]]; then
   [[ "${@: -1}" == "$FAKE_DUMP" ]] || exit 2
 else
   cmp - "$FAKE_DUMP" || exit 2
@@ -151,8 +216,10 @@ SH
 chmod +x "$TMP_DIR"/bin/*
 FAKE_REAL_FLOCK="$(command -v flock)"
 export FAKE_REAL_FLOCK
-export FAKE_CHANGES="$TMP_DIR/changes" FAKE_DUMP="$TMP_DIR/dump" PG_DUMP_BUCKET=firemud-test
-unset FIREMUD_POSTGRES_HOST FIREMUD_POSTGRES_DB
+export FAKE_CHANGES="$TMP_DIR/changes" FAKE_DUMP="$TMP_DIR/dump" FAKE_RUN="$TMP_DIR/run" PG_DUMP_BUCKET=firemud-test
+export FAKE_SERVICE_RUNNING="$TMP_DIR/service-running" FAKE_SERVICE_NAME="$TMP_DIR/service-name"
+unset FIREMUD_POSTGRES_HOST FIREMUD_POSTGRES_DB FIREMUD_POSTGRES_PORT FIREMUD_POSTGRES_USER COMPOSE_PROJECT_NAME
+unset PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER PGSERVICE PGSERVICEFILE PGOPTIONS PGTARGETSESSIONATTRS PGLOADBALANCEHOSTS DOCKER_HOST PGPASSWORD
 RESTORES="$ROOT_DIR/dev-tools/restores"
 echo "CREATE SCHEMA account_service;" >"$FAKE_DUMP"
 
@@ -161,10 +228,20 @@ expect() {
   local outcome="$1" changes="$2" actual=refuse
   shift 2
   local settings=(FAKE_EXPECT_DB=compose_default FAKE_FAULT= FAKE_NAMESPACE=firemud FAKE_QUOTA= FAKE_WANTED= FAKE_PODS= FIREMUD_K8S_NAMESPACE=firemud)
-  while [[ "$1" != "--" ]]; do settings+=("$1"); shift; done
+  local target=(FIREMUD_POSTGRES_HOST=127.0.0.1 FIREMUD_POSTGRES_PORT=5432 FIREMUD_POSTGRES_DB=compose_default FIREMUD_POSTGRES_USER=compose_user COMPOSE_PROJECT_NAME=fixture)
+  while [[ "$1" != "--" ]]; do
+    # Remote cases retain the old client defaults, while local successes
+    # explicitly name the synthetic Compose endpoint and database.
+    if [[ "$1" == FIREMUD_POSTGRES_HOST=db.example ]]; then
+      target=(FIREMUD_POSTGRES_HOST= FIREMUD_POSTGRES_PORT= FIREMUD_POSTGRES_DB= FIREMUD_POSTGRES_USER= COMPOSE_PROJECT_NAME=)
+    fi
+    settings+=("$1"); shift
+  done
   shift
   : >"$FAKE_CHANGES"
-  if env PATH="$TMP_DIR/bin:$PATH" TMPDIR="$TMP_DIR/left" "${settings[@]}" "$@" </dev/null >"$TMP_DIR/output" 2>&1; then actual=pass; fi
+  echo 1 >"$FAKE_RUN"
+  echo true >"$FAKE_SERVICE_RUNNING"
+  if env PATH="$TMP_DIR/bin:$PATH" TMPDIR="$TMP_DIR/left" "${target[@]}" "${settings[@]}" "$@" </dev/null >"$TMP_DIR/output" 2>&1; then actual=pass; fi
   if [[ "$actual" != "$outcome" || "$(paste -sd' ' "$FAKE_CHANGES")" != "$changes" ]]; then
     echo "${settings[*]} $*: expected $outcome with '$changes', got $actual with '$(paste -sd' ' "$FAKE_CHANGES")'" >&2
     cat "$TMP_DIR/output" >&2
@@ -216,7 +293,7 @@ for schema in account_service world_management_service; do
   expect "$outcome" "$changes" "FAKE_REMOTE_TRACE=$REMOTE_TRACE" FIREMUD_POSTGRES_HOST=db.example -- "$RESTORES/restore-latest-db.sh"
   if [[ "$outcome" == refuse ]]; then
     [[ ! -s "$REMOTE_TRACE" ]]
-    grep -q "This dump holds Account's data" "$TMP_DIR/output"
+    grep -q "This dump may hold Account's data" "$TMP_DIR/output"
   else
     [[ "$(cat "$REMOTE_TRACE")" == psql ]]
   fi
@@ -226,7 +303,7 @@ for schema in account_service world_management_service; do
   expect "$outcome" "$changes" "FAKE_REMOTE_TRACE=$REMOTE_TRACE" FIREMUD_POSTGRES_HOST=db.example -- "$RESTORES/restore-db.sh" "$FAKE_DUMP"
   if [[ "$outcome" == refuse ]]; then
     [[ ! -s "$REMOTE_TRACE" ]]
-    grep -q "This dump holds Account's data" "$TMP_DIR/output"
+    grep -q "This dump may hold Account's data" "$TMP_DIR/output"
   else
     [[ "$(cat "$REMOTE_TRACE")" == pg_restore ]]
   fi
@@ -249,7 +326,7 @@ echo "CREATE TABLE accounts (id integer);" >"$RESET_FIXTURE/services/account-ser
 cat >"$RESET_FIXTURE/gradlew" <<'SH'
 #!/usr/bin/env bash
 [[ "$*" == "--no-configuration-cache :account-service:flywayMigrate" ]] || exit 2
-[[ "$FLYWAY_URL" == "jdbc:postgresql://localhost:5432/$FAKE_EXPECT_DB" ]] || exit 2
+[[ "$FLYWAY_URL" == "jdbc:postgresql://127.0.0.1:5432/$FAKE_EXPECT_DB" ]] || exit 2
 echo migrate >>"$FAKE_CHANGES"
 SH
 chmod +x "$RESET_FIXTURE/gradlew"
@@ -263,9 +340,11 @@ for selector in 'host=other.example dbname=firemud' 'postgresql://other.example/
 done
 : >"$RESET_TRACE"
 expect pass "close restart restore open restart migrate" "FAKE_RESET_TRACE=$RESET_TRACE" FIREMUD_POSTGRES_PORT=5432 FIREMUD_POSTGRES_DB=restore_target FAKE_EXPECT_DB=restore_target -- "$RESET_SCRIPT" account-service
-grep -q ' stop account-service$' "$RESET_TRACE"
+service_container="$(printf 'd%.0s' {1..64})"
+grep -q " stop $service_container$" "$RESET_TRACE"
 grep -q '^flock$' "$RESET_TRACE"
-grep -q ' up -d --no-deps account-service$' "$RESET_TRACE"
+grep -q " start $service_container$" "$RESET_TRACE"
+! grep -q ' up -d --no-deps account-service$' "$RESET_TRACE"
 
 # Hold one real script at the load boundary. The second script must contend on
 # the actual OS lock even when it selects another database, or is the Account reset.
@@ -282,7 +361,10 @@ tmp = pathlib.Path(sys.argv[1])
 restores = pathlib.Path(sys.argv[2])
 changes = pathlib.Path(os.environ["FAKE_CHANGES"])
 common = dict(os.environ, PATH=f"{tmp / 'bin'}:{os.environ['PATH']}",
-              TMPDIR=str(tmp / "left"), FAKE_FAULT="", FAKE_EXPECT_DB="compose_default")
+              TMPDIR=str(tmp / "left"), FAKE_FAULT="", FAKE_EXPECT_DB="compose_default",
+              FIREMUD_POSTGRES_HOST="127.0.0.1", FIREMUD_POSTGRES_PORT="5432",
+              FIREMUD_POSTGRES_DB="compose_default", FIREMUD_POSTGRES_USER="compose_user",
+              COMPOSE_PROJECT_NAME="fixture")
 
 def wait_until(predicate, message):
     deadline = time.monotonic() + 5
@@ -296,6 +378,7 @@ for other, expected_status, expected_tail in (
     ([str(restores / "reset-service-db.sh"), "account-service"], 1, []),
 ):
     changes.write_text("")
+    pathlib.Path(os.environ["FAKE_RUN"]).write_text("1\n")
     started = tmp / "load-started"
     release = tmp / "load-release"
     contended = tmp / "lock-contended"
@@ -355,5 +438,7 @@ expect pass config "$fence" FAKE_NAMESPACE=drill -- "${cluster[@]}" drill
 expect pass config "$fence" FAKE_NAMESPACE=drill FIREMUD_K8S_NAMESPACE=drill -- "${cluster[@]}"
 expect refuse config "$fence" FAKE_FAULT=velero -- "${cluster[@]}"
 expect refuse config "$fence" FAKE_FAULT=lost -- "${cluster[@]}"
+
+python3 "$ROOT_DIR/dev-tools/tests/reset-restore-lock-contract.py"
 
 echo "reset-service-db contract checks passed"

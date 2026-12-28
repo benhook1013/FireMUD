@@ -267,15 +267,16 @@ if [[ ! -x "$GRADLEW" ]]; then
   exit 1
 fi
 
-: "${FIREMUD_POSTGRES_HOST:=localhost}"
-: "${FIREMUD_POSTGRES_PORT:=5432}"
-: "${FIREMUD_POSTGRES_DB:=firemud}"
-: "${FIREMUD_POSTGRES_USER:=firemud}"
 : "${FIREMUD_POSTGRES_PASSWORD:=firemud}"
 
 # Both readiness and reset pass this selector to libpq inside Compose.
 # Validate before stopping a service or acquiring the server-wide lock.
-validate_compose_postgres_database "$FIREMUD_POSTGRES_DB" || exit 1
+validate_compose_postgres_database "${FIREMUD_POSTGRES_DB:-}" || exit 1
+if [[ "$SERVICE" == "account-service" ]] && ! restores_compose_postgres; then
+  echo "Account's data can only be reset in the local Compose PostgreSQL; nothing was changed" >&2
+  exit 1
+fi
+require_explicit_compose_target || exit 1
 
 export FIREMUD_POSTGRES_HOST FIREMUD_POSTGRES_PORT FIREMUD_POSTGRES_DB FIREMUD_POSTGRES_USER FIREMUD_POSTGRES_PASSWORD
 export FLYWAY_URL="jdbc:postgresql://${FIREMUD_POSTGRES_HOST}:${FIREMUD_POSTGRES_PORT}/${FIREMUD_POSTGRES_DB}"
@@ -287,63 +288,143 @@ export FLYWAY_SCHEMAS="$SERVICE_SCHEMA_NAME_VALUE"
 export FLYWAY_DEFAULT_SCHEMA="$SERVICE_SCHEMA_NAME_VALUE"
 export FLYWAY_TABLE="$HISTORY_TABLE"
 
-if [[ "$SERVICE" == "account-service" ]] && ! restores_compose_postgres; then
-  echo "Account's data can only be reset in the local Compose PostgreSQL; nothing was changed" >&2
-  exit 1
-fi
-
-WAS_RUNNING=0
-if ! COMPOSE_CONTAINER="$(docker compose "${COMPOSE_FILES[@]}" ps -q "$COMPOSE_SERVICE")"; then
-  echo "Can't check whether $COMPOSE_SERVICE is running, so nothing was changed" >&2
-  exit 1
-fi
-if [[ -n "$COMPOSE_CONTAINER" ]]; then
-  WAS_RUNNING=1
-  docker compose "${COMPOSE_FILES[@]}" stop "$COMPOSE_SERVICE" >/dev/null
-fi
-
-docker compose "${COMPOSE_FILES[@]}" up -d postgres >/dev/null
-
-for _ in {1..30}; do
-  if docker compose "${COMPOSE_FILES[@]}" exec -T postgres pg_isready \
-    -U "$FIREMUD_POSTGRES_USER" \
-    -d "$FIREMUD_POSTGRES_DB" >/dev/null 2>&1; then
-    break
+# A running service must already be associated with the selected database.
+# Preserve its existing container configuration; rendering Compose with the
+# workstation's host-side endpoint would change the service's own routing.
+verify_reset_service_container() {
+  local running="$1" observed details routing expected database_ip addresses entrypoint mounts
+  local effective_database=firemud effective_user=firemud database_entries=0 user_entries=0 line
+  local profile_entries=0 enabled_entries=0 schema_entries=0 override_schema_entries=0
+  local declared_schema=public effective_schema=""
+  if ! observed="$(compose_project ps -a -q "$COMPOSE_SERVICE" 2>/dev/null)" \
+    || [[ "$observed" != "$COMPOSE_CONTAINER" ]] \
+    || [[ ! "$COMPOSE_CONTAINER" =~ ^[a-f0-9]{64}$ ]] \
+    || ! details="$(docker --context "$COMPOSE_TARGET_CONTEXT" inspect --type container \
+      --format '{{.Id}}|{{.State.Running}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}' "$COMPOSE_CONTAINER" 2>/dev/null)" \
+    || [[ "$details" != "$COMPOSE_CONTAINER|$running|$COMPOSE_PROJECT_NAME|$COMPOSE_SERVICE" ]]; then
+    compose_target_refusal "existing service container identity unavailable or ambiguous"
+    return 1
   fi
-  sleep 1
-done
-
-if ! docker compose "${COMPOSE_FILES[@]}" exec -T postgres pg_isready \
-  -U "$FIREMUD_POSTGRES_USER" \
-  -d "$FIREMUD_POSTGRES_DB" >/dev/null 2>&1; then
-  echo "Error: postgres did not become ready for $SERVICE reset" >&2
-  exit 1
-fi
-
-SQL="CREATE SCHEMA IF NOT EXISTS $(quote_identifier "$SERVICE_SCHEMA_NAME_VALUE");"
-SQL+=$'\n'"DROP TABLE IF EXISTS $(quote_identifier "$QUALIFIED_HISTORY_TABLE") CASCADE;"
-for table in "${QUALIFIED_OWNED_TABLES[@]}"; do
-  SQL+=$'\n'"DROP TABLE IF EXISTS $(quote_identifier "$table") CASCADE;"
-done
-
-reset_owned_tables() {
-  docker compose "${COMPOSE_FILES[@]}" exec -T postgres psql \
-    -U "$FIREMUD_POSTGRES_USER" \
-    -d "$FIREMUD_POSTGRES_DB" \
-    -v ON_ERROR_STOP=1 \
-    -c "$SQL" >/dev/null
+  # The common application's actual properties are database/username, not
+  # the Compose DB/USER aliases. Only the supported local launch shape and
+  # explicitly matching effective properties (or their canonical defaults)
+  # can establish an association. Never print other environment values.
+  entrypoint="$(docker --context "$COMPOSE_TARGET_CONTEXT" inspect --type container \
+    --format '{{if eq (json .Config.Entrypoint) "[\"/usr/local/bin/start-service.sh\"]"}}standard{{end}}' \
+    "$COMPOSE_CONTAINER" 2>/dev/null)" || {
+      compose_target_refusal "existing service launch unreadable"
+      return 1
+    }
+  mounts="$(docker --context "$COMPOSE_TARGET_CONTEXT" inspect --type container \
+    --format '{{range .Mounts}}{{if or (ne .Destination "/app/certs") .RW}}{{println "unsupported"}}{{end}}{{end}}' \
+    "$COMPOSE_CONTAINER" 2>/dev/null)" || {
+      compose_target_refusal "existing service configuration mounts unreadable"
+      return 1
+    }
+  routing="$(docker --context "$COMPOSE_TARGET_CONTEXT" inspect --type container \
+    --format '{{range .Config.Env}}{{ $key := index (split . "=") 0 }}{{if or (eq $key "FIREMUD_POSTGRES_HOST") (eq $key "FIREMUD_POSTGRES_PORT") (eq $key "FIREMUD_POSTGRES_DB") (eq $key "FIREMUD_POSTGRES_USER") (eq $key "FIREMUD_POSTGRES_DATABASE") (eq $key "FIREMUD_POSTGRES_USERNAME") (eq $key "SPRING_PROFILES_ACTIVE") (eq $key "FIREMUD_DATABASE_ENABLED") (eq $key "SERVICE_SCHEMA") (eq $key "FIREMUD_POSTGRES_SCHEMA")}}{{println .}}{{else if or (eq $key "SPRING_APPLICATION_JSON") (eq $key "SPRING_CONFIG_LOCATION") (eq $key "SPRING_CONFIG_ADDITIONAL_LOCATION") (eq $key "SPRING_CONFIG_IMPORT") (eq $key "SPRING_CONFIG_NAME") (eq $key "SPRING_PROFILES_INCLUDE") (and (ge (len $key) 22) (eq (slice $key 0 22) "SPRING_PROFILES_GROUP_")) (and (ge (len $key) 18) (eq (slice $key 0 18) "SPRING_DATASOURCE_")) (eq $key "SPRING_FLYWAY_URL") (eq $key "SPRING_FLYWAY_USER") (eq $key "JAVA_TOOL_OPTIONS") (eq $key "JDK_JAVA_OPTIONS") (eq $key "_JAVA_OPTIONS") (eq $key "JAVA_OPTS")}}{{println "unsupported-override"}}{{end}}{{end}}' \
+    "$COMPOSE_CONTAINER" 2>/dev/null)" || {
+      compose_target_refusal "existing service routing unreadable"
+      return 1
+    }
+  if [[ "$entrypoint" != standard || -n "$mounts" ]]; then
+    compose_target_refusal "existing service has an unsupported launch or configuration mount"
+    return 1
+  fi
+  local -a declared=()
+  while IFS= read -r line; do
+    case "$line" in
+      FIREMUD_POSTGRES_DATABASE=*) effective_database="${line#*=}"; database_entries=$((database_entries + 1)) ;;
+      FIREMUD_POSTGRES_USERNAME=*) effective_user="${line#*=}"; user_entries=$((user_entries + 1)) ;;
+      SPRING_PROFILES_ACTIVE=dev | SPRING_PROFILES_ACTIVE=local-fixture)
+        profile_entries=$((profile_entries + 1)) ;;
+      FIREMUD_DATABASE_ENABLED=true) enabled_entries=$((enabled_entries + 1)) ;;
+      SERVICE_SCHEMA=*) declared_schema="${line#*=}"; schema_entries=$((schema_entries + 1)) ;;
+      FIREMUD_POSTGRES_SCHEMA=*) effective_schema="${line#*=}"; override_schema_entries=$((override_schema_entries + 1)) ;;
+      FIREMUD_POSTGRES_HOST=* | FIREMUD_POSTGRES_PORT=* | FIREMUD_POSTGRES_DB=* | FIREMUD_POSTGRES_USER=*)
+        declared+=("$line") ;;
+      *) compose_target_refusal "existing service configuration is unsupported or ambiguous"; return 1 ;;
+    esac
+  done <<<"$routing"
+  if [[ "$override_schema_entries" -eq 0 ]]; then effective_schema="$declared_schema"; fi
+  routing="$(printf '%s\n' "${declared[@]}" | LC_ALL=C sort)"
+  expected="$(printf '%s\n' "FIREMUD_POSTGRES_HOST=postgres" "FIREMUD_POSTGRES_PORT=5432" \
+    "FIREMUD_POSTGRES_DB=$FIREMUD_POSTGRES_DB" "FIREMUD_POSTGRES_USER=$FIREMUD_POSTGRES_USER" | LC_ALL=C sort)"
+  if [[ "$routing" != "$expected" || "$effective_database" != "$FIREMUD_POSTGRES_DB" \
+    || "$effective_user" != "$FIREMUD_POSTGRES_USER" || "$effective_schema" != "$SERVICE_SCHEMA_NAME_VALUE" ]] \
+    || ((database_entries > 1 || user_entries > 1 || profile_entries > 1 || enabled_entries > 1 || schema_entries > 1 || override_schema_entries > 1)) \
+    || ! database_ip="$(docker --context "$COMPOSE_TARGET_CONTEXT" inspect --type container \
+      --format '{{range .NetworkSettings.Networks}}{{println .IPAddress .GlobalIPv6Address}}{{end}}' \
+      "$COMPOSE_TARGET_CONTAINER" 2>/dev/null)" \
+    || [[ ! "$database_ip" =~ ^([0-9]{1,3}[.]){3}[0-9]{1,3}[[:blank:]]*$ ]]; then
+    compose_target_refusal "existing service database routing or selected database address ambiguous"
+    return 1
+  fi
+  database_ip="${database_ip%%[[:blank:]]*}"
+  if [[ "$running" == true ]]; then
+    addresses="$(docker --context "$COMPOSE_TARGET_CONTEXT" exec "$COMPOSE_CONTAINER" \
+      getent ahosts postgres </dev/null 2>/dev/null | awk '{print $1}' | LC_ALL=C sort -u)" || {
+        compose_target_refusal "existing service database address unreadable"
+        return 1
+      }
+    if [[ "$addresses" != "$database_ip" ]]; then
+      compose_target_refusal "existing service database address does not match the selected container"
+      return 1
+    fi
+    COMPOSE_SERVICE_DATABASE_IP="$database_ip"
+  elif [[ "$database_ip" != "$COMPOSE_SERVICE_DATABASE_IP" ]]; then
+    compose_target_refusal "selected database address changed while the service was stopped"
+    return 1
+  fi
 }
 
-if [[ "$SERVICE" == "account-service" ]]; then
-  with_closed_compose_postgres reset_owned_tables
-else
-  reset_owned_tables
-fi
+# The lock must cover service startup/stop, database closure and loading,
+# schema repair and the final service restart, even for non-Account resets.
+reset_service_db() {
+  qualify_compose_postgres_target || return
+  WAS_RUNNING=0
+  if ! COMPOSE_CONTAINER="$(compose_project ps -q "$COMPOSE_SERVICE")"; then
+    echo "Can't check whether $COMPOSE_SERVICE is running, so nothing was changed" >&2
+    exit 1
+  fi
+  if [[ -n "$COMPOSE_CONTAINER" ]]; then
+    verify_open_compose_postgres same || return
+    verify_reset_service_container true || return
+    WAS_RUNNING=1
+    COMPOSE_OPERATION_MUTATED=1
+    docker --context "$COMPOSE_TARGET_CONTEXT" stop "$COMPOSE_CONTAINER" >/dev/null
+  fi
 
-"$GRADLEW" --no-configuration-cache ":$PROJECT:flywayMigrate"
+  SQL="CREATE SCHEMA IF NOT EXISTS $(quote_identifier "$SERVICE_SCHEMA_NAME_VALUE");"
+  SQL+=$'\n'"DROP TABLE IF EXISTS $(quote_identifier "$QUALIFIED_HISTORY_TABLE") CASCADE;"
+  for table in "${QUALIFIED_OWNED_TABLES[@]}"; do
+    SQL+=$'\n'"DROP TABLE IF EXISTS $(quote_identifier "$table") CASCADE;"
+  done
 
-if [[ "$WAS_RUNNING" -eq 1 ]]; then
-  docker compose "${COMPOSE_FILES[@]}" up -d --no-deps "$COMPOSE_SERVICE" >/dev/null
-fi
+  reset_owned_tables() {
+    COMPOSE_OPERATION_MUTATED=1
+    compose_postgres_database "$FIREMUD_POSTGRES_DB" psql \
+      -v ON_ERROR_STOP=1 -c "$SQL" >/dev/null
+  }
 
-echo "Reset complete for $SERVICE"
+  if [[ "$SERVICE" == "account-service" ]]; then
+    _with_closed_compose_postgres_locked reset_owned_tables
+  else
+    verify_open_compose_postgres same || return
+    reset_owned_tables
+  fi
+
+  verify_open_compose_postgres same || return
+  "$GRADLEW" --no-configuration-cache ":$PROJECT:flywayMigrate"
+  verify_open_compose_postgres same || return
+
+  if [[ "$WAS_RUNNING" -eq 1 ]]; then
+    verify_reset_service_container false || return
+    docker --context "$COMPOSE_TARGET_CONTEXT" start "$COMPOSE_CONTAINER" >/dev/null
+    verify_reset_service_container true || return
+  fi
+
+  echo "Reset complete for $SERVICE"
+}
+
+with_compose_postgres_lock reset_service_db
