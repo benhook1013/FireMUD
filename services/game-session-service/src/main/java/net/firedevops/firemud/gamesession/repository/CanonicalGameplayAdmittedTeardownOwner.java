@@ -91,14 +91,14 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       if (work == null)
         throw new IllegalStateException("Recovered FINAL has no retained admission");
     }
-    Outcome outcome = release(work);
+    Outcome outcome = release(work, true);
     if (outcome == Outcome.ENDED && teardowns.claimReceipt(transitionId)) {
       deliver(required(transitionId));
     }
     return outcome;
   }
 
-  private Outcome release(Work work) {
+  private Outcome release(Work work, boolean foreground) {
     UUID transitionId = work.transitionId();
     if (work.logoutId() == null) {
       // One admission has one logout identity, so concurrent LOGOUT, close and expiry agree.
@@ -122,11 +122,14 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
     if (work.state() == State.SETTLING) {
       physical.retireRegionBinding(work);
       physical.retireAccountMember(work);
-      CanonicalGameplayIssuerPartitionBusyException.whileBusy(() -> {
-        var release = releases.prepareOrResume(transitionId);
-        releases.completeWithReadback(release, releaseRedis.releaseAndRead(release));
-      });
-      CanonicalGameplayIssuerPartitionBusyException.whileBusy(
+      issuerStep(
+          foreground,
+          () -> {
+            var release = releases.prepareOrResume(transitionId);
+            releases.completeWithReadback(release, releaseRedis.releaseAndRead(release));
+          });
+      issuerStep(
+          foreground,
           () -> retirementRedis.retireAndRead(retirements.prepareOrResume(transitionId)));
       teardowns.complete(work);
       work = required(transitionId);
@@ -134,6 +137,15 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
     return work.state() == State.TERMINAL || work.state() == State.RETIRED
         ? Outcome.ENDED
         : Outcome.CLOSING;
+  }
+
+  /** A sweep must leave busy work for the next pass rather than delay other admissions. */
+  private static void issuerStep(boolean foreground, Runnable step) {
+    if (foreground) {
+      CanonicalGameplayIssuerPartitionBusyException.whileBusy(step);
+    } else {
+      step.run();
+    }
   }
 
   /**
@@ -175,7 +187,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       }
       case RELEASE -> {
         Work work = teardowns.read(transitionId);
-        yield work != null && release(work) == Outcome.ENDED;
+        yield work != null && release(work, false) == Outcome.ENDED;
       }
       case RECEIPT -> deliver(required(transitionId));
     };
