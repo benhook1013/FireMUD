@@ -88,7 +88,7 @@ class AccountControllerTest {
     AccountDto response =
         new AccountDto(
             "4cae05e8-7a6b-4b14-9d44-665e3eec450b", "demo", "demo@example.com", "player", true);
-    when(accountService.createAccount(request)).thenReturn(response);
+    when(accountService.createAccountWithBoundedLockWait(request)).thenReturn(response);
 
     mockMvc
         .perform(
@@ -122,7 +122,7 @@ class AccountControllerTest {
 
     if (open) {
       controller.createAccount(request);
-      verify(accountService).createAccount(request);
+      verify(accountService).createAccountWithBoundedLockWait(request);
     } else {
       assertThatThrownBy(() -> controller.createAccount(request))
           .isInstanceOfSatisfying(
@@ -135,7 +135,7 @@ class AccountControllerTest {
   @Test
   void createAccountConflictUsesCanonicalEnvelope() throws Exception {
     CreateAccountRequest request = new CreateAccountRequest("demo", "demo@example.com", "password");
-    when(accountService.createAccount(request))
+    when(accountService.createAccountWithBoundedLockWait(request))
         .thenThrow(new AccountAlreadyExistsException(new RuntimeException("duplicate")));
 
     mockMvc

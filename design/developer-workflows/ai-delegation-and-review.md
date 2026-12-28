@@ -33,6 +33,7 @@ The orchestrator may lift part of that block for a specific task by naming the e
 
 ## Integrating Delegated Work
 
+- The orchestrator verifies subagent claims itself: it inspects the returned diff against the assigned scope and governing docs, checks interactions with concurrent changes, and rejects unrequested edits. Passing validation is not a substitute for reading the diff.
 - A handoff reports changed files, the named checks and their results (or not applicable or deferred), assumptions, and open concerns. A bare "done" is not a handoff.
 - At the end of a substantial round, report in one line which models and tiers were used for which roles, any substitution or reuse, and why capacity was left unused if substantial work remained.
 

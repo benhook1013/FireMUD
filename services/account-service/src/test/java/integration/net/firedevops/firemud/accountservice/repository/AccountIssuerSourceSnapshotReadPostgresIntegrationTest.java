@@ -9,6 +9,7 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.net.URI;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -443,6 +444,14 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
             .containsEntry("cancelSignalTimeout", "1")
             .containsEntry("connectTimeout", "3")
             .containsEntry("socketTimeout", "6");
+        // Start the data-socket deadline only after all the intended reader connections can
+        // be borrowed. Cold pool creation competes with the five-second operation deadline
+        // and could expire a reader before its chosen SQL ever reaches the relay.
+        warmReadConnections(pool, readers);
+        assertThat(stats.getTotalConnections()).isEqualTo(readers);
+        assertThat(stats.getIdleConnections()).isEqualTo(readers);
+        assertThat(stats.getActiveConnections()).isZero();
+        assertThat(relay.remainingStalls()).isEqualTo(readers);
         var results = new ArrayList<Future<Duration>>();
         for (int i = 0; i < readers; i++) {
           results.add(
@@ -454,7 +463,11 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
                 return Duration.ofNanos(System.nanoTime() - start);
               }));
         }
-        assertThat(relay.awaitStalls()).as(command).isTrue();
+        assertThat(relay.awaitStalls())
+            .as(
+                "%s: %d of %d expected reply stalls not observed",
+                command, relay.remainingStalls(), readers)
+            .isTrue();
         long stalledAt = System.nanoTime();
         assertThat(stats.getActiveConnections()).isEqualTo(readers);
         assertThat(slots.availablePermits()).isEqualTo(4 - readers);
@@ -493,6 +506,17 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
       assertThat(main.getDataSourceProperties())
           .containsEntry("socketTimeout", "60")
           .doesNotContainKey("cancelSignalTimeout");
+    }
+  }
+
+  private static void warmReadConnections(HikariDataSource pool, int remaining)
+      throws SQLException {
+    if (remaining == 0) return;
+    // Retain each loan until the last connection has been opened; borrowing and closing
+    // sequentially would only warm the same one. Every loan is closed before issuing reads.
+    try (var connection = pool.getConnection()) {
+      assertThat(connection.isValid(1)).isTrue();
+      warmReadConnections(pool, remaining - 1);
     }
   }
 

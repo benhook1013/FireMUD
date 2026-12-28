@@ -123,6 +123,10 @@ final class OrdinaryFirstWalkTelnet {
     ash.sendLine("DROP CLOAK");
     ash.readLineContaining("You drop a wool cloak.");
     bryn.reads("Ash drops a wool cloak.");
+    ash.sendLine("MOVE EAST");
+    ash.readLineContaining("You move east.");
+    ash.readLineContaining("Room: Selected destination");
+    bryn.reads("Ash leaves east.");
     var lines = ash.responses();
     Files.write(
         Files.createDirectories(Path.of("build/reports/launched-things-walk"))
