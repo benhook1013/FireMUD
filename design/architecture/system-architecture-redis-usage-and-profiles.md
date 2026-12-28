@@ -42,7 +42,7 @@ Scope-key convention: `{tenantRegionTag}` is the canonical opaque tag for the co
 
 - **Coordination Redis**
   - Responsibilities:
-    - Tick queues, locks, timers, and executor leases.
+    - Timers and executor leases. Only the Redis staging executor uses tick queues and entity locks. See [regional command storage](./system-architecture-redis.md#regional-command-storage).
     - Gameplay session liveness, binding, and rebind coordination. Durable semantic reconnect context remains Game Session-owned persistence under [ADR 0134](./decisions/adr-0134-bounded-durable-semantic-reconnect-context.md) and [Input, Output, and Presentation](./system-architecture-input-output-and-presentation.md#canonical-resume-context-model); Redis gameplay session state is not that context.
     - Retry metadata and conflict tracking.
     - Automation coordination structures that participate in tick timelines under Automation & Scripting ownership and Game Session enqueue contracts.

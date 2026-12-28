@@ -407,6 +407,8 @@ On 2026-12-26 the human product and architecture owner chose "Approve all five" 
 
 The same answer approved two game choices that change no decision record: four ticks a second to start, and a `LOOK` that does not use the player's turn.
 
+[Proposed ADR 0191](../../architecture/decisions/adr-0191-regional-command-execution.md) collects the regional queue, tick and MOVE amendments for review. The 26 December decision applies to the records named above. Review of the new record is pending.
+
 ### Allocation Notes
 
 - `EDGE-06` and `MS-GW-DYNAMIC-ROUTES` describe the same dynamic-route boundary but remain separate authoritative keys and must be reviewed together.

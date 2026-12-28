@@ -25,6 +25,8 @@ This file provides a **condensed overview and anchor headings** so other docs ca
 
 ## Implementation Notes
 
+For the [regional command path](#proposed-regional-command-contract), PostgreSQL holds the waiting commands, the sealed batch and the committed tick. The Redis staging, entity locks, tick metadata and cleanup rules below apply only to the executor that stages in Redis. The regional owner still needs the Redis lease and the durable executor fence.
+
 The target-state tick architecture in this document is intentionally broader than the current live runtime boundary.
 
 Current live substrate to keep in mind while reading:
@@ -241,7 +243,9 @@ Consumers that persist offsets must key stable consumer identity by `(tenantId, 
 
 ### Tick Commit Definition (Heartbeat Watermark)
 
-FireMUD uses two explicit tick boundaries for `<tenantId, gameInstanceId, regionId, regionEpoch, tickId>`:
+On the [regional path](#planning-sealing-and-finishing), the only completion gate for tick N+1 is `durable_committed` for N. A work tick commits the batch, results and watermark together in PostgreSQL. A [genuinely idle tick](#choosing-work-and-advancing-idle-ticks) commits the fenced watermark without a batch. Publish the heartbeat after either commit. An open batch blocks the next tick until the owner finishes it.
+
+The Redis staging executor uses two explicit tick boundaries for `<tenantId, gameInstanceId, regionId, regionEpoch, tickId>`:
 
 - **`durable_committed`** (authoritative commit boundary):
   - The current-epoch commit predicate: terminal (`APPLIED` or `ABANDONED`) evidence is required, where the evidence policy permits terminalization, for every eligible ledger row in that tick's complete expected current-epoch participant set. Required-versus-optional classification affects command-result aggregation, not tick commit. Inconclusive old-epoch rows remain non-terminal reconciliation work outside this current-epoch commit predicate; they may still block unsafe next-tick progression, reset-scope convergence, or reopening. There are no remaining `SCHEDULED` ledger rows for that tick's batch.
@@ -260,7 +264,9 @@ If a crash occurs after `durable_committed` but before `coordination_cleared`, r
 
 ### In-Flight Clearance Boundary (Scheduler Behavior)
 
-`coordination_cleared` defines when a tick is no longer considered in flight for scheduler gating:
+Regional execution has no `coordination_cleared` transition. Recovery reads the PostgreSQL watermark and settles any open batch in its original epoch. The owner rechecks the Redis lease after installing its durable fence and before every domain dispatch. Loss of the lease stops work immediately.
+
+Only the Redis staging executor waits for `coordination_cleared` before advancing.
 
 - The region scheduler may treat `<tenantId, gameInstanceId, regionId>` as busy while previous tick coordination state remains uncleared.
 - The scheduler does not start the next tick for a region until the previous tick reaches `coordination_cleared` (or recovery explicitly resolves the stale coordination state).
@@ -535,7 +541,9 @@ See `system-architecture-tick-execution-flows.md` for the detailed algorithm, in
 
 ## Tick Staging and Commit Flow
 
-Tick execution uses a **staging/commit pattern**:
+[Regional commands](#planning-sealing-and-finishing) seal their selected work in PostgreSQL and retain the exact batch through settlement. They create no Redis pending entry.
+
+The Redis staging executor follows these steps.
 
 - Stage: compute intended effects and write them into Redis (`tick:{tenantRegionTag}:pending`) via Lua under the region lease.
 - Commit: call into domain services, which apply changes under the root/participant guard contract; the region-scoped tick timeline `(regionEpoch, tickId)` supplies ordering and fencing context across replays and resets.
@@ -631,7 +639,7 @@ For the complete contract, ledger schema, and endpoint semantics, see `system-ar
 
 ## Tick Execution and Redis Integration
 
-Redis provides:
+For regional commands Redis supplies [lease and wake-up coordination](./system-architecture-redis.md#regional-command-storage). Only the Redis staging executor uses the following structures for command execution.
 
 - Per-entity command queues.
 - Staging keys for tick effects.

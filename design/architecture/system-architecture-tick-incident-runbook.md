@@ -235,6 +235,8 @@ The replay-ledger metrics in this section are target-only supporting evidence an
 
 ## Durable Commit/Coordination Cleanup Divergence
 
+Use this procedure only for ticks staged in Redis. Exclude regional commits from the cleanup comparison. For a stalled regional tick, inspect the [durable watermark and open batch](./system-architecture-tick-failures-and-operations.md#crash-recovery-and-replay).
+
 When this section uses target-only `tick_effects_*` replay-ledger metrics, require an advertised and proved capability with fresh required series. If unavailable, stale, or unproved, treat them as `unknown` and use authoritative durable ledger/runtime evidence and structured logs.
 
 ### Detect (durable commit/coordination cleanup divergence)
