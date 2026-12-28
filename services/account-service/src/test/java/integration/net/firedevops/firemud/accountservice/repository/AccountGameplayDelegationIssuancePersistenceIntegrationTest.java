@@ -86,6 +86,7 @@ import net.firedevops.firemud.accountservice.repository.AccountGameplayTokenIden
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.repository.AccountSecurityStateOperationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountSecurityStateOperationRepository.Capture;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Transport;
 import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider;
@@ -494,18 +495,26 @@ class AccountGameplayDelegationIssuancePersistenceIntegrationTest {
         CountDownLatch bothPermits = new CountDownLatch(2);
         var availableFirst =
             executor.submit(() ->
-                limits.bounded(() -> {
-                  bothPermits.countDown();
-                  awaitLatch(bothPermits, "recover both sign-in permits");
-                  return true;
-                }));
+                limits.signIn(
+                    null,
+                    Transport.HTTP,
+                    "other@example.test",
+                    () -> {
+                      bothPermits.countDown();
+                      awaitLatch(bothPermits, "recover both sign-in permits");
+                      return true;
+                    }));
         var availableSecond =
             executor.submit(() ->
-                limits.bounded(() -> {
-                  bothPermits.countDown();
-                  awaitLatch(bothPermits, "recover both sign-in permits");
-                  return true;
-                }));
+                limits.signIn(
+                    null,
+                    Transport.HTTP,
+                    "other@example.test",
+                    () -> {
+                      bothPermits.countDown();
+                      awaitLatch(bothPermits, "recover both sign-in permits");
+                      return true;
+                    }));
         assertThat(availableFirst.get(5, TimeUnit.SECONDS)).isTrue();
         assertThat(availableSecond.get(5, TimeUnit.SECONDS)).isTrue();
 

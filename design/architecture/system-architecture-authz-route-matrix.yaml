@@ -1359,10 +1359,12 @@ routes:
     cookie_absence_outcome: idempotent_success
     account_prerequisite: exact_token_tombstone_and_issuance_token_identity_fence_committed
     implementation_status:
-      browser_first_walk: cookie_revoke_after_account_pending_fence
-      completion: account_proves_no_unexpired_associated_connect_tokens
+      browser_first_walk: cookie_revoke_normally_after_account_pending_fence
+      completion: normal_path_account_proves_no_unexpired_associated_connect_tokens_and_cookie_revoke_succeeds
       known_drift:
         - gateway_checks_origin_and_connect_request_id_without_account_fence_readback
+        - pre_attempt_sign_in_expiry_cookie_revoke_without_account_fence_then_conservative_expiry_wait
+        - account_401_cookie_revoke_attempt_does_not_confirm_logout
     deny_marker: bounded_when_token_present
     caller_readable_token_accepted: false
     edge_consumer: spring_cloud_gateway_http
