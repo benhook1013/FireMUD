@@ -116,6 +116,7 @@ import net.firedevops.firemud.accountservice.service.AccountPublicBootstrapWorld
 import net.firedevops.firemud.accountservice.service.AccountService;
 import net.firedevops.firemud.accountservice.service.EmailService;
 import net.firedevops.firemud.accountservice.service.NotificationService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AccountAlreadyExistsException;
 import net.firedevops.firemud.accountservice.service.exception.AccountLifecycleException;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
@@ -2390,25 +2391,47 @@ public class AccountServiceImpl implements AccountService {
   @Override
   @Timed(value = "account.complete_password_reset")
   public void completePasswordReset(CompletePasswordResetRequest request) {
-    completePasswordReset(request, false);
+    String tokenHash = passwordResetTokenHash(request);
+    finishPasswordReset(request, tokenHash, hashPassword(request.newPassword()), false);
   }
 
   @Override
   @Timed(value = "account.complete_password_reset")
-  public void completePasswordResetWithBoundedLockWait(CompletePasswordResetRequest request) {
-    completePasswordReset(request, true);
+  public void completePublicPasswordReset(
+      CompletePasswordResetRequest request, AccountPlayerSignInLimits signInLimits) {
+    String tokenHash = passwordResetTokenHash(request);
+    boolean needsNewHash =
+        switch (passwordResetTokenRepository.passwordWork(request.token(), tokenHash)) {
+          case HASH -> true;
+          case VERIFY -> false;
+          case REJECT -> throw new IllegalArgumentException("Invalid token");
+          case UNAVAILABLE ->
+              throw new AuthenticationException(
+                  AuthenticationErrorCodes.RETRY_LATER, "Authentication must be retried later");
+        };
+    signInLimits.bounded(() -> {
+      // A retry verifies the retained password under the owner lock. Never mint a replacement.
+      String candidate = needsNewHash ? hashPassword(request.newPassword()) : null;
+      finishPasswordReset(request, tokenHash, candidate, true);
+      return null;
+    });
   }
 
-  private void completePasswordReset(
-      CompletePasswordResetRequest request, boolean boundedLockWait) {
+  private String passwordResetTokenHash(CompletePasswordResetRequest request) {
     if (request == null
         || request.token() == null
         || request.token().isBlank()
         || request.newPassword() == null) {
       throw new IllegalArgumentException("Password-reset token and new password are required");
     }
-    String tokenHash = sha256Hex(request.token());
-    String candidatePasswordVerifier = hashPassword(request.newPassword());
+    return sha256Hex(request.token());
+  }
+
+  private void finishPasswordReset(
+      CompletePasswordResetRequest request,
+      String tokenHash,
+      String candidatePasswordVerifier,
+      boolean boundedLockWait) {
     PasswordResetAttempt attempt =
         passwordResetOwnerTransaction.execute(status -> {
           if (boundedLockWait) accountRepository.limitGameplayLoginPreparationLockWait();
@@ -2518,6 +2541,9 @@ public class AccountServiceImpl implements AccountService {
       requireTokenAccountBinding(token, account);
       if (token.getExpiresAt() == null || !token.getExpiresAt().isAfter(LocalDateTime.now())) {
         throw new IllegalArgumentException("Token expired");
+      }
+      if (candidatePasswordVerifier == null) {
+        throw new AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException();
       }
       newPasswordVerifier = candidatePasswordVerifier;
       passwordVerifierDigest = sha256Hex(newPasswordVerifier);
@@ -2730,11 +2756,13 @@ public class AccountServiceImpl implements AccountService {
     requireReceiptAccountBinding(receipt, account);
     String currentVerifier = account.getPasswordHash();
     if (currentVerifier == null || currentVerifier.isBlank()) {
-      throw new IllegalStateException("Password-reset result was superseded");
+      throw new AccountPasswordResetOperationRepository.OperationConflictException(
+          "Password-reset result was superseded");
     }
     String currentVerifierDigest = sha256Hex(currentVerifier);
     if (!constantTimeTextEquals(currentVerifierDigest, receipt.passwordVerifierDigest())) {
-      throw new IllegalStateException("Password-reset result was superseded");
+      throw new AccountPasswordResetOperationRepository.OperationConflictException(
+          "Password-reset result was superseded");
     }
     if (!verifyPassword(request.newPassword(), currentVerifier)) {
       throw new AccountPasswordResetOperationRepository.OperationConflictException(

@@ -1192,7 +1192,7 @@ paths:
         '400':
           description: Invalid token
         '429':
-          description: Too many simultaneous password checks; try again later
+          description: Password reset is temporarily busy. Try again later.
         '503':
           description: Password hashing is unavailable
   /auth/request-email-verification:
