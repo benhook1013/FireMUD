@@ -19,6 +19,7 @@ Core Telnet/TCP Proxy bridging, Proxy-to-Gateway mTLS, PROXY protocol, connectio
 - Human review date: 2026-07-19
 - Human review disposition: Revised
 - Review source: `SEC-03`
+- Human amendment review: 2026-12-28 at 12:39 NZDT, approved by the human product and architecture owner through the project coordinator. [ADR 0190](./adr-0190-mutual-tls-for-internal-telnet-forwarding.md) records the change to internal Telnet edge forwarding. The approval excludes deployment and public plaintext admission.
 
 ## Context
 
@@ -28,15 +29,17 @@ The implemented text-client authentication path accepts a password or verified-e
 
 TCP Proxy can apply TLS to its listener, and a dedicated public Telnet edge may terminate TLS before forwarding through a restricted internal listener. Public plaintext compatibility would therefore preserve access for TLS-incapable clients at the cost of an avoidable account and session exposure.
 
+The original decision located client TLS termination at the public edge and relied on restricted internal forwarding; the decision record gives no separate rationale for forbidding encrypted internal forwarding. Network restriction and an unauthenticated PROXY header cannot prove the edge's identity or the recovered source address, so the approved amendment requires an independently authenticated, encrypted edge-to-proxy hop with source-address binding.
+
 ## Decision
 
 ### Public Transport Boundary
 
 - Every public player-facing Telnet endpoint in hobby/self-hosted, staging, and production environments requires TLS from the client to the public Telnet termination point.
 - Each public endpoint selects exactly one of these mutually exclusive modes:
-  - **Edge termination plus internal PROXY mode** – A dedicated Telnet edge proxy terminates client TLS and forwards plaintext Telnet with a trusted PROXY header to the internal-only `TCP_PROXY_PROXY_PROTOCOL_PORT`. TCP Proxy TLS is disabled on that listener.
+  - **Edge termination plus authenticated internal PROXY mode** – A dedicated Telnet edge terminates the player's public TLS, then reaches the restricted, internal-only, loopback-bound `TCP_PROXY_PROXY_PROTOCOL_PORT`. It sends one plaintext PROXY header (version 1 or 2, TCP4 or TCP6), then establishes a separate mutually authenticated TLS hop on the same connection before sending Telnet data. TCP Proxy TLS is enabled for this internal hop. The edge validates TCP Proxy's server certificate; TCP Proxy requires a client certificate issued by the configured edge CA whose sole URI SAN is the exact configured edge identity. The authenticated handshake must also bind the header's canonical source address to the first lowercase hexadecimal IP label of a single SNI hostname. Until both checks succeed, the header is untrusted: no Telnet decoding, per-client admission, address-based limits, or downstream source identity promotion may use it. Invalid, missing, unsupported, timed-out, unauthenticated or mismatched openings are refused without plaintext or peer-address fallback.
   - **Direct TCP Proxy TLS mode** – The client connects to a TCP Proxy TLS listener with `TCP_PROXY_TLS_ENABLED=true`, and TCP Proxy presents the Telnet certificate and terminates TLS. No preceding TLS-terminating edge or PROXY header is used on that path; the listener observes the TCP peer address.
-- Never combine edge TLS termination with TCP Proxy TLS on the same endpoint, and never expose the raw or PROXY-protocol listeners publicly.
+- Never combine the two public ingress modes on one endpoint. Edge-mode internal mTLS is required, not a second public termination mode; the direct TCP Proxy listener remains unbound or private. Never expose the raw or PROXY-protocol listeners publicly.
 - The TCP Proxy raw listener is never exposed directly to the public Internet in a player-facing environment.
 - Plaintext Telnet remains supported for local development, automated protocol proof, and explicitly private-network use. Those paths do not qualify as player-facing production evidence and retain the pre-login plaintext warning when real credentials could be entered.
 - TLS-incapable clients cannot connect directly to a supported public FireMUD deployment. A user may employ a trusted local TLS wrapper, but FireMUD does not weaken the server boundary to accommodate that client.
@@ -77,8 +80,8 @@ This avoids sending a durable password and can preserve more TLS-incapable clien
 ## Implementation and Proof Obligations
 
 - Ensure player-facing manifests expose only a TLS-protected public Telnet port and keep raw/PROXY-protocol listeners internal-only.
-- Select and record one public TLS mode per endpoint; reject configurations that enable both edge termination and TCP Proxy TLS for the same path.
-- For edge termination plus internal PROXY, prove a source allowlist and Kubernetes `NetworkPolicy` (or an equivalent authenticated edge channel) restrict the listener to the expected edge, prove that edge forwards the expected PROXY version/header, and prove malformed, missing, or untrusted headers fail closed. PROXY framing is not sender authentication. For direct TCP Proxy TLS, prove the TCP Proxy certificate/handshake and peer-address behavior without a PROXY header.
+- Select and record one public TLS mode per endpoint; reject configurations that expose both public modes or omit the authenticated internal TLS hop in edge mode.
+- For edge termination plus internal PROXY, prove restricted internal listener access, edge-to-proxy mutual TLS with exact configured identity and server-certificate validation, PROXY header and authenticated SNI source agreement (IPv4 and IPv6), and bounded unauthenticated opening time. Prove invalid or missing headers, TLS failure, unauthorized certificates and address mismatch fail closed. Prove edge trust-material rotation and refusal of new traffic while configured TLS material is unhealthy. PROXY framing and network restriction alone are not sender authentication. For direct TCP Proxy TLS, prove TCP Proxy certificate/handshake and peer-address behavior without a PROXY header.
 - In either mode, prove TCP Proxy establishes the internal Proxy -> Gateway WebSocket mTLS bridge and preserves the same `LOGIN -> PLAY -> LOOK` protocol flow as browser gameplay.
 - Prove the public endpoint completes a valid TLS handshake, presents the expected certificate chain, rejects plaintext, and reaches `LOGIN -> PLAY -> LOOK` through the canonical bridge.
 - Keep local and private raw-Telnet tests distinct from player-facing transport evidence.

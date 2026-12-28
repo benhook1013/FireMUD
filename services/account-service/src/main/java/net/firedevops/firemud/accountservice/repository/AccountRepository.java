@@ -58,6 +58,22 @@ public class AccountRepository {
         dsl.selectFrom(ACCOUNTS).where(ACCOUNTS.ID.eq(id)).fetchOne(this::toEntity));
   }
 
+  /**
+   * Bounds lock waits in a password-work transaction while the caller holds a password-check
+   * permit.
+   */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public void limitGameplayLoginPreparationLockWait() {
+    requireWritableOwnerTransaction();
+    // Keep any stricter existing timeout. PostgreSQL discards this local setting at transaction
+    // end.
+    dsl.fetchSingle(
+        "SELECT set_config('lock_timeout',"
+            + " CASE WHEN setting::bigint = 0 THEN '750ms'"
+            + " ELSE LEAST(setting::bigint, 750)::text || 'ms' END, true)"
+            + " FROM pg_catalog.pg_settings WHERE name = 'lock_timeout' AND unit = 'ms'");
+  }
+
   /** Locks one exact persisted Account row before an owner-local authority mutation. */
   @Transactional(propagation = Propagation.MANDATORY)
   public Optional<Account> findByIdForUpdate(Long id) {

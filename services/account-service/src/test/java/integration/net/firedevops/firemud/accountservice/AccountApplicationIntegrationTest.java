@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -33,6 +34,7 @@ import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObs
 import net.firedevops.firemud.accountservice.config.AccountTokenProperties;
 import net.firedevops.firemud.accountservice.dto.AccountJoinDigest;
 import net.firedevops.firemud.accountservice.dto.AccountSecurityStateMutationRequest;
+import net.firedevops.firemud.accountservice.dto.CompletePasswordResetRequest;
 import net.firedevops.firemud.accountservice.dto.CreateAccountRequest;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementSnapshot;
@@ -72,6 +74,7 @@ import net.firedevops.firemud.accountservice.service.AccountMembershipAuthorityE
 import net.firedevops.firemud.accountservice.service.AccountPublicBootstrapEntitlementOwner;
 import net.firedevops.firemud.accountservice.service.AccountPublicBootstrapWorldsOwner;
 import net.firedevops.firemud.accountservice.service.AccountService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.session.AccountPlayerBootstrapCallerVerifier;
@@ -152,6 +155,7 @@ class AccountApplicationIntegrationTest {
   @Autowired private JwtUtil jwtUtil;
   @Autowired private DSLContext dsl;
   @Autowired private AccountService accountService;
+  @Autowired private AccountPlayerSignInLimits signInLimits;
   @Autowired private AccountServiceImpl canonicalFacade;
   @Autowired private SessionService realAccountSessions;
   @Autowired private HttpAuthProperties httpAuthProperties;
@@ -2327,6 +2331,335 @@ class AccountApplicationIntegrationTest {
     assertThat(tenantExport.account().id()).isEqualTo(responseAccountUuid);
     assertThat(tenantExport.tenantId()).isEqualTo(999L);
     assertThat(tenantExport.profile()).isNull();
+  }
+
+  @Test
+  void webSignInLockContentionReleasesBothPasswordPermitsBeforeAccountUnlock() throws Exception {
+    String suffix = UUID.randomUUID().toString().substring(0, 8);
+    String blocked = "held-auth-" + suffix;
+    String unrelatedLogin = "free-login-" + suffix;
+    String unrelatedBootstrap = "free-boot-" + suffix;
+    for (String name : List.of(blocked, unrelatedLogin, unrelatedBootstrap)) {
+      accountService.createAccount(
+          new CreateAccountRequest(name, name + "@example.com", "password123"));
+    }
+    Long accountId =
+        dsl.fetchSingle("SELECT id FROM accounts WHERE username=?", blocked).get(0, Long.class);
+    assertThat(accountId).isNotNull();
+    try (var holder = dataSource.getConnection()) {
+      holder.setAutoCommit(false);
+      try {
+        int holderPid;
+        try (var query = holder.createStatement();
+            var pid = query.executeQuery("SELECT pg_backend_pid()")) {
+          assertThat(pid.next()).isTrue();
+          holderPid = pid.getInt(1);
+        }
+        try (var lock = holder.prepareStatement("SELECT pg_advisory_xact_lock(?)")) {
+          lock.setLong(1, accountId);
+          lock.execute();
+        }
+
+        var login =
+            HTTP_CLIENT.sendAsync(
+                webSignInRequest(blocked, false), HttpResponse.BodyHandlers.ofString());
+        var bootstrap =
+            HTTP_CLIENT.sendAsync(
+                webSignInRequest(blocked, true), HttpResponse.BodyHandlers.ofString());
+        // Prove a real wait on this holder, not merely a generic limiter refusal or fast HTTP
+        // error.
+        long observeUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        boolean observed = false;
+        while (System.nanoTime() < observeUntil && !(login.isDone() && bootstrap.isDone())) {
+          Long waiting =
+              dsl.fetchSingle(
+                      "SELECT count(*) FROM pg_locks waiting JOIN pg_locks held USING"
+                          + " (locktype,database,classid,objid,objsubid) WHERE held.pid=? AND"
+                          + " held.locktype='advisory' AND held.granted AND NOT waiting.granted",
+                      holderPid)
+                  .get(0, Long.class);
+          if (waiting != null && waiting > 0) {
+            observed = true;
+            break;
+          }
+          Thread.sleep(10);
+        }
+        assertThat(observed).as("web sign-in reaches the held Account advisory lock").isTrue();
+        for (var response :
+            List.of(login.get(4, TimeUnit.SECONDS), bootstrap.get(4, TimeUnit.SECONDS))) {
+          assertThat(response.statusCode()).isEqualTo(429);
+          assertThat(response.body()).contains("\"code\":\"AUTH_RETRY_LATER\"");
+        }
+        // The lock holder is still open. Both routes can use the shared permits on unrelated
+        // accounts.
+        assertConcurrentWebSignInPermits(unrelatedLogin, unrelatedBootstrap);
+      } finally {
+        holder.rollback();
+      }
+    }
+    // The original account can also sign in after its holder releases the lock.
+    assertThat(
+            HTTP_CLIENT
+                .send(webSignInRequest(blocked, false), HttpResponse.BodyHandlers.ofString())
+                .statusCode())
+        .isEqualTo(200);
+    assertThat(
+            HTTP_CLIENT
+                .send(webSignInRequest(blocked, true), HttpResponse.BodyHandlers.ofString())
+                .statusCode())
+        .isEqualTo(200);
+  }
+
+  @Test
+  void webUnknownResetsCannotUseBothSignInPlaces() throws Exception {
+    String player = "reserved-login-" + UUID.randomUUID().toString().substring(0, 8);
+    accountService.createAccount(
+        new CreateAccountRequest(player, player + "@example.com", "password123"));
+    var occupied = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    try (var executor = Executors.newSingleThreadExecutor()) {
+      // Hold the real shared anonymous admission while the incoming HTTP requests race.
+      var admitted =
+          executor.submit(() ->
+              signInLimits.boundedAnonymousPasswordWork(() -> {
+                occupied.countDown();
+                try {
+                  if (!release.await(30, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("anonymous password work holder timed out");
+                  }
+                } catch (InterruptedException interrupted) {
+                  Thread.currentThread().interrupt();
+                  throw new IllegalStateException(interrupted);
+                }
+                return true;
+              }));
+      try {
+        assertThat(occupied.await(10, TimeUnit.SECONDS)).isTrue();
+        var firstReset =
+            HTTP_CLIENT.sendAsync(
+                webPasswordWorkRequest(
+                    "/auth/complete-password-reset",
+                    new CompletePasswordResetRequest(UUID.randomUUID().toString(), "password456")),
+                HttpResponse.BodyHandlers.ofString());
+        var secondReset =
+            HTTP_CLIENT.sendAsync(
+                webPasswordWorkRequest(
+                    "/auth/complete-password-reset",
+                    new CompletePasswordResetRequest(UUID.randomUUID().toString(), "password456")),
+                HttpResponse.BodyHandlers.ofString());
+        var login =
+            HTTP_CLIENT.sendAsync(
+                webSignInRequest(player, false), HttpResponse.BodyHandlers.ofString());
+        // These otherwise well-formed reset requests must refuse before making password work.
+        // A correct login's actual password check still succeeds before the holder releases.
+        for (var response :
+            List.of(firstReset.get(8, TimeUnit.SECONDS), secondReset.get(8, TimeUnit.SECONDS))) {
+          assertThat(response.statusCode()).isEqualTo(429);
+          assertThat(response.body()).contains("\"code\":\"AUTH_RETRY_LATER\"");
+          assertThat(response.headers().firstValue(HttpHeaders.RETRY_AFTER)).contains("2");
+        }
+        assertThat(login.get(8, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+        assertThat(admitted.isDone()).isFalse();
+      } finally {
+        release.countDown();
+      }
+      assertThat(admitted.get(5, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test
+  void webRegistrationAndResetContentionFreesSharedAdmissionWhileOwnersStillHoldLocks()
+      throws Exception {
+    String suffix = UUID.randomUUID().toString().substring(0, 8);
+    String registration = "held-registration-" + suffix;
+    String reset = "held-reset-" + suffix;
+    String freeLogin = "free-login-" + suffix;
+    String freeBootstrap = "free-boot-" + suffix;
+    for (String name : List.of(reset, freeLogin, freeBootstrap)) {
+      accountService.createAccount(
+          new CreateAccountRequest(name, name + "@example.com", "password123"));
+    }
+    accountService.requestPasswordReset(
+        new net.firedevops.firemud.accountservice.dto.PasswordResetRequest(reset + "@example.com"));
+    Long resetId =
+        dsl.fetchSingle("SELECT id FROM accounts WHERE username=?", reset).get(0, Long.class);
+    String token =
+        dsl.fetchSingle("SELECT token FROM password_reset_token WHERE account_id=?", resetId)
+            .get(0, String.class);
+    assertThat(token).isNotBlank();
+
+    var registrationRequest =
+        new CreateAccountRequest(registration, registration + "@example.com", "password123");
+    var registrationPid = new CompletableFuture<Integer>();
+    var releaseRegistration = new CountDownLatch(1);
+    try (var executor = Executors.newSingleThreadExecutor();
+        var resetHolder = dataSource.getConnection()) {
+      var registrationHolder =
+          executor.submit(() -> {
+            try {
+              new TransactionTemplate(transactionManager)
+                  .executeWithoutResult(status -> {
+                    accountService.createAccount(registrationRequest);
+                    registrationPid.complete(
+                        dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                    try {
+                      if (!releaseRegistration.await(30, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("registration holder timed out");
+                      }
+                    } catch (InterruptedException interrupted) {
+                      Thread.currentThread().interrupt();
+                      throw new IllegalStateException(interrupted);
+                    } finally {
+                      status.setRollbackOnly();
+                    }
+                  });
+            } catch (RuntimeException failure) {
+              registrationPid.completeExceptionally(failure);
+              throw failure;
+            }
+          });
+      try {
+        int registrationHolderPid = registrationPid.get(10, TimeUnit.SECONDS);
+        resetHolder.setAutoCommit(false);
+        int resetHolderPid;
+        try (var statement = resetHolder.createStatement();
+            var result = statement.executeQuery("SELECT pg_backend_pid()")) {
+          assertThat(result.next()).isTrue();
+          resetHolderPid = result.getInt(1);
+        }
+        try (var lock =
+            resetHolder.prepareStatement("SELECT id FROM accounts WHERE id=? FOR UPDATE")) {
+          lock.setLong(1, resetId);
+          try (var rows = lock.executeQuery()) {
+            assertThat(rows.next()).isTrue();
+          }
+        }
+        var registerCall =
+            HTTP_CLIENT.sendAsync(
+                webPasswordWorkRequest("/accounts", registrationRequest),
+                HttpResponse.BodyHandlers.ofString());
+        assertWebPasswordWorkWaitsForOwner(registerCall, registrationHolderPid);
+        assertWebPasswordWorkRetry(registerCall);
+
+        // The same anonymous admission is now available while the registration holder is still
+        // locked. Reset must reach its own actual Account row lock rather than being refused by
+        // the shared admission.
+        var resetCall =
+            HTTP_CLIENT.sendAsync(
+                webPasswordWorkRequest(
+                    "/auth/complete-password-reset",
+                    new net.firedevops.firemud.accountservice.dto.CompletePasswordResetRequest(
+                        token, "changed-password")),
+                HttpResponse.BodyHandlers.ofString());
+        assertWebPasswordWorkWaitsForOwner(resetCall, resetHolderPid);
+        assertWebPasswordWorkRetry(resetCall);
+        assertThat(registrationHolder.isDone()).isFalse();
+        // Both permits are available even though neither conflicting transaction has released its
+        // lock.
+        assertConcurrentWebSignInPermits(freeLogin, freeBootstrap);
+        assertThat(
+                dsl.fetchSingle("SELECT count(*) FROM password_reset_token WHERE token=?", token)
+                    .get(0, Long.class))
+            .isEqualTo(1L);
+      } finally {
+        releaseRegistration.countDown();
+        resetHolder.rollback();
+      }
+      registrationHolder.get(5, TimeUnit.SECONDS);
+    }
+    assertThat(
+            dsl.fetchSingle("SELECT count(*) FROM accounts WHERE username=?", registration)
+                .get(0, Long.class))
+        .isZero();
+    assertThat(
+            HTTP_CLIENT
+                .send(webSignInRequest(reset, false), HttpResponse.BodyHandlers.ofString())
+                .statusCode())
+        .isEqualTo(200);
+  }
+
+  private void assertConcurrentWebSignInPermits(String loginName, String bootstrapName)
+      throws Exception {
+    // The lookup happens inside the real admitted HTTP password work. Keep each unrelated request
+    // there until the other has entered too: one leaked permit cannot pass by serving them
+    // serially.
+    var admitted = new CountDownLatch(2);
+    for (String name : List.of(loginName, bootstrapName)) {
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                var account = invocation.callRealMethod();
+                admitted.countDown();
+                if (!admitted.await(5, TimeUnit.SECONDS)) {
+                  throw new IllegalStateException("Both web sign-ins must hold password permits");
+                }
+                return account;
+              })
+          .when(accountRepository)
+          .findByUsername(name);
+    }
+    var login =
+        HTTP_CLIENT.sendAsync(
+            webSignInRequest(loginName, false), HttpResponse.BodyHandlers.ofString());
+    var bootstrap =
+        HTTP_CLIENT.sendAsync(
+            webSignInRequest(bootstrapName, true), HttpResponse.BodyHandlers.ofString());
+    var responses = List.of(login.get(8, TimeUnit.SECONDS), bootstrap.get(8, TimeUnit.SECONDS));
+    assertThat(admitted.getCount()).as("both web sign-ins entered admitted work").isZero();
+    for (var response : responses) {
+      assertThat(response.statusCode()).isEqualTo(200);
+    }
+  }
+
+  private void assertWebPasswordWorkWaitsForOwner(
+      CompletableFuture<HttpResponse<String>> call, int holderPid) throws Exception {
+    // A fast generic throttle refusal does not establish the actual database wait.
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+    boolean sawWait = false;
+    while (System.nanoTime() < deadline && !call.isDone()) {
+      var waiter =
+          dsl.fetchSingle(
+              "SELECT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE"
+                  + " ?=ANY(pg_blocking_pids(a.pid)))",
+              holderPid);
+      if (Boolean.TRUE.equals(waiter.get(0, Boolean.class))) {
+        sawWait = true;
+        break;
+      }
+      Thread.sleep(10);
+    }
+    assertThat(sawWait).as("password work reaches the held database lock").isTrue();
+  }
+
+  private static void assertWebPasswordWorkRetry(CompletableFuture<HttpResponse<String>> call)
+      throws Exception {
+    var response = call.get(4, TimeUnit.SECONDS);
+    assertThat(response.statusCode()).isEqualTo(429);
+    assertThat(response.body()).contains("\"code\":\"AUTH_RETRY_LATER\"");
+  }
+
+  private HttpRequest webPasswordWorkRequest(String path, Object body) {
+    return HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
+        .timeout(Duration.ofSeconds(12))
+        .header(HttpHeaders.CONTENT_TYPE, "application/json")
+        .POST(HttpRequest.BodyPublishers.ofString(jsonMapper.writeValueAsString(body)))
+        .build();
+  }
+
+  private HttpRequest webSignInRequest(String username, boolean bootstrap) {
+    return HttpRequest.newBuilder(
+            URI.create(
+                "http://localhost:"
+                    + port
+                    + (bootstrap ? "/auth/player-bootstrap" : "/auth/login")))
+        .timeout(Duration.ofSeconds(12))
+        .header(HttpHeaders.CONTENT_TYPE, "application/json")
+        .POST(
+            HttpRequest.BodyPublishers.ofString(
+                jsonMapper.writeValueAsString(
+                    bootstrap
+                        ? Map.of("accountIdentifier", username, "secret", "password123")
+                        : Map.of("username", username, "password", "password123"))))
+        .build();
   }
 
   @Test

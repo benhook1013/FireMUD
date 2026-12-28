@@ -5,6 +5,8 @@ import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -15,6 +17,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -31,10 +34,14 @@ import net.firedevops.firemud.accountservice.dto.PasswordResetRequest;
 import net.firedevops.firemud.accountservice.dto.PlayerBootstrapRequest;
 import net.firedevops.firemud.accountservice.dto.PlayerBootstrapResult;
 import net.firedevops.firemud.accountservice.service.AccountService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.config.CommonSecurityAutoConfiguration;
 import net.firedevops.firemud.common.config.CommonSecurityServletAutoConfiguration;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
@@ -46,7 +53,11 @@ import org.yaml.snakeyaml.Yaml;
 import tools.jackson.databind.ObjectMapper;
 
 @WebMvcTest(AuthController.class)
-@Import({CommonSecurityAutoConfiguration.class, CommonSecurityServletAutoConfiguration.class})
+@Import({
+  CommonSecurityAutoConfiguration.class,
+  CommonSecurityServletAutoConfiguration.class,
+  AccountPlayerSignInLimits.class
+})
 class AuthControllerTest {
 
   @Autowired private MockMvc mockMvc;
@@ -206,6 +217,76 @@ class AuthControllerTest {
         .andExpect(jsonPath("$.status").value("SUCCESS"))
         .andExpect(jsonPath("$.data.accountId").value("4cae05e8-7a6b-4b14-9d44-665e3eec450b"))
         .andExpect(jsonPath("$.data.bootstrapToken").value("boot123"));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "AUTH_INVALID_CREDENTIALS, 401",
+    "AUTH_RETRY_LATER, 429",
+    "AUTH_ABUSE_CONTROL_UNAVAILABLE, 503"
+  })
+  void refusedSignInsKeepTheirCodeAndStatus(String code, int status) throws Exception {
+    var denial = new AuthenticationException(code, "Denied");
+    when(accountService.issuePlayerBootstrap("demo", "password")).thenThrow(denial);
+    when(accountService.authenticate("demo", "password")).thenThrow(denial);
+
+    for (var signIn :
+        Map.of(
+                "/auth/player-bootstrap",
+                new PlayerBootstrapRequest("demo", "password"),
+                "/auth/login",
+                new LoginRequest("demo", "password"))
+            .entrySet()) {
+      mockMvc
+          .perform(
+              post(signIn.getKey())
+                  .contentType(MediaType.APPLICATION_JSON)
+                  .content(objectMapper.writeValueAsString(signIn.getValue())))
+          .andExpect(status().is(status))
+          .andExpect(jsonPath("$.error.code").value(code));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void webSignInPostgresLockTimeoutIsRetryable(boolean translated) throws Exception {
+    var cause = new SQLException("fixture lock timeout", "55P03");
+    RuntimeException failure =
+        translated
+            ? new org.springframework.dao.CannotAcquireLockException("fixture", cause)
+            : new org.jooq.exception.DataAccessException("fixture", cause);
+    when(accountService.issuePlayerBootstrap("demo", "password")).thenThrow(failure);
+    when(accountService.authenticate("demo", "password")).thenThrow(failure);
+    for (var signIn :
+        Map.of(
+                "/auth/player-bootstrap",
+                new PlayerBootstrapRequest("demo", "password"),
+                "/auth/login",
+                new LoginRequest("demo", "password"))
+            .entrySet()) {
+      mockMvc
+          .perform(
+              post(signIn.getKey())
+                  .contentType(MediaType.APPLICATION_JSON)
+                  .content(objectMapper.writeValueAsString(signIn.getValue())))
+          .andExpect(status().isTooManyRequests())
+          .andExpect(jsonPath("$.error.code").value("AUTH_RETRY_LATER"))
+          .andExpect(content().string(not(containsString("fixture lock timeout"))));
+    }
+  }
+
+  @Test
+  void webSignInDoesNotClassifyOtherSqlFailuresAsLockContention() {
+    var failure =
+        new org.jooq.exception.DataAccessException("fixture", new SQLException("fixture", "08006"));
+    when(accountService.authenticate("demo", "password")).thenThrow(failure);
+    var controller =
+        new AuthController(accountService, AccountPlayerSignInLimits.concurrencyOnly());
+    assertSame(
+        failure,
+        assertThrows(
+            org.jooq.exception.DataAccessException.class,
+            () -> controller.login(new LoginRequest("demo", "password"))));
   }
 
   @Test

@@ -85,6 +85,9 @@ public final class AccountAsymmetricJwtVerifier {
       Jws<Claims> verified =
           Jwts.parser()
               .verifyWith(key)
+              .zip()
+              .clear()
+              .and()
               .clock(() -> Date.from(clock.instant()))
               .clockSkewSeconds(policy.allowedClockSkewSeconds())
               .build()

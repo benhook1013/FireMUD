@@ -1,10 +1,12 @@
 package net.firedevops.firemud.accountservice.service.session;
 
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.accountservice.dto.CanonicalGameplayLoginRequest;
 import net.firedevops.firemud.accountservice.dto.InitialGameplayLoginResult;
@@ -17,10 +19,13 @@ import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegatio
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.IdempotencyConflictException;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.RecoveredCredential;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCredentialRequestDigestKeySource.CredentialDigestKey;
 import net.firedevops.firemud.common.EmailCanonicalization;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
+import org.jooq.exception.DataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -36,6 +41,25 @@ import org.springframework.transaction.support.TransactionTemplate;
  * The default-inactive runtime composition is outside this source intake.
  */
 public final class AccountGameplayCanonicalLoginOwner {
+  /** A retained LOGIN that stopped being current must not check a password past the limits. */
+  private static final CredentialVerifier REPLAY_ONLY =
+      new CredentialVerifier() {
+        @Override
+        public void verifyAbsentAccountCredential(String presentedCredential) {
+          throw unavailable();
+        }
+
+        @Override
+        public CredentialVerification verify(Account account, String presentedCredential) {
+          throw unavailable();
+        }
+
+        @Override
+        public void consumeOneTimeCredential(Account account, CredentialVerification verification) {
+          throw unavailable();
+        }
+      };
+
   private static final UUID DECOY_ACCOUNT_ID =
       UUID.fromString("03640e49-b334-4c03-8e4f-685bfd17ce17");
   private final AccountRepository accounts;
@@ -44,6 +68,7 @@ public final class AccountGameplayCanonicalLoginOwner {
   private final AccountGameplayDelegationIssuanceCommitService commitOwner;
   private final AccountGameplayDelegationResponseRecoveryOwner responseOwner;
   private final TransactionTemplate accountTransaction;
+  private final AccountPlayerSignInLimits signInLimits;
   private final Clock clock;
 
   public AccountGameplayCanonicalLoginOwner(
@@ -53,6 +78,7 @@ public final class AccountGameplayCanonicalLoginOwner {
       AccountGameplayDelegationIssuanceCommitService commitOwner,
       AccountGameplayDelegationResponseRecoveryOwner responseOwner,
       PlatformTransactionManager transactionManager,
+      AccountPlayerSignInLimits signInLimits,
       Clock clock) {
     this.accounts = Objects.requireNonNull(accounts, "Account repository is required");
     this.issuance = Objects.requireNonNull(issuance, "Account issuance owner is required");
@@ -63,6 +89,7 @@ public final class AccountGameplayCanonicalLoginOwner {
     this.accountTransaction =
         new TransactionTemplate(
             Objects.requireNonNull(transactionManager, "Account transaction manager is required"));
+    this.signInLimits = Objects.requireNonNull(signInLimits, "Sign-in limits are required");
     this.clock = Objects.requireNonNull(clock, "Clock is required");
   }
 
@@ -78,14 +105,21 @@ public final class AccountGameplayCanonicalLoginOwner {
     if (TransactionSynchronizationManager.isActualTransactionActive()) throw unavailable();
 
     String normalizedEmail = EmailCanonicalization.normalize(request.email());
+    boolean checksPassword =
+        credentialVerifier.checksPassword()
+            && Boolean.TRUE.equals(
+                accountTransaction.execute(status ->
+                    issuance.readCurrentGameplayLoginReplay(request.requestId()).isEmpty()));
     LoginPreparation preparation =
-        accountTransaction.execute(status ->
-            prepareOrReplay(
-                request, normalizedEmail, verifiedGameSessionWorkload, credentialVerifier));
-    if (preparation == null) throw unavailable();
-    if (preparation.authenticationFailure() != null) {
-      throw preparation.authenticationFailure();
-    }
+        checksPassword
+            ? preparePasswordWithLimits(
+                request, normalizedEmail, verifiedGameSessionWorkload, credentialVerifier)
+            : prepareInTransaction(
+                request,
+                normalizedEmail,
+                verifiedGameSessionWorkload,
+                credentialVerifier.checksPassword() ? REPLAY_ONLY : credentialVerifier,
+                false);
     UUID accountId = preparation.accountId();
     if (accountId == null) throw unavailable();
 
@@ -98,6 +132,78 @@ public final class AccountGameplayCanonicalLoginOwner {
             accountId,
             new CallerIdentity(verifiedGameSessionWorkload, request.sourceContext().contextId()));
     return InitialGameplayLoginResult.fromRecoveredCredential(recovered);
+  }
+
+  private LoginPreparation preparePasswordWithLimits(
+      CanonicalGameplayLoginRequest request,
+      String normalizedEmail,
+      String callerWorkload,
+      CredentialVerifier credentialVerifier) {
+    AtomicBoolean entered = new AtomicBoolean();
+    try {
+      return signInLimits.signIn(
+          request.sourceContext().canonicalClientAddress(),
+          AccountCredentialAbuseService.Transport.TCP_PROXY,
+          normalizedEmail,
+          () -> {
+            entered.set(true);
+            return prepareInTransaction(
+                request, normalizedEmail, callerWorkload, credentialVerifier, true);
+          });
+    } catch (AuthenticationException refusal) {
+      if (entered.get()
+          || Thread.currentThread().isInterrupted()
+          || (!AuthenticationErrorCodes.RETRY_LATER.equals(refusal.getCode())
+              && !AuthenticationErrorCodes.ABUSE_CONTROL_UNAVAILABLE.equals(refusal.getCode()))) {
+        throw refusal;
+      }
+      // An exact operation can commit between the preliminary absence read and the
+      // admission refusal. Recover only its retained authority, never a new password check.
+      LoginPreparation retained =
+          accountTransaction.execute(status ->
+              issuance
+                  .readCurrentGameplayLoginReplay(request.requestId())
+                  .map(replay ->
+                      LoginPreparation.authenticated(
+                          requireExactReplay(request, normalizedEmail, callerWorkload, replay)))
+                  .orElse(null));
+      if (retained == null) throw refusal;
+      return retained;
+    }
+  }
+
+  private LoginPreparation prepareInTransaction(
+      CanonicalGameplayLoginRequest request,
+      String normalizedEmail,
+      String callerWorkload,
+      CredentialVerifier credentialVerifier,
+      boolean holdsSignInPermit) {
+    LoginPreparation preparation;
+    try {
+      preparation =
+          accountTransaction.execute(status -> {
+            if (holdsSignInPermit) accounts.limitGameplayLoginPreparationLockWait();
+            return prepareOrReplay(request, normalizedEmail, callerWorkload, credentialVerifier);
+          });
+    } catch (DataAccessException | org.springframework.dao.DataAccessException failure) {
+      // The SQL transaction has already rolled back. Contention is not an invalid credential,
+      // and an entered callback must never fall back to a fresh verification or a replay.
+      if (holdsSignInPermit && isLockNotAvailable(failure)) {
+        throw new AuthenticationException(
+            AuthenticationErrorCodes.RETRY_LATER, "Authentication must be retried later");
+      }
+      throw failure;
+    }
+    if (preparation == null) throw unavailable();
+    if (preparation.authenticationFailure() != null) {
+      throw preparation.authenticationFailure();
+    }
+    return preparation;
+  }
+
+  private static boolean isLockNotAvailable(RuntimeException failure) {
+    if (failure instanceof DataAccessException jooq) return "55P03".equals(jooq.sqlState());
+    return failure.getCause() instanceof SQLException sql && "55P03".equals(sql.getSQLState());
   }
 
   private LoginPreparation prepareOrReplay(
@@ -265,6 +371,11 @@ public final class AccountGameplayCanonicalLoginOwner {
 
   /** Account's existing password/OTP authority; no credential value is retained in its result. */
   public interface CredentialVerifier {
+    /** False only where the credential cannot be guessed and costs no password hashing. */
+    default boolean checksPassword() {
+      return true;
+    }
+
     /**
      * Performs equivalent-cost credential verification against protected decoy evidence, without
      * creating or consuming Account/challenge state. A successful return grants no authentication.

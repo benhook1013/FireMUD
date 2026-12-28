@@ -1,5 +1,7 @@
 package net.firedevops.firemud.accountservice.controller;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.never;
@@ -19,12 +21,15 @@ import java.util.UUID;
 import net.firedevops.firemud.accountservice.dto.AccountDataExportDto;
 import net.firedevops.firemud.accountservice.dto.AccountDto;
 import net.firedevops.firemud.accountservice.dto.AccountLoginAuthModesDto;
+import net.firedevops.firemud.accountservice.dto.CompletePasswordResetRequest;
 import net.firedevops.firemud.accountservice.dto.CreateAccountRequest;
 import net.firedevops.firemud.accountservice.dto.TenantDataExportDto;
 import net.firedevops.firemud.accountservice.dto.UpdateAccountLoginAuthModesRequest;
 import net.firedevops.firemud.accountservice.entity.AccountLoginAuthMode;
 import net.firedevops.firemud.accountservice.service.AccountService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AccountAlreadyExistsException;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.config.CommonSecurityAutoConfiguration;
 import net.firedevops.firemud.common.config.CommonSecurityServletAutoConfiguration;
 import net.firedevops.firemud.common.security.JwtUtil;
@@ -32,19 +37,28 @@ import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.test.WithFiremudHttpAuthTestProperties;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
 @WebMvcTest(AccountController.class)
-@Import({CommonSecurityAutoConfiguration.class, CommonSecurityServletAutoConfiguration.class})
+@Import({
+  CommonSecurityAutoConfiguration.class,
+  CommonSecurityServletAutoConfiguration.class,
+  AccountPlayerSignInLimits.class
+})
 @WithFiremudHttpAuthTestProperties
 @TestPropertySource(
     properties = {
@@ -76,7 +90,7 @@ class AccountControllerTest {
     AccountDto response =
         new AccountDto(
             "4cae05e8-7a6b-4b14-9d44-665e3eec450b", "demo", "demo@example.com", "player", true);
-    when(accountService.createAccount(request)).thenReturn(response);
+    when(accountService.createAccountWithBoundedLockWait(request)).thenReturn(response);
 
     mockMvc
         .perform(
@@ -89,10 +103,74 @@ class AccountControllerTest {
         .andExpect(jsonPath("$.data.username").value("demo"));
   }
 
+  @ParameterizedTest
+  @CsvSource({
+    ",,true",
+    "true,,false",
+    "true,true,true",
+    ",false,false",
+  })
+  void playableDevTakesNoRegistrationsUnlessItIsOpened(
+      String firstWalk, String registration, boolean open) {
+    var environment = new MockEnvironment();
+    if (firstWalk != null) environment.setProperty("firemud.first-walk.enabled", firstWalk);
+    if (registration != null) {
+      environment.setProperty("firemud.account.public-registration.enabled", registration);
+    }
+    var controller =
+        new AccountController(
+            accountService, AccountPlayerSignInLimits.concurrencyOnly(), environment);
+    var request = new CreateAccountRequest("demo", "demo@example.com", "password");
+
+    if (open) {
+      controller.createAccount(request);
+      verify(accountService).createAccountWithBoundedLockWait(request);
+    } else {
+      assertThatThrownBy(() -> controller.createAccount(request))
+          .isInstanceOfSatisfying(
+              ResponseStatusException.class,
+              refusal -> assertThat(refusal.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN));
+      verifyNoInteractions(accountService);
+    }
+  }
+
+  @Test
+  void publicRegistrationAndResetShareTheSameAnonymousPasswordPlace() {
+    var limits = AccountPlayerSignInLimits.concurrencyOnly();
+    var controller = new AccountController(accountService, limits, new MockEnvironment());
+    var request = new CreateAccountRequest("demo", "demo@example.com", "password");
+    var reset = new CompletePasswordResetRequest("unknown-token", "password");
+    var auth = new AuthController(accountService, limits);
+
+    limits.boundedAnonymousPasswordWork(() -> {
+      assertThatThrownBy(() -> controller.createAccount(request))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              refusal -> {
+                assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER");
+                assertThat(refusal.getRetryAfterMillis()).isEqualTo(2_000L);
+              });
+      assertThatThrownBy(() -> auth.completePasswordReset(reset))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              refusal -> {
+                assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER");
+                assertThat(refusal.getRetryAfterMillis()).isEqualTo(2_000L);
+              });
+      verifyNoInteractions(accountService);
+      return null;
+    });
+
+    controller.createAccount(request);
+    auth.completePasswordReset(reset);
+    verify(accountService).createAccountWithBoundedLockWait(request);
+    verify(accountService).completePasswordResetWithBoundedLockWait(reset);
+  }
+
   @Test
   void createAccountConflictUsesCanonicalEnvelope() throws Exception {
     CreateAccountRequest request = new CreateAccountRequest("demo", "demo@example.com", "password");
-    when(accountService.createAccount(request))
+    when(accountService.createAccountWithBoundedLockWait(request))
         .thenThrow(new AccountAlreadyExistsException(new RuntimeException("duplicate")));
 
     mockMvc

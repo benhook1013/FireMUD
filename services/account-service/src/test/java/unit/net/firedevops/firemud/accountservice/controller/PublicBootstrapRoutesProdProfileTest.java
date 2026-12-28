@@ -10,6 +10,7 @@ import net.firedevops.firemud.accountservice.dto.CreateAccountRequest;
 import net.firedevops.firemud.accountservice.dto.PlayerBootstrapRequest;
 import net.firedevops.firemud.accountservice.dto.PlayerBootstrapResult;
 import net.firedevops.firemud.accountservice.service.AccountService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.common.config.CommonSecurityAutoConfiguration;
 import net.firedevops.firemud.common.config.CommonSecurityServletAutoConfiguration;
 import net.firedevops.firemud.test.WithFiremudHttpAuthTestProperties;
@@ -25,7 +26,11 @@ import tools.jackson.databind.ObjectMapper;
 
 @WebMvcTest({AuthController.class, AccountController.class})
 @ActiveProfiles("prod")
-@Import({CommonSecurityAutoConfiguration.class, CommonSecurityServletAutoConfiguration.class})
+@Import({
+  CommonSecurityAutoConfiguration.class,
+  CommonSecurityServletAutoConfiguration.class,
+  AccountPlayerSignInLimits.class
+})
 @WithFiremudHttpAuthTestProperties
 class PublicBootstrapRoutesProdProfileTest {
 
@@ -60,7 +65,7 @@ class PublicBootstrapRoutesProdProfileTest {
   void accountCreationRemainsPublicInProdProfile() throws Exception {
     CreateAccountRequest request =
         new CreateAccountRequest("demo", "demo@example.com", "swordfish");
-    when(accountService.createAccount(request))
+    when(accountService.createAccountWithBoundedLockWait(request))
         .thenReturn(
             new AccountDto(
                 "4cae05e8-7a6b-4b14-9d44-665e3eec450b",

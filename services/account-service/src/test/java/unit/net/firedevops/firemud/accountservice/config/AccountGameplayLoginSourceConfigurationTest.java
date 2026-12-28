@@ -26,6 +26,7 @@ import net.firedevops.firemud.accountservice.repository.AccountJwtJwksPublicatio
 import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.AccountGenerationProjectionRedisContract;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider.AcknowledgementRequirements;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAuthenticateReceiver;
@@ -278,6 +279,11 @@ class AccountGameplayLoginSourceConfigurationTest {
 
   @TestConfiguration(proxyBeanMethods = false)
   static class ExistingOwnerInfrastructure {
+    @Bean
+    AccountPlayerSignInLimits signInLimits() {
+      return AccountPlayerSignInLimits.concurrencyOnly();
+    }
+
     @Bean
     DSLContext dsl() {
       return mock(DSLContext.class);
