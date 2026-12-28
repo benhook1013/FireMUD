@@ -601,6 +601,13 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
     var response = exchange.getResponse();
     assertThat(Objects.requireNonNull(response.getStatusCode()).value()).isEqualTo(status);
     assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
+    var retryAfter = response.getHeaders().getFirst("Retry-After");
+    if (status == 429) {
+      assertThat(retryAfter).isNotNull();
+      assertThat(Long.parseLong(retryAfter)).isPositive();
+    } else {
+      assertThat(retryAfter).isNull();
+    }
     var body = mapper.readTree(response.getBodyAsString().block(Duration.ofSeconds(2)));
     if (status == 200) {
       assertThat(body.path("status").stringValue()).isEqualTo("SUCCESS");
