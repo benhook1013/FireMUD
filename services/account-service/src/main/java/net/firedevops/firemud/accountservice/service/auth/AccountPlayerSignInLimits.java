@@ -37,6 +37,9 @@ public final class AccountPlayerSignInLimits {
   private static final String SHARED_SOURCE = "0.0.0.0";
 
   private final Semaphore checks = new Semaphore(CONCURRENT_CHECKS, true);
+  // Anonymous registrations have no credential-attempt budget. Admit at most one to the shared
+  // gate, including its wait, so registration cannot occupy or queue ahead of both password slots.
+  private final Semaphore registration = new Semaphore(1);
   private final Duration checkWait;
   private final Supplier<Attempts> attempts;
 
@@ -95,7 +98,19 @@ public final class AccountPlayerSignInLimits {
     });
   }
 
-  /** Runs other password hashing that anyone may start, such as registration. */
+  /** Runs public registration while leaving the other shared place available for existing users. */
+  public <T> T boundedRegistration(Supplier<T> hashing) {
+    if (!registration.tryAcquire()) {
+      throw AuthenticationException.retryLater(PERMIT_RETRY_MILLIS);
+    }
+    try {
+      return bounded(hashing);
+    } finally {
+      registration.release();
+    }
+  }
+
+  /** Runs other password hashing, such as password-reset completion. */
   public <T> T bounded(Supplier<T> hashing) {
     try {
       if (!checks.tryAcquire(checkWait.toMillis(), TimeUnit.MILLISECONDS)) {

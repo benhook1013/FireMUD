@@ -763,10 +763,13 @@ public final class TelnetServer {
         session instanceof ExtendedSSLSession extended
             ? extended.getRequestedServerNames()
             : List.of();
-    String address = HexFormat.of().formatHex(InetAddress.ofLiteral(clientIp).getAddress());
+    byte[] bytes = InetAddress.ofLiteral(clientIp).getAddress();
+    String address = HexFormat.of().formatHex(bytes);
     return asked.size() == 1
         && asked.getFirst() instanceof SNIHostName name
-        && name.getAsciiName().startsWith(address + ".");
+        && (name.getAsciiName().startsWith(address + ".")
+            || (bytes.length == 4
+                && name.getAsciiName().startsWith("00000000000000000000ffff" + address + ".")));
   }
 
   private boolean claimClientOrClose(SocketChannel ch, ConnectionSlot slot, String clientIp) {
