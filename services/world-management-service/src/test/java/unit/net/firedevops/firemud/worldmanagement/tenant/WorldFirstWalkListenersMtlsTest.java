@@ -164,6 +164,20 @@ class WorldFirstWalkListenersMtlsTest {
         assertRegionalFailure(
             Status.Code.UNAVAILABLE,
             () -> call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send)));
+        doThrow(new IllegalStateException("private invariant")).when(repository).apply(any());
+        assertRegionalFailure(
+            Status.Code.INTERNAL,
+            () -> call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send)));
+        doThrow(new org.springframework.transaction.TransactionSystemException("private commit"))
+            .when(repository)
+            .apply(any());
+        assertRegionalFailure(
+            Status.Code.UNAVAILABLE,
+            () -> call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send)));
+        assertThat(appender.list)
+            .anySatisfy(event ->
+                assertThat(event.getFormattedMessage())
+                    .contains("ApplyMoveBatch", "INTERNAL", "IllegalStateException"));
         assertThat(appender.list)
             .anySatisfy(event ->
                 assertThat(event.getFormattedMessage())
@@ -173,7 +187,9 @@ class WorldFirstWalkListenersMtlsTest {
                         "CannotCreateTransactionException"));
         assertThat(appender.list)
             .allSatisfy(event -> {
-              assertThat(event.getFormattedMessage()).doesNotContain("storage", "connection lost");
+              assertThat(event.getFormattedMessage())
+                  .doesNotContain(
+                      "storage", "connection lost", "private invariant", "private commit");
               assertThat(event.getThrowableProxy()).isNull();
             });
       } finally {

@@ -117,15 +117,21 @@ public final class RegionMovesGrpcService
       response.onError(failure(Status.Code.INVALID_ARGUMENT));
       return;
     } catch (RuntimeException failed) {
+      // Registration evidence unavailable is an explicit owner refusal, not a broken invariant.
+      var code =
+          failed instanceof WorldRuntimeInstallationRegistry.RegistryUnavailableException
+              ? Status.Code.UNAVAILABLE
+              : RegionMoveFailureStatus.from(failed);
       // Database exception messages may contain player data. Keep only the failure types.
       var cause = failed.getCause();
       LOG.error(
-          "World RPC {} unavailable (failure={}, cause={})",
+          "World RPC {} failed (code={}, failure={}, cause={})",
           method.getFullMethodName(),
+          code,
           failed.getClass().getName(),
           cause == null ? "none" : cause.getClass().getName());
-      // An ambiguous commit is never proof that a command failed.
-      response.onError(failure(Status.Code.UNAVAILABLE));
+      // Neither non-OK status establishes whether the original mutation committed.
+      response.onError(failure(code));
       return;
     }
     response.onNext(value);

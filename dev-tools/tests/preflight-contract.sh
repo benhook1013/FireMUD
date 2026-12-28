@@ -5597,7 +5597,13 @@ for label, content in (("scheduled backup script", scheduled_backup_script),):
             raise SystemExit(f"{label} does not declare required immutable UTC S3 publication contract: {required}")
     if "aws s3 cp" in content:
         raise SystemExit(f"{label} must not use overwrite-capable aws s3 cp publication")
-if 'gunzip -c "$FILE" >"$SQL"' not in scheduled_restore_script or 'psql "${PSQL_ARGS[@]}" <"$SQL"' not in scheduled_restore_script:
+decompress_guard = 'if ! gunzip -c "$FILE" >"$SQL"; then'
+compose_psql = 'restore_closed_compose_postgres psql "${PSQL_ARGS[@]}" <"$SQL"'
+remote_psql = '\n  psql "${PSQL_ARGS[@]}" '
+if any(scheduled_restore_script.count(marker) != 1 for marker in (decompress_guard, compose_psql, remote_psql)):
+    raise SystemExit("hosted scheduled restore script must have one decompression guard and both exact psql paths")
+decompress_end = scheduled_restore_script.find("\nfi\n", scheduled_restore_script.index(decompress_guard))
+if decompress_end < 0 or any(scheduled_restore_script.index(marker) <= decompress_end for marker in (compose_psql, remote_psql)):
     raise SystemExit("hosted scheduled restore script must finish decompressing .sql.gz before psql starts")
 if "--single-transaction" not in scheduled_restore_script:
     raise SystemExit("hosted scheduled restore script must keep the plain-SQL restore atomic")

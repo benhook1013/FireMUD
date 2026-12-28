@@ -51,6 +51,49 @@ class PrivateMethodAccessTest {
   private final AtomicInteger handled = new AtomicInteger();
 
   @Test
+  void requireCallerOutsideBoundHandlerIsUnauthenticated() {
+    var access = new PrivateMethodAccess(Map.of(WORLD, Set.of(FIRST.getFullMethodName())));
+    var failure =
+        assertThrows(
+            StatusRuntimeException.class, () -> access.requireCaller(FIRST.getFullMethodName()));
+    assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+  }
+
+  @Test
+  void rejectsCallerFromAnotherAccessInstance(@TempDir Path directory) throws Exception {
+    var pki = sessionGuardPki(directory);
+    // The method and permitted certificate are deliberately identical; only
+    // the listener's private assertion distinguishes these access instances.
+    var grants = Map.of(WORLD, Set.of(FIRST.getFullMethodName()));
+    var access = new PrivateMethodAccess(grants);
+    var otherAccess = new PrivateMethodAccess(grants);
+    var definition =
+        ServerServiceDefinition.builder(FIRST.getServiceName())
+            .addMethod(
+                FIRST,
+                ServerCalls.asyncUnaryCall((request, observer) -> {
+                  handled.incrementAndGet();
+                  assertThat(access.requireCaller(FIRST.getFullMethodName())).isEqualTo(WORLD);
+                  assertThat(GrpcPeerIdentity.current()).isEqualTo(WORLD);
+                  try {
+                    otherAccess.requireCaller(FIRST.getFullMethodName());
+                    observer.onNext(request);
+                    observer.onCompleted();
+                  } catch (StatusRuntimeException denied) {
+                    observer.onError(denied);
+                  }
+                }))
+            .build();
+    var server = sessionGuardBuilder(pki).addService(access.bind(definition)).build().start();
+    try {
+      assertRefused(server.getPort(), pki, "world", FIRST, Status.Code.UNAUTHENTICATED);
+      assertThat(handled).hasValue(1);
+    } finally {
+      server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
   void rejectsMissingAndStaleGrantsBeforeRegistration() {
     var access = new PrivateMethodAccess(Map.of(WORLD, Set.of(FIRST.getFullMethodName())));
     var first = service(access, FIRST);
