@@ -235,8 +235,7 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
               () -> reportMoveWait(session))) return;
       var interpretation = authenticatedReceiver.receive(session, command);
       try {
-        sendProtocolMessage(
-            session,
+        var text =
             outputProjector.projectCommandResponse(
                 session,
                 command,
@@ -244,7 +243,12 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
                 interpretation.outputs(),
                 resolveLocaleTag(session),
                 settingsResolver.presentation(null),
-                null));
+                null);
+        if (command.type() == TextCommandType.LOGOUT
+            || !StringUtils.hasText(text)
+            || !authenticatedSessions.queueBehindRegional(session, text)) {
+          sendProtocolMessage(session, text);
+        }
       } finally {
         if (command.type() == TextCommandType.LOGOUT && interpretation.commandResult().accepted())
           authenticatedSessions.close(session, new CloseStatus(1000, "logout"));
