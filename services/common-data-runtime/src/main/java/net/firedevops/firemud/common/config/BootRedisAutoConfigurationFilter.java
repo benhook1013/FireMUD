@@ -19,7 +19,9 @@ final class BootRedisAutoConfigurationFilter
 
   @Override
   public void setEnvironment(Environment environment) {
-    bootClientConfigured = environment.containsProperty("spring.data.redis.host");
+    bootClientConfigured =
+        environment.containsProperty("spring.data.redis.host")
+            || environment.containsProperty("spring.data.redis.url");
   }
 
   @Override

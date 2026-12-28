@@ -34,6 +34,7 @@ import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObs
 import net.firedevops.firemud.accountservice.config.AccountTokenProperties;
 import net.firedevops.firemud.accountservice.dto.AccountJoinDigest;
 import net.firedevops.firemud.accountservice.dto.AccountSecurityStateMutationRequest;
+import net.firedevops.firemud.accountservice.dto.CompletePasswordResetRequest;
 import net.firedevops.firemud.accountservice.dto.CreateAccountRequest;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementSnapshot;
@@ -73,6 +74,7 @@ import net.firedevops.firemud.accountservice.service.AccountMembershipAuthorityE
 import net.firedevops.firemud.accountservice.service.AccountPublicBootstrapEntitlementOwner;
 import net.firedevops.firemud.accountservice.service.AccountPublicBootstrapWorldsOwner;
 import net.firedevops.firemud.accountservice.service.AccountService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.session.AccountPlayerBootstrapCallerVerifier;
@@ -154,6 +156,7 @@ class AccountApplicationIntegrationTest {
   @Autowired private JwtUtil jwtUtil;
   @Autowired private DSLContext dsl;
   @Autowired private AccountService accountService;
+  @Autowired private AccountPlayerSignInLimits signInLimits;
   @Autowired private AccountServiceImpl canonicalFacade;
   @Autowired private SessionService realAccountSessions;
   @Autowired private HttpAuthProperties httpAuthProperties;
@@ -2416,7 +2419,64 @@ class AccountApplicationIntegrationTest {
   }
 
   @Test
-  void webRegistrationAndResetContentionFreeBothPermitsWhileOwnersStillHoldLocks()
+  void webUnknownResetsCannotUseBothSignInPlaces() throws Exception {
+    String player = "reserved-login-" + UUID.randomUUID().toString().substring(0, 8);
+    accountService.createAccount(
+        new CreateAccountRequest(player, player + "@example.com", "password123"));
+    var occupied = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    try (var executor = Executors.newSingleThreadExecutor()) {
+      // Hold the real shared anonymous admission while the incoming HTTP requests race.
+      var admitted =
+          executor.submit(() ->
+              signInLimits.boundedAnonymousPasswordWork(() -> {
+                occupied.countDown();
+                try {
+                  if (!release.await(30, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("anonymous password work holder timed out");
+                  }
+                } catch (InterruptedException interrupted) {
+                  Thread.currentThread().interrupt();
+                  throw new IllegalStateException(interrupted);
+                }
+                return true;
+              }));
+      try {
+        assertThat(occupied.await(10, TimeUnit.SECONDS)).isTrue();
+        var firstReset =
+            HTTP_CLIENT.sendAsync(
+                webPasswordWorkRequest(
+                    "/auth/complete-password-reset",
+                    new CompletePasswordResetRequest(UUID.randomUUID().toString(), "password456")),
+                HttpResponse.BodyHandlers.ofString());
+        var secondReset =
+            HTTP_CLIENT.sendAsync(
+                webPasswordWorkRequest(
+                    "/auth/complete-password-reset",
+                    new CompletePasswordResetRequest(UUID.randomUUID().toString(), "password456")),
+                HttpResponse.BodyHandlers.ofString());
+        var login =
+            HTTP_CLIENT.sendAsync(
+                webSignInRequest(player, false), HttpResponse.BodyHandlers.ofString());
+        // These otherwise well-formed reset requests must refuse before making password work.
+        // A correct login's actual password check still succeeds before the holder releases.
+        for (var response :
+            List.of(firstReset.get(8, TimeUnit.SECONDS), secondReset.get(8, TimeUnit.SECONDS))) {
+          assertThat(response.statusCode()).isEqualTo(429);
+          assertThat(response.body()).contains("\"code\":\"AUTH_RETRY_LATER\"");
+          assertThat(response.headers().firstValue(HttpHeaders.RETRY_AFTER)).contains("2");
+        }
+        assertThat(login.get(8, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+        assertThat(admitted.isDone()).isFalse();
+      } finally {
+        release.countDown();
+      }
+      assertThat(admitted.get(5, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test
+  void webRegistrationAndResetContentionFreesSharedAdmissionWhileOwnersStillHoldLocks()
       throws Exception {
     String suffix = UUID.randomUUID().toString().substring(0, 8);
     String registration = "held-registration-" + suffix;
@@ -2486,6 +2546,12 @@ class AccountApplicationIntegrationTest {
             HTTP_CLIENT.sendAsync(
                 webPasswordWorkRequest("/accounts", registrationRequest),
                 HttpResponse.BodyHandlers.ofString());
+        assertWebPasswordWorkWaitsForOwner(registerCall, registrationHolderPid);
+        assertWebPasswordWorkRetry(registerCall);
+
+        // The same anonymous admission is now available while the registration holder is still
+        // locked. Reset must reach its own actual Account row lock rather than being refused by
+        // the shared admission.
         var resetCall =
             HTTP_CLIENT.sendAsync(
                 webPasswordWorkRequest(
@@ -2493,31 +2559,8 @@ class AccountApplicationIntegrationTest {
                     new net.firedevops.firemud.accountservice.dto.CompletePasswordResetRequest(
                         token, "changed-password")),
                 HttpResponse.BodyHandlers.ofString());
-        // Observe the actual unique-index and Account row lock waiters against their precise
-        // holders.
-        // A fast generic throttle refusal does not satisfy either observation.
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
-        boolean sawRegistration = false;
-        boolean sawReset = false;
-        while (System.nanoTime() < deadline && !(registerCall.isDone() && resetCall.isDone())) {
-          var waiters =
-              dsl.fetchSingle(
-                  "SELECT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE ?=ANY(pg_blocking_pids(a.pid))), "
-                      + "EXISTS(SELECT 1 FROM pg_stat_activity a WHERE ?=ANY(pg_blocking_pids(a.pid)))",
-                  registrationHolderPid,
-                  resetHolderPid);
-          sawRegistration |= Boolean.TRUE.equals(waiters.get(0, Boolean.class));
-          sawReset |= Boolean.TRUE.equals(waiters.get(1, Boolean.class));
-          if (sawRegistration && sawReset) break;
-          Thread.sleep(10);
-        }
-        assertThat(sawRegistration).as("registration waits on the held unique insert").isTrue();
-        assertThat(sawReset).as("password reset waits on the held Account row").isTrue();
-        for (var response :
-            List.of(registerCall.get(4, TimeUnit.SECONDS), resetCall.get(4, TimeUnit.SECONDS))) {
-          assertThat(response.statusCode()).isEqualTo(429);
-          assertThat(response.body()).contains("\"code\":\"AUTH_RETRY_LATER\"");
-        }
+        assertWebPasswordWorkWaitsForOwner(resetCall, resetHolderPid);
+        assertWebPasswordWorkRetry(resetCall);
         assertThat(registrationHolder.isDone()).isFalse();
         // Both permits are available even though neither conflicting transaction has released its
         // lock.
@@ -2548,6 +2591,33 @@ class AccountApplicationIntegrationTest {
                 .send(webSignInRequest(reset, false), HttpResponse.BodyHandlers.ofString())
                 .statusCode())
         .isEqualTo(200);
+  }
+
+  private void assertWebPasswordWorkWaitsForOwner(
+      CompletableFuture<HttpResponse<String>> call, int holderPid) throws Exception {
+    // A fast generic throttle refusal does not establish the actual database wait.
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+    boolean sawWait = false;
+    while (System.nanoTime() < deadline && !call.isDone()) {
+      var waiter =
+          dsl.fetchSingle(
+              "SELECT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE"
+                  + " ?=ANY(pg_blocking_pids(a.pid)))",
+              holderPid);
+      if (Boolean.TRUE.equals(waiter.get(0, Boolean.class))) {
+        sawWait = true;
+        break;
+      }
+      Thread.sleep(10);
+    }
+    assertThat(sawWait).as("password work reaches the held database lock").isTrue();
+  }
+
+  private static void assertWebPasswordWorkRetry(CompletableFuture<HttpResponse<String>> call)
+      throws Exception {
+    var response = call.get(4, TimeUnit.SECONDS);
+    assertThat(response.statusCode()).isEqualTo(429);
+    assertThat(response.body()).contains("\"code\":\"AUTH_RETRY_LATER\"");
   }
 
   private HttpRequest webPasswordWorkRequest(String path, Object body) {

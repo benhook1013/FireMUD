@@ -39,25 +39,30 @@ class AccountPlayerSignInLimitsTest {
               .toList();
       try {
         assertThat(running.await(30, TimeUnit.SECONDS)).isTrue();
-        assertThatThrownBy(() -> limits.bounded(() -> "must not run"))
+        assertThatThrownBy(() ->
+                limits.signIn(null, Transport.HTTP, "other@example.test", () -> "must not run"))
             .isInstanceOfSatisfying(
                 AuthenticationException.class,
                 refusal -> {
                   assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER");
                   assertThat(refusal.getRetryAfterMillis()).isEqualTo(2_000L);
                 });
-        assertThatThrownBy(() -> limits.boundedRegistration(() -> "must not run"))
+        assertThatThrownBy(() -> limits.boundedAnonymousPasswordWork(() -> "must not run"))
             .isInstanceOf(AuthenticationException.class);
       } finally {
         finish.countDown();
       }
       for (var check : checks) assertThat(check.get()).isEqualTo("signed in");
     }
-    assertThat(limits.boundedRegistration(() -> "registered")).isEqualTo("registered");
+    assertThat(limits.boundedAnonymousPasswordWork(() -> "registered")).isEqualTo("registered");
     assertThatThrownBy(() ->
-            limits.bounded(() -> {
-              throw new IllegalStateException("hashing failed");
-            }))
+            limits.signIn(
+                null,
+                Transport.HTTP,
+                "other@example.test",
+                () -> {
+                  throw new IllegalStateException("hashing failed");
+                }))
         .hasMessage("hashing failed");
     var recovered = new CountDownLatch(AccountPlayerSignInLimits.CONCURRENT_CHECKS);
     var releaseRecovered = new CountDownLatch(1);
@@ -66,11 +71,15 @@ class AccountPlayerSignInLimitsTest {
           IntStream.range(0, AccountPlayerSignInLimits.CONCURRENT_CHECKS)
               .<Future<String>>mapToObj(ignored ->
                   callers.submit(() ->
-                      limits.bounded(() -> {
-                        recovered.countDown();
-                        await(releaseRecovered);
-                        return "place returned";
-                      })))
+                      limits.signIn(
+                          null,
+                          Transport.HTTP,
+                          "other@example.test",
+                          () -> {
+                            recovered.countDown();
+                            await(releaseRecovered);
+                            return "place returned";
+                          })))
               .toList();
       try {
         assertThat(recovered.await(30, TimeUnit.SECONDS))
@@ -86,21 +95,21 @@ class AccountPlayerSignInLimitsTest {
   }
 
   @Test
-  void anonymousRegistrationCannotTakeBothPlacesAndReleasesItsLimitOnFailure() throws Exception {
+  void anonymousPasswordWorkCannotTakeBothPlacesAndReleasesItsLimitOnFailure() throws Exception {
     var limits = new AccountPlayerSignInLimits(() -> null, Duration.ofMillis(50));
     var running = new CountDownLatch(1);
     var release = new CountDownLatch(1);
     try (var callers = Executors.newSingleThreadExecutor()) {
       Future<String> registration =
           callers.submit(() ->
-              limits.boundedRegistration(() -> {
+              limits.boundedAnonymousPasswordWork(() -> {
                 running.countDown();
                 await(release);
                 return "registered";
               }));
       try {
         assertThat(running.await(30, TimeUnit.SECONDS)).isTrue();
-        assertThatThrownBy(() -> limits.boundedRegistration(() -> "must not run"))
+        assertThatThrownBy(() -> limits.boundedAnonymousPasswordWork(() -> "must not run"))
             .isInstanceOfSatisfying(
                 AuthenticationException.class,
                 refusal -> {
@@ -109,7 +118,8 @@ class AccountPlayerSignInLimitsTest {
                 });
         assertThat(limits.signIn(null, Transport.HTTP, "player@example.test", () -> "signed in"))
             .isEqualTo("signed in");
-        assertThat(limits.bounded(() -> "reset completed")).isEqualTo("reset completed");
+        assertThatThrownBy(() -> limits.boundedAnonymousPasswordWork(() -> "reset must not run"))
+            .isInstanceOf(AuthenticationException.class);
       } finally {
         release.countDown();
       }
@@ -117,11 +127,12 @@ class AccountPlayerSignInLimitsTest {
     }
 
     assertThatThrownBy(() ->
-            limits.boundedRegistration(() -> {
+            limits.boundedAnonymousPasswordWork(() -> {
               throw new IllegalStateException("registration failed");
             }))
         .hasMessage("registration failed");
-    assertThat(limits.boundedRegistration(() -> "place returned")).isEqualTo("place returned");
+    assertThat(limits.boundedAnonymousPasswordWork(() -> "place returned"))
+        .isEqualTo("place returned");
   }
 
   @Test
