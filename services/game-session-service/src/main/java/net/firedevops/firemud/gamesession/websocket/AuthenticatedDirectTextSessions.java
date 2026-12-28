@@ -56,6 +56,7 @@ import org.springframework.context.SmartLifecycle;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
+import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
 /**
@@ -151,6 +152,26 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
       player.observe(
           result -> offerRegional(socket, connection, player, () -> () -> output.write(result)),
           () -> connection.output.congested(player::outputAvailable));
+  }
+
+  /** Keep a direct reply behind a regional write already in progress on this socket. */
+  boolean queueBehindRegional(WebSocketSession socket, String text) {
+    if (!(socket.getAttributes().get(ATTRIBUTE) instanceof Connection connection)
+        || connection.socket != socket) return false;
+    var player = connection.player;
+    if (player == null) return false;
+    return connection.output.follow(() -> {
+      synchronized (socket) {
+        if (!connection.isCurrent() || connection.player != player || !player.served())
+          return false;
+        try {
+          socket.sendMessage(new TextMessage(text));
+          return true;
+        } catch (IOException gone) {
+          return false;
+        }
+      }
+    });
   }
 
   /** Progress and results go only to the original live socket, including at write time. */
@@ -412,6 +433,14 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     synchronized boolean congested(Runnable onAvailable) {
       if (pending.size() < 16) return false;
       whenAvailable = onAvailable;
+      return true;
+    }
+
+    // If a writer owns the stream it also owns failure and disconnect. Never bypass a full queue.
+    synchronized boolean follow(BooleanSupplier write) {
+      if (failed) return true;
+      if (!writing) return false;
+      offer(write);
       return true;
     }
 

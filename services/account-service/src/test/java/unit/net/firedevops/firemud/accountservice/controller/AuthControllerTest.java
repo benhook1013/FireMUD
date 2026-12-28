@@ -8,6 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -33,6 +36,7 @@ import net.firedevops.firemud.accountservice.dto.LoginRequest;
 import net.firedevops.firemud.accountservice.dto.PasswordResetRequest;
 import net.firedevops.firemud.accountservice.dto.PlayerBootstrapRequest;
 import net.firedevops.firemud.accountservice.dto.PlayerBootstrapResult;
+import net.firedevops.firemud.accountservice.repository.AccountPasswordResetOperationRepository.OperationConflictException;
 import net.firedevops.firemud.accountservice.service.AccountService;
 import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
@@ -501,6 +505,43 @@ class AuthControllerTest {
                 .content(objectMapper.writeValueAsString(req)))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.status").value("SUCCESS"));
+  }
+
+  @Test
+  void rejectedResetDoesNotDiscloseWhetherTheTokenWasIssuedOrUsed() throws Exception {
+    var request = new CompletePasswordResetRequest("opaque", "new-password");
+    doThrow(
+            new IllegalArgumentException("Invalid token"),
+            new IllegalArgumentException("Token expired"),
+            new OperationConflictException("Different password"))
+        .when(accountService)
+        .completePublicPasswordReset(eq(request), any());
+    for (int attempt = 0; attempt < 3; attempt++) {
+      mockMvc
+          .perform(
+              post("/auth/complete-password-reset")
+                  .contentType(MediaType.APPLICATION_JSON)
+                  .content(objectMapper.writeValueAsString(request)))
+          .andExpect(status().isBadRequest())
+          .andExpect(jsonPath("$.error.code").value("INVALID_ARGUMENT"))
+          .andExpect(jsonPath("$.error.message").value("Invalid token"));
+    }
+  }
+
+  @Test
+  void busyResetReturnsTheSameRetryAsBusySignIn() throws Exception {
+    doThrow(new AuthenticationException("AUTH_RETRY_LATER", "Authentication must be retried later"))
+        .when(accountService)
+        .completePublicPasswordReset(any(), any());
+    mockMvc
+        .perform(
+            post("/auth/complete-password-reset")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(
+                    objectMapper.writeValueAsString(
+                        new CompletePasswordResetRequest("opaque", "new-password"))))
+        .andExpect(status().isTooManyRequests())
+        .andExpect(jsonPath("$.error.code").value("AUTH_RETRY_LATER"));
   }
 
   @Test

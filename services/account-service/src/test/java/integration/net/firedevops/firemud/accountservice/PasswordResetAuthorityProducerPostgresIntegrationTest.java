@@ -2,6 +2,13 @@ package integration.net.firedevops.firemud.accountservice;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import java.nio.ByteBuffer;
@@ -47,6 +54,8 @@ import net.firedevops.firemud.accountservice.service.AccountAuthoritySourceReade
 import net.firedevops.firemud.accountservice.service.AccountLogoutAllAuthorityEventProducer;
 import net.firedevops.firemud.accountservice.service.AccountLogoutAllAuthorityEventProducer.LogoutAllResult;
 import net.firedevops.firemud.accountservice.service.AccountPasswordResetDraftSourceChangeRepository;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.common.account.authority.PasswordResetAuthorityEventV1Codec;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
@@ -177,6 +186,93 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
                     tokenHashBytes))
         .isInstanceOf(DataAccessException.class);
     assertThat(countReceipts(fixture, seed.accountId())).isEqualTo(1L);
+  }
+
+  @Test
+  void publicResetChecksAuthorityBeforeSharingPasswordCapacityAndRechecksBeforeMutation() {
+    Fixture fixture = newFixture();
+    var service = newService(fixture, fixture.operations());
+    var limits = spy(AccountPlayerSignInLimits.concurrencyOnly());
+    var expired = seedAccountAndToken(fixture, "expired", LocalDateTime.now().minusMinutes(1));
+    for (String token : List.of("absent", expired.rawToken())) {
+      assertThatThrownBy(() ->
+              service.completePublicPasswordReset(
+                  new CompletePasswordResetRequest(token, "new-password"), limits))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessage("Invalid token");
+    }
+    verifyNoInteractions(limits);
+    assertThat(
+            fixture
+                .setupDsl()
+                .fetchSingle("SELECT to_regclass('idx_password_reset_token_lookup') IS NOT NULL")
+                .get(0, Boolean.class))
+        .isTrue();
+
+    var seed = seedAccountAndToken(fixture, "original");
+    var request = new CompletePasswordResetRequest(seed.rawToken(), "new-password");
+    doAnswer(
+            call -> {
+              // A token can disappear between admission and the owner transaction.
+              assertThat(
+                      fixture
+                          .setupDsl()
+                          .execute(
+                              "DELETE FROM password_reset_token WHERE token = ?", seed.rawToken()))
+                  .isOne();
+              return call.callRealMethod();
+            })
+        .when(limits)
+        .bounded(any());
+    assertThatThrownBy(() -> service.completePublicPasswordReset(request, limits))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Invalid token");
+    verify(limits).bounded(any());
+    assertThat(snapshot(fixture, seed))
+        .isEqualTo(new StoredState(seed.originalVerifier(), 1L, 1L, 1L, 0L, 0L, 0L));
+  }
+
+  @Test
+  void publicResetRetriesTheCommittedPasswordWithoutASecondMutation() {
+    Fixture fixture = newFixture();
+    var service = newService(fixture, fixture.operations());
+    var limits = spy(AccountPlayerSignInLimits.concurrencyOnly());
+    var seed = seedAccountAndToken(fixture, "original");
+    var request = new CompletePasswordResetRequest(seed.rawToken(), "new-password");
+    service.completePublicPasswordReset(request, limits);
+    var committed = snapshot(fixture, seed);
+    assertThat(tokenExists(fixture, seed.rawToken())).isFalse();
+    assertThat(fixture.tokens().passwordWork(seed.rawToken(), tokenHash(seed.rawToken())))
+        .isEqualTo(PasswordResetTokenRepository.PasswordWork.VERIFY);
+    service.completePublicPasswordReset(request, limits);
+    assertThatThrownBy(() ->
+            service.completePublicPasswordReset(
+                new CompletePasswordResetRequest(seed.rawToken(), "different-password"), limits))
+        .isInstanceOf(OperationConflictException.class);
+    verify(limits, times(3)).bounded(any());
+    assertThat(snapshot(fixture, seed)).isEqualTo(committed);
+  }
+
+  @Test
+  void blockedPublicResetLookupReturnsRetryWithoutAPasswordPermit() {
+    Fixture fixture = newFixture();
+    var service = newService(fixture, fixture.operations());
+    var limits = mock(AccountPlayerSignInLimits.class);
+    var seed = seedAccountAndToken(fixture, "original");
+    fixture
+        .transaction()
+        .executeWithoutResult(status -> {
+          fixture
+              .transactionDsl()
+              .execute("LOCK TABLE password_reset_token IN ACCESS EXCLUSIVE MODE");
+          assertThatThrownBy(() ->
+                  service.completePublicPasswordReset(
+                      new CompletePasswordResetRequest(seed.rawToken(), "new-password"), limits))
+              .isInstanceOfSatisfying(
+                  AuthenticationException.class,
+                  failure -> assertThat(failure.getCode()).isEqualTo("AUTH_RETRY_LATER"));
+          verifyNoInteractions(limits);
+        });
   }
 
   @Test
@@ -520,6 +616,18 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
     assertThat(persistedTokenBinding.get("token_id", Long.class)).isPositive();
     assertThat(persistedTokenBinding.get("token_expires_at", LocalDateTime.class))
         .isEqualTo(seed.deadline());
+    var publicOwner = newService(fixture, fixture.operations());
+    var limits = spy(AccountPlayerSignInLimits.concurrencyOnly());
+    var waiting = new CompletePasswordResetRequest(seed.rawToken(), "waiting-password");
+    assertThatThrownBy(() ->
+            publicOwner.completePublicPasswordReset(
+                new CompletePasswordResetRequest(seed.rawToken(), "different-waiting-password"),
+                limits))
+        .isInstanceOf(OperationConflictException.class);
+    assertThatThrownBy(() -> publicOwner.completePublicPasswordReset(waiting, limits))
+        .isInstanceOf(
+            AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException.class);
+    verify(limits, times(2)).bounded(any());
     assertThatThrownBy(() -> reset(fixture, seed.rawToken(), "different-waiting-password"))
         .isInstanceOf(OperationConflictException.class);
     assertThat(snapshot(fixture, seed))
@@ -1067,9 +1175,13 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
     assertThat(snapshot(fixture, seed))
         .isEqualTo(new StoredState(seed.originalVerifier(), 1L, 1L, 1L, 1L, 0L, 0L));
 
-    assertThatThrownBy(() -> reset(fixture, seed.rawToken(), "expired-password"))
+    var publicOwner = newService(fixture, fixture.operations());
+    var expired = new CompletePasswordResetRequest(seed.rawToken(), "expired-password");
+    var limits = spy(AccountPlayerSignInLimits.concurrencyOnly());
+    assertThatThrownBy(() -> publicOwner.completePublicPasswordReset(expired, limits))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("Token expired");
+    verify(limits).bounded(any());
 
     assertThat(tokenExists(fixture, seed.rawToken())).isFalse();
     assertThat(snapshot(fixture, seed))
@@ -1112,6 +1224,11 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
                     HexFormat.of().parseHex(tokenHash)))
         .isInstanceOf(DataAccessException.class);
 
+    var aborted = mock(AccountPlayerSignInLimits.class);
+    assertThatThrownBy(() -> publicOwner.completePublicPasswordReset(expired, aborted))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Invalid token");
+    verifyNoInteractions(aborted);
     assertThatThrownBy(() -> reset(fixture, seed.rawToken(), "expired-password"))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("Invalid token");
@@ -1145,6 +1262,14 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
           return null;
         });
     reset(fixture, secondToken, "second-password");
+    var limits = mock(AccountPlayerSignInLimits.class);
+    var service = newService(fixture, fixture.operations());
+    assertThatThrownBy(() ->
+            service.completePublicPasswordReset(
+                new CompletePasswordResetRequest(seed.rawToken(), "first-password"), limits))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Invalid token");
+    verifyNoInteractions(limits);
 
     ScopeState authority = readAuthority(fixture, seed.accountUuid());
     assertThat(authority.generation()).isEqualTo(3L);

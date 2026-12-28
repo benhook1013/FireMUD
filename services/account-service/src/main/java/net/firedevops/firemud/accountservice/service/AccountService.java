@@ -27,6 +27,7 @@ import net.firedevops.firemud.accountservice.dto.TenantDataExportDto;
 import net.firedevops.firemud.accountservice.dto.UpdateAccountLoginAuthModesRequest;
 import net.firedevops.firemud.accountservice.dto.UpdateProfileRequest;
 import net.firedevops.firemud.accountservice.entity.ProfilePresenceVisibilityPolicy;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 
 public interface AccountService {
   AccountDto createAccount(CreateAccountRequest request);
@@ -106,8 +107,9 @@ public interface AccountService {
 
   void completePasswordReset(CompletePasswordResetRequest request);
 
-  /** Public HTTP password reset while its caller holds the shared password-work permit. */
-  void completePasswordResetWithBoundedLockWait(CompletePasswordResetRequest request);
+  /** Apply the shared password gate only to qualified public reset work. */
+  void completePublicPasswordReset(
+      CompletePasswordResetRequest request, AccountPlayerSignInLimits signInLimits);
 
   void linkExternalAccount(
       net.firedevops.firemud.accountservice.dto.LinkExternalAccountRequest request);

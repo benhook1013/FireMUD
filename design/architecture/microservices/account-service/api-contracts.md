@@ -471,7 +471,7 @@ Implemented Account-valued REST selectors and response fields use canonical Acco
 | `POST` | `/auth/logout` | **Browser first walk only.** [Log out this page](#browser-logout) with its player-bootstrap bearer. Control UI logout remains a target. |
 | `POST` | `/auth/logout-all` | **Target-state only; not currently routable.** Account applies the account-wide logout mutation defined in [JWT and Token Contracts](../../system-architecture-jwt-and-token-contracts.md) and emits the local account-security event consumed by gameplay cleanup. |
 | `POST` | `/auth/request-password-reset` | Request account-scoped password reset by normalized email with a neutral known/unknown response |
-| `POST` | `/auth/complete-password-reset` | Complete account-scoped password reset |
+| `POST` | `/auth/complete-password-reset` | Complete account-scoped password reset. Rejected tokens and conflicting password submissions share one invalid-token response. Temporary capacity limits ask the caller to retry. |
 | `POST` | `/auth/request-email-verification` | Send an account-scoped verification email selected by normalized email with a neutral known/unknown response; the public route accepts no numeric account selector |
 | `POST` | `/auth/verify-email` | **Current public route.** Verify an account-scoped email token without a bearer JWT. Configured mail links target the non-mutating `/verify-email#token=…` browser landing; explicit user submission invokes this POST. Deployed delivery and browser completion remain unproved. See [Runtime and Data](./runtime-and-data.md#email-and-notification-design). |
 | `POST` | `/auth/recover-username` | Send an account-scoped username reminder by normalized email with a neutral known/unknown response |
