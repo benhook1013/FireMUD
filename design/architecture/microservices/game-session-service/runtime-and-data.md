@@ -587,13 +587,19 @@ Pure view/meta commands may remain direct until there is a concrete reason to qu
 
 `BLOCK` takes no arguments. Game Session rejects `BLOCK now` with `INVALID_ARGUMENT` before recording dispatch or contacting Entity. If saving the rejection fails, the effect stays `DRAINED` and Game Session can retry it.
 
+Game Session validates item arguments and performs any required inventory, equipment or container lookups before recording dispatch. A local rejection such as a missing item argument leaves an undispatched effect eligible for retry if saving the rejection fails.
+
 Before dispatching a durable item mutation, `BLOCK` or an admitted `APPLY_ACTION_STATE` declaration, Game Session commits the transition from `DRAINED` to `ENTITY_DISPATCHED` on the original `tick_effect` in an independent transaction. The batch and command remain `DRAINED` with the gameplay result `PENDING`. In these two nonterminal effect states, `completed_at` records the drain or first dispatch instant respectively. Only a terminal status makes that timestamp a completion time.
 
 The action duration starts when the effect changes from `DRAINED` to `ENTITY_DISPATCHED`. The first request and every retry use the same expiry, measured from the UTC timestamp PostgreSQL returns at stored precision. The duration is five seconds for `BLOCK` or the admitted declaration's `durationSeconds` for `APPLY_ACTION_STATE`. A delay after the transition, including recovery from a crash, can exhaust the duration before the first RPC. [Entity rejects an expired condition on first application](../entity-management-service/runtime-and-data.md#implementation-status).
 
+A durable item mutation or `BLOCK` requires a positive original session ID. A sessionless command cannot borrow a session found by character identity for these mutations. Game Session rejects it before dispatch with `STALE_SESSION_CONTEXT` if the character has a live session.
+
 A resumed character can receive a saved action result keyed to the original session. If the session has changed and no such result is available, Game Session marks an undispatched action or item mutation `REJECTED` with `STALE_SESSION_CONTEXT`. An `ENTITY_DISPATCHED` effect stays pending for reconciliation. A replacement session cannot issue the mutation under its own binding.
 
 A lost reply, a later conflicting result or a stale fence leaves an uncertain dispatch under its original effect ID for reconciliation under [ADR 0069](../../decisions/adr-0069-at-least-once-effect-execution-with-one-logical-terminal-outcome.md). An eligible retry uses the original session. The executor can process other effects, and stale recovery can requeue undispatched siblings. It cannot requeue the dispatched effect or close its batch while the outcome is unknown. Game Session commits a confirmed terminal result and command outcome together. This does not provide a general participant reconciliation API.
+
+Retrying the text of an item command can fail to recover a committed result. For example, after dropping the last torch, Game Logic can no longer find it in the inventory. For `PUT` and `TAKE`, moving to another room changes the attested room bound to the transfer. Neither a missing item nor a different room proves the first transfer failed. The effect stays pending until the original outcome can be established.
 
 ### Automation Command Admission
 
