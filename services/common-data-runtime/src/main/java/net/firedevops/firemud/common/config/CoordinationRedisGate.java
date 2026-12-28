@@ -14,6 +14,9 @@ import java.io.IOException;
 import java.io.StringReader;
 import java.io.UncheckedIOException;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -61,14 +64,22 @@ final class CoordinationRedisGate implements DisposableBean {
   private ScheduledExecutorService retries;
   private volatile RuntimeException closedBecause;
 
-  /** The last process that was compared with the cache's, so that it is not compared again. */
-  private volatile String separateRunId;
+  // All handshake admission and channel registration decisions share this lock. No network
+  // operation or channel close is performed while holding it.
+  private final Object separation = new Object();
+  private final Map<Channel, String> coordinationChannels = new HashMap<>();
+  private final Map<Channel, String> cacheChannels = new HashMap<>();
+  private String separateRunId;
+
+  private record Comparison(String runId) {}
+
+  private Comparison comparing;
 
   CoordinationRedisGate(RedisProperties properties, ClientResources resources) {
     this.properties = properties;
     this.resources = resources;
     checkedResources = checked(this::check);
-    cacheResources = checked(channel -> checkCache(info(channel)));
+    cacheResources = checked(channel -> checkCache(channel, info(channel)));
   }
 
   /** These share the event loops and metrics of the resources they come from. */
@@ -165,6 +176,7 @@ final class CoordinationRedisGate implements DisposableBean {
 
   private CompletionStage<Void> check(Channel channel) {
     return check(
+        channel,
         () -> info(channel),
         () ->
             CompletableFuture.supplyAsync(
@@ -177,65 +189,176 @@ final class CoordinationRedisGate implements DisposableBean {
   }
 
   CompletionStage<Void> check(
+      Channel channel,
       Supplier<CompletionStage<Properties>> coordination,
       Supplier<CompletionStage<Properties>> cache) {
     return coordination
         .get()
         .thenCompose(server -> {
-          requireNoEviction(server);
+          try {
+            requireNoEviction(server);
+          } catch (UnsafeCoordinationRedisException unsafe) {
+            report(unsafe);
+            throw unsafe;
+          }
           if (!RedisRoleEndpoint.isConfigured(properties.getCache())
-              || properties.isEphemeralTestSharedEndpoint()
-              || required(server, "run_id").equals(separateRunId)) {
+              || properties.isEphemeralTestSharedEndpoint()) {
+            report(null);
             return CompletableFuture.completedFuture(null);
           }
-          // Asking coordination again over the same connection shows that its process outlived the
-          // cache's answer. Without that, one process restarting in between would look like two.
-          return cache
-              .get()
+          var runId = required(server, "run_id");
+          var comparison = new Comparison(runId);
+          List<Channel> conflicting;
+          synchronized (separation) {
+            if (comparing != null) {
+              return CompletableFuture.failedFuture(
+                  new IllegalStateException("Redis role separation is being checked."));
+            }
+            if (runId.equals(separateRunId)) {
+              register(coordinationChannels, channel, runId);
+              recordHealth(null);
+              return CompletableFuture.completedFuture(null);
+            }
+            // Fence this candidate before taking the snapshot. A cache handshake that passed
+            // the old proof has already registered its channel, even before Lettuce hands it out.
+            comparing = comparison;
+            conflicting =
+                cacheChannels.entrySet().stream()
+                    .filter(entry -> runId.equals(entry.getValue()))
+                    .map(Map.Entry::getKey)
+                    .toList();
+          }
+          // Finish closing channels before comparing and publishing the new process identity.
+          // The cache address may change meanwhile; it cannot erase these live connections.
+          // Read coordination again on the same channel to prove it outlived the cache answer.
+          return closeChannels(conflicting)
+              .thenCompose(ignored -> cache.get())
               .thenCompose(cacheServer ->
-                  coordination.get().thenAccept(still -> requireSeparate(still, cacheServer)));
-        })
-        .whenComplete((ignored, failure) -> report(failure));
+                  coordination
+                      .get()
+                      .thenAccept(
+                          still -> requireSeparate(channel, comparison, still, cacheServer)))
+              .toCompletableFuture()
+              .orTimeout(CHECK_TIMEOUT.toSeconds(), TimeUnit.SECONDS)
+              .whenComplete((ignored, failure) -> {
+                UnsafeCoordinationRedisException warning = null;
+                synchronized (separation) {
+                  if (comparing == comparison) {
+                    warning = recordHealth(failure);
+                    comparing = null;
+                  }
+                }
+                logRefusal(warning);
+              });
+        });
   }
 
-  /** A cache connection opened before the first comparison could outlive a detected collision. */
-  CompletionStage<Void> checkCache(CompletionStage<Properties> cache) {
+  CompletionStage<Void> checkCache(Channel channel, CompletionStage<Properties> cache) {
     if (properties.isEphemeralTestSharedEndpoint()) {
       return CompletableFuture.completedFuture(null);
     }
     return cache.thenAccept(server -> {
-      var confirmed = separateRunId;
-      if (confirmed == null) {
-        throw new IllegalStateException("Redis role separation has not been confirmed.");
-      }
-      if (required(server, "run_id").equals(confirmed)) {
-        throw new IllegalStateException(
-            "FIREMUD_REDIS_CACHE_* now reaches the Redis process that Coordination Redis uses.");
+      var runId = required(server, "run_id");
+      synchronized (separation) {
+        if (separateRunId == null) {
+          throw new IllegalStateException("Redis role separation has not been confirmed.");
+        }
+        if (runId.equals(separateRunId)
+            || (comparing != null && runId.equals(comparing.runId()))
+            || coordinationChannels.containsValue(runId)) {
+          throw new IllegalStateException(
+              "FIREMUD_REDIS_CACHE_* now reaches the Redis process that Coordination Redis uses.");
+        }
+        register(cacheChannels, channel, runId);
       }
     });
   }
 
-  private void requireSeparate(Properties coordination, Properties cache) {
+  private void requireSeparate(
+      Channel channel, Comparison comparison, Properties coordination, Properties cache) {
     requireNoEviction(coordination);
-    var runId = required(coordination, "run_id");
-    if (runId.equals(required(cache, "run_id"))) {
-      separateRunId = null;
-      throw new UnsafeCoordinationRedisException(
-          "FIREMUD_REDIS_COORD_* and FIREMUD_REDIS_CACHE_* reach the same Redis process.");
+    synchronized (separation) {
+      if (comparing != comparison) {
+        throw new IllegalStateException("Redis role comparison is no longer current.");
+      }
+      var runId = comparison.runId();
+      if (!runId.equals(required(coordination, "run_id"))) {
+        throw new IllegalStateException("Coordination Redis changed during role comparison.");
+      }
+      if (runId.equals(required(cache, "run_id"))) {
+        separateRunId = null;
+        throw new UnsafeCoordinationRedisException(
+            "FIREMUD_REDIS_COORD_* and FIREMUD_REDIS_CACHE_* reach the same Redis process.");
+      }
+      register(coordinationChannels, channel, runId);
+      separateRunId = runId;
     }
-    separateRunId = runId;
+  }
+
+  /** Called under separation, before the successful handshake is exposed to Lettuce. */
+  private void register(Map<Channel, String> channels, Channel channel, String runId) {
+    if (!channel.isActive()) {
+      throw new IllegalStateException("Redis connection closed during role comparison.");
+    }
+    channels.put(channel, runId);
+    channel
+        .closeFuture()
+        .addListener(closed -> {
+          synchronized (separation) {
+            channels.remove(channel, runId);
+          }
+        });
+  }
+
+  private static CompletionStage<Void> closeChannels(List<Channel> channels) {
+    var closures =
+        channels.stream()
+            .map(channel -> {
+              var closed = new CompletableFuture<Void>();
+              try {
+                channel
+                    .close()
+                    .addListener(result -> {
+                      if (!result.isSuccess()) {
+                        closed.completeExceptionally(result.cause());
+                      } else {
+                        channel.closeFuture().addListener(ignored -> closed.complete(null));
+                      }
+                    });
+              } catch (RuntimeException refused) {
+                closed.completeExceptionally(refused);
+              }
+              return closed;
+            })
+            .toArray(CompletableFuture<?>[]::new);
+    return CompletableFuture.allOf(closures);
   }
 
   /** Keeps the health check down while the server that answers is an unsafe one. */
   private void report(Throwable failure) {
+    UnsafeCoordinationRedisException warning;
+    synchronized (separation) {
+      warning = recordHealth(failure);
+    }
+    logRefusal(warning);
+  }
+
+  private UnsafeCoordinationRedisException recordHealth(Throwable failure) {
     var cause = failure instanceof CompletionException ? failure.getCause() : failure;
     if (cause instanceof UnsafeCoordinationRedisException unsafe) {
-      if (!(closedBecause instanceof UnsafeCoordinationRedisException)) {
-        LOGGER.error("Coordination Redis is refused", unsafe);
-      }
+      boolean firstRefusal = !(closedBecause instanceof UnsafeCoordinationRedisException);
       closedBecause = unsafe;
-    } else if (cause == null && closedBecause instanceof UnsafeCoordinationRedisException) {
+      return firstRefusal ? unsafe : null;
+    }
+    if (cause == null && closedBecause instanceof UnsafeCoordinationRedisException) {
       closedBecause = null;
+    }
+    return null;
+  }
+
+  private static void logRefusal(UnsafeCoordinationRedisException warning) {
+    if (warning != null) {
+      LOGGER.error("Coordination Redis is refused", warning);
     }
   }
 
