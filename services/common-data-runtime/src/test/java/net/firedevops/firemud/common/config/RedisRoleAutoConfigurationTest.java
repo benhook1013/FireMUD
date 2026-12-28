@@ -259,7 +259,8 @@ class RedisRoleAutoConfigurationTest {
   @Test
   void discoveredMalformedBootClusterDoesNotFallBack() {
     discoveredService
-        .withPropertyValues("firemud.redis.enabled=false", "spring.data.redis.cluster.nodes=missing-port")
+        .withPropertyValues(
+            "firemud.redis.enabled=false", "spring.data.redis.cluster.nodes=missing-port")
         .run(context -> assertThat(context).hasFailed());
   }
 
@@ -267,7 +268,8 @@ class RedisRoleAutoConfigurationTest {
   void discoveredIncompleteBootSentinelDoesNotFallBack() {
     discoveredService
         .withPropertyValues(
-            "firemud.redis.enabled=false", "spring.data.redis.sentinel.nodes[0]=redis-a.invalid:26379")
+            "firemud.redis.enabled=false",
+            "spring.data.redis.sentinel.nodes[0]=redis-a.invalid:26379")
         .run(context -> assertThat(context).hasFailed());
   }
 
