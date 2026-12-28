@@ -65,6 +65,7 @@ class CoordinationRedisGateTest {
     coordination.addAll(List.of(info("a", "noeviction"), info("a", "noeviction")));
     cache.add(info("cache", "allkeys-lru"));
     assertThat(check()).succeedsWithin(SOON);
+    gate.requireOpen();
     assertThat(checkCache("cache")).succeedsWithin(SOON);
     assertThat(checkCache("a"))
         .failsWithin(SOON)

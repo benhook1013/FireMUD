@@ -24,6 +24,7 @@ import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.core.env.SystemEnvironmentPropertySource;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
@@ -135,6 +136,69 @@ class RedisRoleAutoConfigurationTest {
               .isEqualTo("gateway.invalid");
           assertThat(context).hasSingleBean(ReactiveStringRedisTemplate.class);
         });
+  }
+
+  @Test
+  void discoveredExplicitBootUrlStillWorksWithoutRoles() {
+    discoveredService
+        .withPropertyValues(
+            "firemud.redis.enabled=false", "spring.data.redis.url=redis://url.invalid:6381/2")
+        .run(context -> {
+          assertThat(context).hasNotFailed().hasSingleBean(RedisConnectionFactory.class);
+          var factory = context.getBean(LettuceConnectionFactory.class);
+          assertThat(factory.getHostName()).isEqualTo("url.invalid");
+          assertThat(factory.getPort()).isEqualTo(6381);
+          assertThat(factory.getDatabase()).isEqualTo(2);
+          assertThat(context.getBean(ReactiveStringRedisTemplate.class).getConnectionFactory())
+              .isSameAs(factory);
+        });
+  }
+
+  @Test
+  void discoveredExplicitBootUrlCannotCoexistWithNamedRole() {
+    discoveredService
+        .withUserConfiguration(CacheRedisConfiguration.class)
+        .withPropertyValues(
+            "firemud.redis.cache.host=cache.invalid", "spring.data.redis.url=redis://url.invalid")
+        .run(context ->
+            assertThat(context)
+                .getFailure()
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(
+                    "Named FireMUD Redis roles cannot share a context with an ambient Redis connection factory"));
+  }
+
+  @Test
+  void discoveredCustomNamedAmbientFactoryStillWorksWithoutRoles() {
+    discoveredService
+        .withBean(
+            "customRedisConnectionFactory",
+            RedisConnectionFactory.class,
+            () -> new LettuceConnectionFactory("custom.invalid", 6379))
+        .withUserConfiguration(UnqualifiedFactoryConsumer.class)
+        .withPropertyValues(
+            "firemud.redis.enabled=false", "spring.data.redis.repositories.enabled=false")
+        .run(context -> {
+          assertThat(context).hasNotFailed().hasBean("ambient");
+          assertThat(context.getBeansOfType(RedisConnectionFactory.class))
+              .containsOnlyKeys("customRedisConnectionFactory");
+        });
+  }
+
+  @Test
+  void discoveredCustomNamedAmbientFactoryCannotSatisfyUnqualifiedRoleDependency() {
+    discoveredService
+        .withUserConfiguration(
+            CacheRedisConfiguration.class,
+            CustomAmbientFactory.class,
+            UnqualifiedFactoryConsumer.class)
+        .withPropertyValues("firemud.redis.cache.host=cache.invalid")
+        .run(context ->
+            assertThat(context)
+                .getFailure()
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(
+                    "Named FireMUD Redis roles cannot share a context with an ambient Redis connection factory"));
   }
 
   @Test
@@ -348,6 +412,10 @@ class RedisRoleAutoConfigurationTest {
 
     filter.setEnvironment(new MockEnvironment().withProperty("spring.data.redis.host", "cache"));
     assertThat(filter.match(candidates, null)).containsExactly(true, true, true);
+
+    filter.setEnvironment(
+        new MockEnvironment().withProperty("spring.data.redis.url", "redis://cache:6379"));
+    assertThat(filter.match(candidates, null)).containsExactly(true, true, true);
   }
 
   @Test
@@ -401,6 +469,24 @@ class RedisRoleAutoConfigurationTest {
           cache,
           cacheObjects,
           cacheStrings);
+    }
+  }
+
+  @Configuration(proxyBeanMethods = false)
+  static class CustomAmbientFactory {
+    @Bean
+    @Lazy
+    RedisConnectionFactory customRedisConnectionFactory() {
+      // The postprocessor must reject the declared type without creating a Redis client.
+      throw new AssertionError("Ambient factory must not be instantiated");
+    }
+  }
+
+  @Configuration(proxyBeanMethods = false)
+  static class UnqualifiedFactoryConsumer {
+    @Bean
+    String ambient(RedisConnectionFactory factory) {
+      return factory.toString();
     }
   }
 
