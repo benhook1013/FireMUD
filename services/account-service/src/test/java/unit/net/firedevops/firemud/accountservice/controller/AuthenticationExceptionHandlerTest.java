@@ -40,7 +40,10 @@ class AuthenticationExceptionHandlerTest {
   @ParameterizedTest
   @ValueSource(longs = {0L, -1L, Long.MAX_VALUE})
   void rejectsInvalidRetryMetadata(long millis) {
-    assertThatThrownBy(() -> AuthenticationException.retryLater(millis))
+    assertThatThrownBy(
+            () -> {
+              throw AuthenticationException.retryLater(millis);
+            })
         .isInstanceOf(IllegalArgumentException.class);
   }
 

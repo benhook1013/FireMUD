@@ -45,7 +45,13 @@ final class RedisRoleEndpoint {
       return new RedisRoleEndpoint(
           server, role.isUseSsl() || role.isStartTls(), role.isStartTls(), role.isVerifyPeer());
     }
-    var uri = RedisURI.create(role.getUrl().strip());
+    RedisURI uri;
+    try {
+      uri = RedisURI.create(role.getUrl().strip());
+    } catch (IllegalArgumentException ignored) {
+      // URI parsing exceptions may contain the full URL, including credentials.
+      throw new IllegalArgumentException("A Redis role URL is malformed");
+    }
     if (!hasText(uri.getHost())) {
       throw new IllegalArgumentException("A Redis role URL must name one standalone host");
     }
