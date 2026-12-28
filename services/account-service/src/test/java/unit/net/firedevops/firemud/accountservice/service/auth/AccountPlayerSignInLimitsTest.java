@@ -86,8 +86,7 @@ class AccountPlayerSignInLimitsTest {
   }
 
   @Test
-  void anonymousRegistrationCannotTakeBothPlacesAndReleasesItsLimitOnFailure()
-      throws Exception {
+  void anonymousRegistrationCannotTakeBothPlacesAndReleasesItsLimitOnFailure() throws Exception {
     var limits = new AccountPlayerSignInLimits(() -> null, Duration.ofMillis(50));
     var running = new CountDownLatch(1);
     var release = new CountDownLatch(1);
@@ -108,8 +107,7 @@ class AccountPlayerSignInLimitsTest {
                   assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER");
                   assertThat(refusal.getRetryAfterMillis()).isEqualTo(2_000L);
                 });
-        assertThat(
-                limits.signIn(null, Transport.HTTP, "player@example.test", () -> "signed in"))
+        assertThat(limits.signIn(null, Transport.HTTP, "player@example.test", () -> "signed in"))
             .isEqualTo("signed in");
         assertThat(limits.bounded(() -> "reset completed")).isEqualTo("reset completed");
       } finally {
