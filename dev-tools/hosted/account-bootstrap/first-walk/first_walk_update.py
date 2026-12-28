@@ -11,10 +11,11 @@ from base64 import b64decode
 
 import first_walk_layout as layout
 from first_walk_cluster import wait_until
+from first_walk_manifests import deployments
 from first_walk_migration import create_command_operator
 from first_walk_proof import still_there
 from first_walk_registration import installed_scripts
-from first_walk_release import applied_migrations, conflicts, image_migrations, pending
+from first_walk_release import applied_migrations, conflicts, image_migrations, pending, reads_browser_logout
 from kind_native_backing import require, write_private
 
 STEP = "update"
@@ -85,6 +86,7 @@ def update(tool, release):
         tool.out("update: starting the new version")
         _delete(tool.cluster, replaced)
         tool.apply_objects(objects, force=True)  # Also over a setting that somebody changed by hand.
+        _check_account(tool.cluster, images)
         tool.cluster.start(*layout.BACKING)
         tool.start_services()
         create_command_operator(tool.cluster)
@@ -103,6 +105,19 @@ def update(tool, release):
     _clean_up(tool, lambda: tool.cluster.forget_images({*_references(before), *_references(images)}))
     tool.out(f"update: {images['head']} is installed; both players and their positions are kept")
     return True
+
+
+def _logout_reader(cluster, images, deployment):
+    """A retained logout table is no protection if the reader ignores it."""
+    image = images["workloads"].get(layout.ACCOUNT)
+    containers = (deployment or {}).get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+    return (len(containers) == 1 and containers[0].get("name") == layout.ACCOUNT
+            and containers[0].get("image") == image and reads_browser_logout(cluster.ctr, image, images["head"]))
+
+
+def _check_account(cluster, images):
+    require(_logout_reader(cluster, images, cluster.find("deployment", layout.ACCOUNT)),
+            "Cannot prove the deployed Account image enforces browser logout. Keep the services stopped")
 
 
 def _store_settings(cluster, objects):
@@ -142,6 +157,10 @@ def _references(images):
 def _require_same_world(tool, before, images, objects, replaced):
     """Everything that would make the new version refuse, or lose, what is installed here."""
     reasons = []
+    if not _logout_reader(tool.cluster, before, tool.cluster.find("deployment", layout.ACCOUNT)):
+        reasons.append("The installed Account image cannot prove browser logout on rollback")
+    if not _logout_reader(tool.cluster, images, deployments(objects).get(layout.ACCOUNT)):
+        reasons.append("The new Account image cannot prove browser logout")
     for service, database in layout.DATABASES.items():
         applied = applied_migrations(tool.cluster, database)
         packaged = image_migrations(images["local"][service], tool.runner)
@@ -213,13 +232,19 @@ def put_back(tool):
         copied = tool.cluster.has_copy()
         require(copied or not tool.journal.update_copy_required(),
                 "The required update copy is missing. Keep the services stopped and recover the copy first")
+        installed = tool.journal.receipt("images")
         if copied:
             before = json.loads((tool.folder / _BEFORE).read_bytes())
+            if before["objects"] or tool.journal.update_copy_required():
+                account = deployments(before["objects"]).get(layout.ACCOUNT)
+                require(_logout_reader(tool.cluster, installed, account) and account["spec"].get("replicas") == 0,
+                        "Cannot prove the saved Account image enforces browser logout. Keep the services stopped")
             tool.cluster.copy_back()
             _delete(tool.cluster, [*before["added"], *before["replaced"]])
             tool.cluster.apply(before["objects"], force=True)
             # The copy was made after the revocation, so the old database says revoked too.
             tool.journal.registration = None
+        _check_account(tool.cluster, installed)
         tool.cluster.start(*layout.BACKING)
         if copied:
             tool.cluster.admin_sql(_GAME, _RESTORED)  # Before Game Session starts and could clean anything up.
