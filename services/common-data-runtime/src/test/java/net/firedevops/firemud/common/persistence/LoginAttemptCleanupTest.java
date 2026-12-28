@@ -53,6 +53,41 @@ class LoginAttemptCleanupTest {
   }
 
   @Test
+  void lastSweepStatusDistinguishesUnknownAndFailedMeasurementsFromSuccess() {
+    var registry = new SimpleMeterRegistry();
+    var calls = new AtomicInteger();
+    var failure = new IllegalStateException("synthetic unavailable");
+    var cleanup =
+        new LoginAttemptCleanup(
+            registry,
+            "test",
+            (after, id) -> {
+              int call = calls.incrementAndGet();
+              if (call == 1 || call == 3) throw failure;
+              return new LoginAttemptCleanup.Page(1, call == 2 ? 900 : 0, null, null);
+            });
+    var status = registry.get("test.login.cleanup.last.sweep.success").gauge();
+    var oldest = registry.get("test.login.cleanup.oldest.seconds").gauge();
+    var deleted = registry.get("test.login.cleanup.deleted").counter();
+    assertThat(status.value()).isZero();
+    assertThat(oldest.value()).isZero();
+    assertThatThrownBy(cleanup::runPage).isSameAs(failure);
+    assertThat(status.value()).isZero();
+    assertThat(deleted.count()).isZero();
+    cleanup.runPage();
+    assertThat(status.value()).isOne();
+    assertThat(oldest.value()).isEqualTo(900);
+    assertThatThrownBy(cleanup::runPage).isSameAs(failure);
+    assertThat(status.value()).isZero();
+    assertThat(oldest.value()).isEqualTo(900);
+    assertThat(deleted.count()).isOne();
+    cleanup.runPage();
+    assertThat(status.value()).isOne();
+    assertThat(oldest.value()).isZero();
+    assertThat(deleted.count()).isEqualTo(2);
+  }
+
+  @Test
   void failedScheduledPageLogsOwnerAndSafeCausesWithoutExceptionMessages() throws Exception {
     var logged = new CountDownLatch(1);
     var captured = new AtomicReference<ILoggingEvent>();
