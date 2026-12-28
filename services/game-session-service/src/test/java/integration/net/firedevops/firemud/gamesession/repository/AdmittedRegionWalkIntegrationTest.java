@@ -177,7 +177,19 @@ class AdmittedRegionWalkIntegrationTest
           look(player, "R-10001");
           assertThat(send(player, "west").commandResult().accepted()).isFalse();
           look(player, "R-10001");
-          assertThat(send(player, "north").commandResult().accepted()).isTrue();
+          var arrival = send(player, "north");
+          assertThat(arrival.commandResult().accepted()).isTrue();
+          assertThat(arrival.outputs()).hasSize(2);
+          assertThat(arrival.outputs().getLast().payload())
+              .isInstanceOfSatisfying(
+                  LookViewOutput.class,
+                  view -> {
+                    assertThat(view.roomId()).isEqualTo("R-10002");
+                    assertThat(view.refreshReason())
+                        .isEqualTo(LookViewOutput.RefreshReason.MOVE_REFRESH);
+                    assertThat(view.briefRenderingHint())
+                        .isEqualTo(LookViewOutput.BriefRenderingHint.PREFER_BRIEF);
+                  });
           look(player, "R-10002");
           assertThat(
                   projection
