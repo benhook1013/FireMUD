@@ -258,22 +258,26 @@ class RegionSchedulerTest {
         });
     try (var scheduler = clock(250)) {
       scheduler.reconcile(List.of(target(REGION, 250)));
-      pulseUntil(scheduler, () -> attempts.get() == 1);
+      // The mock counts entry. Keep time fixed until the worker has recorded the deadline.
+      pulseUntil(scheduler, () -> attempts.get() == 1 && !scheduler.selecting());
       time.set(TimeUnit.MILLISECONDS.toNanos(249));
       scheduler.pulse();
+      assertThat(scheduler.selecting()).isFalse();
       assertThat(attempts.get()).isOne();
       assertThat(scheduler.waiting(REGION)).isFalse();
       time.set(TimeUnit.MILLISECONDS.toNanos(250));
-      pulseUntil(scheduler, () -> attempts.get() == 2);
+      pulseUntil(scheduler, () -> attempts.get() == 2 && !scheduler.selecting());
       time.set(TimeUnit.MILLISECONDS.toNanos(750));
-      pulseUntil(scheduler, () -> scheduler.waiting(REGION));
+      pulseUntil(scheduler, () -> scheduler.waiting(REGION) && !scheduler.selecting());
       assertThat(attempts.get()).isEqualTo(3);
       assertThat(scheduler.waiting(other)).isFalse();
       // The first good tick is late, so the one after it opens the region again.
       time.set(TimeUnit.MILLISECONDS.toNanos(1750));
-      pulseUntil(scheduler, () -> attempts.get() == 4);
+      pulseUntil(scheduler, () -> attempts.get() == 4 && !scheduler.selecting());
+      assertThat(scheduler.waiting(REGION)).isTrue();
       time.set(TimeUnit.MILLISECONDS.toNanos(2000));
-      pulseUntil(scheduler, () -> !scheduler.waiting(REGION));
+      pulseUntil(scheduler, () -> !scheduler.waiting(REGION) && !scheduler.selecting());
+      assertThat(attempts.get()).isEqualTo(5);
     }
   }
 
