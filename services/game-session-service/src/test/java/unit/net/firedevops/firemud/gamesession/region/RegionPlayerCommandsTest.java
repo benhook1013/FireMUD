@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -123,6 +124,161 @@ class RegionPlayerCommandsTest {
         "",
         Optional.of(input.command().getSessionSequence()),
         Optional.of(room));
+  }
+
+  @Test
+  void moveAndDestinationShareOneAnswerOnTheOriginalSocket() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var room = PlayerOutput.message("The grove", "message.gameplay.received");
+    when(look.postMoveLookEnabled()).thenReturn(true);
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          RegionPlayerLook.Target target = call.getArgument(0);
+          assertThat(target.holder()).isEqualTo(FIRST_SOCKET.holder());
+          assertThat(target.postMove()).isTrue();
+          assertThat(Thread.currentThread().isVirtual()).isTrue();
+          assertThat(target.epoch()).isEqualTo(SEVEN.getRegionEpoch());
+          assertThat(target.lastStepSequence()).isOne();
+          assertThat((long) call.getArgument(1)).isEqualTo(102L);
+          assertThat((String) call.getArgument(2)).isEqualTo("mi");
+          return new RegionPlayerLook.View(102, room, 1);
+        });
+    player.receive(step("north"), "mi", replies::add, () -> {});
+    var done = notice(applied(take(), 102));
+    assertThat(connections.deliver(done)).isTrue();
+    assertThat(connections.deliver(done)).isTrue();
+    assertThat(replies).hasSize(1);
+    assertThat(replies.remove().outputs())
+        .containsExactly(
+            PlayerOutput.message("You move north.", "message.gameplay.received"), room);
+    verify(look).attempt(any(), anyLong(), any(), any(), any());
+  }
+
+  @Test
+  void disabledAndRefusedMovesNeverReadTheDestination() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    when(look.postMoveLookEnabled()).thenReturn(false);
+    player.receive(step("north"), replies::add);
+    assertThat(connections.deliver(notice(applied(take(), 102)))).isTrue();
+    assertThat(replies.remove().outputs())
+        .containsExactly(PlayerOutput.message("You move north.", "message.gameplay.received"));
+    when(look.postMoveLookEnabled()).thenReturn(true);
+    player.receive(step("west"), replies::add);
+    var refusal =
+        new Result(
+            Optional.of(FIRST_SOCKET),
+            take().command().getCommandId(),
+            State.REFUSED,
+            Optional.empty(),
+            "blocked",
+            Optional.empty(),
+            Optional.empty());
+    assertThat(connections.deliver(notice(refusal))).isTrue();
+    assertThat(replies.remove().commandResult().accepted()).isFalse();
+    verify(look, never()).attempt(any(), anyLong(), any(), any(), any());
+  }
+
+  @Test
+  void failedLateOrCorrectedLookCannotChangeOrRepeatTheMove() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    when(look.postMoveLookEnabled()).thenReturn(true);
+    var stale =
+        new RegionPlayerLook.View(
+            999, PlayerOutput.message("Elsewhere", "message.gameplay.received"), 1);
+    var parked = new CountDownLatch(1);
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenThrow(new IllegalStateException("offline"))
+        .thenReturn(stale)
+        .thenAnswer(call -> {
+          parked.await(4, TimeUnit.SECONDS);
+          return stale;
+        });
+    try {
+      for (long room : List.of(102L, 103L, 104L)) {
+        player.receive(step("north"), replies::add);
+        var done = notice(applied(take(), room));
+        assertThat(connections.deliver(done)).isTrue();
+        assertThat(connections.deliver(done)).isTrue();
+        var reply = replies.remove();
+        assertThat(reply.commandResult().accepted()).isTrue();
+        assertThat(reply.outputs())
+            .containsExactly(PlayerOutput.message("You move north.", "message.gameplay.received"));
+      }
+      assertThat(replies).isEmpty();
+      assertThat(saved).isEmpty();
+    } finally {
+      parked.countDown();
+    }
+  }
+
+  @Test
+  void twoQuickMovesKeepOrderAndSuppressTheSupersededRoomEvenOnNoticeRetry() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var output = new LinkedBlockingQueue<Supplier<RegionPlayerCommands.Prepared>>();
+    RegionPlayerCommands.QueuedAnswer socket = output::add;
+    when(look.postMoveLookEnabled()).thenReturn(true);
+    var room = PlayerOutput.message("Arrival", "message.gameplay.received");
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenReturn(new RegionPlayerLook.View(103, room, 2));
+    player.receive(step("north"), socket);
+    player.receive(step("east"), socket);
+    var first = notice(applied(take(), 102));
+    var last = notice(applied(take(), 103));
+    assertThat(connections.deliver(last)).isFalse();
+    assertThat(output).isEmpty();
+    assertThat(connections.deliver(first)).isTrue();
+    assertThat(output.remove().get().atWrite().outputs())
+        .containsExactly(PlayerOutput.message("You move north.", "message.gameplay.received"));
+    verify(look, never()).attempt(any(), anyLong(), any(), any(), any());
+    assertThat(connections.deliver(last)).isTrue();
+    assertThat(connections.deliver(first)).isTrue();
+    assertThat(output).hasSize(1);
+    assertThat(output.remove().get().atWrite().outputs())
+        .containsExactly(PlayerOutput.message("You move east.", "message.gameplay.received"), room);
+    verify(look).attempt(any(), anyLong(), any(), any(), any());
+  }
+
+  @Test
+  void aNewerNoticeWhileTheWriterWaitsForTheSocketHidesThePreparedRoom() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var output = new LinkedBlockingQueue<Supplier<RegionPlayerCommands.Prepared>>();
+    RegionPlayerCommands.QueuedAnswer socket = output::add;
+    when(look.postMoveLookEnabled()).thenReturn(true);
+    var room = PlayerOutput.message("First room", "message.gameplay.received");
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenReturn(new RegionPlayerLook.View(102, room, 1));
+    player.receive(step("north"), socket);
+    player.receive(step("east"), socket);
+    assertThat(connections.deliver(notice(applied(take(), 102)))).isTrue();
+    var prepared = output.remove().get();
+    assertThat(prepared.atWrite().outputs()).hasSize(2);
+    assertThat(connections.deliver(notice(applied(take(), 103)))).isTrue();
+    assertThat(prepared.atWrite().outputs())
+        .containsExactly(PlayerOutput.message("You move north.", "message.gameplay.received"));
+  }
+
+  @Test
+  void lookAfterCommitWaitsForTheNoticeButNotTheNextPacedMove() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var room = PlayerOutput.message("North room", "message.gameplay.received");
+    var ready = new CountDownLatch(1);
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          ready.countDown();
+          return new RegionPlayerLook.View(102, room, 1);
+        });
+    player.receive(step("north"), replies::add);
+    player.receive(step("east"), replies::add);
+    var north = take();
+    take();
+    player.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), replies::add);
+    assertThat(ready.await(2, TimeUnit.SECONDS)).isTrue();
+    assertThat(replies.poll(100, TimeUnit.MILLISECONDS)).isNull();
+    assertThat(connections.deliver(notice(applied(north, 102)))).isTrue();
+    assertThat(replies.remove().outputs())
+        .containsExactly(PlayerOutput.message("You move north.", "message.gameplay.received"));
+    assertThat(replies.poll(1, TimeUnit.SECONDS).outputs()).containsExactly(room);
+    verify(look).attempt(any(), anyLong(), any(), any(), any());
   }
 
   @Test
@@ -426,7 +582,7 @@ class RegionPlayerCommandsTest {
           return hint == 101
               ? RegionPlayerLook.Pending.WAIT
               : new RegionPlayerLook.View(
-                  102, PlayerOutput.message("Room 102", "message.gameplay.received"));
+                  102, PlayerOutput.message("Room 102", "message.gameplay.received"), 1);
         });
     player.receive(step("north"), replies::add);
     var north = take();
@@ -460,7 +616,7 @@ class RegionPlayerCommandsTest {
           return hint < 109
               ? RegionPlayerLook.Pending.WAIT
               : new RegionPlayerLook.View(
-                  109, PlayerOutput.message("Room 109", "message.gameplay.received"));
+                  109, PlayerOutput.message("Room 109", "message.gameplay.received"), 8);
         });
     player.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), answer::complete);
     for (int i = 0; i < steps.size(); i++) {
@@ -482,7 +638,7 @@ class RegionPlayerCommandsTest {
           return ((long) call.getArgument(1)) == 101L
               ? RegionPlayerLook.Pending.WAIT
               : new RegionPlayerLook.View(
-                  102, PlayerOutput.message("Room 102", "message.gameplay.received"));
+                  102, PlayerOutput.message("Room 102", "message.gameplay.received"), 1);
         });
     commands.receive(step("north"), replies::add);
     commands.receive(step("east"), replies::add);
@@ -511,6 +667,10 @@ class RegionPlayerCommandsTest {
     var player = open(FIRST_SOCKET, this::save);
     for (var way : List.of("north", "east")) player.receive(step(way), replies::add);
     var first = applied(take(), 102);
+    var room = PlayerOutput.message("North room", "message.gameplay.received");
+    when(look.postMoveLookEnabled()).thenReturn(true);
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenReturn(new RegionPlayerLook.View(102, room, 1));
     var refused =
         new Result(
             Optional.of(FIRST_SOCKET),
@@ -533,7 +693,8 @@ class RegionPlayerCommandsTest {
 
     var answer = replies.remove();
     assertThat(answer.commandResult().accepted()).isTrue();
-    assertThat(answer.outputs()).hasSize(2);
+    assertThat(answer.outputs()).hasSize(3);
+    assertThat(answer.outputs().get(1)).isEqualTo(room);
     assertThat(answer.outputs().getFirst().payload().toString()).contains("You move north.");
     assertThat(answer.outputs().getLast().payload().toString()).doesNotContain("You move");
   }
