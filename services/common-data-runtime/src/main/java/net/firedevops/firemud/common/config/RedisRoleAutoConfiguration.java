@@ -8,6 +8,7 @@ import io.lettuce.core.resource.DefaultClientResources;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -20,7 +21,7 @@ import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactor
  * What both Redis roles share, and the startup check that they are separate processes (ADR 0171).
  * The clients come from {@link CoordinationRedisConfiguration} and {@link CacheRedisConfiguration}.
  */
-@AutoConfiguration
+@AutoConfiguration(before = DatabaseAutoConfiguration.class)
 @ConditionalOnClass(LettuceConnectionFactory.class)
 @EnableConfigurationProperties(RedisProperties.class)
 public class RedisRoleAutoConfiguration {
@@ -50,6 +51,23 @@ public class RedisRoleAutoConfiguration {
           "Coordination Redis (%s) and Cache/Rate-Limit Redis (%s) are the same endpoint. Point FIREMUD_REDIS_COORD_* and FIREMUD_REDIS_CACHE_* at separate Redis processes."
               .formatted(coordination, cache));
     }
+  }
+
+  /**
+   * A role-importing service must not also expose an ambient factory. In particular, an explicit
+   * Spring Boot Redis host opts into Boot's legacy client; fail before instantiation if both were
+   * selected, rather than silently route an unqualified consumer to it.
+   */
+  @Bean
+  static BeanFactoryPostProcessor rejectAmbientRedisWithRoleClients() {
+    return beans -> {
+      if ((beans.containsBeanDefinition("coordinationRedisConnectionFactory")
+              || beans.containsBeanDefinition("cacheRedisConnectionFactory"))
+          && beans.containsBeanDefinition("redisConnectionFactory")) {
+        throw new IllegalStateException(
+            "Named FireMUD Redis roles cannot share a context with an ambient Redis connection factory");
+      }
+    };
   }
 
   @Bean
