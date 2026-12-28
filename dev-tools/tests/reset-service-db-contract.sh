@@ -129,7 +129,8 @@ case "$*" in
     echo restore >>"$FAKE_CHANGES"
     if [[ -n "${FAKE_RESET_TRACE:-}" ]]; then
       [[ " $* " == *" -d $FAKE_EXPECT_DB "* ]] || exit 2
-      exit 0
+      [[ "$FAKE_FAULT" != "restore" ]]
+      exit $?
     fi
     exit 1 ;;
   *)
@@ -340,7 +341,6 @@ expect refuse "" FAKE_FAULT=truncated -- "$RESTORES/restore-latest-db.sh"
 expect refuse "" FAKE_FAULT=truncated FIREMUD_POSTGRES_HOST=db.example -- "$RESTORES/restore-latest-db.sh"
 expect refuse "" FAKE_FAULT=ps -- "$SCRIPT" account-service
 expect refuse "" FIREMUD_POSTGRES_HOST=db.example -- "$SCRIPT" account-service
-expect refuse "close restart restore" FAKE_FAULT=restore -- "$SCRIPT" account-service
 
 # Use an isolated miniature checkout so an accepted reset can run its entire
 # lifecycle with synthetic Compose, psql and Gradle. Trace every Docker/lock
@@ -358,6 +358,20 @@ SH
 chmod +x "$RESET_FIXTURE/gradlew"
 RESET_SCRIPT="$RESET_FIXTURE/dev-tools/restores/reset-service-db.sh"
 RESET_TRACE="$TMP_DIR/reset-trace"
+service_container="$(printf 'd%.0s' {1..64})"
+# Without the synthetic service association, refuse before any change.
+expect refuse "" FAKE_RESET_TRACE= -- "$RESET_SCRIPT" account-service
+grep -q 'cannot establish association for stopped or missing service' "$TMP_DIR/output"
+# With the correct existing synthetic service, a failed load must leave it
+# stopped and the database closed. Never migrate or reopen after that failure.
+: >"$RESET_TRACE"
+expect refuse "close restart restore" "FAKE_RESET_TRACE=$RESET_TRACE" FAKE_FAULT=restore -- "$RESET_SCRIPT" account-service
+grep -q " stop $service_container$" "$RESET_TRACE"
+[[ "$(cat "$FAKE_SERVICE_RUNNING")" == false ]]
+if grep -q " start $service_container$" "$RESET_TRACE"; then
+  echo "Failed reset restarted the existing service container" >&2
+  exit 1
+fi
 for selector in 'host=other.example dbname=firemud' 'postgresql://other.example/db' 'postgres://other.example/db'; do
   : >"$RESET_TRACE"
   expect refuse "" "FAKE_RESET_TRACE=$RESET_TRACE" "FIREMUD_POSTGRES_DB=$selector" -- "$RESET_SCRIPT" account-service
@@ -366,7 +380,6 @@ for selector in 'host=other.example dbname=firemud' 'postgresql://other.example/
 done
 : >"$RESET_TRACE"
 expect pass "close restart restore open restart migrate" "FAKE_RESET_TRACE=$RESET_TRACE" FIREMUD_POSTGRES_PORT=5432 FIREMUD_POSTGRES_DB=restore_target FAKE_EXPECT_DB=restore_target -- "$RESET_SCRIPT" account-service
-service_container="$(printf 'd%.0s' {1..64})"
 grep -q " stop $service_container$" "$RESET_TRACE"
 grep -q '^flock$' "$RESET_TRACE"
 grep -q " start $service_container$" "$RESET_TRACE"
@@ -378,7 +391,7 @@ fi
 # Hold one real script at the load boundary. The second script must contend on
 # the actual OS lock even when it selects another database, or is the Account reset.
 # Both commands use only the synthetic Compose clients above.
-python3 - "$TMP_DIR" "$RESTORES" <<'PYTHON'
+python3 - "$TMP_DIR" "$RESTORES" "$RESET_SCRIPT" "$RESET_TRACE" <<'PYTHON'
 import os
 import pathlib
 import signal
@@ -388,6 +401,8 @@ import time
 
 tmp = pathlib.Path(sys.argv[1])
 restores = pathlib.Path(sys.argv[2])
+reset_script = sys.argv[3]
+reset_trace = pathlib.Path(sys.argv[4])
 changes = pathlib.Path(os.environ["FAKE_CHANGES"])
 common = dict(os.environ, PATH=f"{tmp / 'bin'}:{os.environ['PATH']}",
               TMPDIR=str(tmp / "left"), FAKE_FAULT="", FAKE_EXPECT_DB="compose_default",
@@ -402,12 +417,15 @@ def wait_until(predicate, message):
             raise AssertionError(message)
         time.sleep(0.01)
 
-for other, expected_status, expected_tail in (
-    ([str(restores / "restore-latest-db.sh")], 0, ["open", "restart"]),
-    ([str(restores / "reset-service-db.sh"), "account-service"], 1, []),
+for other, extra_env, expected_status, expected_tail in (
+    ([str(restores / "restore-latest-db.sh")], {}, 0, ["open", "restart"]),
+    ([reset_script, "account-service"],
+     {"FAKE_RESET_TRACE": str(reset_trace), "FAKE_FAULT": "restore"}, 1, []),
 ):
     changes.write_text("")
+    reset_trace.write_text("")
     pathlib.Path(os.environ["FAKE_RUN"]).write_text("1\n")
+    pathlib.Path(os.environ["FAKE_SERVICE_RUNNING"]).write_text("true\n")
     started = tmp / "load-started"
     release = tmp / "load-release"
     contended = tmp / "lock-contended"
@@ -425,7 +443,7 @@ for other, expected_status, expected_tail in (
         assert changes.read_text().splitlines() == ["close", "restart", "restore"]
         second = subprocess.Popen(other, env=dict(common, FAKE_CONTENDED=str(contended),
                                                     FIREMUD_POSTGRES_DB="other_target",
-                                                    FAKE_EXPECT_DB="other_target"),
+                                                    FAKE_EXPECT_DB="other_target", **extra_env),
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                   start_new_session=True)
         children.append(second)
@@ -442,6 +460,12 @@ for other, expected_status, expected_tail in (
             "close", "restart", "restore", "open", "restart", "close", "restart", "restore",
             *expected_tail,
         ]
+        if other[0] == reset_script:
+            trace = reset_trace.read_text().splitlines()
+            container = "d" * 64
+            assert any(line.endswith(f" stop {container}") for line in trace)
+            assert not any(line.endswith(f" start {container}") for line in trace)
+            assert pathlib.Path(os.environ["FAKE_SERVICE_RUNNING"]).read_text().strip() == "false"
     finally:
         release.touch()
         for process in children:
