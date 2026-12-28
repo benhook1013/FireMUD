@@ -2,6 +2,8 @@ package net.firedevops.firemud.common.config;
 
 import org.springframework.boot.autoconfigure.AutoConfigurationImportFilter;
 import org.springframework.boot.autoconfigure.AutoConfigurationMetadata;
+import org.springframework.boot.context.properties.bind.Bindable;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.EnvironmentAware;
 import org.springframework.core.env.Environment;
 
@@ -21,7 +23,19 @@ final class BootRedisAutoConfigurationFilter
   public void setEnvironment(Environment environment) {
     bootClientConfigured =
         environment.containsProperty("spring.data.redis.host")
-            || environment.containsProperty("spring.data.redis.url");
+            || environment.containsProperty("spring.data.redis.url")
+            || environment.containsProperty("spring.data.redis.sentinel.master")
+            || configuresNodes(environment, "spring.data.redis.sentinel.nodes")
+            || configuresNodes(environment, "spring.data.redis.cluster.nodes")
+            || configuresNodes(environment, "spring.data.redis.masterreplica.nodes");
+  }
+
+  private static boolean configuresNodes(Environment environment, String property) {
+    // Boot binds these endpoint lists from a scalar (CSV) or indexed properties. An explicit
+    // incomplete or malformed topology must be left to Boot to reject, not replaced by a default
+    // client. Do not opt in merely from unrelated authentication or connection tuning settings.
+    return environment.containsProperty(property)
+        || Binder.get(environment).bind(property, Bindable.listOf(String.class)).isBound();
   }
 
   @Override
