@@ -26,6 +26,9 @@ import net.firedevops.firemud.account.v1.ReadTenantOperationEntitlementRequest;
 import net.firedevops.firemud.account.v1.ReadTenantOperationEntitlementResponse;
 import net.firedevops.firemud.accountservice.service.AccountTenantOperationEntitlementOwner;
 import net.firedevops.firemud.accountservice.service.impl.AccountTenantOperationEntitlementGrpcService;
+import net.firedevops.firemud.common.account.authority.RuntimeTenantOperationEntitlementEvidence;
+import net.firedevops.firemud.common.account.authority.RuntimeTenantOperationEntitlementGrpcCodec;
+import net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixture;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import org.junit.jupiter.api.AfterEach;
@@ -43,11 +46,55 @@ class AccountTenantOperationEntitlementWorkloadGuardTest {
   }
 
   @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  void worldAssertionReachesTheOwnerOnlyDuringListenerDelivery() throws Exception {
+    var owner = mock(AccountTenantOperationEntitlementOwner.class);
+    var service = new AccountTenantOperationEntitlementGrpcService(owner, "prod");
+    var request =
+        new RuntimeTenantOperationEntitlementGrpcCodec.Request(
+            "prod",
+            CapacityAdmissionTestFixture.TENANT,
+            CapacityAdmissionTestFixture.REQUEST,
+            RuntimeTenantOperationEntitlementGrpcCodec.SourceKind.PAID_HOSTING);
+    var source =
+        new AccountTenantOperationEntitlementOwner.Request(
+            request.tenantId(),
+            request.requestId(),
+            "spiffe://firemud/ns/prod/sa/world-management-service");
+    var evidence =
+        RuntimeTenantOperationEntitlementEvidence.parseCanonical(
+            CapacityAdmissionTestFixture.worldRequest(1L).evidence().canonicalBytes());
+    when(owner.evaluatePaid(source)).thenReturn(evidence);
+    var method =
+        AccountTenantOperationEntitlementReadServiceGrpc.getReadTenantOperationEntitlementMethod();
+    ServerCall call = mock(ServerCall.class);
+    when(call.getMethodDescriptor()).thenReturn(method);
+    var ssl = tls("prod", "world-management-service");
+    when(call.getAttributes())
+        .thenReturn(Attributes.newBuilder().set(Grpc.TRANSPORT_ATTR_SSL_SESSION, ssl).build());
+
+    var listener =
+        service
+            .bindPrivate()
+            .getMethod(method.getFullMethodName())
+            .getServerCallHandler()
+            .startCall(call, new Metadata());
+    listener.onMessage(RuntimeTenantOperationEntitlementGrpcCodec.toRequest(request));
+    listener.onHalfClose();
+
+    verify(owner).evaluatePaid(source);
+    verify(call)
+        .sendMessage(RuntimeTenantOperationEntitlementGrpcCodec.toResponse(request, evidence));
+    verify(call).close(org.mockito.ArgumentMatchers.eq(Status.OK), any(Metadata.class));
+    assertDirectCallDenied(service);
+  }
+
+  @Test
   void onlyExactTlsWorldAndMethodCanInstallPrivateAssertion() throws Exception {
     var method =
         AccountTenantOperationEntitlementReadServiceGrpc.getReadTenantOperationEntitlementMethod();
     assertThat(invoke(method, tls("firemud", "world-management-service"))).isNull();
-    assertDirectCallDenied();
+    assertDirectCallDenied(receiver);
     assertThat(invoke(method, tls("other", "world-management-service")).getCode())
         .isEqualTo(Status.Code.PERMISSION_DENIED);
     assertThat(invoke(method, tls("firemud", "account-service")).getCode())
@@ -71,7 +118,7 @@ class AccountTenantOperationEntitlementWorkloadGuardTest {
                 .orElseThrow())
         .run(() -> {
           assertThat(invoke(method, null).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
-          assertDirectCallDenied();
+          assertDirectCallDenied(receiver);
         });
     for (boolean internal : List.of(true, false)) {
       if (internal)
@@ -85,9 +132,9 @@ class AccountTenantOperationEntitlementWorkloadGuardTest {
   }
 
   @SuppressWarnings("unchecked")
-  private void assertDirectCallDenied() {
+  private static void assertDirectCallDenied(AccountTenantOperationEntitlementGrpcService service) {
     StreamObserver<ReadTenantOperationEntitlementResponse> observer = mock(StreamObserver.class);
-    receiver.readTenantOperationEntitlement(
+    service.readTenantOperationEntitlement(
         ReadTenantOperationEntitlementRequest.getDefaultInstance(), observer);
     var failure = ArgumentCaptor.forClass(Throwable.class);
     verify(observer).onError(failure.capture());

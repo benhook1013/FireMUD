@@ -31,7 +31,7 @@ The region-scoped `RegionStatus.executorFence` installation described by this AD
 
 The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies.
 
-- Redis holds the region's lease and wake-up hints. The waiting queue, the pending tick, tick metadata and gameplay entity locks are not kept in Redis for region execution. Their place is taken by the region's PostgreSQL row, its saved commands and its one open batch.
+- Redis holds the region's lease and wake-up hints. The waiting queue, the pending tick, tick metadata and staging-specific entity locks are not kept in Redis for proposed regional execution. Their place is taken by the region's PostgreSQL row, its saved commands and its one open batch. This does not supersede the accepted [operation-specific actor-lock and durable barrier contract](../system-architecture-transactions.md#droppickup-targeting-and-actor-fence-critical-section); regional integration and key-family/reset proof remain prerequisites to cutover under pending [ADR 0191](./adr-0191-regional-command-execution.md).
 - The two-part ownership protocol stays: acquire the lease, install the durable fence, check the lease again, and only then work. The lease is checked again before every dispatch to a domain owner, and its loss still stops the region at once.
 - Steps 5 and 7 compare the region epoch with the durable region row, because no Redis tick metadata exists to compare it with. Lease renewal still compares the exact Redis token.
 - A new owner settles and finishes the one open batch before it starts new work. There is no Redis pending state to reconcile or clear.
@@ -93,7 +93,13 @@ Rejected because it adds another operational authority without removing the Post
 
 ## Implementation and Proof Obligations
 
-Proof must cover acquire/loss before fence installation, loss after installation but before revalidation, paused stale executor, Redis partition, PostgreSQL outage, takeover with unfinished batches, renewal without fence advancement, reset ordering including the fenced `current_tick_id = -1`/`APPLIED` baseline and the first exact `-1 → 0` staging CAS, and effect dispatch racing lease loss. No path may fall back to unfenced execution.
+Prove that losing the lease before fence installation or between installation and revalidation leaves the claimant unable to work. Cover a paused stale executor, Redis partition, PostgreSQL outage and effect dispatch racing lease loss. Renewal must check the exact lease token without advancing the fence. No path may fall back to unfenced execution.
+
+For region execution, prove that a successor settles and finishes any open batch in its original epoch before new work or an epoch change. Ordinary handoff preserves the epoch and committed progress.
+
+For regional-command execution, prove that reset advances the epoch, invalidates the prior fence and sets the PostgreSQL tick watermark to `-1`. Reject writes with the old epoch or fence. After recovery release, verify that the first commit under the revalidated lease and current fence advances the watermark exactly once from `-1` to `0`. Exercise both a batch finish and a fenced empty tick. Neither path requires a Redis staging baseline.
+
+For the legacy Redis staging executor, retain proof of reset ordering, including the separate fenced Redis `current_tick_id = -1` and `current_tick_state = APPLIED` baseline and the first exact `-1 → 0` (`APPLIED → STAGED`) fenced staging CAS after recovery release. The PostgreSQL watermark and Redis staging baseline remain distinct, as specified by the [canonical reset consequences](../system-architecture-redis-reset-and-recovery.md#canonical-reset-sequence-boundary).
 
 ## Reversibility and Revisit Triggers
 

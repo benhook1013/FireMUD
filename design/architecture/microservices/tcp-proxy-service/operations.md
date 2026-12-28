@@ -73,9 +73,9 @@ Per-value meanings:
 
 `NotifyDisconnect` interpretation remains canonical for triage:
 
-- transport failures are retried within `TCP_PROXY_NOTIFY_DISCONNECT_MAX_RETRY_MS`
-- application errors are generally permanent outcomes
-- `RESOURCE_EXHAUSTED` is the only application-error exception that may still be retried within the configured retry window
+- the caller makes one bounded RPC attempt (fixed 2,000 ms deadline); transport and application failures are not retried
+- `UNAVAILABLE` indicates the deduplication outcome could not be established; investigate its Redis dependency, not the independent close path
+- `RESOURCE_EXHAUSTED` indicates consumer overload, not a current retry path
 
 ## Operational Runbook Hooks
 
@@ -93,8 +93,8 @@ When wiring alerts and runbooks for the TCP Proxy Service, focus on a small set 
 - **NotifyDisconnect health**
   - Monitor `tcpproxy_disconnect_notify_transport_failure_total{status="<grpc_status>"}` for transport statuses such as `UNAVAILABLE` and `DEADLINE_EXCEEDED`.
   - Monitor canonical response/application errors in `grpc_app_error_total{service="game-session-service",code="<code>"}`. The caller-side `grpc_app_error_total{service="tcp-proxy-service",code="<code>"}` and `tcpproxy_disconnect_notify_app_error_total{code="<code>"}` series are supplementary local normalization/breakdown signals, not the canonical producer application-error meter.
-  - Treat sustained increases in permanent response/application error codes as configuration or contract issues rather than transient incidents.
-  - Treat `RESOURCE_EXHAUSTED` spikes as consumer-side overload and check Game Session saturation before changing retry settings.
+  - Treat sustained increases in permanent contract errors as configuration or contract issues; investigate `UNAVAILABLE` as dependency failure.
+  - Treat `RESOURCE_EXHAUSTED` spikes as consumer-side overload and check Game Session saturation; the current caller does not retry.
 
 ## Metrics and Tracing
 
@@ -154,7 +154,7 @@ Even though the proxy has no public API, the supporting event messages are defin
 
 ## Local Development
 
-The proxy logs the name of each known command, never its arguments, and `(other)` for any other line, because a mistyped line can hold a password. Avoid logging raw Telnet input during local debugging, especially `LOGIN` lines. If deep payload logging is enabled for debugging, it must be explicitly opt-in and redact credentials.
+For nonempty commands handled by the forwarding path, the proxy logs an allowlisted command name or `(other)`, never command arguments, because a mistyped line can hold a password. Avoid logging raw Telnet input during local debugging, especially `LOGIN` lines. If deep payload logging is enabled for debugging, it must be explicitly opt-in and redact credentials.
 
 ### Local Telnet Proof
 

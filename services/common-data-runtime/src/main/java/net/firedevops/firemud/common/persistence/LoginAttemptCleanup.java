@@ -7,6 +7,7 @@ import java.time.OffsetDateTime;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -20,11 +21,13 @@ public final class LoginAttemptCleanup {
   private final AtomicLong oldestSeconds = new AtomicLong();
   private final Counter deleted;
   private final Sweep sweep;
+  private final String service;
   private OffsetDateTime afterTime;
   private UUID afterRequest;
 
   public LoginAttemptCleanup(MeterRegistry registry, String service, Sweep sweep) {
     this.sweep = sweep;
+    this.service = service;
     deleted =
         Counter.builder(service + ".login.cleanup.deleted")
             .description("Finished LOGIN rows deleted")
@@ -43,7 +46,10 @@ public final class LoginAttemptCleanup {
             try {
               runPage();
             } catch (RuntimeException unavailable) {
-              LOG.warn("Finished LOGIN cleanup failed and will retry");
+              LOG.warn(
+                  "Finished LOGIN cleanup failed and will retry service={} causes={}",
+                  service,
+                  FailureCauses.of(unavailable));
             } finally {
               running.set(false);
             }
