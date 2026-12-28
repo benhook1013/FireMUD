@@ -4,6 +4,7 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.function.Supplier;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
 import net.firedevops.firemud.gamesession.entity.GameplayCommand;
 import net.firedevops.firemud.gamesession.service.ScriptEventPublisher;
@@ -50,7 +51,7 @@ public class ItemCommandHandler {
   }
 
   public TextCommandInterpretationResult handle(
-      SessionContext context, TextCommand command, String effectId) {
+      SessionContext context, TextCommand command, Supplier<String> dispatch) {
     Objects.requireNonNull(context, "context must not be null");
     Objects.requireNonNull(command, "command must not be null");
 
@@ -59,9 +60,9 @@ public class ItemCommandHandler {
     TextCommandInterpretationResult result =
         switch (command.type()) {
           case INVENTORY, GET, DROP ->
-              toInterpretationResult(inventoryHandler.handle(context, command, effectId));
-          case EQUIPMENT, WEAR, REMOVE -> equipmentHandler.handle(context, command, effectId);
-          case CONTAINER, PUT, TAKE -> containerHandler.handle(context, command, effectId);
+              toInterpretationResult(inventoryHandler.handle(context, command, dispatch));
+          case EQUIPMENT, WEAR, REMOVE -> equipmentHandler.handle(context, command, dispatch);
+          case CONTAINER, PUT, TAKE -> containerHandler.handle(context, command, dispatch);
           default ->
               new TextCommandInterpretationResult(
                   CommandEnqueueResult.failure("INVALID_COMMAND", "Unsupported item command"));
@@ -79,7 +80,7 @@ public class ItemCommandHandler {
     return new TextCommandInterpretationResult(result.commandResult(), result.outputs());
   }
 
-  private boolean isMutation(TextCommandType type) {
+  public static boolean isMutation(TextCommandType type) {
     return switch (type) {
       case GET, DROP, PUT, TAKE, WEAR, REMOVE -> true;
       default -> false;
