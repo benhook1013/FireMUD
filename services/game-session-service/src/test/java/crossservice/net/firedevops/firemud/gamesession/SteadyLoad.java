@@ -14,7 +14,7 @@ final class SteadyLoad {
 
   private SteadyLoad() {}
 
-  private record Reply(Command command, boolean accepted, long due, long completed) {}
+  private record Reply(Command command, boolean accepted, long due, long offered, long completed) {}
 
   static Result run(CommandDriver driver, CommandScenario scenario, int seconds) throws Exception {
     int players = scenario.players();
@@ -25,7 +25,6 @@ final class SteadyLoad {
     scenario.enter(driver);
     var before = driver.counts();
     List<Long> delays = new ArrayList<>();
-    List<Integer> waiting = new ArrayList<>();
     int sent = 0;
     int looks = 0;
     int views = 0;
@@ -33,10 +32,11 @@ final class SteadyLoad {
     boolean jammed = false;
     long start = System.nanoTime();
     long lastAnswer = start;
+    var window = new MeasurementWindow(start, seconds);
     try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
       var replies = new ExecutorCompletionService<Reply>(workers);
       try {
-        while (waiting.size() < seconds) {
+        while (true) {
           int second = sent / players;
           int player = sent % players;
           long due = start + second * SECOND + player * SECOND / players;
@@ -47,7 +47,7 @@ final class SteadyLoad {
           var future = replies.poll(Math.max(0, remaining), TimeUnit.NANOSECONDS);
           if (future != null) {
             Reply reply = future.get();
-            if (reply.completed() - start > seconds * SECOND) {
+            if (!window.reply(reply.offered(), reply.completed())) {
               continue; // A reply after cutoff was still outstanding during the measurement.
             }
             if (reply.accepted()) {
@@ -61,40 +61,101 @@ final class SteadyLoad {
             }
             continue;
           }
-          // Sample before starting the next second. Preserve the queue at cutoff, before cleanup.
-          if (second > waiting.size() && System.nanoTime() - due >= 0) {
-            waiting.add(sent - delays.size() - refused);
-          }
-          if (System.nanoTime() - stall >= 0) {
+          now = System.nanoTime();
+          if (now - stall >= 0 && stall - start <= seconds * SECOND) {
             jammed = true;
             break;
           }
-          if (sent == target) {
+          if (window.finished(now)) {
             break;
           }
+          if (sent == target || now - due < 0) {
+            continue;
+          }
           Command command = command(player, second);
+          // A delayed scheduler may have crossed the cutoff since the last poll.
+          long offered = System.nanoTime();
+          if (!window.offer(offered)) {
+            break;
+          }
+          replies.submit(() ->
+              new Reply(command, driver.send(player, command), due, offered, System.nanoTime()));
           if (command == Command.LOOK) {
             looks++;
           }
-          replies.submit(
-              () -> new Reply(command, driver.send(player, command), due, System.nanoTime()));
           sent++;
         }
+        long elapsed = window.elapsed(System.nanoTime());
         return new Result(
             sent,
             looks,
             views,
-            List.copyOf(waiting),
+            window.waiting(elapsed),
             new CommandScenario.Result(
                 jammed,
                 refused,
                 sent - refused - delays.size(),
-                System.nanoTime() - start,
+                elapsed,
                 delays,
                 CommandScenario.delta(before, driver.counts())));
       } finally {
         workers.shutdownNow();
       }
+    }
+  }
+
+  /** Scheduled samples are calculated from actual offer/reply times, not the poll time. */
+  static final class MeasurementWindow {
+    private final long start;
+    private final long duration;
+    private final int[] offered;
+    private final int[] answered;
+
+    MeasurementWindow(long start, int seconds) {
+      this.start = start;
+      this.duration = seconds * SECOND;
+      this.offered = new int[seconds];
+      this.answered = new int[seconds];
+    }
+
+    boolean finished(long now) {
+      return now - start >= duration;
+    }
+
+    boolean offer(long now) {
+      long since = now - start;
+      if (finished(now)) {
+        return false;
+      }
+      // An offer at a boundary belongs to the next second, after the sample.
+      offered[(int) (since / SECOND)]++;
+      return true;
+    }
+
+    boolean reply(long sentAt, long completedAt) {
+      long since = completedAt - start;
+      if (since > duration) {
+        return false;
+      }
+      // Count a reply at the boundary, but never before its own offer's bucket.
+      int returned = (int) ((Math.max(1, since) - 1) / SECOND);
+      int dispatched = (int) ((sentAt - start) / SECOND);
+      answered[Math.max(returned, dispatched)]++;
+      return true;
+    }
+
+    long elapsed(long now) {
+      return Math.min(now - start, duration);
+    }
+
+    List<Integer> waiting(long elapsed) {
+      List<Integer> samples = new ArrayList<>();
+      int outstanding = 0;
+      for (int i = 0; i < elapsed / SECOND; i++) {
+        outstanding += offered[i] - answered[i];
+        samples.add(outstanding);
+      }
+      return List.copyOf(samples);
     }
   }
 
