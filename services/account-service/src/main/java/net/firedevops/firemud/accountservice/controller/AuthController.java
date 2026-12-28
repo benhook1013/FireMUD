@@ -163,10 +163,11 @@ public class AuthController {
   @PostMapping("/complete-password-reset")
   public ResponseEntity<ApiResponse<Void>> completePasswordReset(
       @Valid @RequestBody CompletePasswordResetRequest request) {
-    signInLimits.bounded(() -> {
-      accountService.completePasswordReset(request);
-      return null;
-    });
+    HttpPasswordWork.retryLockContention(() ->
+        signInLimits.bounded(() -> {
+          accountService.completePasswordResetWithBoundedLockWait(request);
+          return null;
+        }));
     return ResponseEntity.ok(ApiResponse.success(null));
   }
 
@@ -196,7 +197,8 @@ public class AuthController {
     if (browserSignIn) {
       throw new ResponseStatusException(HttpStatus.FORBIDDEN);
     }
-    return signInLimits.signIn(null, AccountCredentialAbuseService.Transport.HTTP, name, check);
+    return HttpPasswordWork.retryLockContention(
+        () -> signInLimits.signIn(null, AccountCredentialAbuseService.Transport.HTTP, name, check));
   }
 
   private String extractBearerToken(String authorization) {
