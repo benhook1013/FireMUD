@@ -394,6 +394,10 @@ public final class AdmittedSessions implements AutoCloseable {
     private final long continuityExpiresAtMillis;
     private final Consumer<EndReason> onEnded;
     private final AtomicReference<EndReason> over = new AtomicReference<>();
+    // A command can observe the wall-clock expiry before a sweep. Keep
+    // that terminal observation even if the wall clock later rolls back;
+    // the sweep still owns removal and the exactly-once end callback.
+    private final AtomicBoolean continuityOver = new AtomicBoolean();
     private long doubt;
     private boolean retry;
     private volatile long confirmedAt;
@@ -420,7 +424,8 @@ public final class AdmittedSessions implements AutoCloseable {
       var reason = over.get();
       if (reason != null) return new Ended(reason);
       long now = clock.millis();
-      if (now >= continuityExpiresAtMillis) return new Ended(EndReason.CONTINUITY_OVER);
+      if (now >= continuityExpiresAtMillis) continuityOver.set(true);
+      if (continuityOver.get()) return new Ended(EndReason.CONTINUITY_OVER);
       long left = UNCONFIRMED_LIMIT.toNanos() - unconfirmedFor();
       if (left <= 0) return new Ended(EndReason.UNCONFIRMED);
       var until = Instant.ofEpochMilli(now).plusNanos(left);
