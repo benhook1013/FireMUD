@@ -154,7 +154,7 @@ Even though the proxy has no public API, the supporting event messages are defin
 
 ## Local Development
 
-The proxy logs the name of each known command, never its arguments, and `(other)` for any other line, because a mistyped line can hold a password. Avoid logging raw Telnet input during local debugging, especially `LOGIN` lines. If deep payload logging is enabled for debugging, it must be explicitly opt-in and redact credentials.
+For nonempty commands handled by the forwarding path, the proxy logs an allowlisted command name or `(other)`, never command arguments, because a mistyped line can hold a password. Avoid logging raw Telnet input during local debugging, especially `LOGIN` lines. If deep payload logging is enabled for debugging, it must be explicitly opt-in and redact credentials.
 
 ### Local Telnet Proof
 
