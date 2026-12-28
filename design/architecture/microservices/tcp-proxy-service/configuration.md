@@ -72,7 +72,7 @@ The full variable list is the canonical source of defaults and behavior for `TCP
 | `TCP_PROXY_MAX_CONNECTIONS_PER_IP` | Maximum concurrent Telnet connections per client IP | `0` |
 | `TCP_PROXY_MAX_LINE_BYTES` | Maximum accepted Telnet/opaque input line in bytes | `4096` |
 | `TCP_PROXY_MAX_OVERSIZE_LINES` | Maximum oversized lines per connection before hard close | `10` |
-| `TCP_PROXY_NOTIFY_DISCONNECT_MAX_RETRY_MS` | Target-only retry-window setting; not consumed by the current caller, which makes one attempt with a fixed 2,000 ms deadline | Not active |
+| `TCP_PROXY_NOTIFY_DISCONNECT_MAX_RETRY_MS` | Target-only total retry window measured from Telnet socket close; not consumed by the current caller, which makes one attempt with a fixed 2,000 ms deadline | Target default `5000` (not active) |
 | `TCP_PROXY_GATEWAY_RECONNECT_WINDOW_MS` | Initial-admission bridge-establishment window | `5000` |
 | `TCP_PROXY_GATEWAY_CIRCUIT_OPEN_MS` | Circuit-breaker open threshold for upstream gameplay unreachability | `5000` |
 | `TCP_PROXY_GATEWAY_CIRCUIT_HALF_OPEN_MAX_PROBES` | Maximum concurrent bridge probes while half-open | `3` |
