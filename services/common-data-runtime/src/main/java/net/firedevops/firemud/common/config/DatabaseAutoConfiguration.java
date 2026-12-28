@@ -87,7 +87,9 @@ public final class DatabaseAutoConfiguration {
       name = "enabled",
       havingValue = "true",
       matchIfMissing = true)
-  @ConditionalOnMissingBean(RedisConnectionFactory.class)
+  @ConditionalOnMissingBean(
+      value = RedisConnectionFactory.class,
+      name = {"coordinationRedisConnectionFactory", "cacheRedisConnectionFactory"})
   public LettuceConnectionFactory redisConnectionFactory(ClientResources resources) {
     RedisStandaloneConfiguration standalone = redisStandaloneConfiguration();
     LettuceClientConfiguration clientConfiguration = lettuceClientConfiguration(resources);
@@ -131,7 +133,8 @@ public final class DatabaseAutoConfiguration {
       name = "enabled",
       havingValue = "true",
       matchIfMissing = true)
-  @ConditionalOnMissingBean(name = "redisUpGauge")
+  @ConditionalOnMissingBean(
+      name = {"redisUpGauge", "coordinationRedisConnectionFactory", "cacheRedisConnectionFactory"})
   public Gauge redisUpGauge(RedisConnectionFactory factory, MeterRegistry registry) {
     return Gauge.builder(
             "redis.up",
@@ -151,7 +154,9 @@ public final class DatabaseAutoConfiguration {
       name = "enabled",
       havingValue = "true",
       matchIfMissing = true)
-  @ConditionalOnMissingBean(RedisTemplate.class)
+  @ConditionalOnMissingBean(
+      value = RedisTemplate.class,
+      name = {"coordinationRedisConnectionFactory", "cacheRedisConnectionFactory"})
   public RedisTemplate<String, Object> redisTemplate(RedisConnectionFactory factory) {
     RedisTemplate<String, Object> template = new RedisTemplate<>();
     template.setConnectionFactory(factory);
@@ -164,7 +169,9 @@ public final class DatabaseAutoConfiguration {
       name = "enabled",
       havingValue = "true",
       matchIfMissing = true)
-  @ConditionalOnMissingBean(StringRedisTemplate.class)
+  @ConditionalOnMissingBean(
+      value = StringRedisTemplate.class,
+      name = {"coordinationRedisConnectionFactory", "cacheRedisConnectionFactory"})
   public StringRedisTemplate stringRedisTemplate(RedisConnectionFactory factory) {
     StringRedisTemplate template = new StringRedisTemplate();
     template.setConnectionFactory(factory);

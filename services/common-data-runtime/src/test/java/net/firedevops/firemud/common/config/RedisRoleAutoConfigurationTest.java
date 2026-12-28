@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.lettuce.core.SslVerifyMode;
 import io.lettuce.core.metrics.MicrometerCommandLatencyRecorder;
+import io.lettuce.core.resource.ClientResources;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.Map;
@@ -15,6 +16,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.NoSuchBeanDefinitionException;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.boot.test.system.CapturedOutput;
@@ -26,6 +28,7 @@ import org.springframework.core.env.SystemEnvironmentPropertySource;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.mock.env.MockEnvironment;
 
@@ -44,6 +47,104 @@ class RedisRoleAutoConfigurationTest {
           .withUserConfiguration(BothRoles.class)
           .withPropertyValues(
               "firemud.redis.coord.host=coord.invalid", "firemud.redis.cache.host=cache.invalid");
+
+  // Exercise Boot's actual import discovery and spring.factories filter, rather than manually
+  // injecting the role auto-configuration or invoking the filter only as a unit.
+  private final ApplicationContextRunner discoveredService =
+      new ApplicationContextRunner()
+          .withUserConfiguration(DiscoveredConfiguration.class)
+          .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
+          .withPropertyValues("firemud.database.enabled=false");
+
+  @Test
+  void discoveredRoleImportSuppressesAmbientClientsAndGauge() {
+    discoveredService
+        .withUserConfiguration(CacheRedisConfiguration.class)
+        .withPropertyValues("firemud.redis.cache.host=cache.invalid")
+        .run(context -> {
+          assertThat(context).hasNotFailed().hasSingleBean(RedisRoleAutoConfiguration.class);
+          assertThat(context.getBeansOfType(ClientResources.class)).hasSize(1);
+          assertThat(context.getBeansOfType(RedisConnectionFactory.class))
+              .containsOnlyKeys("cacheRedisConnectionFactory");
+          assertThat(context.getBeansOfType(StringRedisTemplate.class))
+              .containsOnlyKeys("cacheStringRedisTemplate");
+          assertThat(context.getBeansOfType(RedisTemplate.class))
+              .containsOnlyKeys("cacheRedisTemplate", "cacheStringRedisTemplate");
+          assertThat(context)
+              .doesNotHaveBean("redisUpGauge")
+              .doesNotHaveBean(ReactiveStringRedisTemplate.class);
+          assertThat(context.getBean(MeterRegistry.class).get("redis.up").tag("redis_role", "cache").gauge())
+              .isNotNull();
+        });
+  }
+
+  @Test
+  void discoveredRoleImportDoesNotSatisfyUnqualifiedDependency() {
+    discoveredService
+        .withUserConfiguration(CacheRedisConfiguration.class, NamesNoRole.class)
+        .withPropertyValues("firemud.redis.cache.host=cache.invalid")
+        .run(context ->
+            assertThat(context).getFailure().hasRootCauseInstanceOf(NoSuchBeanDefinitionException.class));
+  }
+
+  @Test
+  void discoveredEndpointCollisionStopsEvenWithoutRoleImport() {
+    discoveredService
+        .withPropertyValues(
+            "firemud.redis.coord.host=redis.invalid", "firemud.redis.cache.host=redis.invalid")
+        .run(context -> assertThat(context).getFailure().rootCause().hasMessageContaining("are the same endpoint"));
+  }
+
+  @Test
+  void discoveredDisabledLegacyClientHasNoBootFallback() {
+    discoveredService
+        .withPropertyValues("firemud.redis.enabled=false")
+        .run(context -> assertThat(context).hasNotFailed().doesNotHaveBean(RedisConnectionFactory.class));
+  }
+
+  @Test
+  void discoveredLegacyDefaultsKeepFiremudClientAndReactiveTemplates() {
+    discoveredService
+        .withPropertyValues("firemud.redis.host=legacy.invalid")
+        .run(context -> {
+          assertThat(context).hasNotFailed().hasSingleBean(RedisConnectionFactory.class);
+          var factory = context.getBean(LettuceConnectionFactory.class);
+          assertThat(factory.getHostName()).isEqualTo("legacy.invalid");
+          assertThat(context.getBean(StringRedisTemplate.class).getConnectionFactory()).isSameAs(factory);
+          assertThat(context.getBean(ReactiveStringRedisTemplate.class).getConnectionFactory()).isSameAs(factory);
+          assertThat(context).hasBean("redisUpGauge");
+        });
+  }
+
+  @Test
+  void discoveredExplicitBootLegacyClientStillWorksWithoutRoles() {
+    discoveredService
+        .withPropertyValues("firemud.redis.enabled=false", "spring.data.redis.host=gateway.invalid")
+        .run(context -> {
+          assertThat(context).hasNotFailed().hasSingleBean(RedisConnectionFactory.class);
+          assertThat(context.getBean(LettuceConnectionFactory.class).getHostName()).isEqualTo("gateway.invalid");
+          assertThat(context).hasSingleBean(ReactiveStringRedisTemplate.class);
+        });
+  }
+
+  @Test
+  void discoveredExplicitBootClientCannotCoexistWithNamedRole() {
+    discoveredService
+        .withUserConfiguration(CacheRedisConfiguration.class)
+        .withPropertyValues("firemud.redis.cache.host=cache.invalid", "spring.data.redis.host=gateway.invalid")
+        .run(context -> assertThat(context).getFailure().rootCause()
+            .hasMessageContaining("Named FireMUD Redis roles cannot share a context with an ambient Redis connection factory"));
+  }
+
+  @Configuration(proxyBeanMethods = false)
+  @EnableAutoConfiguration(
+      excludeName = {
+        "org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration",
+        "net.firedevops.firemud.common.config.CommonAutoConfiguration",
+        "net.firedevops.firemud.common.config.CommonCoreAutoConfiguration",
+        "net.firedevops.firemud.common.config.CommonGrpcRequestBoundsAutoConfiguration"
+      })
+  static class DiscoveredConfiguration {}
 
   @Test
   void eachRoleGetsItsOwnClientEndpointAndCredentials() {
