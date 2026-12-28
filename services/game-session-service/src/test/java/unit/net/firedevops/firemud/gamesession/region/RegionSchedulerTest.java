@@ -29,6 +29,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -97,7 +99,7 @@ class RegionSchedulerTest {
   }
 
   @Test
-  void transferDuringStartupQueuesOneFreshScanAndUsesNormalRecovery() throws InterruptedException {
+  void transferDuringStartupQueuesOneFreshScanAndUsesNormalRecovery() throws Exception {
     var reading = new CountDownLatch(1);
     var release = new CountDownLatch(1);
     var second = new CountDownLatch(1);
@@ -120,17 +122,23 @@ class RegionSchedulerTest {
         .when(lease)
         .activated(any());
     try (var scheduler = clock(250)) {
+      var discoveryField = RegionScheduler.class.getDeclaredField("discovery");
+      discoveryField.setAccessible(true);
+      var discovery = (ScheduledExecutorService) discoveryField.get(scheduler);
+      Future<?> countChecked;
       scheduler.start();
       try {
         assertThat(reading.await(5, TimeUnit.SECONDS)).isTrue();
         for (int i = 0; i < 100; i++) scheduler.requestDiscovery(REGION, 1);
         verify(leases, never()).acquire(any(), anyLong(), anyLong());
+        // The first scan is still held. Queue the count check after every requested
+        // follow-up and before the periodic scan can be rescheduled.
+        countChecked = discovery.submit(() -> verify(recovery, times(2)).targets());
       } finally {
         release.countDown();
       }
-      // The periodic scan cannot run until a second after the first scan finishes.
       assertThat(second.await(750, TimeUnit.MILLISECONDS)).isTrue();
-      verify(recovery, after(50).times(2)).targets();
+      countChecked.get(5, TimeUnit.SECONDS);
       assertThat(serving.await(5, TimeUnit.SECONDS)).isTrue();
       var order = inOrder(leases, recovery, calls, lease);
       order.verify(leases).acquire(REGION, 1, 300);
