@@ -531,6 +531,24 @@ class TelnetServerTest {
   }
 
   @Test
+  void anAuthenticatedEdgeStillServesCommandsAfterTheOpeningDeadline() throws Exception {
+    var registry = new SimpleMeterRegistry();
+    server = newServerWithEdgeListener(gatewayClient(), registry);
+    server.start();
+
+    try (var socket = (SSLSocket) connectEdge("203.0.113.7", "edge")) {
+      socket.setSoTimeout(TLS_READ_TIMEOUT_MILLIS);
+      assertGuidance(socket.getInputStream());
+      // The opening deadline is five seconds. Wait past it after the successful handshake
+      // and greeting, then exercise the real command pipeline rather than removing the timer.
+      Thread.sleep(Duration.ofSeconds(6));
+      assertHelpRoundTrip(socket);
+      assertEquals(1, server.getActiveConnectionCount());
+      assertEquals(0.0, proxyProtocolDiscards(registry));
+    }
+  }
+
+  @Test
   void anEdgeOpeningThatStopsSendingTimesOutAndCountsOnce() throws Exception {
     var registry = new SimpleMeterRegistry();
     var gateway = gatewayClient();

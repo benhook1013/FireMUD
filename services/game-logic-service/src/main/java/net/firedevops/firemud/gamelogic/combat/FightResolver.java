@@ -10,9 +10,10 @@ import java.util.Optional;
 /**
  * Works out one tick of a fight between one player and one creature.
  *
- * <p>Within a tick the creature is released first, then the player acts, then the creature
- * announces, then a due strike lands. So a player's action on the same tick as a strike comes
- * first.
+ * <p>Within a tick the creature is released first, then the player acts. If the fight continues and
+ * the creature is not held, it announces a strike when none is pending. Otherwise a due strike
+ * lands, and the next strike is announced only if the fight continues. So a player's action on the
+ * same tick as a strike comes first.
  *
  * <p>Call it for every tick while they are fighting. A late call never takes time away from the
  * player: a strike lands on the first tick resolved at or after its time, and the next warning is

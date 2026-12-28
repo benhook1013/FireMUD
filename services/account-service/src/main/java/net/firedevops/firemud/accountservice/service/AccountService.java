@@ -31,6 +31,9 @@ import net.firedevops.firemud.accountservice.entity.ProfilePresenceVisibilityPol
 public interface AccountService {
   AccountDto createAccount(CreateAccountRequest request);
 
+  /** Public HTTP registration while its caller holds the shared password-work permit. */
+  AccountDto createAccountWithBoundedLockWait(CreateAccountRequest request);
+
   net.firedevops.firemud.accountservice.dto.AuthenticationResult authenticate(
       String username, String password);
 
@@ -102,6 +105,9 @@ public interface AccountService {
   void requestPasswordReset(PasswordResetRequest request);
 
   void completePasswordReset(CompletePasswordResetRequest request);
+
+  /** Public HTTP password reset while its caller holds the shared password-work permit. */
+  void completePasswordResetWithBoundedLockWait(CompletePasswordResetRequest request);
 
   void linkExternalAccount(
       net.firedevops.firemud.accountservice.dto.LinkExternalAccountRequest request);
