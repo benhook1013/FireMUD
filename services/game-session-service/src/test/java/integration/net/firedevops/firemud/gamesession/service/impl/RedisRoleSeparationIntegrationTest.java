@@ -25,6 +25,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.config.RedisRoleAutoConfiguration;
@@ -44,6 +45,7 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -322,6 +324,54 @@ class RedisRoleSeparationIntegrationTest {
         forwarding.shutdownNow();
       }
     }
+  }
+
+  @Test
+  void reconnectChecksEvictionEvenWhenTheRedisProcessIsUnchanged() {
+    gameSession
+        .withPropertyValues(endpoint("coord", COORDINATION))
+        .withPropertyValues(endpoint("cache", CACHE))
+        .run(context -> {
+          var check = context.getBean("coordinationRedisHealthIndicator", HealthIndicator.class);
+          var values =
+              context
+                  .getBean("coordinationStringRedisTemplate", StringRedisTemplate.class)
+                  .opsForValue();
+          String key = "reconnect-test";
+          values.set(key, "first");
+          assertThat(redis(COORDINATION, "GET", key).strip()).isEqualTo("first");
+          assertThat(status(check)).isEqualTo(Status.UP);
+          String runId =
+              redis(COORDINATION, "INFO", "server")
+                  .lines()
+                  .filter(line -> line.startsWith("run_id:"))
+                  .findFirst()
+                  .orElseThrow();
+
+          // The cached run_id proves role separation, but the policy can change in place.
+          CompletableFuture<Void> held;
+          try {
+            assertThat(
+                    redis(COORDINATION, "CONFIG", "SET", "maxmemory-policy", "allkeys-lru").strip())
+                .isEqualTo("OK");
+            assertThat(redis(COORDINATION, "--raw", "CLIENT", "KILL", "TYPE", "normal").strip())
+                .matches("[1-9][0-9]*");
+            held =
+                CompletableFuture.runAsync(
+                    () -> values.set(key, "second"), Thread::startVirtualThread);
+            assertThatThrownBy(() -> held.get(1, TimeUnit.SECONDS))
+                .isInstanceOf(TimeoutException.class);
+            awaitStatus(check, Status.DOWN);
+            assertThat(redis(COORDINATION, "GET", key).strip()).isEqualTo("first");
+          } finally {
+            redis(COORDINATION, "CONFIG", "SET", "maxmemory-policy", "noeviction");
+          }
+
+          held.get(45, TimeUnit.SECONDS);
+          awaitStatus(check, Status.UP);
+          assertThat(redis(COORDINATION, "GET", key).strip()).isEqualTo("second");
+          assertThat(redis(COORDINATION, "INFO", "server")).contains(runId);
+        });
   }
 
   /** The cache's address moves to the Coordination server that was already checked. */
