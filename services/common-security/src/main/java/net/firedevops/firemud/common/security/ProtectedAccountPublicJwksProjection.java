@@ -1,4 +1,4 @@
-package net.firedevops.firemud.gamesession.service;
+package net.firedevops.firemud.common.security;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
@@ -12,12 +12,10 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.Objects;
 import java.util.Set;
-import net.firedevops.firemud.common.security.AccountPublicJwksCache;
-import net.firedevops.firemud.common.security.ProtectedProjectionMount;
 
 /** Fixed, bounded, root-owned AtomicWriter public-JWKS projection shared by two distinct owners. */
-final class ProtectedAccountPublicJwksProjection {
-  static final Path JWKS_PATH = fixedJwksPath();
+public final class ProtectedAccountPublicJwksProjection {
+  public static final Path JWKS_PATH = fixedJwksPath();
 
   private static final int MAX_FILE_BYTES = AccountPublicJwksCache.MAX_JWKS_BYTES;
 
@@ -33,11 +31,11 @@ final class ProtectedAccountPublicJwksProjection {
     return Path.of("/var/run/secrets/firemud/jwks/jwks.json");
   }
 
-  ProtectedAccountPublicJwksProjection() {
+  public ProtectedAccountPublicJwksProjection() {
     this(JWKS_PATH, 0L, true);
   }
 
-  ProtectedAccountPublicJwksProjection(Path jwksPath, long expectedOwnerUid) {
+  public ProtectedAccountPublicJwksProjection(Path jwksPath, long expectedOwnerUid) {
     this(jwksPath, expectedOwnerUid, false);
   }
 
@@ -59,7 +57,7 @@ final class ProtectedAccountPublicJwksProjection {
     this.allowFixedProductionAlias = allowFixedProductionAlias;
   }
 
-  byte[] read() throws IOException {
+  public byte[] read() throws IOException {
     Path normalizedDirectory = jwksDirectory.toAbsolutePath().normalize();
     if (!normalizedDirectory.equals(jwksDirectory) || Files.isSymbolicLink(jwksDirectory)) {
       throw invalid();
@@ -145,7 +143,7 @@ final class ProtectedAccountPublicJwksProjection {
       value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
       justification =
           "The only permitted alias is the fixed production /var/run projection resolving to /run.")
-  static boolean isCanonicalProductionAlias(Path configuredDirectory, Path realDirectory) {
+  public static boolean isCanonicalProductionAlias(Path configuredDirectory, Path realDirectory) {
     return Path.of("/var/run/secrets/firemud/jwks").equals(configuredDirectory)
         && Path.of("/run/secrets/firemud/jwks").equals(realDirectory);
   }

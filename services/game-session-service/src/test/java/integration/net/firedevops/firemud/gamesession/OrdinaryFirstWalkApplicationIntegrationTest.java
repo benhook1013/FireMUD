@@ -5,11 +5,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.grpc.BindableService;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyPairGenerator;
+import java.security.interfaces.RSAPublicKey;
+import java.util.Base64;
 import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
+import net.firedevops.firemud.common.security.GatewayConnectContextKeys;
+import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.GatewayVerificationKeySource;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
+import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextService;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupSweep;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
@@ -56,6 +62,8 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
   static GenericContainer<?> redis =
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
 
+  private static RSAPublicKey gatewayKey;
+
   @DynamicPropertySource
   static void configure(DynamicPropertyRegistry registry) throws Exception {
     PostgresBackedServiceTestSupport.registerPostgresService(
@@ -69,7 +77,20 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
     install.write(
         "game-session-coordination/ca.crt", Files.readString(Path.of(install.tls().getCaCert())));
     Files.createDirectories(install.root().resolve("issuer-observer"));
+    var generator = KeyPairGenerator.getInstance("RSA");
+    generator.initialize(3072);
+    gatewayKey = (RSAPublicKey) generator.generateKeyPair().getPublic();
+    install.write(
+        "connect-context-verification/public.pem",
+        "-----BEGIN PUBLIC KEY-----\n"
+            + Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(gatewayKey.getEncoded())
+            + "\n-----END PUBLIC KEY-----\n");
     install.register(registry::add);
+    // As application.yml mounts it; the test classpath has its own application.yml.
+    String bundle = "spring.ssl.bundle.pem.firemud-grpc.";
+    registry.add(bundle + "keystore.certificate", () -> "file:" + install.tls().getCertChain());
+    registry.add(bundle + "keystore.private-key", () -> "file:" + install.tls().getPrivateKey());
+    registry.add(bundle + "truststore.certificate", () -> "file:" + install.tls().getCaCert());
   }
 
   @Autowired private FirstWalkListeners listeners;
@@ -94,6 +115,9 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
   @Nested
   @TestPropertySource(
       properties = {
+        "firemud.first-walk.browser.enabled=true",
+        "firemud.gameplay.authenticated-listener.enabled=true",
+        "firemud.gameplay.authenticated-listener.port=18444",
         "firemud.game-session.ordinary-first-walk-admission.enabled=true",
         "firemud.game-session.authenticated-gameplay.enabled=true",
         "firemud.game-session.admitted-teardown.enabled=true",
@@ -108,6 +132,15 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
   class WithPlaySwitchedOn {
     @MockitoBean private AccountPublicJwksCache accountKeys;
     @Autowired private ApplicationContext context;
+
+    @Test
+    void browserConnectionsTrustOnlyTheMountedGatewayKey() {
+      var keys = context.getBean(GatewayVerificationKeySource.class);
+      assertThat(keys.publicKeyFor(GatewayConnectContextKeys.keyId(gatewayKey)))
+          .isEqualTo(gatewayKey);
+      assertThat(keys.publicKeyFor("another-key")).isNull();
+      assertThat(context.getBean(FirstPartyConnectContextService.class).verify("guess")).isEmpty();
+    }
 
     @Test
     void composesOneOwnerForEachStepAndAccountsThreeReads() {

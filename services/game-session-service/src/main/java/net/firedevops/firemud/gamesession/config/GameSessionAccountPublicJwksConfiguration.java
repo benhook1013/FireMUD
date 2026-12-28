@@ -14,8 +14,8 @@ import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.InvalidJwksException;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceUnavailableException;
-import net.firedevops.firemud.gamesession.service.AccountPublicJwksReadClient;
-import net.firedevops.firemud.gamesession.service.GameSessionAccountPublicJwksSource;
+import net.firedevops.firemud.common.security.AccountPublicJwksReadClient;
+import net.firedevops.firemud.common.security.MountedAccountPublicJwksSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -40,15 +40,15 @@ public class GameSessionAccountPublicJwksConfiguration {
   }
 
   @Bean
-  GameSessionAccountPublicJwksSource gameSessionAccountPublicJwksSource(
+  MountedAccountPublicJwksSource gameSessionAccountPublicJwksSource(
       AccountPublicJwksReadClient client,
       @Value("${firemud.grpc.workload-namespace:}") String namespace) {
-    return new GameSessionAccountPublicJwksSource(client, namespace);
+    return new MountedAccountPublicJwksSource(client, namespace);
   }
 
   @Bean
   AccountPublicJwksCache accountPublicJwksCache(
-      GameSessionAccountPublicJwksSource source,
+      MountedAccountPublicJwksSource source,
       @Value("${firemud.game-session.account-public-jwks.maximum-cache-age-millis:0}")
           long maximumAge) {
     Duration age = requiredMaximumAge(maximumAge);

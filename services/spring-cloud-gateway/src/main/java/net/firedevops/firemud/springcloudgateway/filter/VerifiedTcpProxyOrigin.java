@@ -1,9 +1,11 @@
 package net.firedevops.firemud.springcloudgateway.filter;
 
+import java.util.List;
 import java.util.UUID;
 import org.springframework.web.reactive.socket.WebSocketHandler;
 import org.springframework.web.reactive.socket.WebSocketSession;
 import org.springframework.web.server.ServerWebExchange;
+import reactor.core.publisher.Mono;
 
 /** Process-private proof produced only after this Gateway authenticates the TCP Proxy hop. */
 public final class VerifiedTcpProxyOrigin {
@@ -26,11 +28,20 @@ public final class VerifiedTcpProxyOrigin {
   /** Carries the private proof across upgrade without interpreting any request header as proof. */
   public static WebSocketHandler bind(ServerWebExchange exchange, WebSocketHandler handler) {
     Object proof = exchange.getAttributes().get(ATTRIBUTE);
-    return session -> {
-      session.getAttributes().remove(ATTRIBUTE);
-      if (proof instanceof VerifiedTcpProxyOrigin origin)
-        session.getAttributes().put(ATTRIBUTE, origin);
-      return handler.handle(session);
+    return new WebSocketHandler() {
+      /** The upgrade answers with one of these, so the wrapper must not hide them. */
+      @Override
+      public List<String> getSubProtocols() {
+        return handler.getSubProtocols();
+      }
+
+      @Override
+      public Mono<Void> handle(WebSocketSession session) {
+        session.getAttributes().remove(ATTRIBUTE);
+        if (proof instanceof VerifiedTcpProxyOrigin origin)
+          session.getAttributes().put(ATTRIBUTE, origin);
+        return handler.handle(session);
+      }
     };
   }
 

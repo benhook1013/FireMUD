@@ -35,5 +35,8 @@ public final class FirstWalkPorts {
 
   public static final int GAME_SESSION_OPERATOR = 17679;
 
+  /** Loopback only: reopens browser admission after a Redis quarantine. */
+  public static final int GATEWAY_OPERATOR = 17689;
+
   private FirstWalkPorts() {}
 }

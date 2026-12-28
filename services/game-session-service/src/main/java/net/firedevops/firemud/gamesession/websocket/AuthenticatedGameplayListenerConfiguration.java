@@ -69,6 +69,7 @@ public class AuthenticatedGameplayListenerConfiguration {
         }
         if (request.getLocalPort() == port
             && !AuthenticatedDirectTextIngress.TCP_PATH.equals(request.getRequestURI())
+            && !AuthenticatedDirectTextIngress.WEB_PATH.equals(request.getRequestURI())
             && !AuthenticatedDirectTextIngress.FIXTURE_WEBSOCKET_PATH.equals(
                 request.getRequestURI())) {
           response.sendError(HttpServletResponse.SC_NOT_FOUND);

@@ -7,4 +7,8 @@ metadata:
 
 # FireMUD PR reporting
 
-Read-only. Read the PR's review history from FireController with the `firecontroller-reviews` skill (`reviews runs`, `reviews readiness`), plus every unresolved thread, current and outdated, and the latest review summary. For each round, report the reviewed head, raw and useful finding counts, new versus repeat findings, decisions, and what remains. Check the live head and base; missing evidence means not ready. Judge readiness only against [Review Completion Criteria](../../../design/developer-workflows/pr-lifecycle.md#review-completion-criteria). Do not request reviews, touch CI, resume paused tasks, or merge.
+For a read-only PR report, use `firecontroller-reviews` to check the live base, head, review history and readiness (`reviews runs`, `reviews readiness`). Read every unresolved thread, including outdated ones, and the latest review summary. For each round, report the reviewed head, raw and useful finding counts, new and repeated findings, decisions and remaining work.
+
+When the user asks whether reviews are converging, why findings keep recurring or whether more rounds would help, the coordinator uses the FireController plugin’s `firecontroller:firecontroller-review-health-check` skill when available. If that external skill is unavailable, report the review evidence you can verify using the read-only PR report above and explicitly mark convergence analysis as unavailable or incomplete. Do not infer convergence from counts alone or change review controls or round limits.
+
+Judge readiness against [Review Completion Criteria](../../../design/developer-workflows/pr-lifecycle.md#review-completion-criteria). Missing evidence means readiness is unconfirmed. Do not request reviews, touch CI, resume paused tasks or merge.

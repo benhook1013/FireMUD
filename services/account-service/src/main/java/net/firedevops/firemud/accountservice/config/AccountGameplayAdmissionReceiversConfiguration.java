@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.config;
 
 import io.grpc.BindableService;
 import io.grpc.ServerInterceptors;
+import java.sql.SQLException;
 import java.time.Clock;
 import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewCapacityExecutionReadClient;
@@ -15,7 +16,7 @@ import net.firedevops.firemud.accountservice.repository.AccountConnectScopeRepos
 import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionLeaseOwner;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository;
-import net.firedevops.firemud.accountservice.repository.AccountIssuerSourceSnapshotReadOwner;
+import net.firedevops.firemud.accountservice.repository.AccountIssuerSourceReadPool;
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository;
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwner;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
@@ -71,15 +72,16 @@ public class AccountGameplayAdmissionReceiversConfiguration {
     return new AccountOriginalNewFinalAdmissionGrpcReadClient(endpoints, tls, channels, namespace);
   }
 
+  @Bean(destroyMethod = "close")
+  AccountIssuerSourceReadPool issuerSourceReadPool(DataSource dataSource) throws SQLException {
+    return new AccountIssuerSourceReadPool(dataSource);
+  }
+
   @Bean
   BindableService issuerAuthoritySourceReceiver(
-      AccountAuthoritySourceEvidenceRepository sources,
-      DSLContext dsl,
-      @Qualifier("transactionManager") PlatformTransactionManager transactions,
+      AccountIssuerSourceReadPool reads,
       @Value("${firemud.grpc.workload-namespace:}") String namespace) {
-    var sourceOwner =
-        new AccountIssuerSourceSnapshotReadOwner(sources, dsl, transactions, namespace);
-    var service = new AccountIssuerAuthoritySourceGrpcService(sourceOwner);
+    var service = new AccountIssuerAuthoritySourceGrpcService(reads.owner(namespace));
     return () -> ServerInterceptors.intercept(service, new GrpcPeerIdentityInterceptor());
   }
 

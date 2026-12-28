@@ -137,6 +137,8 @@ Letting players in needs its own settings, all together; startup refuses and nam
 | `firemud.first-walk.coordination-binding-id` | The storage digest of the registered Coordination Redis, `sha256:` and 64 hex digits |
 | `firemud.services.account-service` | Its `playable-dev` cluster DNS name on port 6565 |
 
+The [browser connection](../spring-cloud-gateway/configuration.md#browser-connection) additionally needs `firemud.first-walk.browser.enabled=true`, `firemud.gameplay.authenticated-listener.enabled=true` with its port and TLS bundle, and Gateway's public key mounted at `connect-context-verification/public.pem`. Game Session trusts only that key for browser connect contexts.
+
 Turning these switches off also stops the two sweeps that finish what players already started: [expired attempts](./runtime-and-data.md#expired-attempts-that-never-reached-final) and the teardown of ended sessions. Close the public entrance first, leave Game Session running until the query below returns 0, and only then switch PLAY off.
 
 ```sql

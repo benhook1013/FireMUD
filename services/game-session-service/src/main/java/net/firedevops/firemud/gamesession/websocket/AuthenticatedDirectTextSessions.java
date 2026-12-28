@@ -16,15 +16,19 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
+import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.ContextClaims;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
+import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
+import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextService;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCredentialPresentation;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyCustody;
@@ -211,6 +215,11 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
   record JoinedFixture(
       DirectTextAuthenticatedLobbyScope scope, CanonicalInitialPlayerLocationRequest placement) {}
 
+  record PendingBrowserJoin(
+      String selector,
+      DirectTextWorldSelectionService.SelectionSnapshot menu,
+      DirectTextAuthenticatedLobbyScope scope) {}
+
   record JoinedOrdinary(DirectTextAuthenticatedLobbyScope scope, UUID joinRequestId) {}
 
   public final class Connection implements DirectTextAuthenticatedLobbyCustody {
@@ -235,6 +244,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     DirectTextAuthenticatedLobbyScope selectedScope;
     JoinedFixture joinedFixture;
     volatile InstalledFixtureFinalAdmission.Admitted admittedFixture;
+    PendingBrowserJoin pendingBrowserJoin;
     JoinedOrdinary joinedOrdinary;
     OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
     OrdinaryGameplayAdmissionOwner.Admitted admittedOrdinary;
@@ -257,15 +267,46 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         OrdinaryGameplayAdmissionOwner ordinary,
         String email,
         char[] ownedSecret) {
-      if (!lifetime.writeLock().tryLock()) {
+      try {
+        login(
+            owner,
+            ordinary,
+            true,
+            () ->
+                InitialGameplayLoginCredentialPresentation.fromAuthenticatedIngress(
+                    ingress, email, ownedSecret));
+      } finally {
         java.util.Arrays.fill(ownedSecret, '\0');
-        throw unavailable();
       }
+    }
+
+    /** The bare LOGIN of a browser socket, with the connect token it was admitted with. */
+    void loginWithConnectToken(
+        InitialGameplayLoginOwner owner, OrdinaryGameplayAdmissionOwner ordinary) {
+      login(
+          owner,
+          ordinary,
+          false,
+          () -> InitialGameplayLoginCredentialPresentation.fromConnectToken(ingress));
+    }
+
+    private void login(
+        InitialGameplayLoginOwner owner,
+        OrdinaryGameplayAdmissionOwner ordinary,
+        boolean mayReplaceInstalledLogin,
+        Supplier<InitialGameplayLoginCredentialPresentation> presentation) {
+      if (!lifetime.writeLock().tryLock()) throw unavailable();
       try {
         requireLive();
-        // Reauthentication cannot discard an admitted binding without its termination owner.
-        if (admittedFixture != null) throw new GameplayReloginUnavailableException();
+        // Reauthentication cannot discard a pending browser JOIN or an admitted fixture binding.
+        if (pendingBrowserJoin != null || admittedFixture != null)
+          throw new GameplayReloginUnavailableException();
         requireNoUnresolvedFixtureAttempt();
+        // A connect token is exchanged once. A repeated bare browser LOGIN cannot replace
+        // a valid installed result, so refuse before destroying custody or selection.
+        if (!mayReplaceInstalledLogin && outcome != null) {
+          throw new GameplayReloginUnavailableException("Already logged in on this connection");
+        }
         if (ordinaryAttempt != null || admittedOrdinary != null) {
           if (!command.isHeldByCurrentThread()
               || ordinary == null
@@ -290,9 +331,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         ordinaryPlaySelector = null;
         fixtureAttempt.set(null);
         fixtureAttemptMayHaveEffects = false;
-        credentials =
-            InitialGameplayLoginCredentialPresentation.fromAuthenticatedIngress(
-                ingress, email, ownedSecret);
+        credentials = presentation.get();
         requireLive();
         InitialGameplayLoginOwner.Outcome received =
             Objects.requireNonNull(owner).receive(credentials);
@@ -305,7 +344,6 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         outcome = received;
         requireLive();
       } finally {
-        java.util.Arrays.fill(ownedSecret, '\0');
         if (credentials != null) {
           credentials.close();
           credentials = null;
@@ -330,6 +368,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         outcome = null;
         menu = null;
         selectedScope = null;
+        pendingBrowserJoin = null;
         joinedFixture = null;
         admittedFixture = null;
         fixtureAttempt.set(null);
@@ -404,7 +443,21 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
 
     boolean isOrdinaryTransport() {
       return ingress.loginTransport()
-          == GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_TRUSTED_TCP_PROXY;
+              == GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_TRUSTED_TCP_PROXY
+          || connectContext().isPresent();
+    }
+
+    /** A browser socket reaches only the realm its connect token was issued for. */
+    @Override
+    public boolean permits(CanonicalPlayableTarget target) {
+      return connectContext()
+          .map(context -> FirstPartyConnectContextService.matches(context, target))
+          .orElse(true);
+    }
+
+    /** What a browser socket's connect token was issued for; empty on every other transport. */
+    Optional<ContextClaims> connectContext() {
+      return ingress.connectContext();
     }
 
     boolean beginCommand() {
@@ -557,6 +610,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
           outcome = null;
           menu = null;
           selectedScope = null;
+          pendingBrowserJoin = null;
           joinedFixture = null;
           admittedFixture = null;
           // Closing revokes this connection's authority at once. The durable owner then ends the
@@ -647,7 +701,11 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     private static final long serialVersionUID = 1L;
 
     private GameplayReloginUnavailableException() {
-      super("Canonical gameplay reauthentication requires its actual termination owner");
+      this("Canonical gameplay reauthentication requires its actual termination owner");
+    }
+
+    private GameplayReloginUnavailableException(String message) {
+      super(message);
     }
   }
 

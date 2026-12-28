@@ -47,9 +47,9 @@ import net.firedevops.firemud.common.security.AccountPublicJwksCache.InvalidJwks
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.PublicJwksSnapshot;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceIdentity;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceUnavailableException;
+import net.firedevops.firemud.common.security.AccountPublicJwksReadClient;
 import net.firedevops.firemud.common.security.AccountPublicJwksReadCodec;
 import net.firedevops.firemud.common.security.AccountPublicJwksReadCodec.ReadResult;
-import net.firedevops.firemud.gamesession.service.AccountPublicJwksReadClient;
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.asn1.x509.BasicConstraints;
 import org.bouncycastle.asn1.x509.ExtendedKeyUsage;

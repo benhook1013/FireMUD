@@ -1,15 +1,14 @@
 # Developer Workflows
 
-This directory contains repeatable contributor procedures for changing, validating, reviewing, and manually exercising FireMUD. The root [AGENTS.md](../../AGENTS.md) states always-on AI intent, safety, and workflow routing; use these guides only when their trigger applies.
-
-Use the workflow that matches the current contribution, validation, review, or manual product-flow task rather than loading every procedure up front.
+[AGENTS.md](../../AGENTS.md) explains how we work on FireMUD. These guides cover individual tasks.
 
 ## Development Process And Repository Stewardship
 
 - [pr-lifecycle.md](./pr-lifecycle.md) – FireMUD's own PR rules: the stack and queue, the PR template and LOC report, Renovate, and merge readiness.
-- [repository-health-check.md](./repository-health-check.md) – Human-requested bounded check of observations, unattended automation, hosted environments, aged Renovate work, and recurring operational friction.
+- [Repo health check](../../.agents/skills/firemud-repo-health-check/SKILL.md) – At the user's request, check the mistakes log, CI, hosted environments, Renovate and worktrees.
 - [validation-and-runtime-proof.md](./validation-and-runtime-proof.md) – Formatting, scoped checks, documentation hygiene, and canonical runtime/smoke proof selection.
-- [ai-delegation-and-review.md](./ai-delegation-and-review.md) – Delegation boundaries, the Overseer arrangement, and independent review.
+- [ADR review format](./adr-review-format.md) – Status, supersession and review evidence for the ADR checker.
+- [ai-delegation-and-review.md](./ai-delegation-and-review.md) – Who coordinates, how to delegate work and when to commission a review.
 - [model-routing.md](./model-routing.md) – Model selection by task role across Codex and Claude, by `provider_mode`, with quota hand-off.
 
 ## Testing And Playtesting

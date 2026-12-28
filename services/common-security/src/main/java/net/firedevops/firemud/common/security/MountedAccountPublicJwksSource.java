@@ -1,11 +1,10 @@
-package net.firedevops.firemud.gamesession.service;
+package net.firedevops.firemud.common.security;
 
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
-import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.InvalidJwksException;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.PublicJwksSnapshot;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceCustodyRejectedException;
@@ -18,7 +17,7 @@ import net.firedevops.firemud.common.security.AccountPublicJwksReadCodec.ReadRes
 /**
  * Pins current Account provenance once and requires the exact protected mounted bytes each load.
  */
-public final class GameSessionAccountPublicJwksSource implements TrustedPublicJwksSource {
+public final class MountedAccountPublicJwksSource implements TrustedPublicJwksSource {
   private final Supplier<ReadResult> account;
   private final ProtectedAccountPublicJwksProjection projection;
   private final String namespace;
@@ -29,21 +28,21 @@ public final class GameSessionAccountPublicJwksSource implements TrustedPublicJw
       new java.util.concurrent.atomic.AtomicLong();
   private byte[] lastAcceptedBytes;
 
-  public GameSessionAccountPublicJwksSource(AccountPublicJwksReadClient account, String namespace) {
+  public MountedAccountPublicJwksSource(AccountPublicJwksReadClient account, String namespace) {
     this(
         Objects.requireNonNull(account)::readCurrent,
         new ProtectedAccountPublicJwksProjection(),
         namespace);
   }
 
-  GameSessionAccountPublicJwksSource(
+  MountedAccountPublicJwksSource(
       Supplier<ReadResult> account,
       ProtectedAccountPublicJwksProjection projection,
       String namespace) {
     this.account = Objects.requireNonNull(account);
     this.projection = Objects.requireNonNull(projection);
     if (!GrpcPeerIdentity.isValidNamespace(namespace)) {
-      throw new IllegalArgumentException("Game Session workload namespace required");
+      throw new IllegalArgumentException("Workload namespace required");
     }
     this.namespace = namespace;
   }
@@ -174,8 +173,8 @@ public final class GameSessionAccountPublicJwksSource implements TrustedPublicJw
 
   private void requireBytes(ReadResult snapshot, byte[] expected) {
     byte[] actual = snapshot.jwksBytes();
+    if (actual == null) throw new InvalidJwksException();
     try {
-      if (actual == null) throw new InvalidJwksException();
       if (!Arrays.equals(actual, expected)) {
         if (pinned != null
             && lastAcceptedBytes != null
@@ -188,7 +187,7 @@ public final class GameSessionAccountPublicJwksSource implements TrustedPublicJw
         throw new InvalidJwksException();
       }
     } finally {
-      if (actual != null) Arrays.fill(actual, (byte) 0);
+      Arrays.fill(actual, (byte) 0);
     }
   }
 }

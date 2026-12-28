@@ -7,6 +7,7 @@ import java.util.Objects;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.PublicJwksSnapshot;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceUnavailableException;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.TrustedPublicJwksSource;
+import net.firedevops.firemud.common.security.ProtectedAccountPublicJwksProjection;
 
 /** Finite readiness-only identity and digest fence; never a steady-state LOGIN trust source. */
 public final class GameSessionJwtReadinessProtectedJwksSource implements TrustedPublicJwksSource {

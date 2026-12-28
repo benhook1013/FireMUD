@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -70,7 +71,8 @@ class AuthenticatedDirectTextCommandReceiverTest {
     assertThat(result.commandResult().errorCode()).isEqualTo("UNAVAILABLE");
     assertThat(result.commandResult().errorMessage())
         .isEqualTo("Authenticated gameplay authority unavailable");
-    verifyNoInteractions(fixture.connection, fixture.lobby, fixture.selections);
+    verifyOnlyTransportRead(fixture.connection);
+    verifyNoInteractions(fixture.lobby, fixture.selections);
   }
 
   @Test
@@ -100,13 +102,13 @@ class AuthenticatedDirectTextCommandReceiverTest {
     assertThat(result.commandResult().errorCode()).isEqualTo("INVALID_ARGUMENT");
     assertThat(result.commandResult().errorMessage()).isEqualTo("Usage: LOGIN <email> <password>");
     verify(logins, never()).getIfAvailable();
-    verifyNoInteractions(connection);
+    verifyOnlyTransportRead(connection);
   }
 
   @Test
   void joinUsesOneFriendlyWorldSelectorButDispatchesOnlyTheRetainedScope() {
     var fixture = fixture();
-    when(fixture.lobby.join(null, null, fixture.connection))
+    when(fixture.lobby.join(null, null, fixture.connection, null))
         .thenReturn(
             new DirectTextAuthenticatedLobbyOwner.Observation(
                 UUID.randomUUID(),
@@ -118,7 +120,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
             fixture.socket, new TextCommand(TextCommandType.JOIN, List.of("demo"), "JOIN demo"));
     assertThat(result.commandResult().accepted()).isTrue();
     verify(fixture.selections).resolve(fixture.connection.menu, "demo");
-    verify(fixture.lobby).join(null, null, fixture.connection);
+    verify(fixture.lobby).join(null, null, fixture.connection, null);
   }
 
   @Test
@@ -203,7 +205,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
           assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
           return replacement;
         });
-    when(fixture.lobby.join(null, null, fixture.connection))
+    when(fixture.lobby.join(null, null, fixture.connection, null))
         .thenReturn(
             new DirectTextAuthenticatedLobbyOwner.Observation(
                 UUID.randomUUID(),
@@ -228,7 +230,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
         assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
         assertThatThrownBy(() -> concurrent.get(200, TimeUnit.MILLISECONDS))
             .isInstanceOf(TimeoutException.class);
-        verify(fixture.lobby, never()).join(null, null, fixture.connection);
+        verify(fixture.lobby, never()).join(null, null, fixture.connection, null);
         assertThat(fixture.connection.selectedScope).isSameAs(originalScope);
         assertThat(fixture.connection.joinedFixture).isSameAs(originalJoin);
 
@@ -239,7 +241,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
         assertThat(fixture.connection.joinedFixture).isNull();
         if (next == TextCommandType.JOIN) {
           assertThat(result.accepted()).isTrue();
-          verify(fixture.lobby).join(null, null, fixture.connection);
+          verify(fixture.lobby).join(null, null, fixture.connection, null);
         } else {
           assertThat(result.errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
         }
@@ -481,7 +483,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
           return Optional.of(target);
         });
     var lobby = mock(DirectTextAuthenticatedLobbyOwner.class);
-    when(lobby.join(original, login, connection))
+    when(lobby.join(original, login, connection, scopeId))
         .thenReturn(
             new DirectTextAuthenticatedLobbyOwner.Observation(
                 scopeId,
@@ -560,7 +562,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     verify(ordinary).admit(eq(attempt), eq(currentJoin), eq(login), any());
     verify(ordinary, never()).recoverAdmitted(any(), any(), any(), any(), any());
     verify(selections, times(2)).resolve(menu, "demo");
-    verify(lobby).join(original, login, connection);
+    verify(lobby).join(original, login, connection, scopeId);
     verify(lobby)
         .withCurrentCompletedJoin(
             eq(original), eq(login), eq(connection), eq(scopeId), eq(joinId), any());
@@ -581,7 +583,8 @@ class AuthenticatedDirectTextCommandReceiverTest {
             new TextPlayerOutputRenderer(new PresentationProperties())
                 .renderAll(command, result.commandResult(), result.outputs()))
         .startsWith("ERROR INVALID_ARGUMENT Usage: " + command.type());
-    verifyNoInteractions(fixture.connection, fixture.lobby, fixture.selections);
+    verifyOnlyTransportRead(fixture.connection);
+    verifyNoInteractions(fixture.lobby, fixture.selections);
   }
 
   private static Stream<TextCommand> malformedCommands() {
@@ -684,6 +687,11 @@ class AuthenticatedDirectTextCommandReceiverTest {
           .isEqualTo("Authenticated gameplay authority unavailable");
       verifyNoInteractions(join.lobby);
     }
+  }
+
+  private static void verifyOnlyTransportRead(AuthenticatedDirectTextSessions.Connection value) {
+    verify(value, atLeast(0)).connectContext();
+    verifyNoMoreInteractions(value);
   }
 
   private Fixture fixture() {

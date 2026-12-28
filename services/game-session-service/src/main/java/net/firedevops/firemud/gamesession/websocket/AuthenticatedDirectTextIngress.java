@@ -5,9 +5,13 @@ import java.security.NoSuchAlgorithmException;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.HexFormat;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.ContextClaims;
+import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.VerifiedContext;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import org.springframework.http.server.ServerHttpRequest;
 import org.springframework.http.server.ServletServerHttpRequest;
@@ -16,14 +20,25 @@ import org.springframework.http.server.ServletServerHttpRequest;
 public final class AuthenticatedDirectTextIngress {
   static final String ATTRIBUTE = AuthenticatedDirectTextIngress.class.getName();
   static final String TCP_PATH = "/ws/game/tcp";
+  static final String WEB_PATH = "/ws/game/web";
   static final String FIXTURE_WEBSOCKET_PATH = "/ws/game/run-owned-fixture";
   private final ObservedDirectTextTransport transport;
   private final String clientAddress;
   private final GameplayLoginTransportClass loginTransport;
+  private final ContextClaims connectContext;
   private final UUID backendGeneration = UUID.randomUUID();
 
   private AuthenticatedDirectTextIngress(
       ObservedDirectTextTransport transport, String address, GameplayLoginTransportClass mode) {
+    this(transport, address, mode, null);
+  }
+
+  private AuthenticatedDirectTextIngress(
+      ObservedDirectTextTransport transport,
+      String address,
+      GameplayLoginTransportClass mode,
+      ContextClaims connectContext) {
+    this.connectContext = connectContext;
     this.transport = transport;
     this.clientAddress = address;
     this.loginTransport = mode;
@@ -31,13 +46,8 @@ public final class AuthenticatedDirectTextIngress {
 
   static AuthenticatedDirectTextIngress authenticate(
       ServerHttpRequest request, int dedicatedPort, String namespace, String sessionId) {
-    if (!TCP_PATH.equals(request.getURI().getPath())
-        || !GrpcPeerIdentity.isValidNamespace(namespace)
-        || GrpcPeerIdentity.fromCertificate(requireClientCertificate(request, dedicatedPort))
-            .filter(peer -> peer.isService("spring-cloud-gateway") && peer.isInNamespace(namespace))
-            .isEmpty()) {
-      throw unavailable();
-    }
+    if (!TCP_PATH.equals(request.getURI().getPath())) throw unavailable();
+    requireGateway(request, dedicatedPort, namespace);
     var headers = request.getHeaders();
     String address = singleHeader(headers, "X-Client-IP");
     String proxyConnectionId = singleHeader(headers, "X-Proxy-Connection-Id");
@@ -56,6 +66,46 @@ public final class AuthenticatedDirectTextIngress {
         observed,
         canonicalAddress,
         GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_TRUSTED_TCP_PROXY);
+  }
+
+  /**
+   * A browser socket that Gateway admitted with a consumed connect token. Everything about the
+   * player comes from Gateway's signed context; no other gameplay header may accompany it.
+   */
+  static AuthenticatedDirectTextIngress authenticateFirstPartyWeb(
+      ServerHttpRequest request,
+      int dedicatedPort,
+      String namespace,
+      String sessionId,
+      UUID connectionId,
+      Function<String, Optional<VerifiedContext>> verifier) {
+    if (!WEB_PATH.equals(request.getURI().getPath())) throw unavailable();
+    requireGateway(request, dedicatedPort, namespace);
+    var headers = request.getHeaders();
+    if (!"first_party_web".equals(singleHeader(headers, "X-Firemud-Connection-Mode"))
+        || headers.containsHeader("X-Client-IP")
+        || headers.containsHeader("X-Proxy-Connection-Id")
+        || headers.containsHeader("X-Firemud-Transport-Session-Id")) throw unavailable();
+    var context =
+        verifier
+            .apply(singleHeader(headers, "X-Firemud-Connect-Context"))
+            .orElseThrow(AuthenticatedDirectTextIngress::unavailable)
+            .claims();
+    return new AuthenticatedDirectTextIngress(
+        new ObservedDirectTextTransport(sessionId, connectionId),
+        context.canonicalClientAddress(),
+        GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_FIRST_PARTY_WEB,
+        context);
+  }
+
+  private static void requireGateway(
+      ServerHttpRequest request, int dedicatedPort, String namespace) {
+    if (!GrpcPeerIdentity.isValidNamespace(namespace)
+        || GrpcPeerIdentity.fromCertificate(requireClientCertificate(request, dedicatedPort))
+            .filter(peer -> peer.isService("spring-cloud-gateway") && peer.isInNamespace(namespace))
+            .isEmpty()) {
+      throw unavailable();
+    }
   }
 
   static AuthenticatedDirectTextIngress authenticateFixtureWebSocket(
@@ -131,6 +181,11 @@ public final class AuthenticatedDirectTextIngress {
 
   public GameplayLoginTransportClass loginTransport() {
     return loginTransport;
+  }
+
+  /** Present exactly for a browser socket. */
+  public Optional<ContextClaims> connectContext() {
+    return Optional.ofNullable(connectContext);
   }
 
   public UUID backendGeneration() {

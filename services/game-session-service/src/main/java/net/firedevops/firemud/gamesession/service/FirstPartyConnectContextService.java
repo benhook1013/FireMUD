@@ -63,26 +63,9 @@ public final class FirstPartyConnectContextService {
   }
 
   public Optional<FirstPartyConnectContext> parse(String token) {
-    if (token == null || token.isBlank()) {
-      recordParseFailure(INVALID_ENVELOPE);
-      return Optional.empty();
-    }
-    GatewayFirstPartyConnectContextEnvelope.VerifiedContext verified;
-    try {
-      verified =
-          GatewayFirstPartyConnectContextEnvelope.verify(
-              token, keySource, clock.millis(), properties.getAllowedClockSkewMs());
-    } catch (VerificationException invalidEnvelope) {
-      recordParseFailure(
-          invalidEnvelope.reason() == FailureReason.KEY_SOURCE_UNAVAILABLE
-              ? KEY_UNAVAILABLE
-              : INVALID_ENVELOPE);
-      return Optional.empty();
-    } catch (RuntimeException invalidOrUnavailable) {
-      // Neither signed payload nor key/owner details belong in ordinary logs.
-      recordParseFailure(INVALID_ENVELOPE);
-      return Optional.empty();
-    }
+    Optional<GatewayFirstPartyConnectContextEnvelope.VerifiedContext> envelope = verify(token);
+    if (envelope.isEmpty()) return Optional.empty();
+    GatewayFirstPartyConnectContextEnvelope.VerifiedContext verified = envelope.orElseThrow();
     CanonicalPlayableTarget target;
     try {
       target = routes.readCurrentTarget(verified.claims().tenantId());
@@ -98,6 +81,32 @@ public final class FirstPartyConnectContextService {
       return Optional.empty();
     }
     return Optional.of(new FirstPartyConnectContext(token, verified, target));
+  }
+
+  /**
+   * Checks Gateway's signature, exact claims and lifetime only. The caller still compares the
+   * claimed target with a current read, using {@link #matches}.
+   */
+  public Optional<GatewayFirstPartyConnectContextEnvelope.VerifiedContext> verify(String token) {
+    if (token == null || token.isBlank()) {
+      recordParseFailure(INVALID_ENVELOPE);
+      return Optional.empty();
+    }
+    try {
+      return Optional.of(
+          GatewayFirstPartyConnectContextEnvelope.verify(
+              token, keySource, clock.millis(), properties.getAllowedClockSkewMs()));
+    } catch (VerificationException invalidEnvelope) {
+      recordParseFailure(
+          invalidEnvelope.reason() == FailureReason.KEY_SOURCE_UNAVAILABLE
+              ? KEY_UNAVAILABLE
+              : INVALID_ENVELOPE);
+      return Optional.empty();
+    } catch (RuntimeException invalidOrUnavailable) {
+      // Neither signed payload nor key/owner details belong in ordinary logs.
+      recordParseFailure(INVALID_ENVELOPE);
+      return Optional.empty();
+    }
   }
 
   private void recordParseFailure(String reason) {
@@ -118,7 +127,8 @@ public final class FirstPartyConnectContextService {
     return current;
   }
 
-  private static boolean matches(ContextClaims claims, CanonicalPlayableTarget target) {
+  /** Whether the connect token was issued for exactly this current public realm. */
+  public static boolean matches(ContextClaims claims, CanonicalPlayableTarget target) {
     // The current canonical resolver supports only public-production SHARED targets.
     return target != null
         && claims.tenantId().equals(target.canonicalTenantId())

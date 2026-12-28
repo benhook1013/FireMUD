@@ -21,8 +21,10 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
@@ -34,6 +36,7 @@ import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -246,6 +249,19 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         refusal.get(5, TimeUnit.SECONDS);
         assertThat(elapsedNanos.get()).isLessThan(TimeUnit.MILLISECONDS.toNanos(1_500));
         assertThat(disconnected.get(2, TimeUnit.SECONDS)).isTrue();
+        // Closing the client first can drop Lettuce's last callback, which would keep the
+        // background permit from every later test in this JVM.
+        var permits =
+            (Semaphore)
+                Objects.requireNonNull(
+                    ReflectionTestUtils.getField(
+                        CanonicalGameplayOriginalNewCapacityExecutionBudget.class,
+                        "BACKGROUND_OPERATIONS"));
+        int slots = CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
+        assertThat(permits.tryAcquire(slots, 5, TimeUnit.SECONDS))
+            .as("the refused handshake returned its background permit")
+            .isTrue();
+        permits.release(slots);
       }
     }
   }

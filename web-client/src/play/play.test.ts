@@ -9,10 +9,12 @@ class FakeSocket extends EventTarget {
   readyState = 0;
   readonly sent: string[] = [];
   readonly url: string;
+  readonly protocols: string[];
 
-  constructor(url: string) {
+  constructor(url: string, protocols: string[]) {
     super();
     this.url = url;
+    this.protocols = protocols;
     FakeSocket.all.push(this);
   }
 
@@ -63,6 +65,7 @@ beforeEach(() => {
     '/bootstrap/worlds': [WORLD],
     '/bootstrap/worlds/small/realms?tenantSlug=t': [REALM],
     '/connect-token': { requestId: 'r' },
+    '/bootstrap/join': { success: true },
   };
   vi.stubGlobal('WebSocket', FakeSocket);
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
@@ -70,7 +73,8 @@ beforeEach(() => {
     calls.push({ path, init });
     await held[path];
     init.signal?.throwIfAborted();
-    const answer = answers[path] as { refuse?: string };
+    const answer = answers[path] as { refuse?: string; lost?: boolean };
+    if (answer.lost) throw new Error('reply lost');
     return answer.refuse
       ? Response.json(
           { status: 'ERROR', error: { code: answer.refuse, message: '' } },
@@ -125,6 +129,11 @@ it('signs in, connects, logs in at once and shows replies as plain text', async 
   expect(JSON.parse(connect.init.body as string).connectScopeId).toBe(
     'scope-1'
   );
+  // Gateway checks that this page, not another tab, asked for the cookie's token.
+  expect(socket.protocols).toEqual([
+    'firemud.play',
+    JSON.parse(connect.init.body as string).requestId,
+  ]);
   expect(localStorage).toHaveLength(0);
   expect(sessionStorage).toHaveLength(0);
 
@@ -165,16 +174,214 @@ it('stays on the sign-in boxes after a wrong password', async () => {
   expect(FakeSocket.all).toHaveLength(0);
 });
 
-it('offers no way to join a world the player has not joined', async () => {
+it('asks before joining and joins only on yes', async () => {
   answers['/connect-token'] = { refuse: 'JOIN_REQUIRED' };
   signIn();
-  await vi.waitFor(() =>
-    expect(status()).toBe(
-      'You have not joined this world yet, and this page cannot do that yet.'
-    )
-  );
+  await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+  expect(status()).toBe('You have not joined this world yet. Join it?');
   expect(calls.some((call) => call.path === '/bootstrap/join')).toBe(false);
+
+  answers['/connect-token'] = { requestId: 'r' };
+  find('join-yes').click();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+  expect(calls.filter((call) => call.path === '/bootstrap/join')).toHaveLength(
+    1
+  );
+  expect(find('join').hidden).toBe(true);
+});
+
+it('connects only after JOIN has succeeded', async () => {
+  answers['/connect-token'] = { refuse: 'JOIN_REQUIRED' };
+  signIn();
+  await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+  answers['/connect-token'] = { requestId: 'r' };
+  const joinCalls = () =>
+    calls.filter((call) => call.path === '/bootstrap/join');
+  answers['/bootstrap/join'] = { refuse: 'PUBLIC_PRODUCTION_ADMISSION_DENIED' };
+  const release = hold('/bootstrap/join');
+  find('join-yes').click();
+  await vi.waitFor(() => expect(joinCalls()).toHaveLength(1));
+  expect(connectCalls()).toHaveLength(1);
+
+  release();
+  await vi.waitFor(() =>
+    expect(status()).toBe('You cannot play in that world.')
+  );
+  expect(connectCalls()).toHaveLength(1);
   expect(FakeSocket.all).toHaveLength(0);
+});
+
+it.each([
+  { refuse: 'AUTH_UNAVAILABLE' },
+  { refuse: 'ENTITLEMENT_UNAVAILABLE' },
+  { refuse: 'ADMISSION_POINTER_UNAVAILABLE' },
+  { lost: true },
+])(
+  'retries the original unresolved JOIN before requesting a fresh cookie (%j)',
+  async (failure) => {
+    answers['/connect-token'] = { refuse: 'JOIN_REQUIRED' };
+    signIn();
+    await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+
+    answers['/bootstrap/join'] = failure;
+    find('join-yes').click();
+    await vi.waitFor(() => expect(find('reconnect').hidden).toBe(false));
+    const joinRequests = () =>
+      calls
+        .filter((call) => call.path === '/bootstrap/join')
+        .map((call) => JSON.parse(call.init.body as string));
+    const original = joinRequests()[0];
+    expect(original.connectScopeId).toBe('scope-1');
+    expect(connectCalls()).toHaveLength(1);
+    expect(FakeSocket.all).toHaveLength(0);
+
+    answers['/bootstrap/worlds/small/realms?tenantSlug=t'] = [
+      { ...REALM, connectScopeId: 'fresh-cookie-scope' },
+    ];
+    answers['/bootstrap/join'] = { success: true };
+    answers['/connect-token'] = { requestId: 'r' };
+    find('reconnect').click();
+    await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+    expect(joinRequests()).toEqual([original, original]);
+    const cookie = JSON.parse(connectCalls().at(-1)!.init.body as string);
+    expect(cookie.connectScopeId).toBe('fresh-cookie-scope');
+    expect(cookie.requestId).not.toBe(original.requestId);
+    expect(FakeSocket.all[0].protocols[1]).toBe(cookie.requestId);
+    expect(localStorage).toHaveLength(0);
+    expect(sessionStorage).toHaveLength(0);
+
+    FakeSocket.all[0].close();
+    find('reconnect').click();
+    await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(2));
+    expect(joinRequests()).toHaveLength(2);
+  }
+);
+
+it.each(['CONNECT_SCOPE_INVALID', 'PUBLIC_PRODUCTION_ADMISSION_DENIED'])(
+  'requires new confirmation and a new JOIN after definitive %s',
+  async (code) => {
+    answers['/connect-token'] = { refuse: 'JOIN_REQUIRED' };
+    signIn();
+    await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+    answers['/bootstrap/join'] = { refuse: code };
+    find('join-yes').click();
+    await vi.waitFor(() => expect(find('reconnect').hidden).toBe(false));
+    const joinRequests = () =>
+      calls
+        .filter((call) => call.path === '/bootstrap/join')
+        .map((call) => JSON.parse(call.init.body as string));
+    const original = joinRequests()[0];
+    answers['/bootstrap/worlds/small/realms?tenantSlug=t'] = [
+      { ...REALM, connectScopeId: 'scope-2' },
+    ];
+    find('reconnect').click();
+    await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+    expect(joinRequests()).toHaveLength(1);
+    answers['/bootstrap/join'] = { success: true };
+    answers['/connect-token'] = { requestId: 'r' };
+    find('join-yes').click();
+    await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+    expect(joinRequests()[1].connectScopeId).toBe('scope-2');
+    expect(joinRequests()[1].requestId).not.toBe(original.requestId);
+  }
+);
+
+it('stops retrying an uncertain JOIN when Account reports its scope has expired', async () => {
+  answers['/connect-token'] = { refuse: 'JOIN_REQUIRED' };
+  signIn();
+  await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+  answers['/bootstrap/join'] = { refuse: 'AUTH_UNAVAILABLE' };
+  find('join-yes').click();
+  await vi.waitFor(() => expect(find('reconnect').hidden).toBe(false));
+  const joinRequests = () =>
+    calls
+      .filter((call) => call.path === '/bootstrap/join')
+      .map((call) => JSON.parse(call.init.body as string));
+  const original = joinRequests()[0];
+
+  answers['/bootstrap/join'] = { refuse: 'CONNECT_SCOPE_INVALID' };
+  find('reconnect').click();
+  await vi.waitFor(() =>
+    expect(status()).toBe('Refused: CONNECT_SCOPE_INVALID')
+  );
+  expect(joinRequests()).toEqual([original, original]);
+  expect(connectCalls()).toHaveLength(1);
+
+  answers['/bootstrap/worlds/small/realms?tenantSlug=t'] = [
+    { ...REALM, connectScopeId: 'scope-after-expiry' },
+  ];
+  find('reconnect').click();
+  await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+  expect(joinRequests()).toHaveLength(2);
+  answers['/bootstrap/join'] = { success: true };
+  answers['/connect-token'] = { requestId: 'r' };
+  find('join-yes').click();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+  expect(joinRequests()[2].connectScopeId).toBe('scope-after-expiry');
+  expect(joinRequests()[2].requestId).not.toBe(original.requestId);
+});
+
+it('discards a pending JOIN when the caller signs out', async () => {
+  answers['/connect-token'] = { refuse: 'JOIN_REQUIRED' };
+  signIn();
+  await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+  answers['/bootstrap/join'] = { lost: true };
+  find('join-yes').click();
+  await vi.waitFor(() => expect(find('reconnect').hidden).toBe(false));
+  const joins = () => calls.filter((call) => call.path === '/bootstrap/join');
+  const original = JSON.parse(joins()[0].init.body as string);
+  find('sign-out').click();
+
+  answers['/player-bootstrap'] = { bootstrapToken: 'new-caller' };
+  answers['/bootstrap/worlds/small/realms?tenantSlug=t'] = [
+    { ...REALM, connectScopeId: 'new-caller-scope' },
+  ];
+  signIn();
+  await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+  expect(joins()).toHaveLength(1);
+  answers['/bootstrap/join'] = { success: true };
+  answers['/connect-token'] = { requestId: 'r' };
+  find('join-yes').click();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+  const next = JSON.parse(joins()[1].init.body as string);
+  expect(next.connectScopeId).toBe('new-caller-scope');
+  expect(next.requestId).not.toBe(original.requestId);
+  expect(new Headers(joins()[1].init.headers).get('Authorization')).toBe(
+    'Bearer new-caller'
+  );
+});
+
+it('does not replay a pending JOIN after explicitly changing the world', async () => {
+  answers['/bootstrap/worlds'] = [
+    WORLD,
+    { tenantSlug: 't', worldSlug: 'big', displayName: 'Big' },
+  ];
+  answers['/bootstrap/worlds/big/realms?tenantSlug=t'] = [
+    { ...REALM, connectScopeId: 'big-scope' },
+  ];
+  answers['/connect-token'] = { refuse: 'JOIN_REQUIRED' };
+  signIn();
+  await vi.waitFor(() => expect(status()).toBe('Choose a world.'));
+  const choices = [...find('realms').querySelectorAll('button')];
+  choices[0].click();
+  await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+  answers['/bootstrap/join'] = { refuse: 'AUTH_UNAVAILABLE' };
+  find('join-yes').click();
+  await vi.waitFor(() => expect(find('reconnect').hidden).toBe(false));
+  const joinRequests = () =>
+    calls
+      .filter((call) => call.path === '/bootstrap/join')
+      .map((call) => JSON.parse(call.init.body as string));
+  const original = joinRequests()[0];
+  choices[1].click();
+  await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+  expect(joinRequests()).toHaveLength(1);
+  answers['/bootstrap/join'] = { success: true };
+  answers['/connect-token'] = { requestId: 'r' };
+  find('join-yes').click();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+  expect(joinRequests()[1].connectScopeId).toBe('big-scope');
+  expect(joinRequests()[1].requestId).not.toBe(original.requestId);
 });
 
 it('offers several worlds and leaves out one that is closed', async () => {
@@ -348,8 +555,12 @@ it('lets the player pick another world after one could not be entered', async ()
   const [small, big] = find('realms').querySelectorAll('button');
   small.click();
   expect(find('realms').hidden).toBe(true);
-  await vi.waitFor(() => expect(find('reconnect').hidden).toBe(false));
+  await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+  find('join-no').click();
+  expect(find('join').hidden).toBe(true);
+  expect(find('reconnect').hidden).toBe(false);
   expect(find('realms').hidden).toBe(false);
+  expect(calls.some((call) => call.path === '/bootstrap/join')).toBe(false);
 
   answers['/connect-token'] = { requestId: 'r' };
   small.click();

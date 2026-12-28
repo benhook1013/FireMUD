@@ -1,27 +1,16 @@
 # AI Delegation And Review
 
-Use this guide when an orchestrator delegates to subagents or commissions an independent review. Model choice is in [model routing](./model-routing.md). Always-on rules are in [AGENTS.md](../../AGENTS.md).
+Use this guide when an orchestrator delegates to subagents or commissions an independent review. Model choice is in [model routing](./model-routing.md). [AGENTS.md](../../AGENTS.md#who-can-direct-you) explains who can direct you and when to help other workers.
 
 ## Roles
 
 Roles are responsibilities, independent of model.
 
-- **Overseer** (when the human sets one up): project direction, priorities, consequential decisions, evidence adjudication, cross-lane coordination, and talking to the human.
-- **Orchestrator**: plans and runs an assigned workstream, integrates and verifies delegated work, and owns its PRs. Without an Overseer, the main orchestrator also holds project direction and design discussion with the human.
-- **Subagent**: does bounded investigation, edits, or checks and reports back. Subagents supply evidence and options, not product or architecture decisions.
+- **Coordinator** — Claude coordinates work across the project and brings decisions to the user. The Overseer chat is the fallback when Claude is unavailable.
+- **Orchestrator** — Plans an assigned workstream, checks and integrates delegated work, and owns its PRs.
+- **Subagent** — Investigates, edits or checks a defined part of the work and reports evidence and options.
 
 Orchestrators may build small repo tools when repeated manual work justifies them, following the [dev-tools placement guidance](../../dev-tools/README.md#placement-guidance); subagents suggest tools rather than adding them.
-
-## Overseer Arrangement
-
-This applies only when the human sets up an Overseer.
-
-- The Overseer ([roles](#roles)) delegates operational work (searches, audits, edits, tests, tooling) to orchestrators or subagents rather than doing it itself; if no capacity is available, it reports that.
-- On routine wakes the Overseer reads pending coordination and acts only when a decision or integration is due.
-- When a worker's behavior or understanding of its authority is wrong, the Overseer gives a direct, bounded correction and checks it took effect.
-- Workers own routine choices within accepted design, including fixes, retries, and test failures. They escalate only a real conflict with accepted design, a change to authority, priority, or scope, or a blocker that needs the Overseer, with a short evidence pointer and a proposed next step. They do not send debugging noise or ask permission for authorized steps.
-- The Overseer may fix small agent-process documentation (delegating the edit, checking the result, and opening or updating the PR) without routine human approval; merging still follows [PR lifecycle](./pr-lifecycle.md#review-completion-criteria). This does not cover product, architecture, or design documents or consequential decisions, and does not widen merge or closure authority.
-- Keep track of where instructions came from. Do not claim "the human said" something without a traceable source, and do not let an old message override a later direction.
 
 ## General Delegation Rules
 
@@ -51,7 +40,7 @@ The orchestrator may lift part of that block for a specific task by naming the e
 ## Independent Review Evidence
 
 - Routine PR review runs through FireController's Hosted and CLI channels. Do not spawn subagents to review or re-review fix batches during normal PR polishing.
-- Commission a model-based review only for: a risk the controller cannot cover, a fresh whole-domain assessment, a deliberate audit, or an explicit request from the human or Overseer. Use a fresh-context reviewer, preferably from a different model family than the author, given the governing authority, the exact artifact and scope, and necessary facts, but not earlier findings or a desired conclusion.
+- Commission a model-based review only for: a risk the controller cannot cover, a fresh whole-domain assessment, a deliberate audit, or an explicit request from the user or coordinator. Use a fresh-context reviewer, preferably from a different model family than the author, given the governing authority, the exact artifact and scope, and necessary facts, but not earlier findings or a desired conclusion.
 - An exhaustive audit requires per-item coverage, the sources read, and an explicit statement of anything not covered. "No findings" without that is not evidence.
 - Record commissioned reviews in FireController (`reviews subagent-record`), not in parallel ledgers or status files.
 - A completed review of a declared scope does not claim more than that scope.

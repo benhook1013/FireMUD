@@ -17,6 +17,7 @@ dependencies {
     implementation(libs.spring.boot.starter.data.redis.reactive)
     implementation(project(":common-platform-core"))
     implementation(project(":common-security"))
+    implementation(project(":common-redis-contracts"))
     implementation(libs.jjwt.api)
     runtimeOnly(libs.jjwt.impl)
     runtimeOnly(libs.jjwt.jackson)
@@ -29,6 +30,7 @@ dependencies {
     testImplementation(libs.spring.boot.starter.websocket)
     testImplementation(libs.spring.boot.starter.webflux)
     testImplementation(libs.h2)
+    testImplementation(libs.testcontainers.junit.jupiter)
     testRuntimeOnly("io.grpc:grpc-netty:${libs.versions.grpc.get()}")
 }
 

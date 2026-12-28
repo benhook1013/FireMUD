@@ -344,6 +344,26 @@ class PublicInternalRouteBlockFilterTest {
   }
 
   @Test
+  void opensOnlyJoinAndOnlyBesideTheFirstWalkBrowserConnection() {
+    String join = "/api/account/auth/bootstrap/join";
+    assertThat(passes(new PublicInternalRouteBlockFilter(true, false), join)).isFalse();
+    assertThat(passes(new PublicInternalRouteBlockFilter(false, true), join)).isFalse();
+    var browser = new PublicInternalRouteBlockFilter(true, true);
+    assertThat(passes(browser, join)).isTrue();
+    assertThat(passes(browser, "/api/account/internal/join")).isFalse();
+  }
+
+  private boolean passes(PublicInternalRouteBlockFilter filter, String path) {
+    AtomicBoolean chainCalled = new AtomicBoolean(false);
+    filter
+        .filter(
+            MockServerWebExchange.from(MockServerHttpRequest.post(path).build()),
+            chain(chainCalled))
+        .block();
+    return chainCalled.get();
+  }
+
+  @Test
   void blocksPublicBootstrapJoinRouteAfterPathCanonicalization() {
     assertBlockedPost("/api/account//auth/bootstrap/join/");
     assertBlockedPost("/api/account/auth/bootstrap/join;probe=true");
