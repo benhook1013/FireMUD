@@ -20,6 +20,7 @@ final class RedisRoleUpProbe implements SmartLifecycle, DisposableBean {
   private final LongSupplier nanoTime;
   private final ScheduledExecutorService worker;
   private @Nullable ScheduledFuture<?> task;
+  private long generation;
   private volatile @Nullable Long lastSuccess;
   private volatile boolean closed;
 
@@ -40,7 +41,9 @@ final class RedisRoleUpProbe implements SmartLifecycle, DisposableBean {
     if (task == null) {
       lastSuccess = null;
       closed = false;
-      task = worker.scheduleWithFixedDelay(this::refresh, 0, REFRESH_SECONDS, TimeUnit.SECONDS);
+      long run = ++generation;
+      task =
+          worker.scheduleWithFixedDelay(() -> refresh(run), 0, REFRESH_SECONDS, TimeUnit.SECONDS);
     }
   }
 
@@ -61,13 +64,25 @@ final class RedisRoleUpProbe implements SmartLifecycle, DisposableBean {
   }
 
   void refresh() {
+    long run;
+    synchronized (this) {
+      run = generation;
+    }
+    refresh(run);
+  }
+
+  private void refresh(long run) {
     boolean up;
     try (var connection = factory.getConnection()) {
       up = "PONG".equalsIgnoreCase(connection.ping());
     } catch (Exception unavailable) {
       up = false;
     }
-    lastSuccess = up ? nanoTime.getAsLong() : null;
+    Long sample = up ? nanoTime.getAsLong() : null;
+    synchronized (this) {
+      // Cancellation need not stop an in-flight connection; never publish its stale result.
+      if (!closed && generation == run) lastSuccess = sample;
+    }
   }
 
   double value() {
