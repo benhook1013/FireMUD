@@ -276,6 +276,11 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
     }
   }
 
+  /** Selection stays active until the worker publishes the next retry or tick deadline. */
+  synchronized boolean selecting() {
+    return selection.active != 0;
+  }
+
   synchronized void pulse() {
     if (closed) return;
     long now = services.time().getAsLong();
