@@ -495,9 +495,11 @@ Pure view/meta commands may remain direct until there is a concrete reason to qu
 
 ### Entity dispatch and retry
 
-`BLOCK` takes no arguments. Game Session rejects `BLOCK now` with `INVALID_ARGUMENT` before recording dispatch or contacting Entity. If saving the rejection fails, the effect stays `DRAINED` and Game Session can retry it.
+The legacy tick executor's item mutations and `BLOCK` remain in scope only for Ben's private playtest. Before any other player uses gameplay, the outstanding command recovery, rollback and item custody gates must be settled with authoritative owner evidence (the follow-up work tracked in PRs #3679, #3664 and #3680). This limited testing scope does not authorize any new recovery operation, expand runtime authority or establish that the legacy execution path satisfies the target replay contract.
 
-Game Session validates item arguments and performs any required inventory, equipment or container lookups before recording dispatch. A local rejection such as a missing item argument leaves an undispatched effect eligible for retry if saving the rejection fails.
+`BLOCK` takes no arguments. Game Session rejects `BLOCK now` with `INVALID_ARGUMENT` before recording dispatch or contacting Entity. If the rejection is not yet durably recorded on the effect, it remains `DRAINED` and eligible for retry.
+
+Game Session validates item arguments and performs any required inventory, equipment or container lookups before recording dispatch. A local rejection such as a missing item argument leaves an undispatched effect eligible for retry only while its rejection has not been durably recorded on the effect. For these undispatched rejections, the terminal effect and the command outcome are saved separately. If the effect is already `REJECTED` but the command outcome could not be saved, the command can remain `DRAINED`; current unfinished-effect recovery does not resolve this command-save gap. Automatic recovery of that outcome remains unimplemented.
 
 Before dispatching a durable item mutation, `BLOCK` or an admitted `APPLY_ACTION_STATE` declaration, Game Session commits the transition from `DRAINED` to `ENTITY_DISPATCHED` on the original `tick_effect` in an independent transaction. The batch and command remain `DRAINED` with the gameplay result `PENDING`. In these two nonterminal effect states, `completed_at` records the drain or first dispatch instant respectively. Only a terminal status makes that timestamp a completion time.
 
