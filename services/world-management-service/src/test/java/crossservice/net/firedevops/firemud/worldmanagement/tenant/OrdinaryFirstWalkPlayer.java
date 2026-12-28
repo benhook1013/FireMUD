@@ -170,7 +170,28 @@ final class OrdinaryFirstWalkPlayer implements AutoCloseable {
     transcript.add("< " + frame.strip().replace("\n", "\n  "));
     var text = LABEL.matcher(frame.strip()).replaceFirst("");
     if (frame.startsWith("OK LOOK") || frame.startsWith("OK INVENTORY")) unread.add(text);
-    else text.lines().filter(line -> !line.isBlank()).forEach(unread::add);
+    else {
+      var lines = text.lines().filter(line -> !line.isBlank()).toList();
+      for (int i = 0; i < lines.size(); i++) {
+        String line = lines.get(i);
+        unread.add(line);
+        // Consume just the brief destination in this frame. Keep later speech and notices
+        // for their own assertions, and never count a refresh as the answer to LOOK.
+        if (line.startsWith("You move ")
+            && i + 1 < lines.size()
+            && lines.get(i + 1).startsWith("Room: ")) {
+          assertThat(lines.get(++i))
+              .startsWith(
+                  line.equals("You move east.")
+                      ? "Room: Selected destination"
+                      : "Room: Selected start");
+          assertThat(lines.get(++i)).startsWith("Short:");
+          assertThat(lines.get(++i)).startsWith("Exits:");
+          assertThat(lines.get(++i)).isEqualTo("Entities:");
+          while (i + 1 < lines.size() && lines.get(i + 1).startsWith("- ")) i++;
+        }
+      }
+    }
   }
 
   private String recently() {

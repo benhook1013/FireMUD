@@ -708,6 +708,9 @@ ADR_ALLOCATION_EXPECTATIONS = {
     "design/architecture/decisions/adr-0188-one-kept-playtest-world-before-v1.md": adr_allocation(
         "PO-4", "Accepted", "SF-2", "AR-1"
     ),
+    "design/architecture/decisions/adr-0189-same-process-connect-token-consume-uncertainty.md": adr_allocation(
+        "PO-2", "Accepted", "AA-2", "SF-1"
+    ),
 }
 MICROSERVICE_STANDARD_CLASSIFICATIONS = {
     "README.md": "Service overview",

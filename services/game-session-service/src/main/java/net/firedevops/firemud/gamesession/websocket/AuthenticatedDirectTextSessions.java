@@ -130,8 +130,17 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     return player.receive(
         command,
         locale,
-        result -> offerRegional(socket, connection, player, () -> output.write(result)),
-        () -> offerRegional(socket, connection, player, reportWait));
+        (RegionPlayerCommands.QueuedAnswer)
+            prepare ->
+                offerRegional(
+                    socket,
+                    connection,
+                    player,
+                    () -> {
+                      var response = prepare.get();
+                      return () -> output.write(response.atWrite());
+                    }),
+        () -> offerRegional(socket, connection, player, () -> reportWait));
   }
 
   void observeRegional(WebSocketSession socket, RegionPlayerCommands.Answer output) {
@@ -140,7 +149,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     var player = connection.player;
     if (player != null)
       player.observe(
-          result -> offerRegional(socket, connection, player, () -> output.write(result)),
+          result -> offerRegional(socket, connection, player, () -> () -> output.write(result)),
           () -> connection.output.congested(player::outputAvailable));
   }
 
@@ -149,9 +158,11 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
       WebSocketSession socket,
       Connection connection,
       RegionPlayerCommands player,
-      BooleanSupplier write) {
+      Supplier<BooleanSupplier> prepare) {
     if (connection.player != player || !connection.isCurrent() || !player.served()) return false;
     return connection.output.offer(() -> {
+      if (connection.player != player || !connection.isCurrent() || !player.served()) return false;
+      var write = prepare.get();
       synchronized (socket) {
         return connection.player == player
             && connection.isCurrent()

@@ -51,6 +51,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -851,6 +852,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
                     .sync()
                     .keys("session:game:account-admission:*:" + fixture.accountId + ":*"))
             .isEmpty();
+        assertThat(signer.firstAnswered.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(signer.answered).hasPositiveValue();
 
         signerKey.set(fixture.keyPair());
@@ -931,6 +933,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
     private final ServerSocketChannel server;
     private final Thread worker;
     private final AtomicInteger answered = new AtomicInteger();
+    private final CountDownLatch firstAnswered = new CountDownLatch(1);
 
     private SocketSigner(Path socket, AtomicReference<KeyPair> key) throws IOException {
       server = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
@@ -954,6 +957,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
               new InputStreamReader(Channels.newInputStream(channel), StandardCharsets.US_ASCII))) {
         channel.write(ByteBuffer.wrap(sign(reader.readLine(), key)));
         answered.incrementAndGet();
+        firstAnswered.countDown();
       }
     }
 

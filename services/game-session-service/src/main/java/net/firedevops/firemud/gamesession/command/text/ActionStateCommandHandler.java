@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.command.text;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -20,6 +21,9 @@ public class ActionStateCommandHandler {
 
   private final GameLogicClient gameLogicClient;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "Retains the Spring-managed GameLogicClient for RPCs; it is not exposed.")
   public ActionStateCommandHandler(GameLogicClient gameLogicClient) {
     this.gameLogicClient = gameLogicClient;
   }
