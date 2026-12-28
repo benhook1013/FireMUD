@@ -44,6 +44,7 @@ import net.firedevops.firemud.gamesession.service.ScriptEventPublisher;
 import net.firedevops.firemud.gamesession.service.SessionAuthenticationService;
 import net.firedevops.firemud.gamesession.service.SessionContext;
 import net.firedevops.firemud.gamesession.test.GameplayCommandTestFixtures;
+import net.firedevops.firemud.shared.v1.ErrorDetail;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -630,6 +631,39 @@ class DefaultDurableGameplayCommandExecutionServiceTest {
   }
 
   @ParameterizedTest
+  @ValueSource(strings = {"BLOCK", "wave", "DROP"})
+  void replacementSessionRejectsAnUndispatchedMutationWithoutAnOriginalReplay(String name) {
+    GameplayCommand command;
+    if ("DROP".equals(name)) {
+      command = gameplayCommand("DROP", "DROP torch");
+      when(parser.parse("DROP torch"))
+          .thenReturn(
+              new TextCommand(TextCommandType.DROP, java.util.List.of("torch"), "DROP torch"));
+    } else {
+      command = actionCommand(name);
+    }
+    resumeOnReplacementSession();
+
+    var result = service.execute(tickEffect("unsent", "cmd-1"), command).orElseThrow();
+
+    assertThat(result.effectStatus()).isEqualTo("REJECTED");
+    assertThat(result.commandExecutionOutcome()).isEqualTo("COMPLETED");
+    assertThat(result.gameplayResult()).isEqualTo("NOT_APPLIED");
+    assertThat(result.failureCode()).isEqualTo("STALE_SESSION_CONTEXT");
+    if ("DROP".equals(name)) {
+      verifyNoInteractions(durableGameplayReplayService);
+    } else {
+      verify(durableGameplayReplayService, Mockito.only()).find(22L, 42L, "unsent");
+    }
+    verifyNoInteractions(
+        actionStateCommandHandler,
+        itemCommandHandler,
+        tickEffectRepository,
+        scriptEventPublisher,
+        playerOutputDeliveryService);
+  }
+
+  @ParameterizedTest
   @ValueSource(strings = {"BLOCK", "wave"})
   void resumedActionWithoutAnOriginalReplayRemainsPending(String name) {
     var command = actionCommand(name);
@@ -647,30 +681,70 @@ class DefaultDurableGameplayCommandExecutionServiceTest {
   }
 
   @Test
+  void invalidBlockCanFinishAfterItsReplayWriteFailsWithoutDispatching() {
+    var context = GameplayCommandTestFixtures.durableDemo();
+    var command = gameplayCommand("BLOCK", "BLOCK now");
+    var effect = tickEffect("invalid", "cmd-1");
+    var client = Mockito.mock(GameLogicClient.class);
+    var executor = serviceWithActions(new ActionStateCommandHandler(client));
+    when(parser.parse("BLOCK now"))
+        .thenReturn(new TextCommand(TextCommandType.BLOCK, java.util.List.of("now"), "BLOCK now"));
+    when(sessionAuthenticationService.resolveUnverifiedSessionContext("42"))
+        .thenReturn(Optional.of(context));
+    var outputs = java.util.List.of(PlayerOutput.notice("Usage: BLOCK"));
+    Mockito.doThrow(new IllegalStateException("Replay write failed"))
+        .doNothing()
+        .when(durableGameplayReplayService)
+        .save(22L, 42L, "invalid", false, "INVALID_ARGUMENT", "Usage: BLOCK", outputs);
+
+    assertThatThrownBy(() -> executor.execute(effect, command)).hasMessage("Replay write failed");
+    assertThat(effect.getStatus()).isEqualTo("DRAINED");
+    var result = executor.execute(effect, command).orElseThrow();
+    assertThat(result.effectStatus()).isEqualTo("REJECTED");
+    assertThat(result.failureCode()).isEqualTo("INVALID_ARGUMENT");
+    verify(durableGameplayReplayService, Mockito.times(2))
+        .save(22L, 42L, "invalid", false, "INVALID_ARGUMENT", "Usage: BLOCK", outputs);
+    verify(playerOutputDeliveryService).deliver(context, outputs, true);
+    verifyNoInteractions(tickEffectRepository, client);
+  }
+
+  @Test
   void lostConditionReplyCannotCacheARejectionOrSuppressRetry() {
     var context = GameplayCommandTestFixtures.durableDemo();
     var command = actionCommand("BLOCK");
     var effect = tickEffect("block", "cmd-1");
     when(sessionAuthenticationService.resolveUnverifiedSessionContext("42"))
         .thenReturn(Optional.of(context));
-    when(actionStateCommandHandler.handle(
-            Mockito.eq(context), Mockito.any(), Mockito.eq("block"), Mockito.eq(DISPATCH)))
+    var client = Mockito.mock(GameLogicClient.class);
+    var executor = serviceWithActions(new ActionStateCommandHandler(client));
+    when(client.applyActorCondition(
+            Mockito.eq(context),
+            Mockito.eq("blocking"),
+            Mockito.eq("ACTION_STATE"),
+            Mockito.eq("block"),
+            Mockito.eq(DISPATCH.plusSeconds(5)),
+            Mockito.anyString()))
         .thenReturn(
-            new ActionStateCommandHandlingResult(
-                CommandEnqueueResult.failure("ACTOR_STATE_UNAVAILABLE", "Reply lost"),
-                java.util.List.of()))
-        .thenReturn(
-            new ActionStateCommandHandlingResult(
-                CommandEnqueueResult.success(), java.util.List.of()));
+            ApplyActorConditionResponse.newBuilder()
+                .setError(ErrorDetail.newBuilder().setCode("ACTOR_STATE_UNAVAILABLE"))
+                .build())
+        .thenReturn(ApplyActorConditionResponse.getDefaultInstance());
 
-    assertThat(service.execute(effect, command).orElseThrow().gameplayResult())
+    assertThat(executor.execute(effect, command).orElseThrow().gameplayResult())
         .isEqualTo("PENDING");
     verify(durableGameplayReplayService, Mockito.only()).find(22L, 42L, "block");
-    assertThat(service.execute(effect, command).orElseThrow().gameplayResult())
+    assertThat(executor.execute(effect, command).orElseThrow().gameplayResult())
         .isEqualTo("APPLIED");
     verify(tickEffectRepository).beginEntityDispatch(Mockito.any());
     verify(durableGameplayReplayService)
-        .save(22L, 42L, "block", true, null, null, java.util.List.of());
+        .save(
+            22L,
+            42L,
+            "block",
+            true,
+            null,
+            null,
+            java.util.List.of(PlayerOutput.notice("You brace for the next blow.")));
   }
 
   @Test
@@ -740,12 +814,18 @@ class DefaultDurableGameplayCommandExecutionServiceTest {
     when(sessionAuthenticationService.resolveUnverifiedSessionContext("42"))
         .thenReturn(Optional.of(context));
     when(durableGameplayReplayService.find(22L, 42L, "tfx-6")).thenReturn(Optional.empty());
-    when(actionStateCommandHandler.handle(context, parsed, "tfx-6", DISPATCH))
-        .thenReturn(
-            new ActionStateCommandHandlingResult(
-                CommandEnqueueResult.success(), java.util.List.of(output)));
+    var client = Mockito.mock(GameLogicClient.class);
+    when(client.applyActorCondition(
+            Mockito.eq(context),
+            Mockito.eq("blocking"),
+            Mockito.eq("ACTION_STATE"),
+            Mockito.eq("tfx-6"),
+            Mockito.eq(DISPATCH.plusSeconds(5)),
+            Mockito.anyString()))
+        .thenReturn(ApplyActorConditionResponse.getDefaultInstance());
+    var executor = serviceWithActions(new ActionStateCommandHandler(client));
 
-    DurableGameplayCommandExecutionResult result = service.execute(effect, command).orElseThrow();
+    DurableGameplayCommandExecutionResult result = executor.execute(effect, command).orElseThrow();
 
     assertThat(result.effectStatus()).isEqualTo("APPLIED");
     assertThat(result.commandExecutionOutcome()).isEqualTo("APPLIED");
