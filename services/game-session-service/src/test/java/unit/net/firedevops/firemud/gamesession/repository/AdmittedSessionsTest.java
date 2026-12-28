@@ -15,6 +15,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -492,6 +493,62 @@ final class AdmittedSessionsTest {
     assertThat(asked).isEmpty();
     assertThat(player.ended.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(player.reason).isEqualTo(EndReason.CONTINUITY_OVER);
+  }
+
+  @Test
+  void observedContinuityExpirySurvivesClockRollbackAndEndsExactlyOnce() throws Exception {
+    var wall = new AtomicLong(NOW.toEpochMilli());
+    var clock = mock(Clock.class);
+    when(clock.millis()).thenAnswer(ignored -> wall.get());
+    var accountCalls = new AtomicInteger();
+    try (var registry =
+        new AdmittedSessions(
+            lineages -> {
+              accountCalls.incrementAndGet();
+              return new LineageCheck(new HashSet<>(lineages), Set.of());
+            },
+            clock,
+            nanos::get)) {
+      var session = UUID.randomUUID();
+      var identity = mock(CanonicalGameplayBindingIdentity.class);
+      when(identity.accountId()).thenReturn(UUID.randomUUID());
+      when(identity.tenantId()).thenReturn(UUID.randomUUID());
+      when(identity.issuerId()).thenReturn(GameSessionAccountDelegationProfile.ISSUER);
+      when(identity.sessionId()).thenReturn(session.toString());
+      var binding = new AdmittedSessions.Binding(identity, BigInteger.ONE);
+      var lineage =
+          new OriginalNewLineage(
+              UUID.randomUUID(), UUID.randomUUID(), 1, "a".repeat(64), "b".repeat(64), 1, 1);
+      var reasons = new ConcurrentLinkedQueue<EndReason>();
+      var ended = new CountDownLatch(1);
+      var served =
+          registry.serve(
+              binding,
+              lineage,
+              CONTINUITY,
+              reason -> {
+                reasons.add(reason);
+                ended.countDown();
+              });
+
+      assertThat(registry.current(session)).isInstanceOf(Served.class);
+      wall.set(CONTINUITY);
+      assertThat(registry.current(session)).isEqualTo(new Ended(EndReason.CONTINUITY_OVER));
+      // The wall clock rolls back before the periodic sweep; monotonic
+      // confirmation time has not advanced at all.
+      wall.set(NOW.toEpochMilli());
+      assertThat(registry.current(session)).isEqualTo(new Ended(EndReason.CONTINUITY_OVER));
+      assertThat(reasons).isEmpty();
+
+      registry.recheck();
+      assertThat(ended.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(registry.current(session)).isEqualTo(new Ended(EndReason.NOT_SERVED));
+      assertThat(registry.indexEmpty()).isTrue();
+      assertThat(accountCalls).hasValue(0);
+      served.close();
+      registry.recheck();
+      assertThat(reasons).containsExactly(EndReason.CONTINUITY_OVER);
+    }
   }
 
   @Test
