@@ -243,6 +243,7 @@ class GameSessionWebSocketHandlerTest {
     when(settingsResolver.presentation(null)).thenReturn(presentation);
     when(parser.parse(command.rawLine())).thenReturn(command);
     when(receiver.receive(session, command)).thenReturn(interpretation);
+    String reply = "ERROR INVALID_CREDENTIALS Invalid credentials";
     when(outputProjector.projectCommandResponse(
             session,
             command,
@@ -251,7 +252,7 @@ class GameSessionWebSocketHandlerTest {
             localeTag,
             presentation,
             null))
-        .thenReturn("ERROR INVALID_CREDENTIALS Invalid credentials");
+        .thenReturn(reply);
 
     handler.handleMessage(session, new TextMessage(command.rawLine()));
 
@@ -265,13 +266,11 @@ class GameSessionWebSocketHandlerTest {
             localeTag,
             presentation,
             null);
-    verify(session)
-        .sendMessage(
-            argThat(message ->
-                "ERROR INVALID_CREDENTIALS Invalid credentials".equals(message.getPayload())));
+    verify(authenticatedSessions).queueBehindRegional(session, reply);
+    verify(session).sendMessage(argThat(message -> reply.equals(message.getPayload())));
     verify(session, never()).close(any());
-    Mockito.verifyNoInteractions(
-        interpreter, sessionAuthenticationService, sessionContextService, authenticatedSessions);
+    Mockito.verifyNoMoreInteractions(authenticatedSessions);
+    Mockito.verifyNoInteractions(interpreter, sessionAuthenticationService, sessionContextService);
   }
 
   @Test
