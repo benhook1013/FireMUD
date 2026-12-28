@@ -229,7 +229,10 @@ public final class DefaultDurableGameplayCommandExecutionService
                   () -> {
                     var result =
                         actionStateCommandHandler.handle(
-                            context, activeParsed, effect.getEffectId(), effect.getCompletedAt());
+                            context,
+                            activeParsed,
+                            effect.getEffectId(),
+                            () -> entityDispatchTime(effect));
                     return new ReplayBackedMutationResult(result.commandResult(), result.outputs());
                   }));
       case AUTHORED -> Optional.of(executeAuthoredActionState(context, command, effect));
@@ -356,7 +359,7 @@ public final class DefaultDurableGameplayCommandExecutionService
                   declaration.duration(),
                   declaration.effectPayloadJson(),
                   effect.getEffectId(),
-                  effect.getCompletedAt(),
+                  entityDispatchTime(effect),
                   "Action applied.");
           return new ReplayBackedMutationResult(result.commandResult(), result.outputs());
         });
@@ -449,6 +452,14 @@ public final class DefaultDurableGameplayCommandExecutionService
     return id != null && id > 0 ? id : context.sessionId();
   }
 
+  // BLOCK asks for its dispatch time only after local argument validation succeeds.
+  private Instant entityDispatchTime(TickEffect effect) {
+    if (!effect.entityDispatched()) {
+      beginEntityDispatch(effect);
+    }
+    return effect.getCompletedAt();
+  }
+
   private void beginEntityDispatch(TickEffect effect) {
     Instant dispatchedAt = Objects.requireNonNull(tickEffectRepository.beginEntityDispatch(effect));
     effect.setStatus(TickEffect.ENTITY_DISPATCHED);
@@ -504,9 +515,6 @@ public final class DefaultDurableGameplayCommandExecutionService
     boolean retry = effect.entityDispatched();
     if (!retry) {
       publishCommandEventForLiveExecution(context, command);
-      if (entityAction) {
-        beginEntityDispatch(effect);
-      }
     }
     ReplayBackedMutationResult result = liveExecution.get();
     if (entityAction && uncertainEntityResult(result.commandResult(), retry)) {
