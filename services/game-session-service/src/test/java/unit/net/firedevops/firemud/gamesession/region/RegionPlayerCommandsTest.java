@@ -185,14 +185,11 @@ class RegionPlayerCommandsTest {
     var stale =
         new RegionPlayerLook.View(
             999, PlayerOutput.message("Elsewhere", "message.gameplay.received"), 1);
-    var parked = new CountDownLatch(1);
+    var late = new CompletableFuture<RegionPlayerLook.View>();
     when(look.attempt(any(), anyLong(), any(), any(), any()))
         .thenThrow(new IllegalStateException("offline"))
         .thenReturn(stale)
-        .thenAnswer(call -> {
-          parked.await(4, TimeUnit.SECONDS);
-          return stale;
-        });
+        .thenAnswer(call -> late.orTimeout(4, TimeUnit.SECONDS).get());
     try {
       for (long room : List.of(102L, 103L, 104L)) {
         player.receive(step("north"), replies::add);
@@ -206,8 +203,9 @@ class RegionPlayerCommandsTest {
       }
       assertThat(replies).isEmpty();
       assertThat(saved).isEmpty();
+      assertThat(late).isNotDone();
     } finally {
-      parked.countDown();
+      late.complete(stale);
     }
   }
 
