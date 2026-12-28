@@ -272,6 +272,25 @@ class WebSocketOutputProjectorTest {
   }
 
   @Test
+  void moveContinuationDisplaysTheBriefRoomWithNoSecondCommandLabel() {
+    var room =
+        PlayerOutput.view(
+            new LookViewOutput(
+                "R-2",
+                "Garden",
+                "A walled garden.",
+                "A longer description.",
+                true,
+                LookViewOutput.RefreshReason.MOVE_REFRESH,
+                List.of(),
+                List.of()));
+    assertThat(projector.renderContinuation(room, "en-NZ", presentation))
+        .startsWith("Room: Garden")
+        .contains("A walled garden.")
+        .doesNotContain("OK LOOK", "A longer description.");
+  }
+
+  @Test
   void genericWebSocketProjectsViewOutputThroughLookRenderer() {
     TextPlayerOutputRenderer renderer = mock(TextPlayerOutputRenderer.class);
     WebSocketOutputProjector localProjector = new WebSocketOutputProjector(renderer);
