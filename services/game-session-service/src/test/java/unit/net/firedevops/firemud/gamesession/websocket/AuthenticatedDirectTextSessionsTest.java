@@ -877,6 +877,8 @@ class AuthenticatedDirectTextSessionsTest {
         release.countDown();
       }
     }
+    // A leaked command lock would report busy instead of rejecting the revoked connection.
+    assertThatThrownBy(connection::beginCommand).isInstanceOf(IllegalStateException.class);
     verify(fixture.cleanup()).abandonAndRetire(fixture.original());
     verify(served).close();
     verify(socket).close(new CloseStatus(1000, "logout;subreason=admin_termination"));
