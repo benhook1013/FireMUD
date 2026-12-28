@@ -273,6 +273,10 @@ fi
 : "${FIREMUD_POSTGRES_USER:=firemud}"
 : "${FIREMUD_POSTGRES_PASSWORD:=firemud}"
 
+# Both readiness and reset pass this selector to libpq inside Compose.
+# Validate before stopping a service or acquiring the server-wide lock.
+validate_compose_postgres_database "$FIREMUD_POSTGRES_DB" || exit 1
+
 export FIREMUD_POSTGRES_HOST FIREMUD_POSTGRES_PORT FIREMUD_POSTGRES_DB FIREMUD_POSTGRES_USER FIREMUD_POSTGRES_PASSWORD
 export FLYWAY_URL="jdbc:postgresql://${FIREMUD_POSTGRES_HOST}:${FIREMUD_POSTGRES_PORT}/${FIREMUD_POSTGRES_DB}"
 export FLYWAY_USER="$FIREMUD_POSTGRES_USER"

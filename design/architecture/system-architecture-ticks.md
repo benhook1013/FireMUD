@@ -25,7 +25,7 @@ This file provides a **condensed overview and anchor headings** so other docs ca
 
 ## Implementation Notes
 
-For the [regional command path](#proposed-regional-command-contract), PostgreSQL holds the waiting commands, the sealed batch and the committed tick. The Redis staging, entity locks, tick metadata and cleanup rules below apply only to the executor that stages in Redis. The regional owner still needs the Redis lease and the durable executor fence.
+Under the accepted December amendments, the regional direction keeps waiting commands, sealed batches and committed ticks in PostgreSQL. The Redis staging, entity locks, tick metadata and cleanup rules below apply only to the legacy executor that stages in Redis. The regional owner still needs the Redis lease and the durable executor fence. The detailed [regional command path](#proposed-regional-command-contract) remains proposed; this direction does not establish cutover approval.
 
 The target-state tick architecture in this document is intentionally broader than the current live runtime boundary.
 
@@ -44,7 +44,9 @@ Current live substrate to keep in mind while reading:
 
 ## Proposed regional command contract
 
-The regional command design was approved on 26 December 2026. The existing player path remains in use until cutover. Removing the Redis waiting and pending copies affects ADRs 0009, 0052, 0058, 0065 and 0071. A place-dependent command is eligible only once the ones typed before it are done. ADR 0065 still orders eligible commands. Having Game Session dispatch MOVE directly to World affects ADR 0056.
+The [26 December decision inventory](../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) records approval of the named amendments to ADRs 0009, 0052, 0058, 0065 and 0071 (PostgreSQL-only regional command and tick storage), and ADR 0056 (Game Session dispatches MOVE to World and owns the deadline while Game Logic plans). The existing player path remains in use until a qualified cutover. Accepted fairness, identity, authority and recovery constraints still apply.
+
+[ADR 0191](./decisions/adr-0191-regional-command-execution.md) is **Proposed - Pending Human Review**. All detailed regional designs in this section and its following subsections through LOOK and contract checks, including their lock, ordering, session, recovery, retention, manual resend and cutover rules, are proposed implementation contracts for review rather than additional accepted decisions. A proposal, schema, receiving RPC or test does not authorize activation.
 
 | Owner | Contract |
 | --- | --- |
@@ -57,7 +59,7 @@ World V1081 installs the regional answer table through Flyway and registers it i
 
 [Shared examples](../../services/common-platform-core/src/testFixtures/java/net/firedevops/firemud/common/command/RegionCommandExamples.java) exercise the same inputs and outcomes for each owner. The predicates below describe permitted transitions on validated, scoped inputs. Each service must authenticate its caller, enforce the exact method allowlist, validate the complete player and domain context, and apply the transitions atomically under its own locks.
 
-Until cutover, only tests wire the new private listeners. Cutover replaces the old LOOK and MOVE executors together under the existing playable-dev first-walk setting. It adds no runtime switch.
+Until cutover, only tests wire the new private listeners. The proposed cutover would replace the old LOOK and MOVE executors together under the existing playable-dev first-walk setting, without adding a runtime switch. This is not a grant of cutover or public activation authority.
 
 ### Saving a group
 

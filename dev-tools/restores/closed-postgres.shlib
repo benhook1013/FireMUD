@@ -41,15 +41,19 @@ compose_postgres() {
   compose_postgres_database postgres "$@"
 }
 
-restore_closed_compose_postgres() {
-  local database="${FIREMUD_POSTGRES_DB:-}"
+validate_compose_postgres_database() {
   # libpq interprets these forms as connection parameters, not a database name.
-  # Never allow a restore selector to redirect the client off the closed server.
-  case "$database" in
+  # Never allow a restore or reset selector to redirect the client off the local server.
+  case "$1" in
     *=* | postgres://* | postgresql://*)
       echo "FIREMUD_POSTGRES_DB must be a database name, not a connection string; nothing was changed" >&2
       return 1 ;;
   esac
+}
+
+restore_closed_compose_postgres() {
+  local database="${FIREMUD_POSTGRES_DB:-}"
+  validate_compose_postgres_database "$database" || return
   with_closed_compose_postgres compose_postgres_database "$database" "$@"
 }
 

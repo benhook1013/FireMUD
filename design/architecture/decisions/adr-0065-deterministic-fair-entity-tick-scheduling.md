@@ -66,7 +66,7 @@ Source-specific quotas may bound intake inside a lane, but source kind does not 
 
 The selected ordered manifest and scheduler-state advance are persisted atomically before source work becomes exclusive. Replay executes the recorded order rather than recomputing it from changed queues. Tail loss before that boundary neither advances the durable scheduler state nor removes the authoritative source record.
 
-One region has one in-flight tick through final coordination cleanup. Tick `N+1` cannot stage until tick `N` is durably terminal and its matching epoch/tick/lease/fence cleanup has cleared pending state and locks.
+One region has one in-flight tick. For the legacy Redis-staging executor, tick `N+1` cannot stage until tick `N` is durably terminal and its matching epoch/tick/lease/fence cleanup has cleared pending state and locks. The accepted December revision instead gates regional execution on durable completion of tick `N`; it has no Redis staging cleanup.
 
 ## Consequences
 
@@ -74,7 +74,7 @@ One region has one in-flight tick through final coordination cleanup. Tick `N+1`
 - Replay remains deterministic because selection and scheduler advancement are durable facts.
 - Entity-scoped sequence allocation removes one region-global admission counter.
 - Persisted scheduler state, aging, and cost accounting add implementation and proof burden.
-- Final cleanup remains on the serial tick path; this intentionally forgoes pipelining until its safety and measured need are demonstrated.
+- The serial tick path waits for durable completion. Only the legacy Redis-staging executor also waits for its matching coordination cleanup; the December revision does not permit overlapping unresolved regional ticks.
 
 ## Alternatives Considered
 
@@ -88,7 +88,7 @@ Rejected as the ordering authority because source weights silently become gamepl
 
 ### Pipeline the Next Tick after Durable Commit
 
-Deferred because old cleanup could race new pending state and locks. Adoption requires tick-namespaced coordination, stale-cleanup rejection, and cross-tick failure proof.
+For the legacy Redis-staging executor, this alternative was deferred because old cleanup could race new pending state and locks. Adoption there requires tick-namespaced coordination, stale-cleanup rejection, and cross-tick failure proof. The December revision removes that cleanup gate for regional execution, not the one-in-flight tick bound.
 
 ### Concurrent Entity Execution
 
@@ -104,4 +104,4 @@ The current runtime remains narrower and game-instance scoped; this decision doe
 
 ## Reversibility and Revisit Triggers
 
-Weights, costs, and bounded deferral values may be calibrated without changing the authority model. Revisit the scheduler if measured state/selection cost is excessive. Revisit tick pipelining only when cleanup latency is a demonstrated bottleneck and the required namespacing and failure proof exist.
+Weights, costs, and bounded deferral values may be calibrated without changing the authority model. Revisit the scheduler if measured state/selection cost is excessive. For the legacy Redis-staging executor, revisit tick pipelining only when cleanup latency is a demonstrated bottleneck and the required namespacing and failure proof exist. Regional execution has no cleanup gate; overlapping unfinished ticks would require separate review and proof.

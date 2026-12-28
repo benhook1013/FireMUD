@@ -22,6 +22,10 @@ mkdir "$TMP_DIR/bin" "$TMP_DIR/left"
 cat >"$TMP_DIR/bin/docker" <<'SH'
 #!/usr/bin/env bash
 arguments="$*"
+if [[ -n "${FAKE_RESET_TRACE:-}" ]]; then
+  printf 'docker %s\n' "$arguments" >>"$FAKE_RESET_TRACE"
+  if [[ "$arguments" == *" ps -q "* ]]; then echo synthetic-running-service; exit 0; fi
+fi
 if [[ "$arguments" == *" ps -q "* && "$FAKE_FAULT" == "ps" ]]; then exit 1; fi
 if [[ "$arguments" == *" restart postgres" ]]; then echo restart >>"$FAKE_CHANGES"; fi
 # These administrative commands must not be fed the dump.
@@ -53,7 +57,13 @@ case "$*" in
     [[ "$FAKE_FAULT" != "close" ]] || exit 1 ;;
   *"RESET listen_addresses"*) echo open >>"$FAKE_CHANGES" ;;
   *current_setting*) if [[ "$FAKE_FAULT" != "still-open" ]]; then echo closed; fi ;;
-  *" -c CREATE SCHEMA "*) echo restore >>"$FAKE_CHANGES"; exit 1 ;;
+  *" -c CREATE SCHEMA "*)
+    echo restore >>"$FAKE_CHANGES"
+    if [[ -n "${FAKE_RESET_TRACE:-}" ]]; then
+      [[ " $* " == *" -d $FAKE_EXPECT_DB "* ]] || exit 2
+      exit 0
+    fi
+    exit 1 ;;
   *)
     [[ "$*" == *"-X -v ON_ERROR_STOP=1 --single-transaction -f -"* ]] || exit 2
     expected="${FAKE_EXPECT_DB}"
@@ -85,6 +95,7 @@ SH
 cat >"$TMP_DIR/bin/flock" <<'SH'
 #!/usr/bin/env bash
 [[ "$FAKE_FAULT" != "lock" ]] || exit 1
+if [[ -n "${FAKE_RESET_TRACE:-}" ]]; then echo flock >>"$FAKE_RESET_TRACE"; fi
 if [[ -n "${FAKE_CONTENDED:-}" ]] && ! "$FAKE_REAL_FLOCK" -n "${@: -1}"; then
   : >"$FAKE_CONTENDED"
 fi
@@ -185,6 +196,34 @@ expect refuse "" FAKE_FAULT=truncated FIREMUD_POSTGRES_HOST=db.example -- "$REST
 expect refuse "" FAKE_FAULT=ps -- "$SCRIPT" account-service
 expect refuse "" FIREMUD_POSTGRES_HOST=db.example -- "$SCRIPT" account-service
 expect refuse "close restart restore" FAKE_FAULT=restore -- "$SCRIPT" account-service
+
+# Use an isolated miniature checkout so an accepted reset can run its entire
+# lifecycle with synthetic Compose, psql and Gradle. Trace every Docker/lock
+# call, including the service stop that precedes the closed-server callback.
+RESET_FIXTURE="$TMP_DIR/reset-checkout"
+mkdir -p "$RESET_FIXTURE/dev-tools/restores" "$RESET_FIXTURE/services/account-service/src/main/resources/db/migration"
+cp "$RESTORES/reset-service-db.sh" "$RESTORES/closed-postgres.shlib" "$RESET_FIXTURE/dev-tools/restores/"
+echo "CREATE TABLE accounts (id integer);" >"$RESET_FIXTURE/services/account-service/src/main/resources/db/migration/V1__fixture.sql"
+cat >"$RESET_FIXTURE/gradlew" <<'SH'
+#!/usr/bin/env bash
+[[ "$*" == "--no-configuration-cache :account-service:flywayMigrate" ]] || exit 2
+[[ "$FLYWAY_URL" == "jdbc:postgresql://localhost:5432/$FAKE_EXPECT_DB" ]] || exit 2
+echo migrate >>"$FAKE_CHANGES"
+SH
+chmod +x "$RESET_FIXTURE/gradlew"
+RESET_SCRIPT="$RESET_FIXTURE/dev-tools/restores/reset-service-db.sh"
+RESET_TRACE="$TMP_DIR/reset-trace"
+for selector in 'host=other.example dbname=firemud' 'postgresql://other.example/db' 'postgres://other.example/db'; do
+  : >"$RESET_TRACE"
+  expect refuse "" "FAKE_RESET_TRACE=$RESET_TRACE" "FIREMUD_POSTGRES_DB=$selector" -- "$RESET_SCRIPT" account-service
+  [[ ! -s "$RESET_TRACE" ]] || { echo "Invalid selector touched Compose or acquired its lock" >&2; exit 1; }
+  grep -q 'must be a database name, not a connection string' "$TMP_DIR/output"
+done
+: >"$RESET_TRACE"
+expect pass "close restart restore open restart migrate" "FAKE_RESET_TRACE=$RESET_TRACE" FIREMUD_POSTGRES_DB=restore_target FAKE_EXPECT_DB=restore_target -- "$RESET_SCRIPT" account-service
+grep -q ' stop account-service$' "$RESET_TRACE"
+grep -q '^flock$' "$RESET_TRACE"
+grep -q ' up -d --no-deps account-service$' "$RESET_TRACE"
 
 # Hold one real script at the load boundary. The second script must contend on
 # the actual OS lock even when it selects another database, or is the Account reset.
