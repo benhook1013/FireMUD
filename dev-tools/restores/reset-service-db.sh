@@ -387,6 +387,10 @@ reset_service_db() {
     echo "Can't check whether $COMPOSE_SERVICE is running, so nothing was changed" >&2
     exit 1
   fi
+  if [[ -z "$COMPOSE_CONTAINER" ]]; then
+    compose_target_refusal "cannot establish association for stopped or missing service $COMPOSE_SERVICE in project $COMPOSE_PROJECT_NAME; have the owner start the correct service through the approved local procedure before retrying"
+    return 1
+  fi
   if [[ -n "$COMPOSE_CONTAINER" ]]; then
     verify_open_compose_postgres same || return
     verify_reset_service_container true || return

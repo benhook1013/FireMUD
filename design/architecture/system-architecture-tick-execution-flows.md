@@ -8,7 +8,7 @@ For the canonical, detailed design, see `design/architecture/system-architecture
 
 ## Implementation Notes
 
-For [regional commands](./system-architecture-ticks.md#proposed-regional-command-contract), use PostgreSQL selection, seal and finish. The Redis staging and cleanup phases on this page concern only the executor that writes Redis pending entries.
+The proposed [regional command contract](./system-architecture-ticks.md#proposed-regional-command-contract) uses PostgreSQL selection, seal and finish; its detailed rules remain pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md) and do not establish current activation. The Redis staging and cleanup phases on this page concern only the executor that writes Redis pending entries.
 
 This document describes the target execution model. The current live runtime is narrower:
 
@@ -279,9 +279,9 @@ If a new work source cannot declare a lane, phase, cost class, and stable persis
 
 ### Commit Point and Replay Semantics (Conceptual)
 
-The [regional scheduler](./system-architecture-ticks.md#in-flight-clearance-boundary-scheduler-behavior) advances after durable finish or a fenced idle commit. It never waits for Redis cleanup. A replacement owner must settle an open batch first.
+The proposed [regional scheduler](./system-architecture-ticks.md#in-flight-clearance-boundary-scheduler-behavior), pending ADR 0191, advances after durable finish or a fenced idle commit. It never waits for Redis cleanup. A replacement owner must settle an open batch first.
 
-The two boundaries and crash windows below apply to the Redis staging executor.
+The durable commit boundary is shared by the existing staging executor and proposed regional path; `coordination_cleared` and the Redis-specific phases and crash windows below apply only to the Redis staging executor.
 
 - `durable_committed` – the target-state `RegionStatus.lastCommittedTickId` commit-authority boundary exposed by `GetRegionTickStatus`; a truly empty cadence boundary reaches it through the fenced one-tick status transition described above, while a non-empty boundary reaches it after its batch ledger is terminal. In the current-live deployment, the equivalent authority is the committed tick state on the `RuntimeOwnershipStatus` row read through `GetRuntimeOwnershipStatus`, while `ObserveRuntimeTickProgress` is a progress observation rather than a separate commit authority.
 - `coordination_cleared` – the “no longer in flight” Redis cleanup boundary.

@@ -44,7 +44,7 @@ Under ADR 0085, each coordination-maintenance recovery, takeover, replay, reset,
 
 ## Crash Recovery and Replay
 
-For [regional commands](./system-architecture-ticks.md#ownership-settlement-and-retention), reacquire the Redis lease, install the durable fence and revalidate the lease before work. Read the committed tick and any open batch from PostgreSQL. Settle that batch in its original epoch before advancing. Redis loss cannot establish an outcome or require a command to be enqueued again. The Redis pending and cleanup procedures below apply only to the Redis staging executor.
+**Proposed regional target only (pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md), not activated):** For [regional commands](./system-architecture-ticks.md#ownership-settlement-and-retention), reacquire the Redis lease, install the durable fence and revalidate the lease before work. Read the committed tick and any open batch from PostgreSQL. Settle that batch in its original epoch before advancing. Redis loss cannot establish an outcome or require a command to be enqueued again. Current deployments use the existing Redis-staging recovery path below, subject to the [Current Operator Fallback](./system-architecture-redis-reset-and-recovery.md#current-operator-fallback). The Redis pending and cleanup procedures below apply only to that executor.
 
 Tick recovery is driven by durable PostgreSQL tick state plus domain-level idempotency rules, with Redis acting only as a volatile coordination layer. Game Session creates the durable PostgreSQL `tick_batch` and `SCHEDULED` ledger rows first; only then may it stage the batch in Redis `pending`. Redis `pending` is staging/acceleration coordination only and is never authoritative for tick intent or recovery.
 

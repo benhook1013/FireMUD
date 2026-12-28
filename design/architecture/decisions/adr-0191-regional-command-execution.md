@@ -6,7 +6,7 @@ Proposed - Pending Human Review
 
 ## Implementation Status
 
-World stores regional move answers. The player path still uses its existing executor. The [regional cutover](../system-architecture-ticks.md#proposed-regional-command-contract) remains proposed and requires separate review and proof before activation.
+World stores regional move answers. The player path still uses its existing executor. The [regional cutover](../system-architecture-ticks.md#proposed-regional-command-contract) remains proposed and requires separate review and proof before activation. Current implementation and proof status are tracked in [Game Session Runtime and Tick Coordination](../../project-management/implementation-tracking/game-session-runtime-and-tick-coordination.md#current-status) and [World Runtime and Movement](../../project-management/implementation-tracking/world-runtime-and-movement.md#current-status).
 
 ## Canonical Design
 

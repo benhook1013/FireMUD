@@ -76,7 +76,7 @@ if command == "compose":
                 print("c" * 64)
         else:
             event("service-status")
-            if state()["service_running"] or "-a" in args:
+            if os.environ.get("FAULT") != "absent-service" and (state()["service_running"] or "-a" in args):
                 print(service_container())
                 if os.environ.get("FAULT") == "ambiguous-service":
                     print("e" * 64)
@@ -424,14 +424,16 @@ class ResetRestoreLockContract(unittest.TestCase):
         self.finish(child)
         self.assertIn("first service-restart", self.events())
 
-    def test_previously_stopped_service_remains_stopped(self):
-        self.state.write_text(json.dumps({"closed": False, "run": 1, "recreated": False, "service_running": False}))
-        child = self.launch("first", "gateway")
-        self.finish(child)
-        self.assertIn("first migrate-end", self.events())
-        self.assertNotIn("first service-stop", self.events())
-        self.assertNotIn("first service-restart", self.events())
-        self.assertFalse(json.loads(self.state.read_text())["service_running"])
+    def test_previously_stopped_or_absent_service_refuses_without_mutation(self):
+        for service in ("account-service", "gateway"):
+            for fault in ("", "absent-service"):
+                with self.subTest(service=service, fault=fault):
+                    self.trace.write_text("")
+                    initial = {"closed": False, "run": 1, "recreated": False, "service_running": False}
+                    self.state.write_text(json.dumps(initial))
+                    self.assert_identity_refusal(service, fault=fault)
+                    self.assertEqual(json.loads(self.state.read_text()), initial)
+                    self.assertNotIn("first migrate-end", self.events())
 
 
 if __name__ == "__main__":

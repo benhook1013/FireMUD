@@ -93,9 +93,9 @@ FireMUD uses Redis as a **transient, high‑performance coordination layer**, no
 
 ### Regional command storage
 
-For [regional commands](./system-architecture-ticks.md#proposed-regional-command-contract), Game Session keeps only the liveness lease and optional wake-up hints in Redis for execution. The saved command is the queue entry in PostgreSQL. The region row holds the epoch, executor fence and progress. One sealed batch can await settlement. A lost hint only delays discovery until the next scan.
+Under the proposed [regional command contract](./system-architecture-ticks.md#proposed-regional-command-contract) (pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md); not an activated player path), Game Session keeps the liveness lease and optional wake-up hints in Redis for regional scheduler coordination, rather than a second staging queue. The saved command is the queue entry in PostgreSQL. The region row holds the epoch, executor fence and progress. One sealed batch can await settlement. A lost hint only delays discovery until the next scan.
 
-Throughout this inventory, tick queues, pending copies, entity locks, tick metadata and the cleanup gate describe only the Redis staging executor. Session bindings, timers and other independent families retain their own rules. See [regional reset and recovery](./system-architecture-redis-reset-and-recovery.md#coordination-reset-model).
+Throughout this inventory, tick queues, pending copies, staging-specific entity locks, tick metadata and the cleanup gate describe only the Redis staging executor. The accepted operation-specific [DROP/PICKUP actor lock and MOVE barrier contract](./system-architecture-transactions.md#droppickup-targeting-and-actor-fence-critical-section) remains required independently of staging; its regional key-family mapping, ownership and reset proof must be reconciled before cutover. Session bindings, timers and other independent families retain their own rules. See [regional reset and recovery](./system-architecture-redis-reset-and-recovery.md#coordination-reset-model).
 
 ### Log of Record vs Coordination Buffer
 
@@ -782,7 +782,7 @@ This table lists representative coordination keys and their responsibilities. Fu
 
 | Redis Key | Description |
 | --- | --- |
-| `tick:{tenantRegionTag}:lock:<entityId>` | Entity lock for Redis staging only. |
+| `tick:{tenantRegionTag}:lock:<entityId>` | Entity lock used by Redis staging. This does not remove the separate operation-specific actor-lock and durable barrier obligations; their regional mapping remains to be resolved before cutover. |
 | `tick:{tenantRegionTag}:pending` | Pending results for Redis staging only. |
 | `tick:{tenantRegionTag}:queue:<entityId>` | Per-entity queue for Redis staging only. |
 | `tick:{tenantRegionTag}:session-binding:<entityId>` | Region-authoritative gameplay session binding for an entity. Stores the currently admitted `sessionId` and `binding_generation` for region-local command admission and takeover cleanup. |

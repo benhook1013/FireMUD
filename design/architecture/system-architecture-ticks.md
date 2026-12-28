@@ -245,7 +245,7 @@ Consumers that persist offsets must key stable consumer identity by `(tenantId, 
 
 ### Tick Commit Definition (Heartbeat Watermark)
 
-On the [regional path](#planning-sealing-and-finishing), tick N+1 requires `durable_committed` for N, with no Redis staging cleanup gate. This does not remove the independent [old-epoch safety gate](./system-architecture-tick-failures-and-operations.md#inconclusive-old-epoch-reconciliation-policy): inconclusive prior-epoch work remains non-terminal outside the current-epoch commit predicate and must block unsafe next-tick progression, reset-scope convergence or reopening until authoritative evidence permits it. A work tick commits the batch, results and watermark together in PostgreSQL. A [genuinely idle tick](#choosing-work-and-advancing-idle-ticks) commits the fenced watermark without a batch. Publish the heartbeat after either commit. An open batch blocks the next tick until the owner finishes it.
+On the proposed [regional path](#planning-sealing-and-finishing), pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md), tick N+1 requires `durable_committed` for N, with no Redis staging cleanup gate. This does not remove the independent [old-epoch safety gate](./system-architecture-tick-failures-and-operations.md#inconclusive-old-epoch-reconciliation-policy): inconclusive prior-epoch work remains non-terminal outside the current-epoch commit predicate and must block unsafe next-tick progression, reset-scope convergence or reopening until authoritative evidence permits it. A work tick commits the batch, results and watermark together in PostgreSQL. A [genuinely idle tick](#choosing-work-and-advancing-idle-ticks) commits the fenced watermark without a batch. Publish the heartbeat after either commit. An open batch blocks the next tick until the owner finishes it.
 
 The Redis staging executor uses two explicit tick boundaries for `<tenantId, gameInstanceId, regionId, regionEpoch, tickId>`:
 
@@ -266,7 +266,7 @@ If a crash occurs after `durable_committed` but before `coordination_cleared`, r
 
 ### In-Flight Clearance Boundary (Scheduler Behavior)
 
-Regional execution has no `coordination_cleared` transition. Recovery reads the PostgreSQL watermark and settles any open batch in its original epoch. The owner rechecks the Redis lease after installing its durable fence and before every domain dispatch. Loss of the lease stops work immediately.
+The proposed regional execution contract (pending ADR 0191, not active) has no `coordination_cleared` transition. Recovery reads the PostgreSQL watermark and settles any open batch in its original epoch. The owner rechecks the Redis lease after installing its durable fence and before every domain dispatch. Loss of the lease stops work immediately.
 
 Only the Redis staging executor waits for `coordination_cleared` before advancing.
 
@@ -543,7 +543,7 @@ See `system-architecture-tick-execution-flows.md` for the detailed algorithm, in
 
 ## Tick Staging and Commit Flow
 
-[Regional commands](#planning-sealing-and-finishing) seal their selected work in PostgreSQL and retain the exact batch through settlement. They create no Redis pending entry.
+Under the proposed contract pending ADR 0191, [regional commands](#planning-sealing-and-finishing) seal their selected work in PostgreSQL and retain the exact batch through settlement. They create no Redis pending entry.
 
 The Redis staging executor follows these steps.
 
@@ -641,7 +641,7 @@ For the complete contract, ledger schema, and endpoint semantics, see `system-ar
 
 ## Tick Execution and Redis Integration
 
-For regional commands Redis supplies [lease and wake-up coordination](./system-architecture-redis.md#regional-command-storage). Only the Redis staging executor uses the following structures for command execution.
+Under the proposed regional contract pending ADR 0191, Redis supplies [lease and wake-up coordination](./system-architecture-redis.md#regional-command-storage). Only the Redis staging executor uses the following staging structures; independent operation-specific actor-lock and durable barrier obligations remain unchanged.
 
 - Per-entity command queues.
 - Staging keys for tick effects.

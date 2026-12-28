@@ -235,7 +235,7 @@ The replay-ledger metrics in this section are target-only supporting evidence an
 
 ## Durable Commit/Coordination Cleanup Divergence
 
-Use this procedure only for ticks staged in Redis. Exclude regional commits from the cleanup comparison. For a stalled regional tick, inspect the [durable watermark and open batch](./system-architecture-tick-failures-and-operations.md#crash-recovery-and-replay).
+Use this procedure only for ticks staged in Redis. The documented counters have no proved separation of regional and staging commits within a shared `scope_class`; the comparisons below are valid only when the measured series are proved to cover staging ticks exclusively. Treat mixed or unproved series as `unknown`. A bounded separation contract and proof remain unresolved prerequisites to regional activation under pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md). The proposed regional recovery procedure is target-only; current deployments follow the existing [staging recovery guidance](./system-architecture-tick-failures-and-operations.md#crash-recovery-and-replay).
 
 When this section uses target-only `tick_effects_*` replay-ledger metrics, require an advertised and proved capability with fresh required series. If unavailable, stale, or unproved, treat them as `unknown` and use authoritative durable ledger/runtime evidence and structured logs.
 

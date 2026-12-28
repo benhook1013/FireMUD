@@ -195,12 +195,36 @@ cat >"$TMP_DIR/bin/velero" <<'SH'
 #!/usr/bin/env bash
 # The backup contains an Account deployment with replicas and pods. Only
 # a namespace-bound ConfigMap restore can leave them out of this target.
+if [[ "$1 $2" == "restore get" ]]; then
+  name="$(cat "$FAKE_RESTORE_NAME")"
+  [[ -n "$name" && "$*" == "restore get $name -o json" ]] || exit 2
+  phase=Completed
+  backup=backup
+  deletion=null
+  case "$FAKE_FAULT" in
+    status-unreachable) exit 1 ;;
+    status-malformed) echo '{'; exit 0 ;;
+    status-missing) echo '{}'; exit 0 ;;
+    status-wrong-name) name=other ;;
+    status-wrong-backup) backup=other ;;
+    status-deleting) deletion='"2026-10-01T00:00:00Z"' ;;
+    status-validation) phase=FailedValidation ;;
+    status-partial) phase=PartiallyFailed ;;
+    status-failed) phase=Failed ;;
+    status-inprogress) phase=InProgress ;;
+  esac
+  printf '{"metadata":{"name":"%s","deletionTimestamp":%s},"spec":{"backupName":"%s"},"status":{"phase":"%s"}}\n' \
+    "$name" "$deletion" "$backup" "$phase"
+  exit 0
+fi
 mapping=""
 if [[ "$FAKE_NAMESPACE" != firemud ]]; then mapping=" --namespace-mappings firemud:$FAKE_NAMESPACE"; fi
-if [[ "$*" != "restore create --from-backup backup --include-namespaces firemud$mapping --include-resources configmaps --include-cluster-resources=false --wait" ]]; then
+if [[ ! "${3:-}" =~ ^firemud-config-bootstrap-[a-f0-9]{32}$ ||
+      "$*" != "restore create $3 --from-backup backup --include-namespaces firemud$mapping --include-resources configmaps --include-cluster-resources=false --wait" ]]; then
   echo workloads >>"$FAKE_CHANGES"
   exit 1
 fi
+printf '%s\n' "$3" >"$FAKE_RESTORE_NAME"
 echo config >>"$FAKE_CHANGES"
 [[ "$FAKE_FAULT" != velero ]]
 SH
@@ -218,6 +242,7 @@ FAKE_REAL_FLOCK="$(command -v flock)"
 export FAKE_REAL_FLOCK
 export FAKE_CHANGES="$TMP_DIR/changes" FAKE_DUMP="$TMP_DIR/dump" FAKE_RUN="$TMP_DIR/run" PG_DUMP_BUCKET=firemud-test
 export FAKE_SERVICE_RUNNING="$TMP_DIR/service-running" FAKE_SERVICE_NAME="$TMP_DIR/service-name"
+export FAKE_RESTORE_NAME="$TMP_DIR/restore-name"
 unset FIREMUD_POSTGRES_HOST FIREMUD_POSTGRES_DB FIREMUD_POSTGRES_PORT FIREMUD_POSTGRES_USER COMPOSE_PROJECT_NAME
 unset PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER PGSERVICE PGSERVICEFILE PGOPTIONS PGTARGETSESSIONATTRS PGLOADBALANCEHOSTS DOCKER_HOST PGPASSWORD
 RESTORES="$ROOT_DIR/dev-tools/restores"
@@ -239,6 +264,7 @@ expect() {
   done
   shift
   : >"$FAKE_CHANGES"
+  : >"$FAKE_RESTORE_NAME"
   echo 1 >"$FAKE_RUN"
   echo true >"$FAKE_SERVICE_RUNNING"
   if env PATH="$TMP_DIR/bin:$PATH" TMPDIR="$TMP_DIR/left" "${target[@]}" "${settings[@]}" "$@" </dev/null >"$TMP_DIR/output" 2>&1; then actual=pass; fi
@@ -441,6 +467,12 @@ expect pass config "$fence" FAKE_NAMESPACE=drill -- "${cluster[@]}" drill
 expect pass config "$fence" FAKE_NAMESPACE=drill FIREMUD_K8S_NAMESPACE=drill -- "${cluster[@]}"
 expect refuse config "$fence" FAKE_FAULT=velero -- "${cluster[@]}"
 expect refuse config "$fence" FAKE_FAULT=lost -- "${cluster[@]}"
+# Velero --wait may return zero on terminal failures or lost watch; the exact
+# readback must still prove the selected configuration restore completed.
+for fault in status-unreachable status-malformed status-missing status-wrong-name status-wrong-backup \
+  status-deleting status-validation status-partial status-failed status-inprogress; do
+  expect refuse config "$fence" FAKE_FAULT="$fault" -- "${cluster[@]}"
+done
 
 python3 "$ROOT_DIR/dev-tools/tests/reset-restore-lock-contract.py"
 
