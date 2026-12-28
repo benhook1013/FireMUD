@@ -61,7 +61,8 @@ public class AccountController {
     }
     AccountDto dto =
         HttpPasswordWork.retryLockContention(() ->
-            signInLimits.bounded(() -> accountService.createAccountWithBoundedLockWait(request)));
+            signInLimits.boundedRegistration(
+                () -> accountService.createAccountWithBoundedLockWait(request)));
     return ResponseEntity.ok(ApiResponse.success(dto));
   }
 

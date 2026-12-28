@@ -255,6 +255,63 @@ class TelnetServerTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"cb007107.edge.test", "00000000000000000000ffffcb007107.edge.test"})
+  void anIpv4MappedEdgeSourceSharesItsCanonicalIpv4Slot(String sni) throws Exception {
+    GatewayWebSocketClient gateway = gatewayClient();
+    var registry = new SimpleMeterRegistry();
+    server = newServerWithEdgeListener(gateway, registry);
+    server.start();
+
+    // The literal SNI deliberately does not use serverName(), which canonicalizes the address.
+    try (Socket first = connectEdge("::ffff:203.0.113.7", "edge", sni)) {
+      send(first, "WORLDS\r\n");
+      assertGuidance(first.getInputStream());
+      Mockito.verify(gateway, Mockito.timeout(5_000))
+          .connect(
+              Mockito.eq("203.0.113.7"),
+              Mockito.anyString(),
+              Mockito.any(),
+              Mockito.any(),
+              Mockito.any(),
+              Mockito.any(),
+              Mockito.any(),
+              Mockito.any());
+      try (Socket same = connectEdge("203.0.113.7", "edge")) {
+        assertClosed(same);
+      }
+      awaitActiveConnections(1);
+      assertEquals(1.0, registry.get("tcpproxy.connections.limit.exceeded").counter().count());
+      assertEquals(0.0, proxyProtocolDiscards(registry));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "00000000000000000000ffffcb007108.edge.test",
+        "000000000000000000000000cb007107.edge.test",
+        "00000000000000000000ffffcb007107a.edge.test"
+      })
+  void anIpv4MappedEdgeSourceRejectsOtherAddressLabels(String sni) throws Exception {
+    var registry = new SimpleMeterRegistry();
+    var gateway = gatewayClient();
+    server = newServerWithEdgeListener(gateway, registry);
+    server.start();
+
+    assertThrows(
+        IOException.class,
+        () -> {
+          try (Socket socket = connectEdge("::ffff:203.0.113.7", "edge", sni)) {
+            send(socket, "WORLDS\r\n");
+            if (socket.getInputStream().read() == -1) throw new IOException("closed");
+          }
+        });
+    assertRefusedOnce(registry);
+    Mockito.verify(gateway, Mockito.never())
+        .connect(any(), any(), any(), any(), any(), any(), any(), any());
+  }
+
   @Test
   void pendingEdgeOpeningUsesGlobalCapacityBeforeHeaderAndTls() throws Exception {
     var registry = new SimpleMeterRegistry();
