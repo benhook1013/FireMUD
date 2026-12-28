@@ -26,12 +26,33 @@ refuse_account_data() {
 }
 
 # Runs one PostgreSQL client inside the container, over its local socket.
-compose_postgres() {
-  local client="$1"
-  shift
+# An empty database selects the container's configured database.
+compose_postgres_database() {
+  local database="$1" client="$2"
+  shift 2
   # shellcheck disable=SC2016 # The container expands its own settings.
   docker compose "${COMPOSE_FILES[@]}" exec -T postgres \
-    sh -ec 'client=$1; shift; exec "$client" -U "$POSTGRES_USER" -d "$POSTGRES_DB" "$@"' sh "$client" "$@"
+    sh -ec 'database=${1:-$POSTGRES_DB}; client=$2; shift 2; exec "$client" -U "$POSTGRES_USER" -d "$database" "$@"' sh "$database" "$client" "$@"
+}
+
+# Server-wide readiness and listen_addresses changes must not target a restore
+# database that may be unavailable.
+compose_postgres() {
+  compose_postgres_database postgres "$@"
+}
+
+restore_closed_compose_postgres() {
+  local database="${FIREMUD_POSTGRES_DB:-}"
+  # libpq interprets these forms as connection parameters, not a database name.
+  # Never allow a restore selector to redirect the client off the closed server.
+  case "$database" in
+    *=* | postgres://* | postgresql://*)
+      echo "FIREMUD_POSTGRES_DB must be a database name, not a connection string; nothing was changed" >&2
+      return 1 ;;
+  esac
+  close_compose_postgres </dev/null
+  compose_postgres_database "$database" "$@"
+  open_compose_postgres </dev/null
 }
 
 wait_for_compose_postgres() {

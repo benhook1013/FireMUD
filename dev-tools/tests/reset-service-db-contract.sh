@@ -24,16 +24,28 @@ cat >"$TMP_DIR/bin/docker" <<'SH'
 arguments="$*"
 if [[ "$arguments" == *" ps -q "* && "$FAKE_FAULT" == "ps" ]]; then exit 1; fi
 if [[ "$arguments" == *" restart postgres" ]]; then echo restart >>"$FAKE_CHANGES"; fi
+# These administrative commands must not be fed the dump.
+if [[ "$arguments" == *" up -d "* || "$arguments" == *" restart postgres" ]]; then
+  [[ -z "$(cat)" ]] || exit 2
+fi
 while [[ $# -gt 0 && "$1" != "exec" ]]; do shift; done
 [[ $# -gt 0 ]] || exit 0
 # Compose exec: -T postgres [sh -ec <script> sh] <client> <arguments...>
 shift 3
-if [[ "$1" == "sh" ]]; then shift 4; fi
+if [[ "$1" == "sh" ]]; then
+  # Exercise the actual container shell and its independent DB setting.
+  POSTGRES_USER=compose_user POSTGRES_DB=compose_default exec "$@"
+fi
 [[ "$1" != "pg_isready" ]] || exit 0
 exec "$@"
 SH
 cat >"$TMP_DIR/bin/psql" <<'SH'
 #!/usr/bin/env bash
+case "$*" in
+  *"SELECT 1"*|*" SET listen_addresses"*|*"RESET listen_addresses"*|*current_setting*)
+    # Control queries must not use the explicit restore target.
+    [[ " $* " == *" -d postgres "* ]] || exit 2 ;;
+esac
 case "$*" in
   *"SELECT 1"*) ;;
   *" SET listen_addresses"*) echo close >>"$FAKE_CHANGES" ;;
@@ -42,6 +54,9 @@ case "$*" in
   *" -c CREATE SCHEMA "*) echo restore >>"$FAKE_CHANGES"; exit 1 ;;
   *)
     [[ "$*" == *"-X -v ON_ERROR_STOP=1 --single-transaction -f -"* ]] || exit 2
+    expected="${FAKE_EXPECT_DB}"
+    if [[ " $* " == *" -h "* ]]; then expected="${FIREMUD_POSTGRES_DB:-firemud}"; fi
+    [[ " $* " == *" -d $expected "* ]] || { echo "Expected restore database $expected, got $*" >&2; exit 2; }
     cmp - "$FAKE_DUMP" || exit 2
     echo restore >>"$FAKE_CHANGES"
     [[ "$FAKE_FAULT" != "restore" ]]
@@ -55,6 +70,9 @@ if [[ "$1" == "--list" ]]; then
   exit 0
 fi
 [[ "$*" == *"--single-transaction --clean --if-exists"* ]] || exit 2
+expected="${FAKE_EXPECT_DB}"
+if [[ " $* " == *" -h "* ]]; then expected="${FIREMUD_POSTGRES_DB:-firemud}"; fi
+[[ " $* " == *" -d $expected "* ]] || { echo "Expected restore database $expected, got $*" >&2; exit 2; }
 echo restore >>"$FAKE_CHANGES"
 [[ "$FAKE_FAULT" != "restore" ]]
 SH
@@ -96,7 +114,7 @@ fi
 SH
 chmod +x "$TMP_DIR"/bin/*
 export FAKE_CHANGES="$TMP_DIR/changes" FAKE_DUMP="$TMP_DIR/dump" PG_DUMP_BUCKET=firemud-test
-unset FIREMUD_POSTGRES_HOST
+unset FIREMUD_POSTGRES_HOST FIREMUD_POSTGRES_DB
 RESTORES="$ROOT_DIR/dev-tools/restores"
 echo "CREATE SCHEMA account_service;" >"$FAKE_DUMP"
 
@@ -104,7 +122,7 @@ echo "CREATE SCHEMA account_service;" >"$FAKE_DUMP"
 expect() {
   local outcome="$1" changes="$2" actual=refuse
   shift 2
-  local settings=(FAKE_FAULT= FAKE_NAMESPACE=firemud FAKE_QUOTA= FAKE_WANTED= FAKE_PODS= FIREMUD_K8S_NAMESPACE=firemud)
+  local settings=(FAKE_EXPECT_DB=compose_default FAKE_FAULT= FAKE_NAMESPACE=firemud FAKE_QUOTA= FAKE_WANTED= FAKE_PODS= FIREMUD_K8S_NAMESPACE=firemud)
   while [[ "$1" != "--" ]]; do settings+=("$1"); shift; done
   shift
   : >"$FAKE_CHANGES"
@@ -129,6 +147,10 @@ for command in "restore-db.sh $FAKE_DUMP" restore-latest-db.sh; do
   read -r -a restore <<<"$command"
   restore[0]="$RESTORES/${restore[0]}"
   expect pass "$CLOSED_RESTORE" -- "${restore[@]}"
+  expect pass "$CLOSED_RESTORE" FIREMUD_POSTGRES_DB=restore_target FAKE_EXPECT_DB=restore_target -- "${restore[@]}"
+  # A libpq connection string is not a database name and could override the local socket.
+  expect refuse "" FIREMUD_POSTGRES_DB=postgresql://other.example/db -- "${restore[@]}"
+  expect refuse "" FIREMUD_POSTGRES_DB=host=other.example -- "${restore[@]}"
   # No reset of listen_addresses or second restart on any failed load.
   expect refuse "close restart restore" FAKE_FAULT=restore -- "${restore[@]}"
   expect refuse "close restart" FAKE_FAULT=still-open -- "${restore[@]}"
@@ -136,6 +158,7 @@ for command in "restore-db.sh $FAKE_DUMP" restore-latest-db.sh; do
   expect refuse "" FIREMUD_POSTGRES_HOST=db.example -- "${restore[@]}"
   echo "CREATE SCHEMA world;" >"$FAKE_DUMP"
   expect pass restore FIREMUD_POSTGRES_HOST=db.example -- "${restore[@]}"
+  expect pass restore FIREMUD_POSTGRES_HOST=db.example FIREMUD_POSTGRES_DB=remote_target -- "${restore[@]}"
   echo "CREATE SCHEMA account_service;" >"$FAKE_DUMP"
 done
 
