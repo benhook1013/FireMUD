@@ -625,10 +625,10 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     GrpcPeerIdentity peer = requireGameSessionCaller();
     requireNoAmbientSql();
     Objects.requireNonNull(lineage, "Original lineage is required");
-    lineageRemainingMillis(deadline);
     Genesis active =
         inLineageReadTransaction(
             deadline,
+            LineageRead.EXACT,
             dsl -> {
               stopWithCaller(dsl, deadline);
               Genesis exact =
@@ -675,12 +675,16 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     requireNoAmbientSql();
     long nowMillis = clock.millis();
     if (nowMillis <= 0L) throw unavailable();
+    Deadline deadline = Deadline.after(MAX_LINEAGE_READ_MILLIS, TimeUnit.MILLISECONDS);
     var result =
-        inReadOnlyTransaction(dsl -> {
-          stopWithCaller(dsl);
-          return new AccountOriginalNewLineageCheckRepository(dsl)
-              .check(lineages, peer.uri(), nowMillis);
-        });
+        inLineageReadTransaction(
+            deadline,
+            LineageRead.BATCH,
+            dsl -> {
+              stopWithCaller(dsl, deadline);
+              return new AccountOriginalNewLineageCheckRepository(dsl)
+                  .check(lineages, peer.uri(), nowMillis);
+            });
     return completeLineageCheck(
         result,
         (lineage, cutoff) -> {
@@ -790,9 +794,16 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     }
   }
 
+  private enum LineageRead {
+    BATCH,
+    EXACT
+  }
+
   // Pool acquisition happens before Spring invokes the transaction callback. Bound the caller's
   // wait independently and keep a slot until even a late loan has been rolled back and returned.
-  private <T> T inLineageReadTransaction(Deadline deadline, Function<DSLContext, T> read) {
+  private <T> T inLineageReadTransaction(
+      Deadline deadline, LineageRead mode, Function<DSLContext, T> read) {
+    lineageRemainingMillis(deadline);
     try (var work = Context.current().withCancellation()) {
       var task =
           new FutureTask<>(
@@ -802,6 +813,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
                 // if cancellation arrived during the preceding query.
                 return inBoundedLineageTransaction(
                     deadline,
+                    mode,
                     dsl ->
                         read.apply(
                             dsl.configuration()
@@ -835,8 +847,8 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     }
   }
 
-  private <T> T inBoundedLineageTransaction(Deadline deadline, Function<DSLContext, T> read)
-      throws SQLException {
+  private <T> T inBoundedLineageTransaction(
+      Deadline deadline, LineageRead mode, Function<DSLContext, T> read) throws SQLException {
     // Borrow before Spring configures the transaction, so even the first SQL response and
     // transaction setup are protected. The worker owns this exact loan through cleanup.
     DataSource managed =
@@ -857,8 +869,11 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       }
       try {
         lineageRemainingMillis(deadline);
-        return inWritableSerializableTransaction(
-            new SingleConnectionDataSource(connection, true), read);
+        var loan = new SingleConnectionDataSource(connection, true);
+        return switch (mode) {
+          case BATCH -> inReadOnlyTransaction(loan, read);
+          case EXACT -> inWritableSerializableTransaction(loan, read);
+        };
       } finally {
         // Spring performs cleanup before returning, but can log and swallow a reset failure.
         // Verify the original connection state while the response timeout is still bounded;
@@ -960,11 +975,6 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       throw new LineageNotActiveException();
   }
 
-  /** A caller that stopped waiting must not leave this read holding a connection on a lock. */
-  private static void stopWithCaller(DSLContext dsl) {
-    stopWithCaller(dsl, Deadline.after(MAX_LINEAGE_READ_MILLIS, TimeUnit.MILLISECONDS));
-  }
-
   // One source stage can run several statements while retaining the Account lock. Preserve
   // stricter limits and rearm a running PostgreSQL transaction timer only to shorten it.
   static final String LINEAGE_TIMEOUT_SQL =
@@ -982,6 +992,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       WHERE name IN ('statement_timeout', 'transaction_timeout')
       """;
 
+  /** A caller that stopped waiting must not leave this read holding a connection on a lock. */
   static void stopWithCaller(DSLContext dsl, Deadline deadline) {
     long remainingMillis = lineageRemainingMillis(deadline);
     dsl.fetch(LINEAGE_TIMEOUT_SQL, remainingMillis);
@@ -1578,7 +1589,8 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     }
   }
 
-  private <T> T inReadOnlyTransaction(java.util.function.Function<DSLContext, T> operation) {
+  private static <T> T inReadOnlyTransaction(
+      DataSource dataSource, Function<DSLContext, T> operation) {
     TransactionTemplate transaction =
         new TransactionTemplate(new DataSourceTransactionManager(dataSource));
     transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
