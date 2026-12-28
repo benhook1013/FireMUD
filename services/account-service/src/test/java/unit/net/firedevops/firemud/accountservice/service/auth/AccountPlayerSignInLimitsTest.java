@@ -46,11 +46,14 @@ class AccountPlayerSignInLimitsTest {
                   assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER");
                   assertThat(refusal.getRetryAfterMillis()).isEqualTo(2_000L);
                 });
+        assertThatThrownBy(() -> limits.boundedRegistration(() -> "must not run"))
+            .isInstanceOf(AuthenticationException.class);
       } finally {
         finish.countDown();
       }
       for (var check : checks) assertThat(check.get()).isEqualTo("signed in");
     }
+    assertThat(limits.boundedRegistration(() -> "registered")).isEqualTo("registered");
     assertThatThrownBy(() ->
             limits.bounded(() -> {
               throw new IllegalStateException("hashing failed");
@@ -80,6 +83,45 @@ class AccountPlayerSignInLimitsTest {
         assertThat(check.get(30, TimeUnit.SECONDS)).isEqualTo("place returned");
       }
     }
+  }
+
+  @Test
+  void anonymousRegistrationCannotTakeBothPlacesAndReleasesItsLimitOnFailure() throws Exception {
+    var limits = new AccountPlayerSignInLimits(() -> null, Duration.ofMillis(50));
+    var running = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    try (var callers = Executors.newSingleThreadExecutor()) {
+      Future<String> registration =
+          callers.submit(() ->
+              limits.boundedRegistration(() -> {
+                running.countDown();
+                await(release);
+                return "registered";
+              }));
+      try {
+        assertThat(running.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThatThrownBy(() -> limits.boundedRegistration(() -> "must not run"))
+            .isInstanceOfSatisfying(
+                AuthenticationException.class,
+                refusal -> {
+                  assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER");
+                  assertThat(refusal.getRetryAfterMillis()).isEqualTo(2_000L);
+                });
+        assertThat(limits.signIn(null, Transport.HTTP, "player@example.test", () -> "signed in"))
+            .isEqualTo("signed in");
+        assertThat(limits.bounded(() -> "reset completed")).isEqualTo("reset completed");
+      } finally {
+        release.countDown();
+      }
+      assertThat(registration.get(30, TimeUnit.SECONDS)).isEqualTo("registered");
+    }
+
+    assertThatThrownBy(() ->
+            limits.boundedRegistration(() -> {
+              throw new IllegalStateException("registration failed");
+            }))
+        .hasMessage("registration failed");
+    assertThat(limits.boundedRegistration(() -> "place returned")).isEqualTo("place returned");
   }
 
   @Test
