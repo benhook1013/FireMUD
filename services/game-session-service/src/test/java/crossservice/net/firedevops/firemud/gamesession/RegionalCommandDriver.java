@@ -67,6 +67,7 @@ final class RegionalCommandDriver implements CommandDriver {
   private final LongAdder answers = new LongAdder();
   private final LongAdder applied = new LongAdder();
   private final LongAdder refused = new LongAdder();
+  private final LongAdder destinations = new LongAdder();
   private final LongAdder queries = new LongAdder();
   private final ConcurrentLinkedQueue<Long> work = new ConcurrentLinkedQueue<>();
   private DSLContext db;
@@ -303,7 +304,7 @@ final class RegionalCommandDriver implements CommandDriver {
   }
 
   boolean sendAt(int player, Command command, long due) throws Exception {
-    var result = new CompletableFuture<Boolean>();
+    var response = new CompletableFuture<Boolean>();
     String text = command.name().toLowerCase(java.util.Locale.ROOT);
     boolean action = command != Command.LOOK;
     // Use the same fixed arrivals and LOOK share as the walk-only run.
@@ -319,23 +320,29 @@ final class RegionalCommandDriver implements CommandDriver {
       input = new TextCommand(kind, List.of("lamp"), kind.name() + " lamp");
     } else input = new TextCommand(TextCommandType.MOVE, List.of(text), text);
     submitted.increment();
-    if (!players
-        .get(player)
-        .receive(
-            input,
-            r -> {
-              boolean success = r.commandResult().accepted();
-              if (!success) refused.increment();
-              else if (input.type() == TextCommandType.MOVE) {
-                applied.increment();
-                stepLatency.add(System.nanoTime() - due);
-              } else if (input.type() == TextCommandType.SAY) speech.increment();
-              else if (action) things.increment();
-              answers.increment();
-              result.complete(success);
-              return true;
-            })) throw new IllegalStateException("No command handler");
-    return result.get(10, TimeUnit.SECONDS);
+    // The writer must drain even after the load generator stops waiting at cutoff.
+    RegionPlayerCommands.QueuedAnswer writer =
+        prepare -> {
+          Thread.startVirtualThread(() -> {
+            var reply = prepare.get().atWrite();
+            boolean success = reply.commandResult().accepted();
+            if (!success) refused.increment();
+            else if (input.type() == TextCommandType.MOVE) {
+              stepLatency.add(System.nanoTime() - due);
+              applied.increment();
+              if (reply.outputs().stream()
+                  .anyMatch(output -> output.payload() instanceof LookViewOutput))
+                destinations.increment();
+            } else if (input.type() == TextCommandType.SAY) speech.increment();
+            else if (action) things.increment();
+            answers.increment();
+            response.complete(success);
+          });
+          return true;
+        };
+    if (!players.get(player).receive(input, writer))
+      throw new IllegalStateException("No command handler");
+    return response.get(10, TimeUnit.SECONDS);
   }
 
   void verifyOrder() throws Exception {
@@ -414,13 +421,13 @@ final class RegionalCommandDriver implements CommandDriver {
         && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10)) Thread.sleep(10);
     long receipts = world.fetchCount(DSL.table("world_player_movement_receipt"));
     System.out.printf(
-        "REGIONAL SPEED post-drain answers=%d submitted=%d applied=%d refused=%d receipts=%d"
-            + " active-tick-p99=%s%n",
+        "REGIONAL SPEED post-drain answers=%d submitted=%d applied=%d refused=%d receipts=%d destinations=%d active-tick-p99=%s%n",
         answers.sum(),
         submitted.sum(),
         applied.sum(),
         refused.sum(),
         receipts,
+        destinations.sum(),
         SteadyLoad.p99(List.copyOf(work)));
     // The three warmup commands are outside the timed arrivals.
     assertEquals(sent + 3L, submitted.sum());
@@ -452,7 +459,14 @@ final class RegionalCommandDriver implements CommandDriver {
   @Override
   public Map<String, Long> counts() {
     return Map.of(
-        "session.look.queries", queries.sum(), "answered", answers.sum(), "moved", applied.sum());
+        "session.look.queries",
+        queries.sum(),
+        "answered",
+        answers.sum(),
+        "moved",
+        applied.sum(),
+        "destinations",
+        destinations.sum());
   }
 
   @Override

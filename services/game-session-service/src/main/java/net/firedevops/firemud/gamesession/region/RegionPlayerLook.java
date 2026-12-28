@@ -21,6 +21,7 @@ import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
 import net.firedevops.firemud.gamesession.client.RegionLookClient;
 import net.firedevops.firemud.gamesession.command.text.LookTextRenderer;
+import net.firedevops.firemud.gamesession.presentation.LookViewOutput;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.text.RegionalText;
@@ -39,14 +40,24 @@ public final class RegionPlayerLook {
   private final ConcurrentHashMap<String, Semaphore> worlds = new ConcurrentHashMap<>();
   private final DSLContext dsl;
   private final RegionLookClient logic;
+  private final boolean postMoveLookEnabled;
   private final LookTextRenderer renderer = new LookTextRenderer();
+
+  public RegionPlayerLook(DSLContext dsl, RegionLookClient logic) {
+    this(dsl, logic, true);
+  }
 
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification = "Injected database context and LOOK client")
-  public RegionPlayerLook(DSLContext dsl, RegionLookClient logic) {
+  public RegionPlayerLook(DSLContext dsl, RegionLookClient logic, boolean postMoveLookEnabled) {
+    this.postMoveLookEnabled = postMoveLookEnabled;
     this.dsl = Objects.requireNonNull(dsl);
     this.logic = Objects.requireNonNull(logic);
+  }
+
+  boolean postMoveLookEnabled() {
+    return postMoveLookEnabled;
   }
 
   /** Captured from PLAY and the original connection. Only the room hint changes on a retry. */
@@ -59,7 +70,18 @@ public final class RegionPlayerLook {
       String server,
       UUID regionId,
       long epoch,
-      long lastStepSequence) {
+      long lastStepSequence,
+      boolean postMove) {
+    public Target(
+        PlayerExecutionContext player,
+        CommandHolder holder,
+        String server,
+        UUID regionId,
+        long epoch,
+        long lastStepSequence) {
+      this(player, holder, server, regionId, epoch, lastStepSequence, false);
+    }
+
     public Target {
       if (!player.getSessionId().equals(holder.getSessionId())
           || !holder.getBindingGeneration().matches("[1-9][0-9]*")
@@ -81,7 +103,7 @@ public final class RegionPlayerLook {
     STOPPED
   }
 
-  public record View(long room, PlayerOutput output) implements Outcome {}
+  public record View(long room, PlayerOutput output, long finishedThrough) implements Outcome {}
 
   public Outcome attempt(
       Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
@@ -162,7 +184,7 @@ public final class RegionPlayerLook {
         dsl.resultQuery(
                 """
                 SELECT r.state, r.last_tick, r.world_work_tick, r.entity_work_tick, a.last_settled_sequence,
-                       prior.sealed, prior.first_step, prior.inherited, a.room_instance_id AS own_room, here.*
+                       prior.sealed, prior.first_step, prior.inherited, prior.first_waiting, a.room_instance_id AS own_room, here.*
                 FROM gs_command_region r
                 JOIN gs_command_actor a USING (tenant_id, game_instance_id, region_id, region_epoch)
                 JOIN gs_command_session s ON s.tenant_id = a.tenant_id AND s.game_instance_id = a.game_instance_id
@@ -172,6 +194,9 @@ public final class RegionPlayerLook {
                   SELECT bool_or(c.state = 'IN_BATCH') AS sealed,
                          bool_or(c.session_id <> s.session_id OR c.binding_generation <> s.binding_generation
                                  OR c.front_end_generation <> s.front_end_generation) AS inherited,
+                         min(c.session_sequence) FILTER (WHERE c.state = 'WAITING'
+                             AND c.session_id = s.session_id AND c.binding_generation = s.binding_generation
+                             AND c.front_end_generation = s.front_end_generation) AS first_waiting,
                          min(c.first_tick) FILTER (WHERE c.state = 'WAITING') AS first_step
                   FROM gs_region_command c
                   WHERE c.tenant_id = a.tenant_id AND c.game_instance_id = a.game_instance_id
@@ -255,6 +280,8 @@ public final class RegionPlayerLook {
             .setRoomInstanceId(room)
             .build();
     var work = span(row.get("entity_work_tick", Long.class), tick);
+    Long waiting = row.get("first_waiting", Long.class);
+    long finished = waiting == null ? target.lastStepSequence() : waiting - 1;
     if (inventory) {
       var read = LookRead.newBuilder().setPlayer(player).setFloor(floor).setWork(work);
       var inventoryResult =
@@ -263,7 +290,8 @@ public final class RegionPlayerLook {
       if (deadline.isExpired()
           || !CommandTransitions.provesFloor(floor, work, inventoryResult.getProof()))
         throw Status.UNAVAILABLE.asRuntimeException();
-      return new View(room, PlayerOutput.message(RegionalText.inventory(inventoryResult)));
+      return new View(
+          room, PlayerOutput.message(RegionalText.inventory(inventoryResult)), finished);
     }
     var others =
         rows.stream().filter(r -> r.get("actor_id") != null).map(RegionAudience::actor).toList();
@@ -280,14 +308,18 @@ public final class RegionPlayerLook {
     var response = logic.look(request, deadline);
     if (!stillServed.getAsBoolean()) return Pending.STOPPED;
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
-    return view(request, response);
+    return view(request, response, target.postMove(), finished);
   }
 
   private static LookWorkSpan span(long work, long tick) {
     return LookWorkSpan.newBuilder().setLastWorkTick(work).setNoLaterWorkThroughTick(tick).build();
   }
 
-  private View view(ResolveRegionLookRequest request, ResolveRegionLookResponse response) {
+  private View view(
+      ResolveRegionLookRequest request,
+      ResolveRegionLookResponse response,
+      boolean postMove,
+      long finished) {
     var look = response.getLook();
     var room = look.getRoomInstance();
     // Game Logic may have followed one World correction. No other floor field may change.
@@ -310,6 +342,11 @@ public final class RegionPlayerLook {
         || look.getRoomName().isBlank()) {
       throw Status.FAILED_PRECONDITION.asRuntimeException();
     }
-    return new View(actual, renderer.toPlayerOutput(look));
+    return new View(
+        actual,
+        postMove
+            ? renderer.toPlayerOutput(look, true, LookViewOutput.RefreshReason.MOVE_REFRESH)
+            : renderer.toPlayerOutput(look),
+        finished);
   }
 }

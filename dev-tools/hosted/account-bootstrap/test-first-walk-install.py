@@ -1571,7 +1571,7 @@ class InstallOrderTest(unittest.TestCase):
         other = example_world()
         other["rooms"]["grove"] = other["rooms"].pop("forest-clearing")
         other["rooms"]["schoolroom"]["exits"]["east"] = "grove"
-        with (patch(__name__ + ".prepared_draft", return_value=prepared_draft(other)),
+        with (patch.object(sys.modules[__name__], "prepared_draft", return_value=prepared_draft(other)),
               self.assertRaisesRegex(RuntimeError, "not the world in your content file")):
             self.run_tool()
         self.assertNotIn("commit", self.events)
@@ -1929,6 +1929,11 @@ class InstallRefusalTest(unittest.TestCase):
         # PlayableDevWorldInputTest pins this same tenant and room.
         self.assertEqual(world_content.place_id("11111111-1111-4111-8111-111111111111", "room", "hall"),
                          "17e12c56-5543-855e-bede-5ef950b70577")
+        for invalid in ((None, "room", "hall"), ("tenant", 1, "hall"), ("tenant", "room", None)):
+            with self.assertRaises(TypeError):
+                world_content.place_id(*invalid)
+        with self.assertRaises(UnicodeEncodeError):
+            world_content.place_id("tenant", "room", "café")
 
     def test_template_must_match_even_with_the_right_world_revisions(self):
         world = example_world()
