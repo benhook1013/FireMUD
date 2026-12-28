@@ -47,6 +47,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -89,7 +90,11 @@ class RedisRoleSeparationIntegrationTest {
           context
               .getBean(TickQueueControlService.class)
               .enqueueCommand(42L, 9001L, "cmd-1", "look", false);
-          assertThat(context.getBean(SessionRateLimiterImpl.class).allow(7L)).isTrue();
+          var limiter = context.getBean(SessionRateLimiterImpl.class);
+          // The limiter counter expires in one second, so key absence alone is not proof of wiring.
+          assertThat(ReflectionTestUtils.getField(limiter, "redisTemplate"))
+              .isSameAs(context.getBean("cacheStringRedisTemplate", StringRedisTemplate.class));
+          assertThat(limiter.allow(7L)).isTrue();
           assertThat(context.getBean(IpConnectionLimiterImpl.class).tryRegister("192.0.2.1", 7L))
               .isTrue();
 
