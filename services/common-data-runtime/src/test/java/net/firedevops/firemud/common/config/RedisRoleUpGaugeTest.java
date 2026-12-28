@@ -1,6 +1,8 @@
 package net.firedevops.firemud.common.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -14,6 +16,7 @@ import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.redis.CacheRedis;
 import org.jspecify.annotations.Nullable;
@@ -34,6 +37,18 @@ class RedisRoleUpGaugeTest {
     var release = new CountDownLatch(1);
     var interrupted = new CountDownLatch(1);
     var factory = mock(LettuceConnectionFactory.class);
+    // Lettuce stops under the same lock that getConnection holds while connecting.
+    // Bound the wait here so a late interrupt fails the test instead of hanging shutdown.
+    var releasedDuringStop = new AtomicBoolean();
+    when(factory.isRunning()).thenReturn(true);
+    doAnswer(
+            invocation -> {
+              releasedDuringStop.set(interrupted.await(2, TimeUnit.SECONDS));
+              invocation.getArgument(0, Runnable.class).run();
+              return null;
+            })
+        .when(factory)
+        .stop(any(Runnable.class));
     when(factory.getConnection())
         .thenAnswer(invocation -> {
           entered.countDown();
@@ -70,7 +85,7 @@ class RedisRoleUpGaugeTest {
                 scrape.cancel(true);
               }
             });
-        assertThat(interrupted.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(releasedDuringStop).isTrue();
       } finally {
         release.countDown();
       }
