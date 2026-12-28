@@ -572,9 +572,15 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           assertThat(cluster.assign(order, first.accountId(), "Ash")).isEqualTo(ASSIGNED);
           assertThat(player.type("PLAY " + world)).startsWith("OK");
           assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
-          assertThat(player.type("MOVE NORTH")).startsWith("ERROR").contains("MOVE_NOT_APPLIED");
+          assertThat(player.type("MOVE NORTH"))
+              .startsWith("ERROR")
+              .contains("MOVE_NOT_APPLIED")
+              .doesNotContain("Room: ");
           assertThat(player.type("LOOK")).contains(FIRST_ROOM);
-          assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
+          assertThat(player.type("MOVE EAST"))
+              .startsWith("OK")
+              .containsSubsequence("You move east.", SECOND_ROOM)
+              .doesNotContain(FIRST_ROOM);
           assertThat(player.type("LOOK")).contains(SECOND_ROOM);
           if (rooms == 2000)
             assertThat(tablesHoldingTheWorld())
@@ -817,9 +823,15 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             assertThat(player.type("LOGIN")).startsWith("OK");
             assertThat(player.type("PLAY " + world)).startsWith("OK");
             assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
-            assertThat(player.type("MOVE NORTH")).startsWith("ERROR").contains("MOVE_NOT_APPLIED");
+            assertThat(player.type("MOVE NORTH"))
+                .startsWith("ERROR")
+                .contains("MOVE_NOT_APPLIED")
+                .doesNotContain("Room: ");
             assertThat(player.type("LOOK")).contains(FIRST_ROOM);
-            assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
+            assertThat(player.type("MOVE EAST"))
+                .startsWith("OK")
+                .containsSubsequence("You move east.", SECOND_ROOM)
+                .doesNotContain(FIRST_ROOM);
             assertThat(player.type("LOOK")).contains(SECOND_ROOM);
             assertThat(player.type("LOGOUT")).startsWith("OK");
           }

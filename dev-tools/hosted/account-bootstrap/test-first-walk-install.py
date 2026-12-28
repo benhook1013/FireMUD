@@ -1547,7 +1547,7 @@ class InstallOrderTest(unittest.TestCase):
         other = example_world()
         other["rooms"]["grove"] = other["rooms"].pop("forest-clearing")
         other["rooms"]["schoolroom"]["exits"]["east"] = "grove"
-        with (patch(__name__ + ".prepared_draft", return_value=prepared_draft(other)),
+        with (patch.object(sys.modules[__name__], "prepared_draft", return_value=prepared_draft(other)),
               self.assertRaisesRegex(RuntimeError, "not the world in your content file")):
             self.run_tool()
         self.assertNotIn("commit", self.events)
