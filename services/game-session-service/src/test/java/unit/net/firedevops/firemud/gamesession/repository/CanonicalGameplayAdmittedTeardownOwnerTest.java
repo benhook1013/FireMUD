@@ -1,7 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -19,6 +18,7 @@ import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown.Outcome;
+import net.firedevops.firemud.gamesession.repository.AdmittedTeardownSweep.Duty;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayAdmittedTeardownRepository.State;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayAdmittedTeardownRepository.Work;
 import org.jooq.DSLContext;
@@ -72,8 +72,13 @@ class CanonicalGameplayAdmittedTeardownOwnerTest {
       var retirementRedis = retirementRedisOwners.constructed().getFirst();
       var release = mock(CanonicalGameplayIssuerBindingLocalReleaseOperation.class);
       var retirement = mock(CanonicalGameplayIssuerBindingLocalRetirementOperation.class);
-      when(teardowns.unfinished(anyLong(), any(UUID.class), eq(50)))
-          .thenReturn(List.of(blocked, unrelated));
+      when(teardowns.claim(eq(Duty.RELEASE), anyLong()))
+          .thenReturn(blocked)
+          .thenReturn(unrelated)
+          .thenReturn(null);
+      when(teardowns.claimReceipt(blocked)).thenReturn(true);
+      when(blockedWork.transitionId()).thenReturn(blocked);
+      when(unrelatedWork.transitionId()).thenReturn(unrelated);
       when(teardowns.read(blocked)).thenReturn(blockedWork, blockedWork, blockedTerminal);
       when(teardowns.read(unrelated)).thenReturn(unrelatedWork, unrelatedTerminal);
       when(teardowns.retainedReceipt(blockedTerminal)).thenReturn(receipt);
