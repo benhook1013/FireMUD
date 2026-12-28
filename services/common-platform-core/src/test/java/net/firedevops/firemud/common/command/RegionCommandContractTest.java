@@ -245,6 +245,33 @@ class RegionCommandContractTest {
   }
 
   @Test
+  void theSecondWorldAnswerMustMatchItsOwnSealedMove() {
+    var second = SUBSET.getMembers(0);
+    var pair = BATCH.toBuilder().addMembers(second).build();
+    var batch = pair.toBuilder().setDigest(MoveBatchContract.digest(pair)).build();
+    var first = LATE_SEND.getFirst().lasting();
+    var answer =
+        first.getAnswers(0).toBuilder()
+            .setOrdinal(second.getOrdinal())
+            .setEffectId(second.getEffectId())
+            .setCommandId(second.getMove().getCommandId())
+            .setAppliedVersion(second.getRoute().getFromLocationVersion() + 1)
+            .build();
+    var answers = first.toBuilder().setDigest(batch.getDigest()).addAnswers(answer).build();
+    assertTrue(MoveBatchContract.answersMatch(batch, answers));
+    for (var changed :
+        List.of(
+            answer.toBuilder().setOrdinal(0),
+            answer.toBuilder().setEffectId(first.getAnswers(0).getEffectId()),
+            answer.toBuilder().setCommandId(first.getAnswers(0).getCommandId()),
+            answer.toBuilder().setAppliedVersion(answer.getAppliedVersion() + 1))) {
+      assertFalse(
+          MoveBatchContract.answersMatch(
+              batch, answers.toBuilder().setAnswers(1, changed).build()));
+    }
+  }
+
+  @Test
   void emptyQueuesPreservePaceButDoNotHoldLook() {
     var c = EMPTY_QUEUE;
     assertEquals(

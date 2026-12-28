@@ -1,15 +1,18 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import com.google.protobuf.Any;
 import io.grpc.MethodDescriptor;
 import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.StreamObserver;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.security.PrivateMethodAccess;
+import net.firedevops.firemud.shared.v1.ErrorDetail;
 import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchRequest;
 import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomRequest;
@@ -89,6 +92,18 @@ public final class RegionMovesGrpcService
         () -> look.orElseThrow(Status.UNIMPLEMENTED::asRuntimeException).read(request));
   }
 
+  // Rebuild the detail locally. A dependency's description and trailers can contain player data.
+  private static StatusRuntimeException failure(Status.Code code) {
+    String message = "World regional request failed";
+    return StatusProto.toStatusRuntimeException(
+        com.google.rpc.Status.newBuilder()
+            .setCode(code.value())
+            .setMessage(message)
+            .addDetails(
+                Any.pack(ErrorDetail.newBuilder().setCode(code.name()).setMessage(message).build()))
+            .build());
+  }
+
   private <T> void handle(
       MethodDescriptor<?, T> method, StreamObserver<T> response, Supplier<T> work) {
     T value;
@@ -96,10 +111,10 @@ public final class RegionMovesGrpcService
       access.requireCaller(method.getFullMethodName());
       value = work.get();
     } catch (StatusRuntimeException refused) {
-      response.onError(Status.fromCode(refused.getStatus().getCode()).asRuntimeException());
+      response.onError(failure(refused.getStatus().getCode()));
       return;
     } catch (IllegalArgumentException invalid) {
-      response.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+      response.onError(failure(Status.Code.INVALID_ARGUMENT));
       return;
     } catch (RuntimeException failed) {
       // Database exception messages may contain player data. Keep only the failure types.
@@ -110,7 +125,7 @@ public final class RegionMovesGrpcService
           failed.getClass().getName(),
           cause == null ? "none" : cause.getClass().getName());
       // An ambiguous commit is never proof that a command failed.
-      response.onError(Status.UNAVAILABLE.asRuntimeException());
+      response.onError(failure(Status.Code.UNAVAILABLE));
       return;
     }
     response.onNext(value);

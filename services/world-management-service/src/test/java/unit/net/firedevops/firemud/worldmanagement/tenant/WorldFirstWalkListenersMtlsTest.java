@@ -2,6 +2,7 @@ package net.firedevops.firemud.worldmanagement.tenant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -16,8 +17,10 @@ import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.Server;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.MetadataUtils;
 import java.net.ServerSocket;
 import java.util.Optional;
@@ -32,6 +35,7 @@ import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec;
+import net.firedevops.firemud.shared.v1.ErrorDetail;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.Pki;
@@ -59,6 +63,7 @@ import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkInstallationOpera
 import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkIssuerCohortReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldStartSessionExecutionTerminalReadServiceGrpc;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.slf4j.LoggerFactory;
 import org.springframework.transaction.CannotCreateTransactionException;
 
@@ -134,16 +139,24 @@ class WorldFirstWalkListenersMtlsTest {
       org.mockito.Mockito.verify(repository).routes(read);
       org.mockito.Mockito.verify(repository).apply(send.getBatch());
       org.mockito.Mockito.verify(repository).settle(settle);
+      when(repository.routes(read)).thenThrow(new IllegalArgumentException("private request"));
+      assertRegionalFailure(
+          Status.Code.INVALID_ARGUMENT,
+          () -> call(pki, "game-logic", server, c -> moves(c).readMoveRoutes(read)));
+      when(repository.settle(settle))
+          .thenThrow(Status.ABORTED.withDescription("private conflict").asRuntimeException());
+      assertRegionalFailure(
+          Status.Code.ABORTED,
+          () -> call(pki, "game-session", server, c -> moves(c).settleRegion(settle)));
       when(repository.apply(any())).thenThrow(storageLost());
       var logger = (Logger) LoggerFactory.getLogger(RegionMovesGrpcService.class);
       var appender = new ListAppender<ILoggingEvent>();
       appender.start();
       logger.addAppender(appender);
       try {
-        assertThatThrownBy(
-                () -> call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send)))
-            .isInstanceOf(io.grpc.StatusRuntimeException.class)
-            .hasMessage("UNAVAILABLE");
+        assertRegionalFailure(
+            Status.Code.UNAVAILABLE,
+            () -> call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send)));
         assertThat(appender.list)
             .anySatisfy(event -> {
               assertThat(event.getFormattedMessage())
@@ -483,6 +496,22 @@ class WorldFirstWalkListenersMtlsTest {
       return refused.getStatus().getCode();
     }
     throw new AssertionError(alias + " was accepted");
+  }
+
+  private static void assertRegionalFailure(Status.Code expected, Executable call)
+      throws Exception {
+    var failure = assertThrows(StatusRuntimeException.class, call);
+    assertThat(failure.getStatus().getCode()).isEqualTo(expected);
+    var status = StatusProto.fromThrowable(failure);
+    assertThat(status).isNotNull();
+    assertThat(status.getMessage()).isEqualTo("World regional request failed");
+    assertThat(status.getDetailsCount()).isOne();
+    assertThat(status.getDetails(0).unpack(ErrorDetail.class))
+        .isEqualTo(
+            ErrorDetail.newBuilder()
+                .setCode(expected.name())
+                .setMessage(status.getMessage())
+                .build());
   }
 
   private static <T> T call(
