@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -2411,6 +2412,149 @@ class AccountApplicationIntegrationTest {
                 .send(webSignInRequest(blocked, true), HttpResponse.BodyHandlers.ofString())
                 .statusCode())
         .isEqualTo(200);
+  }
+
+  @Test
+  void webRegistrationAndResetContentionFreeBothPermitsWhileOwnersStillHoldLocks()
+      throws Exception {
+    String suffix = UUID.randomUUID().toString().substring(0, 8);
+    String registration = "held-registration-" + suffix;
+    String reset = "held-reset-" + suffix;
+    String freeLogin = "free-login-" + suffix;
+    String freeBootstrap = "free-boot-" + suffix;
+    for (String name : List.of(reset, freeLogin, freeBootstrap)) {
+      accountService.createAccount(
+          new CreateAccountRequest(name, name + "@example.com", "password123"));
+    }
+    accountService.requestPasswordReset(
+        new net.firedevops.firemud.accountservice.dto.PasswordResetRequest(reset + "@example.com"));
+    Long resetId =
+        dsl.fetchSingle("SELECT id FROM accounts WHERE username=?", reset).get(0, Long.class);
+    String token =
+        dsl.fetchSingle("SELECT token FROM password_reset_token WHERE account_id=?", resetId)
+            .get(0, String.class);
+    assertThat(token).isNotBlank();
+
+    var registrationRequest =
+        new CreateAccountRequest(registration, registration + "@example.com", "password123");
+    var registrationPid = new CompletableFuture<Integer>();
+    var releaseRegistration = new CountDownLatch(1);
+    try (var executor = Executors.newSingleThreadExecutor();
+        var resetHolder = dataSource.getConnection()) {
+      var registrationHolder =
+          executor.submit(() -> {
+            try {
+              new TransactionTemplate(transactionManager)
+                  .executeWithoutResult(status -> {
+                    accountService.createAccount(registrationRequest);
+                    registrationPid.complete(
+                        dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                    try {
+                      if (!releaseRegistration.await(30, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("registration holder timed out");
+                      }
+                    } catch (InterruptedException interrupted) {
+                      Thread.currentThread().interrupt();
+                      throw new IllegalStateException(interrupted);
+                    } finally {
+                      status.setRollbackOnly();
+                    }
+                  });
+            } catch (RuntimeException failure) {
+              registrationPid.completeExceptionally(failure);
+              throw failure;
+            }
+          });
+      try {
+        int registrationHolderPid = registrationPid.get(10, TimeUnit.SECONDS);
+        resetHolder.setAutoCommit(false);
+        int resetHolderPid;
+        try (var statement = resetHolder.createStatement();
+            var result = statement.executeQuery("SELECT pg_backend_pid()")) {
+          assertThat(result.next()).isTrue();
+          resetHolderPid = result.getInt(1);
+        }
+        try (var lock =
+            resetHolder.prepareStatement("SELECT id FROM accounts WHERE id=? FOR UPDATE")) {
+          lock.setLong(1, resetId);
+          try (var rows = lock.executeQuery()) {
+            assertThat(rows.next()).isTrue();
+          }
+        }
+        var registerCall =
+            HTTP_CLIENT.sendAsync(
+                webPasswordWorkRequest("/accounts", registrationRequest),
+                HttpResponse.BodyHandlers.ofString());
+        var resetCall =
+            HTTP_CLIENT.sendAsync(
+                webPasswordWorkRequest(
+                    "/auth/complete-password-reset",
+                    new net.firedevops.firemud.accountservice.dto.CompletePasswordResetRequest(
+                        token, "changed-password")),
+                HttpResponse.BodyHandlers.ofString());
+        // Observe the actual unique-index and Account row lock waiters against their precise
+        // holders.
+        // A fast generic throttle refusal does not satisfy either observation.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        boolean sawRegistration = false;
+        boolean sawReset = false;
+        while (System.nanoTime() < deadline && !(registerCall.isDone() && resetCall.isDone())) {
+          var waiters =
+              dsl.fetchSingle(
+                  "SELECT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE ?=ANY(pg_blocking_pids(a.pid))), "
+                      + "EXISTS(SELECT 1 FROM pg_stat_activity a WHERE ?=ANY(pg_blocking_pids(a.pid)))",
+                  registrationHolderPid,
+                  resetHolderPid);
+          sawRegistration |= Boolean.TRUE.equals(waiters.get(0, Boolean.class));
+          sawReset |= Boolean.TRUE.equals(waiters.get(1, Boolean.class));
+          if (sawRegistration && sawReset) break;
+          Thread.sleep(10);
+        }
+        assertThat(sawRegistration).as("registration waits on the held unique insert").isTrue();
+        assertThat(sawReset).as("password reset waits on the held Account row").isTrue();
+        for (var response :
+            List.of(registerCall.get(4, TimeUnit.SECONDS), resetCall.get(4, TimeUnit.SECONDS))) {
+          assertThat(response.statusCode()).isEqualTo(429);
+          assertThat(response.body()).contains("\"code\":\"AUTH_RETRY_LATER\"");
+        }
+        assertThat(registrationHolder.isDone()).isFalse();
+        // Both permits are available even though neither conflicting transaction has released its
+        // lock.
+        var login =
+            HTTP_CLIENT.sendAsync(
+                webSignInRequest(freeLogin, false), HttpResponse.BodyHandlers.ofString());
+        var bootstrap =
+            HTTP_CLIENT.sendAsync(
+                webSignInRequest(freeBootstrap, true), HttpResponse.BodyHandlers.ofString());
+        assertThat(login.get(8, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+        assertThat(bootstrap.get(8, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+        assertThat(
+                dsl.fetchSingle("SELECT count(*) FROM password_reset_token WHERE token=?", token)
+                    .get(0, Long.class))
+            .isEqualTo(1L);
+      } finally {
+        releaseRegistration.countDown();
+        resetHolder.rollback();
+      }
+      registrationHolder.get(5, TimeUnit.SECONDS);
+    }
+    assertThat(
+            dsl.fetchSingle("SELECT count(*) FROM accounts WHERE username=?", registration)
+                .get(0, Long.class))
+        .isZero();
+    assertThat(
+            HTTP_CLIENT
+                .send(webSignInRequest(reset, false), HttpResponse.BodyHandlers.ofString())
+                .statusCode())
+        .isEqualTo(200);
+  }
+
+  private HttpRequest webPasswordWorkRequest(String path, Object body) {
+    return HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
+        .timeout(Duration.ofSeconds(12))
+        .header(HttpHeaders.CONTENT_TYPE, "application/json")
+        .POST(HttpRequest.BodyPublishers.ofString(jsonMapper.writeValueAsString(body)))
+        .build();
   }
 
   private HttpRequest webSignInRequest(String username, boolean bootstrap) {

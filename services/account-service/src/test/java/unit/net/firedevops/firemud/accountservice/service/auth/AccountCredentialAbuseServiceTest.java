@@ -25,6 +25,37 @@ class AccountCredentialAbuseServiceTest {
   private static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC);
 
   @Test
+  void playerThrottleRetainsThePolicyIntervalWithoutRunningTheCredentialCheck() {
+    var backend = new FakeBackend();
+    try (var key = key()) {
+      var owner = service(key, backend);
+      var limits =
+          new AccountPlayerSignInLimits(
+              () -> new AccountPlayerSignInLimits.Attempts(owner, owner), Duration.ZERO);
+      for (long pressure : List.of(0L, 10L)) {
+        backend.signals = new AccountCredentialAbusePolicy.Signals(3, 2, pressure);
+        assertThatThrownBy(() ->
+                limits.signIn(
+                    null,
+                    Transport.HTTP,
+                    "player@example.test",
+                    () -> {
+                      throw new AssertionError("throttled credential check ran");
+                    }))
+            .isInstanceOfSatisfying(
+                AuthenticationException.class,
+                refusal -> {
+                  assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER");
+                  assertThat(refusal.getRetryAfterMillis())
+                      .isEqualTo(pressure == 0 ? 1_000L : 5_000L);
+                });
+      }
+      assertThat(backend.buckets).hasSize(2);
+      assertThat(backend.failures).isZero();
+    }
+  }
+
+  @Test
   void registeredLegacyControlNamesReachTheOriginalCheckWithAndWithoutSharedAttempts() {
     var backend = new FakeBackend();
     try (var key = key();

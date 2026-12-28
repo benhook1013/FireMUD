@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.controller;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.ApiResponse;
 import net.firedevops.firemud.common.ErrorDetail;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -57,6 +58,16 @@ public class AuthenticationExceptionHandler {
                     : "AUTH_RETRY_LATER".equals(ex.getCode())
                         ? HttpStatus.TOO_MANY_REQUESTS
                         : HttpStatus.UNAUTHORIZED;
+    if (status == HttpStatus.TOO_MANY_REQUESTS) {
+      // Retry-After uses whole seconds. Round up rather than inviting a retry
+      // before the bounded owner policy interval. Older contention producers
+      // without a supplied interval still get a conservative one-second hint.
+      Long millis = ex.getRetryAfterMillis();
+      long seconds = millis == null ? 1 : Math.ceilDiv(millis, 1_000L);
+      return ResponseEntity.status(status)
+          .header(HttpHeaders.RETRY_AFTER, Long.toString(seconds))
+          .body(ApiResponse.error(detail));
+    }
     return new ResponseEntity<>(ApiResponse.error(detail), status);
   }
 }
