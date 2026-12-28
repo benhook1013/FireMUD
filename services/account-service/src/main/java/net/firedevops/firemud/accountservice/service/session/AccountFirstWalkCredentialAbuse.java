@@ -108,8 +108,8 @@ final class AccountFirstWalkCredentialAbuse implements AutoCloseable {
 
   /**
    * Players share four fifths of the database-wide subject ceiling, leaving the last fifth
-   * available to operator admission. All policies still enforce the same physical memory limit;
-   * the reservation is a key-count bound, not a guarantee against allocator or cache pressure.
+   * available to operator admission. All policies still enforce the same physical memory limit; the
+   * reservation is a key-count bound, not a guarantee against allocator or cache pressure.
    */
   private static AccountCredentialAbusePolicy players(String scope, List<Rule> rules) {
     return new AccountCredentialAbusePolicy(
