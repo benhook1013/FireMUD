@@ -28,6 +28,7 @@ import net.firedevops.firemud.accountservice.entity.AccountLoginAuthMode;
 import net.firedevops.firemud.accountservice.service.AccountService;
 import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AccountAlreadyExistsException;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.config.CommonSecurityAutoConfiguration;
 import net.firedevops.firemud.common.config.CommonSecurityServletAutoConfiguration;
 import net.firedevops.firemud.common.security.JwtUtil;
@@ -130,6 +131,28 @@ class AccountControllerTest {
               refusal -> assertThat(refusal.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN));
       verifyNoInteractions(accountService);
     }
+  }
+
+  @Test
+  void publicRegistrationDoesNotReachTheServiceWhileAnotherRegistrationIsAdmitted() {
+    var limits = AccountPlayerSignInLimits.concurrencyOnly();
+    var controller = new AccountController(accountService, limits, new MockEnvironment());
+    var request = new CreateAccountRequest("demo", "demo@example.com", "password");
+
+    limits.boundedRegistration(() -> {
+      assertThatThrownBy(() -> controller.createAccount(request))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              refusal -> {
+                assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER");
+                assertThat(refusal.getRetryAfterMillis()).isEqualTo(2_000L);
+              });
+      verifyNoInteractions(accountService);
+      return null;
+    });
+
+    controller.createAccount(request);
+    verify(accountService).createAccountWithBoundedLockWait(request);
   }
 
   @Test
