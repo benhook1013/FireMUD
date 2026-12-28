@@ -6,7 +6,7 @@ Run local Gradle tasks from the repository root with `bash dev-tools/validation/
 | --- | --- |
 | Markdown or design docs | `linkCheck lintMarkdown` |
 | Formatting | `spotlessApply`, then `spotlessCheck -PfullCheck` or `spotlessJavaCheck -PfullCheck` for Java only |
-| Service code | Focused tests, then `:<service>:check -PfullCheck` for the service or `check` for a broader check as needed |
+| Service code | Focused tests, then `:<service>:check -PfullCheck` for the service or `check -PfullCheck` for a broader check as needed |
 | Flyway migration | `:<service>:generateJooq` and a PostgreSQL migration test with existing data |
 | Shell scripts | Run `shellcheck -x <scripts>` directly from the repository root |
 | Runtime, startup, authentication, wiring, migrations or packaging | Rebuild and boot fresh images using the [runtime and smoke checks](#runtime-and-smoke-changes) |

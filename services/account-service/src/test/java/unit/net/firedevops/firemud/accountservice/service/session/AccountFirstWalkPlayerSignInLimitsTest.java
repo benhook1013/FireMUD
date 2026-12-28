@@ -58,6 +58,21 @@ final class AccountFirstWalkPlayerSignInLimitsTest {
   }
 
   @Test
+  void bothPlayerPoliciesReservePartOfTheSharedSubjectCeilingForOperators() {
+    var operator = AccountFirstWalkCredentialAbuse.POLICY;
+    assertThat(operator.maximumActiveSubjects()).isEqualTo(16_384);
+    assertThat(operator.maximumMemoryBytes()).isEqualTo(64L * 1024 * 1024);
+    for (var player :
+        java.util.List.of(
+            AccountFirstWalkCredentialAbuse.PLAYERS,
+            AccountFirstWalkCredentialAbuse.SHARED_ENTRY)) {
+      assertThat(player.maximumActiveSubjects()).isEqualTo(13_107);
+      assertThat(player.maximumMemoryBytes()).isEqualTo(operator.maximumMemoryBytes());
+      assertThat(player.maximumBucketMemoryBytes()).isEqualTo(operator.maximumBucketMemoryBytes());
+    }
+  }
+
+  @Test
   void repeatedWrongPasswordsStopThatAddressButNotTheOwner() {
     for (int i = 0; i < 5; i++) wrong(ELSEWHERE, OWNER);
 
@@ -196,9 +211,22 @@ final class AccountFirstWalkPlayerSignInLimitsTest {
   }
 
   @ParameterizedTest
+  @ValueSource(strings = {"\t", "\n", "\r", "\r\n"})
+  void existingControlCharacterUsernamesAreAdmittedAndStillLimitedByCanonicalName(String control) {
+    String username = "legacy" + control + "name";
+    assertThat(right(null, username)).isEqualTo("signed in");
+    for (int i = 0; i < 5; i++) wrong(null, username);
+    assertThat(checks).isEqualTo(6);
+    assertThat(right(null, " LEGACY" + control + "NAME ")).isEqualTo("AUTH_RETRY_LATER");
+    assertThat(checks).isEqualTo(6);
+    assertThat(right(null, "legacy name")).isEqualTo("signed in");
+    assertThat(checks).isEqualTo(7);
+  }
+
+  @ParameterizedTest
   @NullSource
-  @ValueSource(strings = {" ", "tab\tname@example.test"})
-  void aNameNoAccountCanHaveIsRefusedWithoutACheck(String name) {
+  @ValueSource(strings = {" ", "nul\000name", "\000name", "bad\ud800name"})
+  void anUnusableNameIsRefusedWithoutACheck(String name) {
     assertThat(right(HOME, name)).isEqualTo("AUTH_INVALID_CREDENTIALS");
     assertThat(checks).isZero();
   }
@@ -221,15 +249,18 @@ final class AccountFirstWalkPlayerSignInLimitsTest {
         catchThrowableOfType(
             AuthenticationException.class,
             () ->
-                limits.signIn(
-                    address,
-                    Transport.TCP_PROXY,
-                    name,
-                    () -> {
-                      checks++;
-                      if (denial != null) throw new AuthenticationException(denial, "Denied");
-                      return "signed in";
-                    }));
+                assertThat(
+                        limits.signIn(
+                            address,
+                            Transport.TCP_PROXY,
+                            name,
+                            () -> {
+                              checks++;
+                              if (denial != null)
+                                throw new AuthenticationException(denial, "Denied");
+                              return "signed in";
+                            }))
+                    .isEqualTo("signed in"));
     return refusal == null ? "signed in" : refusal.getCode();
   }
 
