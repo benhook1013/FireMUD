@@ -631,6 +631,39 @@ class DefaultDurableGameplayCommandExecutionServiceTest {
   }
 
   @ParameterizedTest
+  @ValueSource(strings = {"BLOCK", "wave", "DROP"})
+  void replacementSessionRejectsAnUndispatchedMutationWithoutAnOriginalReplay(String name) {
+    GameplayCommand command;
+    if ("DROP".equals(name)) {
+      command = gameplayCommand("DROP", "DROP torch");
+      when(parser.parse("DROP torch"))
+          .thenReturn(
+              new TextCommand(TextCommandType.DROP, java.util.List.of("torch"), "DROP torch"));
+    } else {
+      command = actionCommand(name);
+    }
+    resumeOnReplacementSession();
+
+    var result = service.execute(tickEffect("unsent", "cmd-1"), command).orElseThrow();
+
+    assertThat(result.effectStatus()).isEqualTo("REJECTED");
+    assertThat(result.commandExecutionOutcome()).isEqualTo("COMPLETED");
+    assertThat(result.gameplayResult()).isEqualTo("NOT_APPLIED");
+    assertThat(result.failureCode()).isEqualTo("STALE_SESSION_CONTEXT");
+    if ("DROP".equals(name)) {
+      verifyNoInteractions(durableGameplayReplayService);
+    } else {
+      verify(durableGameplayReplayService, Mockito.only()).find(22L, 42L, "unsent");
+    }
+    verifyNoInteractions(
+        actionStateCommandHandler,
+        itemCommandHandler,
+        tickEffectRepository,
+        scriptEventPublisher,
+        playerOutputDeliveryService);
+  }
+
+  @ParameterizedTest
   @ValueSource(strings = {"BLOCK", "wave"})
   void resumedActionWithoutAnOriginalReplayRemainsPending(String name) {
     var command = actionCommand(name);

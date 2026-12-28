@@ -291,7 +291,7 @@ public final class DefaultDurableGameplayCommandExecutionService
   private DurableGameplayCommandExecutionResult executeItemMutation(
       SessionContext context, TextCommand parsed, GameplayCommand command, TickEffect effect) {
     if (originalSessionId(context, command) != context.sessionId()) {
-      return pendingEntityResult(command, effect);
+      return replacedSessionResult(command, effect);
     }
     boolean retry = effect.entityDispatched();
     if (!retry) {
@@ -466,6 +466,21 @@ public final class DefaultDurableGameplayCommandExecutionService
     effect.setCompletedAt(dispatchedAt);
   }
 
+  private DurableGameplayCommandExecutionResult replacedSessionResult(
+      GameplayCommand command, TickEffect effect) {
+    if (effect.entityDispatched()) {
+      return pendingEntityResult(command, effect);
+    }
+    return recordResult(
+        command,
+        new DurableGameplayCommandExecutionResult(
+            "REJECTED",
+            "COMPLETED",
+            "NOT_APPLIED",
+            "STALE_SESSION_CONTEXT",
+            "The original gameplay session ended before the command could execute"));
+  }
+
   private DurableGameplayCommandExecutionResult pendingEntityResult(
       GameplayCommand command, TickEffect effect) {
     return recordResult(
@@ -510,7 +525,7 @@ public final class DefaultDurableGameplayCommandExecutionService
       return recordResult(command, replayResult(record));
     }
     if (replaySessionId != context.sessionId()) {
-      return pendingEntityResult(command, effect);
+      return replacedSessionResult(command, effect);
     }
     boolean retry = effect.entityDispatched();
     if (!retry) {
