@@ -16,8 +16,9 @@ import org.jooq.Record;
  *
  * <p>Each admission kept the generations and event positions that it was granted on. Generations
  * only rise, and every authority change appends an event, so a lineage whose generations and
- * positions are all where they were is still ACTIVE, and one whose generation has moved has ENDED.
- * Anything else is left to the exact single-lineage read.
+ * positions are all where they were is still ACTIVE. A tenant can also advance through a series of
+ * billing changes that each preserve connected gameplay. Anything else is left to the exact
+ * single-lineage read.
  */
 final class AccountOriginalNewLineageCheckRepository {
   /** Issuer, account, tenant and membership. */
@@ -33,6 +34,51 @@ final class AccountOriginalNewLineageCheckRepository {
             AS tenant_id
         FROM account_original_new_bound_gameplay_issuances issuance
         WHERE issuance.lease_id = ANY (?)
+      ), advances AS MATERIALIZED (
+        -- Read each changed tenant interval once, even when the batch has hundreds of players.
+        SELECT DISTINCT tenant_id, tuple -> 'tenantBillingCutoff' -> tenant_id AS cutoff,
+          (tuple -> 'tenantAuthorityGeneration' ->> tenant_id)::bigint AS original,
+          tenant.generation AS current_generation
+        FROM admitted
+        JOIN account_authority_generations tenant
+          ON tenant.scope_kind = 'TENANT' AND tenant.tenant_uuid = admitted.tenant_id::uuid
+        WHERE tenant.generation > (tuple -> 'tenantAuthorityGeneration' ->> tenant_id)::bigint
+      ), continuing AS MATERIALIZED (
+        -- One immutable authority event and its billing receipt per generation. A later
+        -- restoration cannot hide an earlier suspension, cancellation or disabled demo.
+        SELECT tenant_id, original, cutoff, current_generation - original AS advances_by
+        FROM advances
+        WHERE cutoff ->> 'outboxStreamKey' = 'account:auth-authority:v1:tenant/' || tenant_id
+          AND (cutoff ->> 'tenantAuthorityGeneration')::bigint = original
+          AND (cutoff ->> 'outboxSequence')::bigint = original - 1
+          AND current_generation - original = (
+            SELECT count(*)
+            FROM account_authority_outbox_events event
+            JOIN account_tenant_entitlement_outbox_events billing
+              ON billing.tenant_uuid = advances.tenant_id::uuid
+              AND billing.tenant_billing_sequence = (cutoff ->> 'tenantBillingSequence')::bigint
+                  + (event.outbox_sequence - (original - 1))
+              AND billing.request_id::text = event.request_id
+            CROSS JOIN LATERAL (
+              SELECT convert_from(event.payload, 'UTF8')::jsonb AS authority,
+                     convert_from(billing.payload, 'UTF8')::jsonb AS entitlement) evidence
+            WHERE event.outbox_stream_key = cutoff ->> 'outboxStreamKey'
+              AND event.outbox_sequence BETWEEN original AND current_generation - 1
+              AND authority ->> 'tenantAuthorityGeneration' = (event.outbox_sequence + 1)::text
+              AND authority #>> '{tenantBillingReceipt,tenantBillingSequence}'
+                  = billing.tenant_billing_sequence::text
+              AND authority #>> '{tenantBillingReceipt,eventId}' = billing.event_id::text
+              AND authority #>> '{tenantBillingReceipt,eventDigest}' = billing.event_digest
+              AND CASE entitlement ->> 'schemaVersion'
+                WHEN 'account-hosting-subscription-event/v1' THEN
+                  entitlement -> 'tenantBillingStateChanged' = 'false'::jsonb
+                  AND entitlement #> '{receipt,hardCutoff}' = 'false'::jsonb
+                  AND entitlement #>> '{receipt,subscriptionStatus}'
+                    IN ('trialing', 'active', 'past_due', 'grace')
+                WHEN 'account-tenant-entitlement-event/v1' THEN
+                  entitlement -> 'gameplayAvailable' = 'true'::jsonb
+                ELSE false
+              END)
       )
       SELECT admitted.operation_id, admitted.lease_id, admitted.lease_fence,
         admitted.original_lease_evidence_sha256, admitted.token_hash, admitted.token_generation,
@@ -44,8 +90,8 @@ final class AccountOriginalNewLineageCheckRepository {
           OR current_fence.issuance_fence > admitted.issuance_fence
           OR issuer.generation > (admitted.tuple ->> 'issuerAuthGeneration')::bigint
           OR account.generation > (admitted.tuple ->> 'accountAuthorityGeneration')::bigint
-          OR tenant.generation
-            > (admitted.tuple -> 'tenantAuthorityGeneration' ->> admitted.tenant_id)::bigint
+          OR (continuing.tenant_id IS NULL AND tenant.generation
+            > (admitted.tuple -> 'tenantAuthorityGeneration' ->> admitted.tenant_id)::bigint)
           OR membership.generation
             > (admitted.tuple -> 'membershipAuthorityGeneration' ->> admitted.tenant_id)::bigint
           OR waiting_account.account_uuid IS NOT NULL
@@ -54,8 +100,8 @@ final class AccountOriginalNewLineageCheckRepository {
           AND current_fence.issuance_fence = admitted.issuance_fence
           AND issuer.generation = (admitted.tuple ->> 'issuerAuthGeneration')::bigint
           AND account.generation = (admitted.tuple ->> 'accountAuthorityGeneration')::bigint
-          AND tenant.generation
-            = (admitted.tuple -> 'tenantAuthorityGeneration' ->> admitted.tenant_id)::bigint
+          AND (continuing.tenant_id IS NOT NULL OR tenant.generation
+            = (admitted.tuple -> 'tenantAuthorityGeneration' ->> admitted.tenant_id)::bigint)
           AND membership.generation
             = (admitted.tuple -> 'membershipAuthorityGeneration' ->> admitted.tenant_id)::bigint
           AND (
@@ -64,7 +110,9 @@ final class AccountOriginalNewLineageCheckRepository {
               coalesce((
                 SELECT stream.last_sequence FROM account_authority_outbox_streams stream
                 WHERE stream.outbox_stream_key = admitted_at.checkpoint ->> 'outboxStreamKey'), 0)
-                = (admitted_at.checkpoint ->> 'outboxSequence')::bigint)
+                = (admitted_at.checkpoint ->> 'outboxSequence')::bigint
+                  + CASE WHEN admitted_at.checkpoint ->> 'outboxStreamKey'
+                      = continuing.cutoff ->> 'outboxStreamKey' THEN continuing.advances_by ELSE 0 END)
             FROM jsonb_array_elements(admitted.checkpoints) admitted_at(checkpoint))
           AND NOT EXISTS (
             SELECT 1 FROM account_draft_authorization_changed_scopes scope
@@ -75,6 +123,10 @@ final class AccountOriginalNewLineageCheckRepository {
                 'ACCOUNT:' || admitted.account_uuid, 'GLOBAL_ROLES:' || admitted.account_uuid))
           AS unchanged
       FROM admitted
+      LEFT JOIN continuing ON continuing.tenant_id = admitted.tenant_id
+        AND continuing.original =
+          (admitted.tuple -> 'tenantAuthorityGeneration' ->> admitted.tenant_id)::bigint
+        AND continuing.cutoff = admitted.tuple -> 'tenantBillingCutoff' -> admitted.tenant_id
       LEFT JOIN account_gameplay_token_identity_fences token
         ON token.operation_id = admitted.operation_id
       LEFT JOIN account_authority_issuance_fences current_fence
