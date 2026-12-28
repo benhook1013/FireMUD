@@ -15,6 +15,7 @@ import java.sql.Connection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginDisposalResult;
@@ -217,6 +218,32 @@ class InitialGameplayLoginCoordinationJournalRepositoryTest {
     fixture.journal.withLocalLockBudget(() -> 5000).abandon(ORIGINAL);
     fixture.journal.abandon(ORIGINAL);
 
+    verify(fixture.dsl).fetch("SELECT set_config('lock_timeout', ?, true)", "125ms");
+    verify(fixture.dsl).fetch("SELECT set_config('lock_timeout', ?, true)", "1ms");
+    verify(fixture.dsl).fetch("SELECT set_config('lock_timeout', ?, true)", "1000ms");
+    verify(fixture.dsl).execute("SET LOCAL lock_timeout = '5s'");
+  }
+
+  @Test
+  void durableSweepLockBudgetTracksRemainingTimeWithoutChangingLocalOrForegroundCaps() {
+    RowFixture fixture = new RowFixture();
+    fixture.columns.put("abandoned", true);
+    writableTransaction();
+    var remaining = new AtomicLong(8000);
+    var writer = fixture.journal.withDurableLockBudget(remaining::get);
+
+    writer.abandon(ORIGINAL);
+    remaining.set(2450);
+    writer.abandon(ORIGINAL);
+    remaining.set(125);
+    writer.abandon(ORIGINAL);
+    remaining.set(-1);
+    writer.abandon(ORIGINAL);
+    fixture.journal.withLocalLockBudget(() -> 5000).abandon(ORIGINAL);
+    fixture.journal.abandon(ORIGINAL);
+
+    verify(fixture.dsl).fetch("SELECT set_config('lock_timeout', ?, true)", "5000ms");
+    verify(fixture.dsl).fetch("SELECT set_config('lock_timeout', ?, true)", "2450ms");
     verify(fixture.dsl).fetch("SELECT set_config('lock_timeout', ?, true)", "125ms");
     verify(fixture.dsl).fetch("SELECT set_config('lock_timeout', ?, true)", "1ms");
     verify(fixture.dsl).fetch("SELECT set_config('lock_timeout', ?, true)", "1000ms");

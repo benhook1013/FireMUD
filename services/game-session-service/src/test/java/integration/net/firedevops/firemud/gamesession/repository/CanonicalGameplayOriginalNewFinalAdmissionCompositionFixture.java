@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -750,15 +751,31 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       var claims = new CanonicalGameplayAdmittedTeardownRepository(selection);
       long start = System.nanoTime();
       if (bounded) {
+        var completed = new CompletableFuture<Void>();
         new AdmittedTeardownSweep(
-                duty -> released.get() == 0 ? claims.claim(duty, CLOCK.millis()) : null,
+                duty ->
+                    duty == AdmittedTeardownSweep.Duty.RELEASE
+                            && released.get() == 0
+                            && !completed.isDone()
+                        ? claims.claim(duty, CLOCK.millis())
+                        : null,
                 (duty, selected) -> {
-                  if (!selected.equals(id))
-                    throw new AssertionError("Expected the admitted logout");
-                  return owner.end(selected) == AdmittedGameplayTeardown.Outcome.ENDED;
+                  try {
+                    if (!selected.equals(id))
+                      throw new AssertionError("Expected the admitted logout");
+                    boolean ended = owner.end(selected) == AdmittedGameplayTeardown.Outcome.ENDED;
+                    completed.complete(null);
+                    return ended;
+                  } catch (RuntimeException | Error failure) {
+                    completed.completeExceptionally(failure);
+                    throw failure;
+                  }
                 },
                 Duration.ofSeconds(4))
             .run();
+        // A timed-out duty may still be finishing its real owner attempt. Keep the fixture open
+        // and propagate its failure before observing the release timestamp.
+        completed.get(15, TimeUnit.SECONDS);
       } else {
         // Previous order: recover every FINAL in pages of 50 before visiting retained intents.
         UUID after = new UUID(0, 0);

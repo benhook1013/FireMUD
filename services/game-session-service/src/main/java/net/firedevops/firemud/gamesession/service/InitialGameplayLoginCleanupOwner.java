@@ -153,7 +153,9 @@ public final class InitialGameplayLoginCleanupOwner {
 
   int drain(Deadline deadline, ScheduledExecutorService timer) {
     requireNoTransaction();
-    var sweep = new SweepRun(deadline, journal, false);
+    var durableWriter =
+        journal.withDurableLockBudget(() -> deadline.timeRemaining(TimeUnit.MILLISECONDS));
+    var sweep = new SweepRun(deadline, durableWriter, false);
     // Rotate failed local writes without copying the entire backlog or starving the durable queue.
     List<InitialGameplayLoginAttemptCoordinates> local;
     synchronized (unrecorded) {

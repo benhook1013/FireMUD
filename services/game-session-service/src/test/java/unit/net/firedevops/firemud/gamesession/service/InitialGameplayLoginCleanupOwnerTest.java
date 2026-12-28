@@ -20,6 +20,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import io.grpc.Context;
+import io.grpc.Deadline;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
@@ -27,7 +28,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -541,6 +544,39 @@ class InitialGameplayLoginCleanupOwnerTest {
   }
 
   @Test
+  void claimedDurableAttemptUsesRemainingSweepLockBudget() {
+    Fixture fixture = new Fixture();
+    var durable = new InitialGameplayLoginAttemptCoordinates(uuid(8), uuid(9), 8);
+    var durableRequest = prepareDurable(fixture, durable);
+    var ticker = mock(Deadline.Ticker.class);
+    var deadline = Deadline.after(5, TimeUnit.SECONDS, ticker);
+    var budget = new AtomicReference<LongSupplier>();
+    doAnswer(
+            invocation -> {
+              budget.set(invocation.getArgument(0));
+              assertThat(budget.get().getAsLong()).isEqualTo(5000);
+              return fixture.journal;
+            })
+        .when(fixture.journal)
+        .withDurableLockBudget(any());
+    var claims = fixture.journal.claimDueAbandonments(63);
+    assertThat(claims).hasSize(1);
+    when(fixture.journal.claimDueAbandonments(64))
+        .thenAnswer(invocation -> {
+          when(ticker.nanoTime()).thenReturn(TimeUnit.MILLISECONDS.toNanos(4750));
+          return claims;
+        });
+    try (var timer = Executors.newSingleThreadScheduledExecutor()) {
+      assertThat(fixture.owner.drain(deadline, timer)).isZero();
+    }
+    assertThat(budget.get()).as("durable sweep lock budget").isNotNull();
+    assertThat(budget.get().getAsLong()).isEqualTo(250);
+    verify(fixture.journal).withDurableLockBudget(any());
+    verify(fixture.account).retireInitialGameplayLogin(durableRequest);
+    verify(fixture.journal).recordDisposalReceipt(eq(durable), any());
+  }
+
+  @Test
   void genuineAccountUnavailabilityBeforeLocalSliceExpiryStillStopsSweep() {
     Fixture fixture = new Fixture();
     fixture.failAbandon = true;
@@ -647,6 +683,7 @@ class InitialGameplayLoginCleanupOwnerTest {
 
     private Fixture() {
       when(journal.withLocalLockBudget(any())).thenReturn(journal);
+      when(journal.withDurableLockBudget(any())).thenReturn(journal);
       when(journal.reserve(ORIGINAL))
           .thenAnswer(invocation -> {
             assertTransaction();
