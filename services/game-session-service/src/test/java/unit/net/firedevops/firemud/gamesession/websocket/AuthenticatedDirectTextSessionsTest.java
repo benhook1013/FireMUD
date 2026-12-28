@@ -61,6 +61,7 @@ import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.http.server.ServletServerHttpRequest;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.web.socket.CloseStatus;
+import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
 /** Process-local custody proof with controlled Account result/cleanup sources, not admission. */
@@ -879,6 +880,65 @@ class AuthenticatedDirectTextSessionsTest {
       assertThat(closed.await(1, TimeUnit.SECONDS)).isTrue();
     } finally {
       blocked.countDown();
+    }
+  }
+
+  @Test
+  void directReplyCannotPassAMoveWaitingForItsDestination() throws Exception {
+    var regional = mock(RegionalPlay.class);
+    var sessions = playing(regional, mock(AdmittedGameplayTeardown.class));
+    var socket = socket();
+    sessions.open(socket);
+    var connection = sessions.require(socket);
+    var commands = mock(RegionPlayerCommands.class);
+    when(commands.address()).thenReturn(mock(Address.class));
+    when(commands.served()).thenReturn(true);
+    when(regional.open(any(), any(), any())).thenReturn(commands);
+    connection.ordinaryAttempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    connection.serve(mock(OrdinaryGameplayAdmissionOwner.Admitted.class));
+    var release = new CountDownLatch(1);
+    var reading = new CountDownLatch(1);
+    var written = new java.util.concurrent.LinkedBlockingQueue<String>();
+    doAnswer(
+            call -> {
+              written.add(((TextMessage) call.getArgument(0)).getPayload());
+              return null;
+            })
+        .when(socket)
+        .sendMessage(any());
+    var move = mock(TextCommandInterpretationResult.class);
+    when(commands.receive(any(), any(), any(), any()))
+        .thenAnswer(call -> {
+          RegionPlayerCommands.Answer answer = call.getArgument(2);
+          return answer.prepare(() -> {
+            assertThat(Thread.holdsLock(socket)).isFalse();
+            reading.countDown();
+            await(release);
+            return () -> {
+              assertThat(Thread.holdsLock(socket)).isTrue();
+              return move;
+            };
+          });
+        });
+    try {
+      assertThat(sessions.queueBehindRegional(socket, "idle")).isFalse();
+      assertThat(
+              sessions.receiveRegional(
+                  socket,
+                  new TextCommand(TextCommandType.MOVE, List.of("north"), "north"),
+                  "en",
+                  response -> response == move && written.add("move and room"),
+                  () -> true))
+          .isTrue();
+      assertThat(reading.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(sessions.queueBehindRegional(socket, "help")).isTrue();
+      assertThat(written).isEmpty();
+      release.countDown();
+      assertThat(written.poll(1, TimeUnit.SECONDS)).isEqualTo("move and room");
+      assertThat(written.poll(1, TimeUnit.SECONDS)).isEqualTo("help");
+    } finally {
+      release.countDown();
+      sessions.closeAll();
     }
   }
 
