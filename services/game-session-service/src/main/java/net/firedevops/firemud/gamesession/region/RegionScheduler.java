@@ -57,6 +57,7 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
   private boolean started;
   private boolean deliveryQueued;
   private boolean discoveryQueued;
+  private boolean preferIsolatedSelection;
 
   public RegionScheduler(
       RegionCommands commands,
@@ -309,10 +310,24 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
       // Partition before submitting. A fast group can mark its slots isolated while this
       // pulse is still running. The scheduler must never read a busy slot's tick state.
       var retries = due.stream().filter(slot -> slot.run.isolated).toList();
-      if (!group.isEmpty() && selection.available()) submit(selection, group, false, true);
-      for (var slot : retries) {
-        if (!selection.available()) break;
-        submit(selection, List.of(slot), false, true);
+      // Alternate first admission under contention: neither class may always
+      // take the last free worker while the other is due. Still fill both slots
+      // when possible, and retain the due order within each class.
+      boolean groupPending = !group.isEmpty();
+      int firstRetry = 0;
+      if (groupPending && !retries.isEmpty() && selection.available()) {
+        if (preferIsolatedSelection) {
+          submit(selection, List.of(retries.getFirst()), false, true);
+          firstRetry = 1;
+        } else {
+          submit(selection, group, false, true);
+          groupPending = false;
+        }
+        preferIsolatedSelection = !preferIsolatedSelection;
+      }
+      if (groupPending && selection.available()) submit(selection, group, false, true);
+      for (int i = firstRetry; i < retries.size() && selection.available(); i++) {
+        submit(selection, List.of(retries.get(i)), false, true);
       }
     } catch (RuntimeException failure) {
       LOG.error("Failed to schedule region work", failure);

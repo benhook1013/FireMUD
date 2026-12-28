@@ -209,6 +209,101 @@ class RegionSchedulerTest {
   }
 
   @Test
+  void groupedAndIsolatedSelectionAlternateWhenOnlyOneWorkerRemains() throws Exception {
+    var group = REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build();
+    var retryA = REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build();
+    var retryB = REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build();
+    var blocker = REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build();
+    var seeded = java.util.concurrent.ConcurrentHashMap.<CommandRegion>newKeySet();
+    var admissions = new java.util.concurrent.CopyOnWriteArrayList<CommandRegion>();
+    var contending = new java.util.concurrent.atomic.AtomicBoolean();
+    var blockerEntered = new CountDownLatch(1);
+    var blockerRelease = new CountDownLatch(1);
+    var firstRelease = new CountDownLatch(1);
+    var secondRelease = new CountDownLatch(1);
+    when(lease.renew()).thenReturn(true);
+    when(db.pickOrAdvance(any(), any()))
+        .thenAnswer(i -> {
+          List<CommandTurn> turns = i.getArgument(0);
+          var picks = new HashMap<CommandTurn, PlanMovesRequest>();
+          if (turns.stream().anyMatch(t -> t.getOwner().getRegion().equals(blocker))) {
+            assertThat(turns).hasSize(1);
+            blockerEntered.countDown();
+            assertThat(blockerRelease.await(5, TimeUnit.SECONDS)).isTrue();
+            for (var turn : turns) {
+              picks.put(turn, PlanMovesRequest.newBuilder().setTurn(turn).build());
+            }
+            return picks;
+          }
+          if (!contending.get()) {
+            for (var turn : turns) {
+              var region = turn.getOwner().getRegion();
+              seeded.add(region);
+              if (region.equals(group)) {
+                picks.put(turn, PlanMovesRequest.newBuilder().setTurn(turn).build());
+              }
+            }
+            return picks;
+          }
+          assertThat(turns).hasSize(1);
+          var turn = turns.getFirst();
+          var region = turn.getOwner().getRegion();
+          admissions.add(region);
+          if (admissions.size() == 1) {
+            assertThat(firstRelease.await(5, TimeUnit.SECONDS)).isTrue();
+          } else if (admissions.size() == 2) {
+            assertThat(secondRelease.await(5, TimeUnit.SECONDS)).isTrue();
+          }
+          // Grouped work advances a tick. Isolated work remains eligible for retry.
+          if (region.equals(group)) {
+            picks.put(turn, PlanMovesRequest.newBuilder().setTurn(turn).build());
+          }
+          return picks;
+        });
+    try (var scheduler = clock(250)) {
+      try {
+        var initial = List.of(target(group, 250), target(retryA, 250), target(retryB, 250));
+        scheduler.reconcile(initial);
+        // Complete the initial selection so both retries are isolated and the group
+        // is due at the next tick. Do not advance fake time until all three settle.
+        pulseUntil(scheduler, () -> seeded.size() == 3 && !scheduler.selecting());
+        scheduler.reconcile(
+            List.of(
+                target(group, 250),
+                target(retryA, 250),
+                target(retryB, 250),
+                target(blocker, 250)));
+        pulseUntil(scheduler, () -> blockerEntered.getCount() == 0);
+
+        contending.set(true);
+        time.set(TimeUnit.MILLISECONDS.toNanos(250));
+        pulseUntil(scheduler, () -> admissions.size() == 1);
+        assertThat(admissions).containsExactly(group);
+        for (int i = 0; i < 20; i++) scheduler.pulse();
+        assertThat(admissions).hasSize(1);
+
+        // Advance the clock before the group completes so it is still due
+        // when the other worker becomes available; the retries are due too.
+        time.set(TimeUnit.MILLISECONDS.toNanos(500));
+        firstRelease.countDown();
+        pulseUntil(scheduler, () -> admissions.size() == 2);
+        assertThat(admissions.get(1)).isIn(retryA, retryB);
+        for (int i = 0; i < 20; i++) scheduler.pulse();
+        assertThat(admissions).hasSize(2);
+
+        // The other isolated retry is due, so grouped work must get its turn.
+        secondRelease.countDown();
+        pulseUntil(scheduler, () -> admissions.size() >= 3);
+        assertThat(admissions.get(2)).isEqualTo(group);
+      } finally {
+        firstRelease.countDown();
+        secondRelease.countDown();
+        blockerRelease.countDown();
+      }
+    }
+  }
+
+  @Test
   void anOwnerWhoseSuccessorDiedMakesWayForANewInstallation() throws Exception {
     var installed = new java.util.concurrent.CopyOnWriteArrayList<RegionOwner>();
     when(recovery.install(any(), any(), anyString()))

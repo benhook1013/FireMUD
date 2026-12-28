@@ -1131,6 +1131,11 @@ class RegionCommandPostgresIntegrationTest {
                   tx.execute("set local statement_timeout='10s'");
                   return work.apply(tx);
                 }));
+    return awaitLockWait(result);
+  }
+
+  /** Observes an already-started worker's lock wait before the holding transaction commits. */
+  private static <T> Future<T> awaitLockWait(Future<T> result) throws Exception {
     for (int attempt = 0; attempt < 500; attempt++) {
       if (db.fetchSingle("select count(*) from pg_stat_activity where wait_event_type='Lock'")
               .get(0, Integer.class)
@@ -1458,7 +1463,7 @@ class RegionCommandPostgresIntegrationTest {
                 OWNER, player.getPlayableStateNamespaceId(), player.getCharacterId(), 2);
             return true;
           });
-      Thread.sleep(100);
+      awaitLockWait(broken);
       assertThat(broken.isDone()).isFalse();
       later.commit();
       assertThat(broken.get(10, TimeUnit.SECONDS)).isTrue();
