@@ -30,6 +30,7 @@ public final class AccountPlayerSignInLimits {
   static final int CONCURRENT_CHECKS = 2;
 
   private static final Duration CHECK_WAIT = Duration.ofSeconds(2);
+  private static final long PERMIT_RETRY_MILLIS = 2_000L;
   private static final int MAX_CANDIDATE = 254;
 
   /** Stands for every client whose own address did not reach Account. */
@@ -75,7 +76,12 @@ public final class AccountPlayerSignInLimits {
           owner.admitPlayer(
               new CredentialSourceContext(address == null ? SHARED_SOURCE : address, transport),
               name);
-      if (admission.outcome() == Outcome.RETRY_LATER) throw retryLater();
+      if (admission.outcome() == Outcome.RETRY_LATER) {
+        var refusal = AccountCredentialAbuseRefusal.from(admission);
+        Long retryMillis = refusal.retryAfterMillis();
+        if (!refusal.retryLater() || retryMillis == null) throw unavailable();
+        throw AuthenticationException.retryLater(retryMillis);
+      }
       if (admission.outcome() != Outcome.ADMITTED) throw unavailable();
       try {
         return check.get();
@@ -92,7 +98,9 @@ public final class AccountPlayerSignInLimits {
   /** Runs other password hashing that anyone may start, such as registration. */
   public <T> T bounded(Supplier<T> hashing) {
     try {
-      if (!checks.tryAcquire(checkWait.toMillis(), TimeUnit.MILLISECONDS)) throw retryLater();
+      if (!checks.tryAcquire(checkWait.toMillis(), TimeUnit.MILLISECONDS)) {
+        throw AuthenticationException.retryLater(PERMIT_RETRY_MILLIS);
+      }
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       throw unavailable();
@@ -143,11 +151,6 @@ public final class AccountPlayerSignInLimits {
     } catch (IllegalArgumentException | UnknownHostException malformed) {
       return null;
     }
-  }
-
-  private static AuthenticationException retryLater() {
-    return new AuthenticationException(
-        AuthenticationErrorCodes.RETRY_LATER, "Authentication must be retried later");
   }
 
   private static AuthenticationException unavailable() {

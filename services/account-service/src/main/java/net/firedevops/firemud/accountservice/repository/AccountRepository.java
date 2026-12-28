@@ -60,7 +60,7 @@ public class AccountRepository {
   }
 
   /**
-   * Bounds lock waits in a password sign-in transaction while the caller holds a password-check
+   * Bounds lock waits in a password-work transaction while the caller holds a password-check
    * permit.
    */
   @Transactional(propagation = Propagation.MANDATORY)

@@ -42,7 +42,10 @@ class AccountPlayerSignInLimitsTest {
         assertThatThrownBy(() -> limits.bounded(() -> "must not run"))
             .isInstanceOfSatisfying(
                 AuthenticationException.class,
-                refusal -> assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER"));
+                refusal -> {
+                  assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER");
+                  assertThat(refusal.getRetryAfterMillis()).isEqualTo(2_000L);
+                });
       } finally {
         finish.countDown();
       }
