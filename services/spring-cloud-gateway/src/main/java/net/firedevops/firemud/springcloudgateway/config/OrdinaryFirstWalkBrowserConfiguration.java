@@ -1,5 +1,6 @@
 package net.firedevops.firemud.springcloudgateway.config;
 
+import io.grpc.ManagedChannel;
 import io.lettuce.core.RedisCredentials;
 import io.lettuce.core.RedisCredentialsProvider;
 import io.lettuce.core.RedisURI;
@@ -24,7 +25,11 @@ import net.firedevops.firemud.springcloudgateway.connecttoken.ConnectTokenReplay
 import net.firedevops.firemud.springcloudgateway.connecttoken.ConnectTokenReplayOwner;
 import net.firedevops.firemud.springcloudgateway.connecttoken.FirstPartyConnectAdmission;
 import net.firedevops.firemud.springcloudgateway.connecttoken.GatewayCoordinationConnections;
+import net.firedevops.firemud.springcloudgateway.filter.BrowserSignInFilter;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.cloud.gateway.filter.factory.RequestRateLimiterGatewayFilterFactory;
+import org.springframework.cloud.gateway.filter.ratelimit.KeyResolver;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
@@ -86,6 +91,25 @@ class OrdinaryFirstWalkBrowserConfiguration {
             REQUIRED_REPLICAS,
             acknowledgementTimeoutMillis(environment)),
         metrics);
+  }
+
+  @Bean(destroyMethod = "shutdownNow")
+  ManagedChannel browserSignInChannel(
+      ServiceEndpointsProperties endpoints, FirstWalkWorkload workload, GrpcChannelFactory channels)
+      throws IOException {
+    String target = endpoints.getAccountService();
+    if (target == null || target.isBlank())
+      throw FirstWalkWorkload.refused("missing Account endpoint");
+    return channels.buildChannelWithoutRetries(target, 6565, workload.tls(), true);
+  }
+
+  @Bean
+  BrowserSignInFilter browserSignInFilter(
+      @Qualifier("browserSignInChannel") ManagedChannel channel,
+      RequestRateLimiterGatewayFilterFactory rateLimits,
+      @Qualifier("gatewayClientIpKeyResolver") KeyResolver clientIp) {
+    var config = new RequestRateLimiterGatewayFilterFactory.Config().setKeyResolver(clientIp);
+    return new BrowserSignInFilter(channel, rateLimits.apply(config));
   }
 
   @Bean(initMethod = "start", destroyMethod = "close")

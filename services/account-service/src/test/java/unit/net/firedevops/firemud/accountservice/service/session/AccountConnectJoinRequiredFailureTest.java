@@ -10,6 +10,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.SecureRandom;
@@ -93,9 +94,16 @@ class AccountConnectJoinRequiredFailureTest {
     var accounts = mock(AccountRepository.class);
     var account = mock(Account.class);
     when(accounts.findByAccountUuidForUpdate(scope.accountId())).thenReturn(Optional.of(account));
+    String bootstrap = "one-sign-in";
+    String bootstrapHash = SessionServiceImpl.tokenHash(bootstrap);
+    var callers = mock(AccountPlayerBootstrapCallerVerifier.class);
+    var caller = mock(AccountPlayerBootstrapCallerVerifier.VerifiedCaller.class);
+    when(caller.accountUuid()).thenReturn(scope.accountId());
+    when(callers.requireCaller(bootstrap)).thenReturn(caller);
     var operations = mock(AccountConnectTokenIssuanceRepository.class);
-    when(operations.claim(request)).thenAnswer(ignored -> operation.get());
-    when(operations.findLocked(request)).thenAnswer(ignored -> Optional.of(operation.get()));
+    when(operations.claim(request, bootstrapHash)).thenAnswer(ignored -> operation.get());
+    when(operations.findLocked(request, bootstrapHash))
+        .thenAnswer(ignored -> Optional.of(operation.get()));
     when(operations.envelope(failed)).thenAnswer(ignored -> encrypted.get());
     doAnswer(
             invocation -> {
@@ -135,6 +143,7 @@ class AccountConnectJoinRequiredFailureTest {
             new AccountResponseEnvelopeKeyring(keyring.toString()), clock, new SecureRandom());
     var issuer =
         new AccountConnectTokenIssuanceOwner(
+            callers,
             accounts,
             operations,
             fences,
@@ -147,11 +156,11 @@ class AccountConnectJoinRequiredFailureTest {
             30_000,
             clock);
 
-    var refusal = issuer.recordJoinRequired(scope, "request");
+    var refusal = issuer.recordJoinRequired(scope, "request", bootstrap);
     assertThat(refusal.getCode()).isEqualTo("JOIN_REQUIRED");
     verify(transactions).commit(any());
     assertThat(encrypted.get().ciphertext()).isNotEmpty();
-    assertThatThrownBy(() -> issuer.replayJoinRequired(scope, "request"))
+    assertThatThrownBy(() -> issuer.replayJoinRequired(scope, "request", bootstrap))
         .isInstanceOfSatisfying(
             AuthenticationException.class,
             replay -> {
@@ -162,17 +171,48 @@ class AccountConnectJoinRequiredFailureTest {
 
     // Even a racing success claimant fails on the retained negative before membership or signing.
     when(readiness.requireOpenFence()).thenReturn(3L);
-    assertThatThrownBy(() -> issuer.issue(scope, "request"))
+    assertThatThrownBy(() -> issuer.issue(scope, "request", bootstrap))
         .isInstanceOfSatisfying(
             AuthenticationException.class,
             replay -> assertThat(replay.getCode()).isEqualTo("JOIN_REQUIRED"));
     verifyNoInteractions(members, signers);
 
+    when(callers.requireCaller(bootstrap))
+        .thenThrow(
+            new AuthenticationException("CONNECT_CONTEXT_INVALID", "Bootstrap token expired"));
+    assertThatThrownBy(() -> issuer.replayJoinRequired(scope, "request", bootstrap))
+        .isInstanceOfSatisfying(
+            AuthenticationException.class,
+            replay -> assertThat(replay.getCode()).isEqualTo("CONNECT_CONTEXT_INVALID"));
+    org.mockito.Mockito.doReturn(caller).when(callers).requireCaller(bootstrap);
+
+    // A storage-row mismatch cannot transplant the authenticated refusal to another live sign-in,
+    // even if an incorrect repository result bypassed the exact hash comparison.
+    String otherBootstrap = "another-sign-in";
+    when(callers.requireCaller(otherBootstrap)).thenReturn(caller);
+    when(operations.findLocked(request, SessionServiceImpl.tokenHash(otherBootstrap)))
+        .thenReturn(Optional.of(failed));
+    assertThatThrownBy(() -> issuer.replayJoinRequired(scope, "request", otherBootstrap))
+        .isInstanceOfSatisfying(
+            AuthenticationException.class,
+            replay -> assertThat(replay.getCode()).isEqualTo("AUTH_UNAVAILABLE"));
+    verifyNoInteractions(members, signers);
     var envelope = encrypted.get();
+    // Rewriting the unauthenticated binding column too does not change the ciphertext's AEAD.
+    var changedBinding =
+        new String(envelope.binding(), StandardCharsets.UTF_8)
+            .replace(bootstrapHash, SessionServiceImpl.tokenHash(otherBootstrap))
+            .getBytes(StandardCharsets.UTF_8);
+    encrypted.set(new Envelope(envelope.keyringId(), envelope.ciphertext(), changedBinding));
+    assertThatThrownBy(() -> issuer.replayJoinRequired(scope, "request", otherBootstrap))
+        .isInstanceOfSatisfying(
+            AuthenticationException.class,
+            replay -> assertThat(replay.getCode()).isEqualTo("AUTH_UNAVAILABLE"));
+    encrypted.set(envelope);
     var changed = envelope.ciphertext();
     changed[changed.length - 1] ^= 1;
     encrypted.set(new Envelope(envelope.keyringId(), changed, envelope.binding()));
-    assertThatThrownBy(() -> issuer.replayJoinRequired(scope, "request"))
+    assertThatThrownBy(() -> issuer.replayJoinRequired(scope, "request", bootstrap))
         .isInstanceOfSatisfying(
             AuthenticationException.class,
             replay -> assertThat(replay.getCode()).isEqualTo("AUTH_UNAVAILABLE"));

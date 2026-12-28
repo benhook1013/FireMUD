@@ -4181,10 +4181,11 @@ class AccountServiceImplTest {
     when(issuer.issue(
             org.mockito.ArgumentMatchers.eq(f.scope),
             org.mockito.ArgumentMatchers.eq(f.requestId),
+            org.mockito.ArgumentMatchers.eq(f.bootstrap),
             org.mockito.ArgumentMatchers.any(Runnable.class)))
         .thenAnswer(invocation -> {
           issuerReturned.set(true);
-          invocation.getArgument(2, Runnable.class).run();
+          invocation.getArgument(3, Runnable.class).run();
           return original;
         });
     service.setConnectTokenIssuanceOwner(issuer);
@@ -4205,9 +4206,10 @@ class AccountServiceImplTest {
         .issue(
             org.mockito.ArgumentMatchers.eq(f.scope),
             org.mockito.ArgumentMatchers.eq(f.requestId),
+            org.mockito.ArgumentMatchers.eq(f.bootstrap),
             org.mockito.ArgumentMatchers.any(Runnable.class));
     org.mockito.Mockito.verify(issuer, org.mockito.Mockito.never())
-        .recordJoinRequired(f.scope, f.requestId);
+        .recordJoinRequired(f.scope, f.requestId, f.bootstrap);
   }
 
   @Test
@@ -4220,7 +4222,7 @@ class AccountServiceImplTest {
     var retained =
         new AuthenticationException(
             "JOIN_REQUIRED", "Join the selected world before discovering characters");
-    when(issuer.recordJoinRequired(f.scope, f.requestId)).thenReturn(retained);
+    when(issuer.recordJoinRequired(f.scope, f.requestId, f.bootstrap)).thenReturn(retained);
     service.setConnectTokenIssuanceOwner(issuer);
     var request = new ConnectTokenRequest(f.scope.connectScopeId(), f.requestId);
 
@@ -4230,15 +4232,18 @@ class AccountServiceImplTest {
             AuthenticationException.class, () -> service.issueConnectToken(f.bootstrap, request)));
     var order = org.mockito.Mockito.inOrder(transactionManager, issuer);
     order.verify(transactionManager).rollback(org.mockito.ArgumentMatchers.any());
-    order.verify(issuer).recordJoinRequired(f.scope, f.requestId);
+    order.verify(issuer).recordJoinRequired(f.scope, f.requestId, f.bootstrap);
     org.mockito.Mockito.verify(issuer, org.mockito.Mockito.never())
         .issue(
             org.mockito.ArgumentMatchers.any(),
             org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.anyString(),
             org.mockito.ArgumentMatchers.any(Runnable.class));
 
     f.joined.set(true);
-    org.mockito.Mockito.doThrow(retained).when(issuer).replayJoinRequired(f.scope, f.requestId);
+    org.mockito.Mockito.doThrow(retained)
+        .when(issuer)
+        .replayJoinRequired(f.scope, f.requestId, f.bootstrap);
     org.mockito.Mockito.clearInvocations(f.targets, f.sources);
     assertSame(
         retained,
@@ -4246,7 +4251,7 @@ class AccountServiceImplTest {
             AuthenticationException.class, () -> service.issueConnectToken(f.bootstrap, request)));
     verifyNoInteractions(f.targets, f.sources);
     org.mockito.Mockito.verify(issuer, org.mockito.Mockito.times(1))
-        .recordJoinRequired(f.scope, f.requestId);
+        .recordJoinRequired(f.scope, f.requestId, f.bootstrap);
   }
 
   @Test

@@ -1377,7 +1377,7 @@ public class AccountServiceImpl implements AccountService {
       throw new AuthenticationException(
           "AUTH_UNAVAILABLE", "Canonical gameplay connect-token authority is unavailable");
     }
-    issuer.replayJoinRequired(scope, request.requestId());
+    issuer.replayJoinRequired(scope, request.requestId(), bootstrapToken);
     PublishedRealmEvidence published = readCanonicalScopePublishedTarget(consumers, scope);
     if (published.isRunOwnedFixture()) {
       throw new AuthenticationException(
@@ -1392,13 +1392,14 @@ public class AccountServiceImpl implements AccountService {
       // The membership-authority transaction has rolled back; persist the exact negative outcome
       // in the issuer's separate transaction before returning it to the authenticated caller.
       requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
-      throw issuer.recordJoinRequired(scope, request.requestId());
+      throw issuer.recordJoinRequired(scope, request.requestId(), bootstrapToken);
     }
     requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
     ConnectTokenResult issued =
         issuer.issue(
             scope,
             request.requestId(),
+            bootstrapToken,
             () -> {
               // A token whose realm, scope or sign-in ended while it was made is never handed over.
               if (!published

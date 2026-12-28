@@ -344,7 +344,17 @@ class PublicInternalRouteBlockFilterTest {
   }
 
   @Test
-  void opensOnlyJoinAndOnlyBesideTheFirstWalkBrowserConnection() {
+  void opensLogoutOnlyBesideTheFirstWalkBrowserConnection() {
+    String path = "/api/account/auth/logout";
+    assertBlockedPost(path);
+    assertBlockedPost("/api/account/auth/%256Cogout;probe=true");
+    assertThat(passes(new PublicInternalRouteBlockFilter(true, false), path)).isFalse();
+    assertThat(passes(new PublicInternalRouteBlockFilter(false, true), path)).isFalse();
+    assertThat(passes(new PublicInternalRouteBlockFilter(true, true), path)).isTrue();
+  }
+
+  @Test
+  void opensJoinOnlyBesideTheFirstWalkBrowserConnection() {
     String join = "/api/account/auth/bootstrap/join";
     assertThat(passes(new PublicInternalRouteBlockFilter(true, false), join)).isFalse();
     assertThat(passes(new PublicInternalRouteBlockFilter(false, true), join)).isFalse();

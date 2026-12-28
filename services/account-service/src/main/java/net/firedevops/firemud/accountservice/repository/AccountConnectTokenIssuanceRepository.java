@@ -34,12 +34,11 @@ public class AccountConnectTokenIssuanceRepository {
 
   /** Retains the exact request once and returns its locked operation, new or old. */
   @Transactional(propagation = Propagation.MANDATORY)
-  public Operation claim(Lookup request) {
+  public Operation claim(Lookup request, String bootstrapHash) {
     dsl.execute(
         "INSERT INTO connect_token_issuance_operation (operation_id,account_uuid,tenant_uuid,"
-            + "connect_scope_id,request_id,request_digest_version,request_digest,status,"
-            + "response_recovery_expires_at,receipt_retain_until) VALUES (?,?,?,?,?,?,?,'PENDING',"
-            + "date_trunc('milliseconds',CURRENT_TIMESTAMP)+"
+            + "connect_scope_id,request_id,request_digest_version,request_digest,status,bootstrap_token_hash,response_recovery_expires_at,receipt_retain_until)"
+            + " VALUES (?,?,?,?,?,?,?,'PENDING',?,date_trunc('milliseconds',CURRENT_TIMESTAMP)+"
             + RECOVERY
             + ",CURRENT_TIMESTAMP+"
             + RECEIPT_RETENTION
@@ -50,24 +49,25 @@ public class AccountConnectTokenIssuanceRepository {
         request.connectScopeId(),
         request.requestId(),
         request.digestVersion(),
-        request.requestDigest());
-    return lock(request);
+        request.requestDigest(),
+        bootstrapHash);
+    return lock(request, bootstrapHash);
   }
 
   @Transactional(propagation = Propagation.MANDATORY)
-  public Operation lock(Lookup request) {
-    return findLocked(request)
+  public Operation lock(Lookup request, String bootstrapHash) {
+    return findLocked(request, bootstrapHash)
         .orElseThrow(() -> new IllegalStateException("Exact Connect operation is unavailable"));
   }
 
   /** Reads a retained operation without creating a request. Its exact digest must still match. */
   @Transactional(propagation = Propagation.MANDATORY)
-  public Optional<Operation> findLocked(Lookup request) {
+  public Optional<Operation> findLocked(Lookup request, String bootstrapHash) {
     Record row =
         dsl.fetchOne(
             "SELECT "
                 + FIELDS
-                + ",op.request_digest_version,op.request_digest"
+                + ",op.request_digest_version,op.request_digest,op.bootstrap_token_hash"
                 + " FROM connect_token_issuance_operation op WHERE op.account_uuid=? AND"
                 + " op.tenant_uuid=? AND op.connect_scope_id=? AND op.request_id=? FOR UPDATE",
             request.accountId(),
@@ -76,7 +76,8 @@ public class AccountConnectTokenIssuanceRepository {
             request.requestId());
     if (row == null) return Optional.empty();
     if (!Objects.equals(row.get("request_digest_version", Integer.class), request.digestVersion())
-        || !request.requestDigest().equals(row.get("request_digest", String.class))) {
+        || !request.requestDigest().equals(row.get("request_digest", String.class))
+        || !Objects.equals(bootstrapHash, row.get("bootstrap_token_hash", String.class))) {
       throw new net.firedevops.firemud.accountservice.service.exception.AuthenticationException(
           "IDEMPOTENCY_CONFLICT", "Connect request identity conflicts");
     }
@@ -112,6 +113,7 @@ public class AccountConnectTokenIssuanceRepository {
       Operation pending,
       UUID tokenJti,
       String tokenHash,
+      Instant acceptUntil,
       long replayAdmissionFence,
       byte[] evidence,
       Envelope envelope) {
@@ -125,11 +127,13 @@ public class AccountConnectTokenIssuanceRepository {
             envelope.binding());
     int committed =
         dsl.execute(
-            "UPDATE connect_token_issuance_operation SET status='COMMITTED',token_jti=?,"
-                + "token_hash=?,replay_admission_fence=?,issuance_evidence=? "
-                + "WHERE operation_id=? AND status='PENDING'",
+            "UPDATE connect_token_issuance_operation SET"
+                + " status='COMMITTED',token_jti=?,token_hash=?,browser_accept_until=CAST(? AS"
+                + " TIMESTAMPTZ),replay_admission_fence=?,issuance_evidence=? WHERE operation_id=?"
+                + " AND status='PENDING'",
             tokenJti,
             tokenHash,
+            acceptUntil.atOffset(java.time.ZoneOffset.UTC),
             replayAdmissionFence,
             evidence,
             pending.operationId());
@@ -163,13 +167,15 @@ public class AccountConnectTokenIssuanceRepository {
         dsl.fetchOne(
             "SELECT "
                 + FIELDS
-                + " FROM connect_token_issuance_operation op"
-                + " JOIN account_authority_issuance_fences f ON f.account_uuid=op.account_uuid"
-                + " WHERE op.token_jti=? AND op.account_uuid=? AND op.status='COMMITTED'"
-                + " AND op.response_recovery_expires_at>clock_timestamp()"
-                + " AND op.issuance_fence_capture_value=f.issuance_fence"
-                + " AND op.issuance_fence_capture_source_version=f.source_version"
-                + " FOR UPDATE OF op",
+                + " FROM connect_token_issuance_operation op JOIN account_authority_issuance_fences"
+                + " f ON f.account_uuid=op.account_uuid WHERE op.token_jti=? AND op.account_uuid=?"
+                + " AND op.status='COMMITTED' AND op.bootstrap_token_hash IS NOT NULL AND"
+                + " op.browser_accept_until>clock_timestamp() AND NOT EXISTS (SELECT 1 FROM"
+                + " browser_bootstrap_logout b WHERE b.token_hash=op.bootstrap_token_hash AND"
+                + " b.account_uuid=op.account_uuid) AND"
+                + " op.response_recovery_expires_at>clock_timestamp() AND"
+                + " op.issuance_fence_capture_value=f.issuance_fence AND"
+                + " op.issuance_fence_capture_source_version=f.source_version FOR UPDATE OF op",
             tokenJti,
             accountId);
     if (row == null) return Optional.empty();

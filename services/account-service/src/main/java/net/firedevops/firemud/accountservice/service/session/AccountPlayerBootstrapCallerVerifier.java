@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.service.session;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.ExpiredJwtException;
 import io.jsonwebtoken.JwtException;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.AccountUuidText;
@@ -36,7 +37,46 @@ public final class AccountPlayerBootstrapCallerVerifier {
   }
 
   public VerifiedCaller requireCaller(String bootstrapToken) {
-    Claims claims = requireSignedBootstrapClaims(bootstrapToken);
+    var caller = signedOwner(bootstrapToken);
+    if (!sessionService.isAccountSessionActive(caller.accountId(), bootstrapToken)
+        || accountRepository.browserLogoutStarted(
+            caller.accountUuid(), SessionServiceImpl.tokenHash(bootstrapToken))) {
+      throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Bootstrap token expired");
+    }
+    return caller;
+  }
+
+  /** Identifies the row to lock. Authorization still requires the active-session check. */
+  VerifiedCaller signedOwner(String bootstrapToken) {
+    return signedOwner(requireSignedBootstrapClaims(bootstrapToken));
+  }
+
+  /**
+   * An expired signature identifies an owner for read-only logout recovery, never authorization.
+   */
+  LogoutOwner logoutOwner(String bootstrapToken) {
+    if (bootstrapToken == null || bootstrapToken.isBlank()) {
+      throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Missing bootstrap token");
+    }
+    Claims claims;
+    boolean expired = false;
+    try {
+      claims = jwtUtil.parseToken(bootstrapToken).getPayload();
+    } catch (ExpiredJwtException expiration) {
+      // JJWT verifies the compact signature before checking exp. No other parse failure
+      // can supply identity, and these claims must never pass requireCaller.
+      claims = expiration.getClaims();
+      expired = true;
+    } catch (JwtException | IllegalArgumentException ex) {
+      throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Invalid bootstrap token");
+    }
+    requireBootstrapAudience(claims);
+    return new LogoutOwner(signedOwner(claims), expired);
+  }
+
+  record LogoutOwner(VerifiedCaller caller, boolean expired) {}
+
+  private VerifiedCaller signedOwner(Claims claims) {
     UUID subject =
         claims.get("sub") instanceof String text ? AccountUuidText.parseOrNull(text) : null;
     UUID accountUuid =
@@ -54,10 +94,7 @@ public final class AccountPlayerBootstrapCallerVerifier {
     } catch (IllegalArgumentException | IllegalStateException | DataAccessException ex) {
       throw new AuthenticationException("AUTH_UNAVAILABLE", "Account authority is unavailable", ex);
     }
-    if (!sessionService.isAccountSessionActive(accountId, bootstrapToken)) {
-      throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Bootstrap token expired");
-    }
-    return new VerifiedCaller(accountId, accountUuid);
+    return new VerifiedCaller(accountId, accountUuid, claims.getId());
   }
 
   private Claims requireSignedBootstrapClaims(String token) {
@@ -70,11 +107,15 @@ public final class AccountPlayerBootstrapCallerVerifier {
     } catch (JwtException | IllegalArgumentException ex) {
       throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Invalid bootstrap token");
     }
+    requireBootstrapAudience(claims);
+    return claims;
+  }
+
+  private static void requireBootstrapAudience(Claims claims) {
     try {
       if (!"player-bootstrap".equals(JwtClaims.requireText(claims.get("aud"), "aud"))) {
         throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Invalid bootstrap token");
       }
-      return claims;
     } catch (IllegalArgumentException ex) {
       throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Invalid bootstrap token");
     }
@@ -109,13 +150,20 @@ public final class AccountPlayerBootstrapCallerVerifier {
     private final long accountId;
     private final UUID accountUuid;
 
-    private VerifiedCaller(long accountId, UUID accountUuid) {
+    private final String jti;
+
+    private VerifiedCaller(long accountId, UUID accountUuid, String jti) {
+      this.jti = jti;
       this.accountId = accountId;
       this.accountUuid = accountUuid;
     }
 
     public long accountId() {
       return accountId;
+    }
+
+    String jti() {
+      return jti;
     }
 
     public UUID accountUuid() {
