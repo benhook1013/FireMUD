@@ -27,8 +27,7 @@ final class BootRedisAutoConfigurationFilter
     var matches = new boolean[autoConfigurationClasses.length];
     for (int i = 0; i < matches.length; i++) {
       var candidate = autoConfigurationClasses[i];
-      matches[i] =
-          bootClientConfigured || candidate == null || !candidate.equals(BOOT_REDIS);
+      matches[i] = bootClientConfigured || candidate == null || !candidate.equals(BOOT_REDIS);
     }
     return matches;
   }

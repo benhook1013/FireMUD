@@ -27,8 +27,8 @@ import org.springframework.context.annotation.Import;
 import org.springframework.core.env.SystemEnvironmentPropertySource;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
-import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
+import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.mock.env.MockEnvironment;
 
@@ -73,7 +73,12 @@ class RedisRoleAutoConfigurationTest {
           assertThat(context)
               .doesNotHaveBean("redisUpGauge")
               .doesNotHaveBean(ReactiveStringRedisTemplate.class);
-          assertThat(context.getBean(MeterRegistry.class).get("redis.up").tag("redis_role", "cache").gauge())
+          assertThat(
+                  context
+                      .getBean(MeterRegistry.class)
+                      .get("redis.up")
+                      .tag("redis_role", "cache")
+                      .gauge())
               .isNotNull();
         });
   }
@@ -84,7 +89,9 @@ class RedisRoleAutoConfigurationTest {
         .withUserConfiguration(CacheRedisConfiguration.class, NamesNoRole.class)
         .withPropertyValues("firemud.redis.cache.host=cache.invalid")
         .run(context ->
-            assertThat(context).getFailure().hasRootCauseInstanceOf(NoSuchBeanDefinitionException.class));
+            assertThat(context)
+                .getFailure()
+                .hasRootCauseInstanceOf(NoSuchBeanDefinitionException.class));
   }
 
   @Test
@@ -92,14 +99,19 @@ class RedisRoleAutoConfigurationTest {
     discoveredService
         .withPropertyValues(
             "firemud.redis.coord.host=redis.invalid", "firemud.redis.cache.host=redis.invalid")
-        .run(context -> assertThat(context).getFailure().rootCause().hasMessageContaining("are the same endpoint"));
+        .run(context ->
+            assertThat(context)
+                .getFailure()
+                .rootCause()
+                .hasMessageContaining("are the same endpoint"));
   }
 
   @Test
   void discoveredDisabledLegacyClientHasNoBootFallback() {
     discoveredService
         .withPropertyValues("firemud.redis.enabled=false")
-        .run(context -> assertThat(context).hasNotFailed().doesNotHaveBean(RedisConnectionFactory.class));
+        .run(context ->
+            assertThat(context).hasNotFailed().doesNotHaveBean(RedisConnectionFactory.class));
   }
 
   @Test
@@ -110,8 +122,10 @@ class RedisRoleAutoConfigurationTest {
           assertThat(context).hasNotFailed().hasSingleBean(RedisConnectionFactory.class);
           var factory = context.getBean(LettuceConnectionFactory.class);
           assertThat(factory.getHostName()).isEqualTo("legacy.invalid");
-          assertThat(context.getBean(StringRedisTemplate.class).getConnectionFactory()).isSameAs(factory);
-          assertThat(context.getBean(ReactiveStringRedisTemplate.class).getConnectionFactory()).isSameAs(factory);
+          assertThat(context.getBean(StringRedisTemplate.class).getConnectionFactory())
+              .isSameAs(factory);
+          assertThat(context.getBean(ReactiveStringRedisTemplate.class).getConnectionFactory())
+              .isSameAs(factory);
           assertThat(context).hasBean("redisUpGauge");
         });
   }
@@ -122,7 +136,8 @@ class RedisRoleAutoConfigurationTest {
         .withPropertyValues("firemud.redis.enabled=false", "spring.data.redis.host=gateway.invalid")
         .run(context -> {
           assertThat(context).hasNotFailed().hasSingleBean(RedisConnectionFactory.class);
-          assertThat(context.getBean(LettuceConnectionFactory.class).getHostName()).isEqualTo("gateway.invalid");
+          assertThat(context.getBean(LettuceConnectionFactory.class).getHostName())
+              .isEqualTo("gateway.invalid");
           assertThat(context).hasSingleBean(ReactiveStringRedisTemplate.class);
         });
   }
@@ -131,9 +146,14 @@ class RedisRoleAutoConfigurationTest {
   void discoveredExplicitBootClientCannotCoexistWithNamedRole() {
     discoveredService
         .withUserConfiguration(CacheRedisConfiguration.class)
-        .withPropertyValues("firemud.redis.cache.host=cache.invalid", "spring.data.redis.host=gateway.invalid")
-        .run(context -> assertThat(context).getFailure().rootCause()
-            .hasMessageContaining("Named FireMUD Redis roles cannot share a context with an ambient Redis connection factory"));
+        .withPropertyValues(
+            "firemud.redis.cache.host=cache.invalid", "spring.data.redis.host=gateway.invalid")
+        .run(context ->
+            assertThat(context)
+                .getFailure()
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(
+                    "Named FireMUD Redis roles cannot share a context with an ambient Redis connection factory"));
   }
 
   @Configuration(proxyBeanMethods = false)

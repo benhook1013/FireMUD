@@ -26,7 +26,10 @@ class RedisRoleEndpointTest {
         .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
         .withUserConfiguration(CacheRedisConfiguration.class)
         .withPropertyValues(
-            "firemud.redis.cache.url=redis://user:" + sentinel + malformedPart + "@cache.invalid:6379")
+            "firemud.redis.cache.url=redis://user:"
+                + sentinel
+                + malformedPart
+                + "@cache.invalid:6379")
         .run(context -> {
           assertThat(context).hasFailed();
           var failure = context.getStartupFailure();
