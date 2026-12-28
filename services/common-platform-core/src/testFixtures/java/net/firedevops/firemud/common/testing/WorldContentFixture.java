@@ -26,10 +26,10 @@ public final class WorldContentFixture {
     var version = initial.target().canonicalVersionId().toString();
     var config =
         """
-        {"schemaVersion":1,"baseVersionId":"%s","world":{"regions":[],"rooms":[]},
-         "entity":{"items":[],"npcs":[]},"gameLogic":{"inputs":[]},
-         "automation":{"scripts":[],"scriptPatch":{"presence":"ABSENT"}},
-         "supportedSettings":[],"content":%s}
+        {"schemaVersion":1,"baseVersionId":"%s","world":{"regions":[],"rooms":[]},\
+         "entity":{"items":[],"npcs":[]},"gameLogic":{"inputs":[]},\
+         "automation":{"scripts":[],"scriptPatch":{"presence":"ABSENT"}},\
+         "supportedSettings":[],"content":%s}\
         """
             .formatted(version, content.canonicalJson());
     var payload =
