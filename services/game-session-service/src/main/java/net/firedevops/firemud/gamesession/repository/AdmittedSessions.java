@@ -59,6 +59,7 @@ public final class AdmittedSessions implements AutoCloseable {
 
   private static final int BATCH = AccountGameplayAdmissionLeaseGrpcCodec.MAX_LINEAGES_PER_CHECK;
   private static final int CATCH_UP_GROUPS = 10;
+  private static final int FRESH_BATCHES_BEFORE_RETRY = 2;
   private final ConcurrentHashMap<UUID, Session> sessions = new ConcurrentHashMap<>();
   private final ScheduledExecutorService checker =
       Executors.newSingleThreadScheduledExecutor(
@@ -71,6 +72,7 @@ public final class AdmittedSessions implements AutoCloseable {
   private final LinkedHashSet<Session> catchUp = new LinkedHashSet<>();
   private final LinkedHashSet<Session> routine = new LinkedHashSet<>();
   private final LinkedHashSet<Session> retries = new LinkedHashSet<>();
+  private int freshBatchesWhileRetriesWait;
   private final Context.CancellableContext lifetime = Context.ROOT.withCancellation();
   private Thread watcher;
   private boolean waking;
@@ -304,17 +306,37 @@ public final class AdmittedSessions implements AutoCloseable {
 
   private record Question(Session session, long doubt) {}
 
-  private synchronized List<Question> takeBatch() {
+  private record Batch(List<Question> questions, boolean retry) {}
+
+  private synchronized Batch takeBatch(boolean retryAllowed) {
     if (!catchUp.isEmpty() && nanos.getAsLong() - groupAt >= 0) {
       for (int i = 0; i < groupSize && !catchUp.isEmpty(); i++) routine.add(catchUp.removeFirst());
       scheduleGroup(250);
     }
     var batch = new ArrayList<Question>();
+    // Allow a bounded number of fresh batches before offering a waiting retry its turn.
+    // Keep the two categories separate: one failing lineage must not sink fresh work.
+    if (retryAllowed && freshBatchesWhileRetriesWait >= FRESH_BATCHES_BEFORE_RETRY) {
+      take(retries, batch);
+      if (!batch.isEmpty()) {
+        freshBatchesWhileRetriesWait = 0;
+        return new Batch(batch, true);
+      }
+    }
     take(urgent, batch);
     take(routine, batch);
-    // Never fill a short fresh batch with retries. One failing lineage could sink both.
-    if (batch.isEmpty()) take(retries, batch);
-    return batch;
+    if (!batch.isEmpty()) {
+      freshBatchesWhileRetriesWait =
+          retries.isEmpty()
+              ? 0
+              : Math.min(FRESH_BATCHES_BEFORE_RETRY, freshBatchesWhileRetriesWait + 1);
+      return new Batch(batch, false);
+    }
+    if (retryAllowed) {
+      take(retries, batch);
+      freshBatchesWhileRetriesWait = 0;
+    }
+    return new Batch(batch, true);
   }
 
   private void take(LinkedHashSet<Session> queue, List<Question> batch) {
@@ -331,8 +353,10 @@ public final class AdmittedSessions implements AutoCloseable {
 
   /** One caller at a time, reselecting urgent work between batches. */
   private void drain() {
+    boolean retryAllowed = true;
     while (!checker.isShutdown()) {
-      var batch = takeBatch();
+      Batch selected = takeBatch(retryAllowed);
+      var batch = selected.questions();
       if (batch.isEmpty()) return;
       var lineages = batch.stream().map(q -> q.session.lineage).toList();
       long askedAt = nanos.getAsLong();
@@ -345,7 +369,10 @@ public final class AdmittedSessions implements AutoCloseable {
         synchronized (this) {
           for (var question : batch) question.session.retry = true;
         }
-        return;
+        if (!selected.retry()) return;
+        // A failed retry waits for another pass; it must not hold up the remaining fresh work.
+        retryAllowed = false;
+        continue;
       }
       for (var question : batch) accept(question, answer, askedAt);
     }
