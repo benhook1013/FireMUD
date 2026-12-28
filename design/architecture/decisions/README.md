@@ -211,6 +211,7 @@ See the [ADR review format](../../developer-workflows/adr-review-format.md) for 
 | [ADR 0187](./adr-0187-redis-time-for-late-write-refusal-only.md) | Accepted | `SF-2.2` | `GR-1.3`, `PO-4.4` | Redis time restricted to explicit pre-write refusal against a declared cutoff |
 | [ADR 0188](./adr-0188-one-kept-playtest-world-before-v1.md) | Accepted | `PO-4.4` | `SF-2.3`, `AR-1.5` | One playtest server on `develop` keeps its world through updates, and refuses an update that can't keep it |
 | [ADR 0189](./adr-0189-same-process-connect-token-consume-uncertainty.md) | Accepted | `PO-2.1` | `SF-1.3`, `AA-2.1`, `PO-2.2`, `PO-2.4` | Consume-only uncertainty refuses one browser while established replay continuity needs no quarantine |
+| [ADR 0190](./adr-0190-mutual-tls-for-internal-telnet-forwarding.md) | Accepted | `PO-2.2` | `SF-1.3`, `PO-2.1` | Mutual TLS between the public Telnet edge and TCP Proxy |
 
 Capability identifiers are defined in the [FireMUD Product Capability Taxonomy](../../product/capability-taxonomy.md).
 

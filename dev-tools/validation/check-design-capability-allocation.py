@@ -711,6 +711,9 @@ ADR_ALLOCATION_EXPECTATIONS = {
     "design/architecture/decisions/adr-0189-same-process-connect-token-consume-uncertainty.md": adr_allocation(
         "PO-2", "Accepted", "AA-2", "SF-1"
     ),
+    "design/architecture/decisions/adr-0190-mutual-tls-for-internal-telnet-forwarding.md": adr_allocation(
+        "PO-2", "Accepted", "SF-1"
+    ),
 }
 MICROSERVICE_STANDARD_CLASSIFICATIONS = {
     "README.md": "Service overview",
