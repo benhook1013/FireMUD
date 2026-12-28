@@ -4,11 +4,13 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from base64 import b64encode
 from contextlib import contextmanager, redirect_stderr
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -113,6 +115,30 @@ class MigrationTest(unittest.TestCase):
 
 SCRIPTS = {"installedScript": {"scriptSha256": "1"}}
 ROW = {(1,): {"description": "one", "checksum": 1}}
+LOGOUT_LABEL = "net.firedevops.firemud.play.browser-logout"
+LOGOUT_READER = "bootstrap-and-login-v1"
+
+
+def account_image(blobs, head, reader=LOGOUT_READER):
+    """The node's content store, including the config selected by the pinned manifest."""
+    def store(body):
+        data = json.dumps(body).encode()
+        digest = "sha256:" + sha256(data).hexdigest()
+        blobs[digest] = data
+        return digest
+
+    labels = {"net.firedevops.firemud.play.source": head}
+    if reader is not None:
+        labels[LOGOUT_LABEL] = reader
+    config = store({"config": {"Labels": labels}})
+    manifest = store({"schemaVersion": 2, "config": {"digest": config}})
+    return f"docker.io/library/firemud-playable-dev@{manifest}"
+
+
+def account_deployment(image):
+    container = {"name": layout.ACCOUNT, "image": image}
+    return {"kind": "Deployment", "metadata": {"name": layout.ACCOUNT},
+            "spec": {"replicas": 1, "template": {"spec": {"containers": [container]}}}}
 
 
 def redis_files(users):
@@ -125,6 +151,9 @@ class FakeCluster:
 
     def __init__(self, events):
         self.events = events
+        self.ctr = ["test-node", "ctr"]
+        self.blobs = {}
+        self.account = {head: account_image(self.blobs, head) for head in (OLD, NEW)}
         self.running, self.data, self.copy, self.version = True, "old data", None, OLD
         self.where, self.refuse, self.room_left = {"c1": 1}, False, True
         self.kept = None
@@ -144,6 +173,8 @@ class FakeCluster:
         return "19\n"
 
     def find(self, kind, name):
+        if kind == "deployment" and name == layout.ACCOUNT:
+            return account_deployment(self.account[self.version])
         if name == "new":
             return None
         if name == "redis-coord-tls":
@@ -164,7 +195,7 @@ class FakeCluster:
         assert not self.running and force
         self.events.append("apply old")
         assert all("uid" not in row["metadata"] and "status" not in row for row in objects)
-        (deployment,) = (row for row in objects if row["kind"] == "Deployment")
+        (deployment,) = (row for row in objects if row["metadata"]["name"] == layout.WORLD)
         assert deployment["spec"]["replicas"] == 0
         self.version = deployment["spec"]["version"]
 
@@ -220,7 +251,8 @@ class FakeTool:
 
     def images(self, head):
         return {"head": head, "local": {name: name for name in layout.SERVICES}, "driver": f"d@{head}",
-                "materializer": f"m@{head}", "workloads": {"redis-coord": "redis@1", layout.WORLD: f"w@{head}"}}
+                "materializer": f"m@{head}", "workloads": {"redis-coord": "redis@1", layout.WORLD: f"w@{head}",
+                                                         layout.ACCOUNT: self.cluster.account[head]}}
 
     def import_images(self):
         images = self.images(NEW)
@@ -237,7 +269,8 @@ class FakeTool:
         users = f"user coord_ops_ro {self.observer}\nuser gamesession_coord_app {NEW}\n"
         secrets.append({"kind": "Secret", "metadata": {"name": "redis-coord-tls"}, "immutable": True,
                         "data": redis_files(users)})
-        return [*secrets, *({"kind": kind, "metadata": {"name": name}} for kind, name in (
+        return [*secrets, account_deployment(self.cluster.account[NEW]),
+                *({"kind": kind, "metadata": {"name": name}} for kind, name in (
             ("PersistentVolume", "v"), ("Deployment", layout.WORLD), ("ConfigMap", "new")))]
 
     def maybe_miss(self, key):
@@ -285,6 +318,7 @@ class FakeTool:
 class UpdateTest(unittest.TestCase):
     def setUp(self):
         self.tool = FakeTool(private_temporary(self))
+        self.enterContext(patch.object(subprocess, "check_output", self.read_node))
         self.packaged = dict(ROW)
         self.probe = lambda *_a, **_k: self.tool.maybe_fail("play")
         for name, value in (
@@ -294,6 +328,10 @@ class UpdateTest(unittest.TestCase):
             patcher = patch.object(updates, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def read_node(self, command, *, timeout):
+        self.assertEqual(list(command[:-1]), [*self.tool.cluster.ctr, "content", "get"])
+        return self.tool.cluster.blobs[command[-1]]
 
     def head(self):
         return self.tool.journal.receipt("images")["head"]
@@ -328,7 +366,8 @@ class UpdateTest(unittest.TestCase):
         cluster = self.tool.cluster
         self.assertEqual((self.head(), cluster.version, cluster.data, cluster.copy), (NEW, NEW, "new data", None))
         self.assertEqual(self.tool.journal.state("update"), "DONE")
-        self.assertEqual(cluster.kept, {f"{name}@{head}" for name in "dmw" for head in (OLD, NEW)} | {"redis@1"})
+        self.assertEqual(cluster.kept, {f"{name}@{head}" for name in "dmw" for head in (OLD, NEW)}
+                         | {"redis@1", *cluster.account.values()})
         self.assertFalse((self.tool.folder / "update-before.json").exists())
         self.assertIn(f"update: {layout.WORLD} brings V2", self.tool.said)
         self.tool.events.clear()
@@ -413,6 +452,130 @@ class UpdateTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "disk space"):
             updates.update(self.tool, release())
         self.assertEqual(self.tool.events, [])
+
+    def test_both_images_must_enforce_browser_logout_before_the_update_stops_anything(self):
+        self.packaged[(1062, 1)] = {"description": "browser logout", "checksum": 2}
+        self.enterContext(patch.object(updates, "applied_migrations", return_value=self.packaged))
+        for head in (OLD, NEW):
+            for reader in (None, "bootstrap-only"):
+                with self.subTest(head=head, reader=reader):
+                    self.tool = FakeTool(private_temporary(self))
+                    cluster = self.tool.cluster
+                    cluster.account[head] = account_image(cluster.blobs, head, reader)
+                    self.tool.journal.finish("images", self.tool.images(OLD))
+                    self.tool.journal.finish("assignment", {})
+                    code, error = self.run_update()
+                    self.assertEqual(code, 10)
+                    self.assertIn("browser logout", error)
+                    self.assertEqual((self.tool.events, self.head(), self.tool.journal.state("update")), ([], OLD, None))
+                    self.assertFalse((self.tool.folder / "update-before.json").exists())
+
+    def test_account_runtime_stage_declares_both_logout_checks(self):
+        dockerfile = (layout.REPO / "services/account-service/Dockerfile").read_text()
+        final_stage = dockerfile.rsplit("FROM ", 1)[1].splitlines()
+        self.assertIn(f'LABEL {LOGOUT_LABEL}="{LOGOUT_READER}"', final_stage)
+
+    def test_a_substituted_config_cannot_supply_the_logout_label(self):
+        cluster = self.tool.cluster
+        image = account_image(cluster.blobs, NEW, None)
+        config = json.loads(cluster.blobs[image.split("@")[1]])["config"]["digest"]
+        good = json.loads(cluster.blobs[cluster.account[NEW].split("@")[1]])["config"]["digest"]
+        cluster.blobs[config] = cluster.blobs[good]
+        cluster.account[NEW] = image
+        with self.assertRaisesRegex(RuntimeError, "configuration differs from its digest"):
+            updates.update(self.tool, release())
+        self.assertEqual(self.tool.events, [])
+
+    def test_live_account_must_be_the_reader_the_journal_names(self):
+        self.tool.cluster.account[OLD] = self.tool.cluster.account[NEW]
+        with self.assertRaisesRegex(updates.NeedsNewWorld, "browser logout"):
+            updates.update(self.tool, release())
+        self.assertEqual(self.tool.events, [])
+
+    def test_a_label_from_another_checkout_does_not_qualify_the_new_image(self):
+        self.tool.cluster.account[NEW] = self.tool.cluster.account[OLD]
+        with self.assertRaisesRegex(updates.NeedsNewWorld, "new Account image"):
+            updates.update(self.tool, release())
+        self.assertEqual(self.tool.events, [])
+
+    def test_an_unexpected_image_after_apply_rolls_back_without_opening_the_browser(self):
+        apply = self.tool.apply_objects
+
+        def different_image(*args, **kwargs):
+            apply(*args, **kwargs)
+            self.tool.cluster.account[NEW] = self.tool.cluster.account[OLD]
+
+        self.tool.apply_objects = different_image
+        self.tool.open_browser = Mock()
+        with self.assertRaisesRegex(updates.PutBack, "deployed Account"):
+            updates.update(self.tool, release())
+        self.assertNotIn("start b on new data", self.tool.events)
+        self.tool.open_browser.assert_not_called()
+        self.assertEqual((self.tool.cluster.version, self.tool.cluster.running), (OLD, True))
+
+    def test_rollback_rechecks_the_deployed_image_before_starting_the_old_services(self):
+        cluster = self.tool.cluster
+        apply = cluster.apply
+        pin = cluster.account[OLD]
+
+        def different_image(*args, **kwargs):
+            apply(*args, **kwargs)
+            if kwargs.get("force"):
+                cluster.account[OLD] = account_image(cluster.blobs, OLD, None)
+
+        self.tool.fails = "registration"
+        with patch.object(cluster, "apply", different_image), self.assertRaisesRegex(RuntimeError, "deployed Account"):
+            updates.update(self.tool, release())
+        self.assertNotIn("start a on old data", self.tool.events)
+        self.assertFalse(cluster.running)
+        self.assertEqual(self.tool.journal.state("update"), "ATTEMPTED")
+        cluster.account[OLD] = pin
+        with self.assertRaises(updates.PutBack):
+            updates.update(self.tool, release())
+        self.assertEqual((cluster.version, cluster.running, self.tool.journal.state("update")), (OLD, True, "DONE"))
+
+    def test_interrupted_rollback_keeps_an_old_reader_away_from_logged_out_credentials(self):
+        # The stopped copy includes the logout intent in both cases. Old bootstrap checks still
+        # accept a pending Redis key, and old LOGIN can exchange a token without that key.
+        for credential in ("pending Redis deletion", "unexchanged connect token"):
+            with self.subTest(credential=credential):
+                self.tool = FakeTool(private_temporary(self))
+                cluster = self.tool.cluster
+                self.tool.journal.finish("assignment", {})
+                self.probe = Mock(side_effect=KeyboardInterrupt)
+                with self.assertRaises(KeyboardInterrupt):
+                    self.run_update()
+                # Resume an update begun by a tool that did not require logout-aware readers.
+                path = self.tool.folder / "update-before.json"
+                before = json.loads(path.read_bytes())
+                cluster.account[OLD] = account_image(cluster.blobs, OLD, None)
+                self.tool.journal.finish("images", self.tool.images(OLD))
+                for row in before["objects"]:
+                    if row["metadata"]["name"] == layout.ACCOUNT:
+                        row["spec"]["template"]["spec"]["containers"][0]["image"] = cluster.account[OLD]
+                path.write_text(json.dumps(before))
+                cluster.copy = {"logout": "pending", "redis": credential == "pending Redis deletion",
+                                "unexchanged": credential == "unexchanged connect token"}
+                self.tool.journal = state.Journal(self.tool.folder)
+                self.tool.events.clear()
+                code, error = self.run_update()
+                self.assertEqual(code, 30)
+                self.assertIn("browser logout", error)
+                self.assertEqual(self.tool.events, ["stop services", "stop data"])
+                self.assertFalse(cluster.running)
+                self.assertEqual((cluster.version, cluster.data), (NEW, "new data"))
+                self.assertIsNotNone(cluster.copy)
+                self.assertEqual(self.tool.journal.state("update"), "ATTEMPTED")
+                # An operator retrying play must hit the same barrier before browser admission.
+                client = installer.FirstWalkInstall(self.tool.folder, SimpleNamespace(service=False), out=self.tool.out)
+                client.cluster, client.registration = cluster, self.tool.registration
+                client.checkout = lambda: OLD
+                client.open_browser = Mock()
+                client.start_services = Mock()
+                with self.assertRaisesRegex(RuntimeError, "browser logout"):
+                    client.play()
+                client.start_services.assert_not_called()
+                client.open_browser.assert_not_called()
 
     def test_a_version_that_does_not_work_is_undone_with_its_data(self):
         def moved(*_args, **_kwargs):
