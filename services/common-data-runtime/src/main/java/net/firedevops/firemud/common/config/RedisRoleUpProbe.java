@@ -3,21 +3,23 @@ package net.firedevops.firemud.common.config;
 import java.time.Duration;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.DisposableBean;
-import org.springframework.beans.factory.InitializingBean;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 
 /** A role's diagnostic gauge samples its own connection, never the metrics scrape thread. */
-final class RedisRoleUpProbe implements InitializingBean, DisposableBean {
+final class RedisRoleUpProbe implements SmartLifecycle, DisposableBean {
   private static final long REFRESH_SECONDS = 5;
   private static final long FRESH_NANOS = Duration.ofSeconds(10).toNanos();
 
   private final RedisConnectionFactory factory;
   private final LongSupplier nanoTime;
   private final ScheduledExecutorService worker;
+  private @Nullable ScheduledFuture<?> task;
   private volatile @Nullable Long lastSuccess;
   private volatile boolean closed;
 
@@ -34,9 +36,28 @@ final class RedisRoleUpProbe implements InitializingBean, DisposableBean {
   }
 
   @Override
-  public void afterPropertiesSet() {
-    // Only one check can be in flight per role; a stalled check cannot pile up work.
-    worker.scheduleWithFixedDelay(this::refresh, 0, REFRESH_SECONDS, TimeUnit.SECONDS);
+  public synchronized void start() {
+    if (task == null) {
+      lastSuccess = null;
+      closed = false;
+      task = worker.scheduleWithFixedDelay(this::refresh, 0, REFRESH_SECONDS, TimeUnit.SECONDS);
+    }
+  }
+
+  @Override
+  public synchronized boolean isRunning() {
+    return task != null;
+  }
+
+  @Override
+  public synchronized void stop() {
+    closed = true;
+    // Spring stops this dependent before the factory. Waiting for destroy() would leave
+    // Lettuce.stop() waiting for the lock held by a probe stalled in getConnection().
+    if (task != null) {
+      task.cancel(true);
+      task = null;
+    }
   }
 
   void refresh() {
@@ -58,9 +79,7 @@ final class RedisRoleUpProbe implements InitializingBean, DisposableBean {
 
   @Override
   public void destroy() {
-    closed = true;
-    // Interrupt the one outstanding probe, without waiting for an unresponsive Redis
-    // transport during context shutdown. The dependent connection factory closes next.
+    stop();
     worker.shutdownNow();
   }
 }
