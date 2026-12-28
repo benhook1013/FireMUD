@@ -679,40 +679,39 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       InitialGameplayLoginOwner.Outcome owned = null;
       try {
         drainPredecessor();
-        // Usually we start durable teardown first. On revocation, let the socket close even
-        // if a command or borrower is still draining. Only retire LOGIN after it returns.
-        if (ended && !command.tryLock()) {
-          canClose.complete(null);
-          command.lock();
+        // Revocation already made beginCommand reject new work. Wait for the current
+        // command to finish, then release its lock before draining LOGIN borrowers.
+        if (ended) {
+          if (!command.tryLock()) {
+            canClose.complete(null);
+            command.lock();
+          }
+          command.unlock();
+        }
+        if (!lifetime.writeLock().tryLock()) {
+          if (ended) canClose.complete(null);
+          lifetime.writeLock().lock();
         }
         try {
-          if (!lifetime.writeLock().tryLock()) {
-            if (ended) canClose.complete(null);
-            lifetime.writeLock().lock();
-          }
-          try {
-            owned = outcome;
-            outcome = null;
-            menu = null;
-            selectedScope = null;
-            pendingBrowserJoin = null;
-            joinedFixture = null;
-            admittedFixture = null;
-            // Closing revokes this connection's authority at once. The durable owner then ends the
-            // committed admission; an unresolved attempt stays with its own recovery.
-            admitted = possiblyAdmittedTransition();
-            stopServing();
-            joinedOrdinary = null;
-            admittedOrdinary = null;
-            ordinaryAttempt = null;
-            ordinaryPlaySelector = null;
-            fixtureAttempt.set(null);
-            fixtureAttemptMayHaveEffects = false;
-          } finally {
-            lifetime.writeLock().unlock();
-          }
+          owned = outcome;
+          outcome = null;
+          menu = null;
+          selectedScope = null;
+          pendingBrowserJoin = null;
+          joinedFixture = null;
+          admittedFixture = null;
+          // Closing revokes this connection's authority at once. The durable owner then ends the
+          // committed admission; an unresolved attempt stays with its own recovery.
+          admitted = possiblyAdmittedTransition();
+          stopServing();
+          joinedOrdinary = null;
+          admittedOrdinary = null;
+          ordinaryAttempt = null;
+          ordinaryPlaySelector = null;
+          fixtureAttempt.set(null);
+          fixtureAttemptMayHaveEffects = false;
         } finally {
-          if (ended) command.unlock();
+          lifetime.writeLock().unlock();
         }
       } finally {
         try {
