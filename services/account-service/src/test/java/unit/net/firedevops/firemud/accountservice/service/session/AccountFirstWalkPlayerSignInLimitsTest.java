@@ -50,7 +50,8 @@ final class AccountFirstWalkPlayerSignInLimitsTest {
     assertThat(operator.maximumMemoryBytes()).isEqualTo(64L * 1024 * 1024);
     for (var player :
         java.util.List.of(
-            AccountFirstWalkCredentialAbuse.PLAYERS, AccountFirstWalkCredentialAbuse.SHARED_ENTRY)) {
+            AccountFirstWalkCredentialAbuse.PLAYERS,
+            AccountFirstWalkCredentialAbuse.SHARED_ENTRY)) {
       assertThat(player.maximumActiveSubjects()).isEqualTo(13_107);
       assertThat(player.maximumMemoryBytes()).isEqualTo(operator.maximumMemoryBytes());
       assertThat(player.maximumBucketMemoryBytes()).isEqualTo(operator.maximumBucketMemoryBytes());
