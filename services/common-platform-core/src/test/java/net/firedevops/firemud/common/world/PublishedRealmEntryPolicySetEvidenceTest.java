@@ -24,6 +24,8 @@ import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvi
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalReadEvidence.ReadRequest;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalReadEvidence.ReadResult;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalReadEvidence.Status;
+import net.firedevops.firemud.common.gamedesign.PublishedRealmPolicySource;
+import net.firedevops.firemud.common.gamedesign.RealmPolicySource;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.publication.AccountPublicationAuthorizationBinding;
 import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionBinding;
@@ -135,6 +137,26 @@ public class PublishedRealmEntryPolicySetEvidenceTest {
               .isInstanceOf(IllegalArgumentException.class)
               .hasMessageContaining("helpTopicsDigest");
         });
+  }
+
+  @Test
+  void publishedSourceKeepsItsPoliciesAndCanonicalBytesAfterCallerMutation() throws Exception {
+    var fixture = fixture(false);
+    var row = fixture.policies().getFirst();
+    var policy =
+        new RealmPolicySource.Policy(
+            row.sourceCommitId(), row.sourceRevisionId(), row.logicalRevisionId(), row.policy());
+    var input = new ArrayList<>(List.of(policy));
+    var source =
+        new PublishedRealmPolicySource(
+            fixture.sourceBinding().digest(), fixture.set().sourceEpoch(), input);
+    byte[] captured = source.canonicalBytes();
+
+    input.clear();
+    assertThat(source.policies()).containsExactly(policy);
+    assertThatThrownBy(() -> source.policies().clear())
+        .isInstanceOf(UnsupportedOperationException.class);
+    assertThat(source.canonicalBytes()).isEqualTo(captured);
   }
 
   @Test
