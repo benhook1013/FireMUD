@@ -95,7 +95,7 @@ Game Session's target dual-role wiring is explicit: `gamesession_coord_app` uses
 
 ## Configuration and Redis Role Selection
 
-**Role-specific configuration:** Coordination clients and ops tools read connection settings from `FIREMUD_REDIS_COORD_HOST` / `FIREMUD_REDIS_COORD_PORT` (or an equivalent `FIREMUD_REDIS_COORD_URL`), which identify the **Coordination Redis** deployment. Cache/rate-limit clients and tools read from `FIREMUD_REDIS_CACHE_HOST` / `FIREMUD_REDIS_CACHE_PORT` (or `FIREMUD_REDIS_CACHE_URL`), which identify the **Cache/Rate-Limit Redis** deployment.
+**Role-specific configuration:** Shared application Coordination clients read connection settings from `FIREMUD_REDIS_COORD_HOST` / `FIREMUD_REDIS_COORD_PORT` (or an equivalent `FIREMUD_REDIS_COORD_URL`), which identify the **Coordination Redis** deployment. Shared application Cache/rate-limit clients read from `FIREMUD_REDIS_CACHE_HOST` / `FIREMUD_REDIS_CACHE_PORT` (or `FIREMUD_REDIS_CACHE_URL`), which identify the **Cache/Rate-Limit Redis** deployment. Support for these settings in ops tools is target state; the current installed-smoke Coordination and Cache observations explicitly select `redis-coord` and `redis-cache` pods respectively, and are not redirected by these variables.
 
 Services get these connections from the [role clients](./system-architecture-redis-usage-and-profiles.md#redis-role-clients). Gateway's `spring.data.redis` configuration is the separately documented Cache-bound exception. The ADR 0176 shared foundation, owner-local descriptor contributions, and repository aggregation remain unimplemented, and ops tools have no shared role helpers yet. The following names are planned examples for those tools, not an available API:
 
