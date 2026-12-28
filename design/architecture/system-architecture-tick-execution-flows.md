@@ -8,7 +8,7 @@ For the canonical, detailed design, see `design/architecture/system-architecture
 
 ## Implementation Notes
 
-The proposed [regional command contract](./system-architecture-ticks.md#proposed-regional-command-contract) uses PostgreSQL selection, seal and finish; its detailed rules remain pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md) and do not establish current activation. The Redis staging and cleanup phases on this page concern only the executor that writes Redis pending entries.
+The proposed [regional command contract](./system-architecture-ticks.md#proposed-regional-command-contract) uses PostgreSQL selection, seal and finish; its detailed rules remain pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md) and do not establish current activation. The Redis queue ingress, volatile acceptance and loss-reconciliation rules, staging and cleanup phases on this page concern only the Redis staging executor. For regional ingress, the pending [saving a group contract](./system-architecture-ticks.md#saving-a-group) owns the durable PostgreSQL command queue; these Redis-specific rules do not establish a second queue or an activation requirement.
 
 This document describes the target execution model. The current live runtime is narrower:
 
@@ -45,7 +45,7 @@ Within a region’s tick, root actor commands and their effects proceed through 
 
 1. **Enqueue**
    - Game Session accepts commands from Telnet and WebSocket clients, AI, or automation.
-   - Work-bearing commands are enqueued into per-entity (or occasionally per-region) queues such as `tick:{tenantRegionTag}:queue:<entityId>`.
+   - For the Redis staging executor, work-bearing commands are enqueued into per-entity (or occasionally per-region) Redis queues such as `tick:{tenantRegionTag}:queue:<entityId>`.
    - If admission resolves to no gameplay effects, the same durable command-status transaction records the canonical terminal outcome (`ingressStatus=TERMINAL`, `executionOutcome=APPLIED`, and `gameplayResult=SUCCESS` under [ADR 0053](./decisions/adr-0053-command-atomicity-by-invariant-class.md) and [ADR 0016](./decisions/adr-0016-canonical-gameplay-command-status-lifecycle.md)). This status-only write allocates no root `EffectId`, creates no effect ledger row or `tick_batch`, advances no tick-domain state, and does not enqueue the command; an accepted no-effect command therefore cannot remain `ENQUEUED`, and retries return its stored terminal outcome. Command-plan ordinal and ID-generation/allocation mechanics are defined by accepted [ADR 0183](./decisions/adr-0183-deterministic-effect-id-allocation-and-replay-binding.md); implementation and proof remain incomplete.
 2. **Target Resolution (read-only)**
    - During the tick, the executor resolves targets from the pinned snapshot for that `<tenantId, gameInstanceId, regionId>`:
@@ -80,7 +80,7 @@ Every phase must use its phase-specific durable identity so replays after failur
 
 ### Command Ingress Acknowledgement Contract (Required)
 
-Because enqueueing uses reset-tolerant Redis coordination queues, command acceptance must distinguish between **ingress receipt** and **durable gameplay outcome**:
+Because the Redis staging executor uses reset-tolerant Redis coordination queues, command acceptance must distinguish between **ingress receipt** and **durable gameplay outcome**:
 
 - Every accepted command has a stable `commandId` before the first backend retry boundary and returns it to the caller. A capable client may generate it; for line-oriented or Telnet sessions, the first trusted Game Session/session-front-end ingress assigns and retains it before forwarding or retrying. Human players do not type or manage this identity.
 - For any path that must assign a stable root `EffectId` at admission, the normal target contract assigns it before acknowledgement; assignment failure before acknowledgement is rejected. The `ACCEPTED_VOLATILE` rule that follows is exceptional recovery for an acknowledgement that was already issued and never authorizes late `EffectId` assignment: such a command may use `LOST_BEFORE_STAGING` only while it remains `RECEIVED`/`ENQUEUED` with no surviving `tickBatchId`; batch-bound or inconclusive work remains non-terminal/reconciliation-required.
@@ -95,7 +95,7 @@ Because enqueueing uses reset-tolerant Redis coordination queues, command accept
 
 #### Command Outcome Convergence (Required)
 
-Ingress deduplication is not sufficient on its own: every accepted command must also converge to a terminal command outcome, even when the underlying Redis queue entry is lost before staging.
+For the Redis staging executor, ingress deduplication is not sufficient on its own: every accepted command must also converge to a terminal command outcome, even when the underlying Redis queue entry is lost before staging. The proposed regional executor instead retains saved work under the pending regional contract; loss of an optional Redis wake-up hint is not loss of a command.
 
 - Minimum command lifecycle:
   - `RECEIVED` – durable dedupe record exists.
