@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.service.session;
 
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
@@ -24,6 +25,7 @@ import net.firedevops.firemud.accountservice.service.exception.AuthenticationExc
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCredentialRequestDigestKeySource.CredentialDigestKey;
 import net.firedevops.firemud.common.EmailCanonicalization;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
+import org.jooq.exception.DataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -116,7 +118,8 @@ public final class AccountGameplayCanonicalLoginOwner {
                 request,
                 normalizedEmail,
                 verifiedGameSessionWorkload,
-                credentialVerifier.checksPassword() ? REPLAY_ONLY : credentialVerifier);
+                credentialVerifier.checksPassword() ? REPLAY_ONLY : credentialVerifier,
+                false);
     UUID accountId = preparation.accountId();
     if (accountId == null) throw unavailable();
 
@@ -145,7 +148,7 @@ public final class AccountGameplayCanonicalLoginOwner {
           () -> {
             entered.set(true);
             return prepareInTransaction(
-                request, normalizedEmail, callerWorkload, credentialVerifier);
+                request, normalizedEmail, callerWorkload, credentialVerifier, true);
           });
     } catch (AuthenticationException refusal) {
       if (entered.get()
@@ -173,15 +176,34 @@ public final class AccountGameplayCanonicalLoginOwner {
       CanonicalGameplayLoginRequest request,
       String normalizedEmail,
       String callerWorkload,
-      CredentialVerifier credentialVerifier) {
-    LoginPreparation preparation =
-        accountTransaction.execute(status ->
-            prepareOrReplay(request, normalizedEmail, callerWorkload, credentialVerifier));
+      CredentialVerifier credentialVerifier,
+      boolean holdsSignInPermit) {
+    LoginPreparation preparation;
+    try {
+      preparation =
+          accountTransaction.execute(status -> {
+            if (holdsSignInPermit) accounts.limitGameplayLoginPreparationLockWait();
+            return prepareOrReplay(request, normalizedEmail, callerWorkload, credentialVerifier);
+          });
+    } catch (DataAccessException | org.springframework.dao.DataAccessException failure) {
+      // The SQL transaction has already rolled back. Contention is not an invalid credential,
+      // and an entered callback must never fall back to a fresh verification or a replay.
+      if (holdsSignInPermit && isLockNotAvailable(failure)) {
+        throw new AuthenticationException(
+            AuthenticationErrorCodes.RETRY_LATER, "Authentication must be retried later");
+      }
+      throw failure;
+    }
     if (preparation == null) throw unavailable();
     if (preparation.authenticationFailure() != null) {
       throw preparation.authenticationFailure();
     }
     return preparation;
+  }
+
+  private static boolean isLockNotAvailable(RuntimeException failure) {
+    if (failure instanceof DataAccessException jooq) return "55P03".equals(jooq.sqlState());
+    return failure.getCause() instanceof SQLException sql && "55P03".equals(sql.getSQLState());
   }
 
   private LoginPreparation prepareOrReplay(

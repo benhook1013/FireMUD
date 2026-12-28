@@ -2,6 +2,9 @@ package net.firedevops.firemud.accountservice.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -20,6 +23,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -194,10 +199,9 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
         };
     Deadline operationDeadline = Deadline.after(2, TimeUnit.SECONDS, ticker);
     DSLContext dsl = mock();
-    try (var scheduler = Executors.newSingleThreadScheduledExecutor();
-        var caller =
-            Context.current()
-                .withDeadline(Deadline.after(10, TimeUnit.SECONDS, ticker), scheduler)) {
+    var scheduler = controlledDeadlineScheduler();
+    try (var caller =
+        Context.current().withDeadline(Deadline.after(10, TimeUnit.SECONDS, ticker), scheduler)) {
       caller.run(() -> {
         AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(dsl, operationDeadline);
         now.set(TimeUnit.MILLISECONDS.toNanos(1_500));
@@ -227,10 +231,9 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
         };
     Deadline operationDeadline = Deadline.after(2, TimeUnit.SECONDS, ticker);
     DSLContext dsl = mock();
-    try (var scheduler = Executors.newSingleThreadScheduledExecutor();
-        var caller =
-            Context.current()
-                .withDeadline(Deadline.after(1, TimeUnit.SECONDS, ticker), scheduler)) {
+    var scheduler = controlledDeadlineScheduler();
+    try (var caller =
+        Context.current().withDeadline(Deadline.after(1, TimeUnit.SECONDS, ticker), scheduler)) {
       caller.run(() -> {
         AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(dsl, operationDeadline);
         now.set(TimeUnit.MILLISECONDS.toNanos(750));
@@ -246,6 +249,16 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
     verify(dsl).fetch(AccountOriginalNewBoundGameplayCredentialOwner.LINEAGE_TIMEOUT_SQL, 1000L);
     verify(dsl).fetch(AccountOriginalNewBoundGameplayCredentialOwner.LINEAGE_TIMEOUT_SQL, 250L);
     verifyNoMoreInteractions(dsl);
+  }
+
+  // gRPC schedules cancellation on the supplied scheduler using a delay sampled from the ticker.
+  // A real executor would expire a caller while this test's controlled ticker is still unchanged.
+  private static ScheduledExecutorService controlledDeadlineScheduler() {
+    var scheduler = mock(ScheduledExecutorService.class);
+    doReturn(mock(ScheduledFuture.class))
+        .when(scheduler)
+        .schedule(any(Runnable.class), anyLong(), any());
+    return scheduler;
   }
 
   @Test
