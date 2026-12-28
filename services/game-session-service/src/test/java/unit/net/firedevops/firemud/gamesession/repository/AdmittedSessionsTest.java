@@ -423,6 +423,43 @@ final class AdmittedSessionsTest {
   }
 
   @Test
+  void waitingRetryGetsATurnBetweenSeparateFreshBatches() {
+    checkRetryTurn(false);
+  }
+
+  @Test
+  void failedRetryDoesNotSuspendRemainingFreshBatches() {
+    checkRetryTurn(true);
+  }
+
+  private void checkRetryTurn(boolean failRetry) {
+    var retry = new Player();
+    answer =
+        lineages -> {
+          throw new IllegalStateException("Controlled first check failure");
+        };
+    sessions.recheck();
+    assertThat(asked).containsExactly(List.of(retry.lineage));
+    asked.clear();
+
+    var fresh = new ArrayList<Player>();
+    for (int i = 0; i < 1_001; i++) fresh.add(new Player());
+    answer =
+        lineages -> {
+          if (failRetry && lineages.contains(retry.lineage)) {
+            throw new IllegalStateException("Controlled retry failure");
+          }
+          return new LineageCheck(new HashSet<>(lineages), Set.of());
+        };
+    sessions.recheck();
+
+    assertThat(asked).extracting(List::size).containsExactly(500, 500, 1, 1);
+    assertThat(asked.get(2)).containsExactly(retry.lineage);
+    assertThat(asked.stream().filter(batch -> !batch.contains(retry.lineage)).flatMap(List::stream))
+        .containsExactlyInAnyOrderElementsOf(fresh.stream().map(player -> player.lineage).toList());
+  }
+
+  @Test
   void repeatedFailureOfOnePeriodicBatchLeavesOtherChecksAndNoticesProgressing() {
     var players = new ArrayList<Player>();
     for (int i = 0; i < 502; i++) players.add(new Player());

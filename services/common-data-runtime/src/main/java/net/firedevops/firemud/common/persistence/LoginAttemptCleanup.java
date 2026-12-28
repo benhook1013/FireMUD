@@ -19,6 +19,7 @@ public final class LoginAttemptCleanup {
   private static final Logger LOG = LoggerFactory.getLogger(LoginAttemptCleanup.class);
   private final AtomicBoolean running = new AtomicBoolean();
   private final AtomicLong oldestSeconds = new AtomicLong();
+  private final AtomicBoolean lastSweepSucceeded = new AtomicBoolean();
   private final Counter deleted;
   private final Sweep sweep;
   private final String service;
@@ -34,6 +35,14 @@ public final class LoginAttemptCleanup {
             .register(registry);
     Gauge.builder(service + ".login.cleanup.oldest.seconds", oldestSeconds, AtomicLong::doubleValue)
         .description("Age of the oldest finished LOGIN row remaining, including holds")
+        .register(registry);
+    Gauge.builder(
+            service + ".login.cleanup.last.sweep.success",
+            lastSweepSucceeded,
+            success -> success.get() ? 1.0 : 0.0)
+        .description(
+            "1 after the latest completed LOGIN cleanup page succeeded; 0 before success or after"
+                + " failure")
         .register(registry);
   }
 
@@ -58,11 +67,17 @@ public final class LoginAttemptCleanup {
   }
 
   public synchronized void runPage() {
-    Page page = sweep.run(afterTime, afterRequest);
-    deleted.increment(page.deleted());
-    oldestSeconds.set(page.oldestSeconds());
-    afterTime = page.nextTime();
-    afterRequest = page.nextRequest();
+    try {
+      Page page = sweep.run(afterTime, afterRequest);
+      deleted.increment(page.deleted());
+      oldestSeconds.set(page.oldestSeconds());
+      afterTime = page.nextTime();
+      afterRequest = page.nextRequest();
+      lastSweepSucceeded.set(true);
+    } catch (RuntimeException unavailable) {
+      lastSweepSucceeded.set(false);
+      throw unavailable;
+    }
   }
 
   @FunctionalInterface
