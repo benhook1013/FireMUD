@@ -2393,14 +2393,7 @@ class AccountApplicationIntegrationTest {
         }
         // The lock holder is still open. Both routes can use the shared permits on unrelated
         // accounts.
-        var freeLogin =
-            HTTP_CLIENT.sendAsync(
-                webSignInRequest(unrelatedLogin, false), HttpResponse.BodyHandlers.ofString());
-        var freeBootstrap =
-            HTTP_CLIENT.sendAsync(
-                webSignInRequest(unrelatedBootstrap, true), HttpResponse.BodyHandlers.ofString());
-        assertThat(freeLogin.get(8, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
-        assertThat(freeBootstrap.get(8, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+        assertConcurrentWebSignInPermits(unrelatedLogin, unrelatedBootstrap);
       } finally {
         holder.rollback();
       }
@@ -2564,14 +2557,7 @@ class AccountApplicationIntegrationTest {
         assertThat(registrationHolder.isDone()).isFalse();
         // Both permits are available even though neither conflicting transaction has released its
         // lock.
-        var login =
-            HTTP_CLIENT.sendAsync(
-                webSignInRequest(freeLogin, false), HttpResponse.BodyHandlers.ofString());
-        var bootstrap =
-            HTTP_CLIENT.sendAsync(
-                webSignInRequest(freeBootstrap, true), HttpResponse.BodyHandlers.ofString());
-        assertThat(login.get(8, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
-        assertThat(bootstrap.get(8, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+        assertConcurrentWebSignInPermits(freeLogin, freeBootstrap);
         assertThat(
                 dsl.fetchSingle("SELECT count(*) FROM password_reset_token WHERE token=?", token)
                     .get(0, Long.class))
@@ -2591,6 +2577,38 @@ class AccountApplicationIntegrationTest {
                 .send(webSignInRequest(reset, false), HttpResponse.BodyHandlers.ofString())
                 .statusCode())
         .isEqualTo(200);
+  }
+
+  private void assertConcurrentWebSignInPermits(String loginName, String bootstrapName)
+      throws Exception {
+    // The lookup happens inside the real admitted HTTP password work. Keep each unrelated request
+    // there until the other has entered too: one leaked permit cannot pass by serving them
+    // serially.
+    var admitted = new CountDownLatch(2);
+    for (String name : List.of(loginName, bootstrapName)) {
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                var account = invocation.callRealMethod();
+                admitted.countDown();
+                if (!admitted.await(5, TimeUnit.SECONDS)) {
+                  throw new IllegalStateException("Both web sign-ins must hold password permits");
+                }
+                return account;
+              })
+          .when(accountRepository)
+          .findByUsername(name);
+    }
+    var login =
+        HTTP_CLIENT.sendAsync(
+            webSignInRequest(loginName, false), HttpResponse.BodyHandlers.ofString());
+    var bootstrap =
+        HTTP_CLIENT.sendAsync(
+            webSignInRequest(bootstrapName, true), HttpResponse.BodyHandlers.ofString());
+    var responses = List.of(login.get(8, TimeUnit.SECONDS), bootstrap.get(8, TimeUnit.SECONDS));
+    assertThat(admitted.getCount()).as("both web sign-ins entered admitted work").isZero();
+    for (var response : responses) {
+      assertThat(response.statusCode()).isEqualTo(200);
+    }
   }
 
   private void assertWebPasswordWorkWaitsForOwner(
