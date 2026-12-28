@@ -315,14 +315,15 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
 
     // A late READ cannot shorten a newer renewal. An uncertain call never adds time.
     private synchronized boolean proved(long started, long remaining) {
-      if (retired || remaining == 0 || (proven && expired())) {
+      long conservativeLifetime = RegionalLeaseValidity.conservativeNanos(remaining);
+      if (retired || conservativeLifetime == 0 || (proven && expired())) {
         retire();
         return false;
       }
       if (!proven || started - lastProof >= 0) {
         proven = true;
         lastProof = started;
-        validUntil = started + TimeUnit.MILLISECONDS.toNanos(remaining);
+        validUntil = started + conservativeLifetime;
       }
       if (expired()) retire();
       return !retired;

@@ -164,7 +164,7 @@ class RegionSchedulerTest {
     when(lease.renew()).thenReturn(true);
     try (var scheduler = clock(cadence)) {
       scheduler.reconcile(List.of(target(REGION, cadence)));
-      pulseUntil(scheduler, () -> !ticks.isEmpty());
+      pulseUntil(scheduler, () -> !ticks.isEmpty() && !scheduler.selecting());
       pulseUntil(
           scheduler,
           () -> {
@@ -173,6 +173,7 @@ class RegionSchedulerTest {
                 Math.min(t + TimeUnit.MILLISECONDS.toNanos(4), TimeUnit.MILLISECONDS.toNanos(90)));
             return false;
           });
+      pulseUntil(scheduler, () -> !scheduler.selecting());
       time.set(TimeUnit.MILLISECONDS.toNanos(cadence - 1));
       scheduler.pulse();
       assertThat(ticks).containsExactly(0L, 0L);
