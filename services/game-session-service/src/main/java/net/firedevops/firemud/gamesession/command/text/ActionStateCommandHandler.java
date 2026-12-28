@@ -4,6 +4,7 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.function.Supplier;
 import net.firedevops.firemud.entitymanagement.v1.ApplyActorConditionResponse;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
@@ -29,7 +30,7 @@ public class ActionStateCommandHandler {
   }
 
   public ActionStateCommandHandlingResult handle(
-      SessionContext context, TextCommand command, String effectId, Instant dispatchedAt) {
+      SessionContext context, TextCommand command, String effectId, Supplier<Instant> dispatch) {
     if (context == null || !context.hasGameplayIdentity()) {
       return failure("NOT_PLAYING", "You are not in the game.");
     }
@@ -42,7 +43,7 @@ public class ActionStateCommandHandler {
         BLOCK_DURATION,
         BLOCK_EFFECT_PAYLOAD,
         effectId,
-        dispatchedAt,
+        dispatch.get(),
         "You brace for the next blow.");
   }
 
