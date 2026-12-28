@@ -100,8 +100,17 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     return player.receive(
         command,
         locale,
-        result -> offerRegional(socket, connection, player, () -> output.write(result)),
-        () -> offerRegional(socket, connection, player, reportWait));
+        (RegionPlayerCommands.QueuedAnswer)
+            prepare ->
+                offerRegional(
+                    socket,
+                    connection,
+                    player,
+                    () -> {
+                      var response = prepare.get();
+                      return () -> output.write(response.atWrite());
+                    }),
+        () -> offerRegional(socket, connection, player, () -> reportWait));
   }
 
   /** Progress and results go only to the original live socket, including at write time. */
@@ -109,9 +118,11 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       WebSocketSession socket,
       Connection connection,
       RegionPlayerCommands player,
-      BooleanSupplier write) {
+      Supplier<BooleanSupplier> prepare) {
     if (connection.player != player || !connection.isCurrent() || !player.served()) return false;
     return connection.output.offer(() -> {
+      if (connection.player != player || !connection.isCurrent() || !player.served()) return false;
+      var write = prepare.get();
       synchronized (socket) {
         return connection.player == player
             && connection.isCurrent()
