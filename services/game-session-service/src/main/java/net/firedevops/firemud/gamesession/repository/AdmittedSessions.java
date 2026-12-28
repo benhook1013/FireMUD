@@ -34,9 +34,10 @@ import org.springframework.scheduling.annotation.Scheduled;
 /**
  * The admissions this process serves, and how recently Account confirmed each of them.
  *
- * <p>A command looks its session up here, in memory. Account is asked in the background, many
- * sessions in one call. A session that Account ended, or has not confirmed for {@link
- * #UNCONFIRMED_LIMIT}, stops being served and is torn down.
+ * <p>Background Account rechecks, many sessions in one call, govern local serving and teardown. A
+ * session that Account ended, or has not confirmed for {@link #UNCONFIRMED_LIMIT}, stops being
+ * served and is torn down. Command authorization does not yet use this in-memory lookup; {@link
+ * OrdinaryGameplayAdmissionOwner} still requires the exact active Account lineage on each use.
  *
  * <p>Account compares each lineage with the generations it was granted on, which only rise. So a
  * ban that was lifted again before the check still ends the sessions from before it.

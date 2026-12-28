@@ -206,6 +206,23 @@ class InitialGameplayLoginCoordinationJournalRepositoryTest {
     verify(fixture.dsl, never()).execute(anyString(), any(Object[].class));
   }
 
+  @Test
+  void localSweepLockBudgetIsNonzeroBoundedAndDoesNotChangeOrdinaryJournal() {
+    RowFixture fixture = new RowFixture();
+    fixture.columns.put("abandoned", true);
+    writableTransaction();
+
+    fixture.journal.withLocalLockBudget(() -> 125).abandon(ORIGINAL);
+    fixture.journal.withLocalLockBudget(() -> 0).abandon(ORIGINAL);
+    fixture.journal.withLocalLockBudget(() -> 5000).abandon(ORIGINAL);
+    fixture.journal.abandon(ORIGINAL);
+
+    verify(fixture.dsl).fetch("SELECT set_config('lock_timeout', ?, true)", "125ms");
+    verify(fixture.dsl).fetch("SELECT set_config('lock_timeout', ?, true)", "1ms");
+    verify(fixture.dsl).fetch("SELECT set_config('lock_timeout', ?, true)", "1000ms");
+    verify(fixture.dsl).execute("SET LOCAL lock_timeout = '5s'");
+  }
+
   private static void writableTransaction() {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
