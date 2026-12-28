@@ -50,10 +50,26 @@ restore_closed_compose_postgres() {
       echo "FIREMUD_POSTGRES_DB must be a database name, not a connection string; nothing was changed" >&2
       return 1 ;;
   esac
-  close_compose_postgres </dev/null
-  compose_postgres_database "$database" "$@"
-  open_compose_postgres </dev/null
+  with_closed_compose_postgres compose_postgres_database "$database" "$@"
 }
+
+# One host-wide lock, independent of the selected database, Compose project or
+# checkout. Keep the directory (and therefore its inode) across invocations.
+# The subshell keeps the descriptor until closure, load and reopen are finished.
+with_closed_compose_postgres() (
+  local lock_dir=/tmp/firemud-compose-postgres-restore.lock lock_fd
+  if ! command -v flock >/dev/null 2>&1 \
+    || ! (umask 022 && mkdir -p "$lock_dir") \
+    || [[ -L "$lock_dir" ]] \
+    || ! exec {lock_fd}<"$lock_dir" \
+    || ! flock -x "$lock_fd"; then
+    echo "Could not acquire the local Compose PostgreSQL restore lock; nothing was changed by the restore" >&2
+    return 1
+  fi
+  close_compose_postgres </dev/null || return
+  "$@" || return
+  open_compose_postgres </dev/null
+)
 
 wait_for_compose_postgres() {
   local attempt
@@ -70,13 +86,13 @@ wait_for_compose_postgres() {
 # Restarts the server without network connections. An interrupted restore leaves it like that; run the
 # restore again. A Compose client that starts it meanwhile gets the same closed server.
 close_compose_postgres() {
-  docker compose "${COMPOSE_FILES[@]}" up -d --no-deps postgres >/dev/null
-  wait_for_compose_postgres
-  compose_postgres psql -Xqc "ALTER SYSTEM SET listen_addresses = ''" -v ON_ERROR_STOP=1 </dev/null
-  docker compose "${COMPOSE_FILES[@]}" restart postgres >/dev/null
-  wait_for_compose_postgres
+  docker compose "${COMPOSE_FILES[@]}" up -d --no-deps postgres >/dev/null || return
+  wait_for_compose_postgres || return
+  compose_postgres psql -Xqc "ALTER SYSTEM SET listen_addresses = ''" -v ON_ERROR_STOP=1 </dev/null || return
+  docker compose "${COMPOSE_FILES[@]}" restart postgres >/dev/null || return
+  wait_for_compose_postgres || return
   local addresses
-  addresses="$(compose_postgres psql -XAtqc "SELECT 'closed' WHERE current_setting('listen_addresses') = ''" </dev/null)"
+  addresses="$(compose_postgres psql -XAtqc "SELECT 'closed' WHERE current_setting('listen_addresses') = ''" </dev/null)" || return
   if [[ "$addresses" != "closed" ]]; then
     echo "PostgreSQL still takes network connections, so nothing was restored" >&2
     return 1

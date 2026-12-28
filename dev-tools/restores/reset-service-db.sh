@@ -316,24 +316,24 @@ if ! docker compose "${COMPOSE_FILES[@]}" exec -T postgres pg_isready \
   exit 1
 fi
 
-if [[ "$SERVICE" == "account-service" ]]; then
-  close_compose_postgres
-fi
-
 SQL="CREATE SCHEMA IF NOT EXISTS $(quote_identifier "$SERVICE_SCHEMA_NAME_VALUE");"
 SQL+=$'\n'"DROP TABLE IF EXISTS $(quote_identifier "$QUALIFIED_HISTORY_TABLE") CASCADE;"
 for table in "${QUALIFIED_OWNED_TABLES[@]}"; do
   SQL+=$'\n'"DROP TABLE IF EXISTS $(quote_identifier "$table") CASCADE;"
 done
 
-docker compose "${COMPOSE_FILES[@]}" exec -T postgres psql \
-  -U "$FIREMUD_POSTGRES_USER" \
-  -d "$FIREMUD_POSTGRES_DB" \
-  -v ON_ERROR_STOP=1 \
-  -c "$SQL" >/dev/null
+reset_owned_tables() {
+  docker compose "${COMPOSE_FILES[@]}" exec -T postgres psql \
+    -U "$FIREMUD_POSTGRES_USER" \
+    -d "$FIREMUD_POSTGRES_DB" \
+    -v ON_ERROR_STOP=1 \
+    -c "$SQL" >/dev/null
+}
 
 if [[ "$SERVICE" == "account-service" ]]; then
-  open_compose_postgres
+  with_closed_compose_postgres reset_owned_tables
+else
+  reset_owned_tables
 fi
 
 "$GRADLEW" --no-configuration-cache ":$PROJECT:flywayMigrate"

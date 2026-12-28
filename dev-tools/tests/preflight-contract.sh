@@ -253,13 +253,13 @@ pathlib.Path(os.environ["PSQL_ARGS_CAPTURE"]).write_text(json.dumps(sys.argv[1:]
 ''',
     encoding="utf-8",
 )
-# The restore runs its client in the Compose container: sh -ec <script> sh <client> <arguments...>
+# Exercise the real shell argument handling: sh -ec <script> sh <database> <client> <arguments...>
 (fake_bin / "docker").write_text(
     """#!/usr/bin/env bash
 while [[ $# -gt 0 && "$1" != "exec" ]]; do shift; done
 [[ $# -gt 0 ]] || exit 0
-shift 7
-exec "$@"
+shift 3
+POSTGRES_USER=compose_user POSTGRES_DB=compose_default exec "$@"
 """,
     encoding="utf-8",
 )
@@ -329,9 +329,10 @@ for script in (restore_script, verify_script):
         if capture.read_bytes() != b"-- selected valid hosted artifact\n":
             raise SystemExit(f"{script} streamed unexpected artifact bytes")
         psql_args = json.loads((tmp / "restore-latest-db-psql-args.json").read_text(encoding="utf-8"))
-        if ["-X", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-"] != psql_args[:6]:
+        if ["-U", "compose_user", "-d", "firemud", "-X", "-v", "ON_ERROR_STOP=1",
+            "--single-transaction", "-f", "-"] != psql_args[:10]:
             raise SystemExit(
-                f"{script} did not enable fail-closed transactional psql restore: {psql_args!r}"
+                f"{script} did not select the requested database and enable fail-closed transactional psql restore: {psql_args!r}"
             )
     elif "firemud_20260824120000.sql.gz" not in result.stdout or "legacy-newer.dump" in result.stdout:
         raise SystemExit(f"{script} verified the wrong scheduled object: {result.stdout!r}")

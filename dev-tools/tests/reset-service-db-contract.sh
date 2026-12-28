@@ -48,7 +48,9 @@ case "$*" in
 esac
 case "$*" in
   *"SELECT 1"*) ;;
-  *" SET listen_addresses"*) echo close >>"$FAKE_CHANGES" ;;
+  *" SET listen_addresses"*)
+    echo close >>"$FAKE_CHANGES"
+    [[ "$FAKE_FAULT" != "close" ]] || exit 1 ;;
   *"RESET listen_addresses"*) echo open >>"$FAKE_CHANGES" ;;
   *current_setting*) if [[ "$FAKE_FAULT" != "still-open" ]]; then echo closed; fi ;;
   *" -c CREATE SCHEMA "*) echo restore >>"$FAKE_CHANGES"; exit 1 ;;
@@ -74,7 +76,19 @@ expected="${FAKE_EXPECT_DB}"
 if [[ " $* " == *" -h "* ]]; then expected="${FIREMUD_POSTGRES_DB:-firemud}"; fi
 [[ " $* " == *" -d $expected "* ]] || { echo "Expected restore database $expected, got $*" >&2; exit 2; }
 echo restore >>"$FAKE_CHANGES"
+if [[ -n "${FAKE_LOAD_STARTED:-}" ]]; then
+  : >"$FAKE_LOAD_STARTED"
+  until [[ -e "$FAKE_LOAD_RELEASE" ]]; do sleep 0.01; done
+fi
 [[ "$FAKE_FAULT" != "restore" ]]
+SH
+cat >"$TMP_DIR/bin/flock" <<'SH'
+#!/usr/bin/env bash
+[[ "$FAKE_FAULT" != "lock" ]] || exit 1
+if [[ -n "${FAKE_CONTENDED:-}" ]] && ! "$FAKE_REAL_FLOCK" -n "${@: -1}"; then
+  : >"$FAKE_CONTENDED"
+fi
+exec "$FAKE_REAL_FLOCK" "$@"
 SH
 cat >"$TMP_DIR/bin/kubectl" <<'SH'
 #!/usr/bin/env bash
@@ -113,6 +127,8 @@ else
 fi
 SH
 chmod +x "$TMP_DIR"/bin/*
+FAKE_REAL_FLOCK="$(command -v flock)"
+export FAKE_REAL_FLOCK
 export FAKE_CHANGES="$TMP_DIR/changes" FAKE_DUMP="$TMP_DIR/dump" PG_DUMP_BUCKET=firemud-test
 unset FIREMUD_POSTGRES_HOST FIREMUD_POSTGRES_DB
 RESTORES="$ROOT_DIR/dev-tools/restores"
@@ -154,6 +170,8 @@ for command in "restore-db.sh $FAKE_DUMP" restore-latest-db.sh; do
   # No reset of listen_addresses or second restart on any failed load.
   expect refuse "close restart restore" FAKE_FAULT=restore -- "${restore[@]}"
   expect refuse "close restart" FAKE_FAULT=still-open -- "${restore[@]}"
+  expect refuse "close" FAKE_FAULT=close -- "${restore[@]}"
+  expect refuse "" FAKE_FAULT=lock -- "${restore[@]}"
   # Nothing can close another server, so it never gets Account's data.
   expect refuse "" FIREMUD_POSTGRES_HOST=db.example -- "${restore[@]}"
   echo "CREATE SCHEMA world;" >"$FAKE_DUMP"
@@ -167,6 +185,78 @@ expect refuse "" FAKE_FAULT=truncated FIREMUD_POSTGRES_HOST=db.example -- "$REST
 expect refuse "" FAKE_FAULT=ps -- "$SCRIPT" account-service
 expect refuse "" FIREMUD_POSTGRES_HOST=db.example -- "$SCRIPT" account-service
 expect refuse "close restart restore" FAKE_FAULT=restore -- "$SCRIPT" account-service
+
+# Hold one real script at the load boundary. The second script must contend on
+# the actual OS lock even when it selects another database, or is the Account reset.
+# Both commands use only the synthetic Compose clients above.
+python3 - "$TMP_DIR" "$RESTORES" <<'PYTHON'
+import os
+import pathlib
+import signal
+import subprocess
+import sys
+import time
+
+tmp = pathlib.Path(sys.argv[1])
+restores = pathlib.Path(sys.argv[2])
+changes = pathlib.Path(os.environ["FAKE_CHANGES"])
+common = dict(os.environ, PATH=f"{tmp / 'bin'}:{os.environ['PATH']}",
+              TMPDIR=str(tmp / "left"), FAKE_FAULT="", FAKE_EXPECT_DB="compose_default")
+
+def wait_until(predicate, message):
+    deadline = time.monotonic() + 5
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(message)
+        time.sleep(0.01)
+
+for other, expected_status, expected_tail in (
+    ([str(restores / "restore-latest-db.sh")], 0, ["open", "restart"]),
+    ([str(restores / "reset-service-db.sh"), "account-service"], 1, []),
+):
+    changes.write_text("")
+    started = tmp / "load-started"
+    release = tmp / "load-release"
+    contended = tmp / "lock-contended"
+    for marker in (started, release, contended):
+        marker.unlink(missing_ok=True)
+    children = []
+    try:
+        first = subprocess.Popen([str(restores / "restore-db.sh"), os.environ["FAKE_DUMP"]],
+                                 env=dict(common, FAKE_LOAD_STARTED=str(started),
+                                          FAKE_LOAD_RELEASE=str(release)),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 start_new_session=True)
+        children.append(first)
+        wait_until(started.exists, "first restore did not enter its held load")
+        assert changes.read_text().splitlines() == ["close", "restart", "restore"]
+        second = subprocess.Popen(other, env=dict(common, FAKE_CONTENDED=str(contended),
+                                                    FIREMUD_POSTGRES_DB="other_target",
+                                                    FAKE_EXPECT_DB="other_target"),
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  start_new_session=True)
+        children.append(second)
+        wait_until(lambda: contended.exists() or second.poll() is not None
+                   or len(changes.read_text().splitlines()) > 3,
+                   "second operation neither contended nor reached the server")
+        assert contended.exists(), "second operation bypassed the held server lock"
+        assert second.poll() is None
+        assert changes.read_text().splitlines() == ["close", "restart", "restore"]
+        release.touch()
+        assert first.wait(timeout=5) == 0
+        assert second.wait(timeout=5) == expected_status
+        assert changes.read_text().splitlines() == [
+            "close", "restart", "restore", "open", "restart", "close", "restart", "restore",
+            *expected_tail,
+        ]
+    finally:
+        release.touch()
+        for process in children:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=5)
+print("concurrent Compose restore/reset server lock contract passed")
+PYTHON
 
 cluster=("$RESTORES/restore-cluster.sh" backup)
 fence=FAKE_QUOTA=0/0/0///
