@@ -28,6 +28,7 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.format.datetime.standard.DurationFormatterUtils;
 import org.springframework.scheduling.annotation.Scheduled;
 
 /**
@@ -49,6 +50,9 @@ public final class AdmittedSessions implements AutoCloseable {
 
   /** Leaves several more attempts before the limit when a check fails. */
   static final Duration RECHECK_AFTER = Duration.ofSeconds(25);
+
+  static final String RECHECK_INTERVAL =
+      "${firemud.game-session.admitted-sessions.recheck-ms:5000}";
 
   private static final Logger LOG = LoggerFactory.getLogger(AdmittedSessions.class);
 
@@ -246,8 +250,17 @@ public final class AdmittedSessions implements AutoCloseable {
         TimeUnit.MILLISECONDS);
   }
 
+  static void requireRecheckInterval(String value) {
+    // Use the scheduler's duration grammar, including milliseconds without a unit.
+    Duration interval = DurationFormatterUtils.detectAndParse(value);
+    if (!interval.isPositive() || interval.compareTo(Duration.ofSeconds(5)) > 0) {
+      throw new IllegalArgumentException(
+          "firemud.game-session.admitted-sessions.recheck-ms must be positive and at most 5000 ms");
+    }
+  }
+
   /** A slow Account must not delay the game tick or the end of an overdue session. */
-  @Scheduled(fixedDelayString = "${firemud.game-session.admitted-sessions.recheck-ms:5000}")
+  @Scheduled(fixedDelayString = RECHECK_INTERVAL)
   synchronized void start() {
     endOverdue();
     if (sessions.isEmpty() || checker.isShutdown() || !checking.compareAndSet(false, true)) return;
