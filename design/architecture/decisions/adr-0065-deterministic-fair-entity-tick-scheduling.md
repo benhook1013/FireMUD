@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-The live scheduler remains narrower and game-instance scoped; region-wide rotating/deficit fairness, exact lane budgets, durable manifest replay, and final cleanup gating remain implementation and proof gaps.
+The live scheduler remains narrower and game-instance scoped. Region-wide rotating/deficit fairness, exact lane budgets, durable manifest replay and the regional completion gate remain implementation and proof gaps.
 
 ## Canonical Design
 
@@ -33,7 +33,7 @@ The human product and architecture owner approved this change on 2026-12-26. It 
 
 - Selection reads eligible work from PostgreSQL. No source work is copied to a Redis queue first.
 - The sealed batch in PostgreSQL is the selected manifest. The manifest, the scheduler's advance and the exclusive claim on its commands are saved in one transaction.
-- A tick is over when its batch is finished in PostgreSQL. That transaction replaces the final coordination cleanup as the gate, because a tick leaves no pending state or locks in Redis. Tick `N+1` still cannot start before tick `N` is finished, and one region still has one tick in flight.
+- A region has at most one tick in flight. Tick `N+1` waits for [durable completion of tick `N`](./adr-0071-durable-tick-commit-before-fenced-coordination-cleanup.md#revision-of-26-december-2026). For selected work, Game Session finishes the batch in PostgreSQL. At a truly empty boundary it commits the [fenced watermark](./adr-0077-durable-global-effect-fanout-and-lightweight-idle-ticks.md#idle-cadence) without a batch. Neither path waits for Redis cleanup.
 - Fairness, ordering, lanes, ageing and cost rules are unchanged.
 
 ## Context
@@ -96,7 +96,9 @@ Deferred because entity locks do not prove independence from shared room or mult
 
 ## Implementation and Proof Obligations
 
-Proof must cover one actor action plus bounded effects, per-entity ordering, owner-allocated persisted child ordinals and replay-stable mappings, cost-aware rotating/deficit fairness, bounded non-best-effort deferral, reserved lane budgets, source-flood resistance, crash before and after batch persistence, replay from the recorded manifest, epoch reset, scheduler-state recovery, and the prohibition on staging tick `N+1` before matching cleanup of tick `N`.
+Proof must cover one actor action plus bounded effects, per-entity ordering, owner-allocated persisted child ordinals and replay-stable mappings, cost-aware rotating/deficit fairness, bounded non-best-effort deferral, reserved lane budgets, source-flood resistance, crash before and after batch persistence, replay from the recorded manifest, epoch reset and scheduler-state recovery.
+
+Prove that the scheduler never overlaps ticks in one region, including during takeover. Tick `N+1` must wait while tick `N` has an unfinished batch or an uncommitted empty-tick watermark. Once the corresponding transaction commits, prove that the next tick can proceed under the current owner without a Redis cleanup step.
 
 The current runtime remains narrower and game-instance scoped; this decision does not claim the region scheduler or proof exists.
 

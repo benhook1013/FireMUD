@@ -93,7 +93,11 @@ Rejected because it adds another operational authority without removing the Post
 
 ## Implementation and Proof Obligations
 
-Proof must cover acquire/loss before fence installation, loss after installation but before revalidation, paused stale executor, Redis partition, PostgreSQL outage, takeover with unfinished batches, renewal without fence advancement, reset ordering including the fenced `current_tick_id = -1`/`APPLIED` baseline and the first exact `-1 → 0` staging CAS, and effect dispatch racing lease loss. No path may fall back to unfenced execution.
+Prove that losing the lease before fence installation or between installation and revalidation leaves the claimant unable to work. Cover a paused stale executor, Redis partition, PostgreSQL outage and effect dispatch racing lease loss. Renewal must check the exact lease token without advancing the fence. No path may fall back to unfenced execution.
+
+For region execution, prove that a successor settles and finishes any open batch in its original epoch before new work or an epoch change. Ordinary handoff preserves the epoch and committed progress.
+
+Prove that reset advances the epoch, invalidates the prior fence and sets the PostgreSQL tick watermark to `-1`. Reject writes with the old epoch or fence. After recovery release, verify that the first commit under the revalidated lease and current fence advances the watermark exactly once from `-1` to `0`. Exercise both a batch finish and a fenced empty tick. Neither path requires a Redis staging baseline.
 
 ## Reversibility and Revisit Triggers
 
