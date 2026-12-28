@@ -19,7 +19,7 @@ public record PublishedRealmPolicySource(
         || !sourceEpoch.matches("0|[1-9][0-9]*")) {
       throw new IllegalArgumentException("Exact source commit digest and canonical epoch required");
     }
-    policies = RealmPolicySource.draftOrdered(policies);
+    policies = List.copyOf(RealmPolicySource.draftOrdered(policies));
   }
 
   public byte[] canonicalBytes() {
