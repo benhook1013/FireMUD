@@ -19,7 +19,7 @@ Core Telnet/TCP Proxy bridging, Proxy-to-Gateway mTLS, PROXY protocol, connectio
 - Human review date: 2026-07-19
 - Human review disposition: Revised
 - Review source: `SEC-03`
-- Human amendment review: 2026-12-28 at 12:39 NZDT, approved by the human product and architecture owner through the project coordinator. The amendment authorizes encrypted, authenticated internal Telnet edge forwarding only; it does not authorize deployment or public plaintext admission.
+- Human amendment review: 2026-12-28 at 12:39 NZDT, approved by the human product and architecture owner through the project coordinator. [ADR 0190](./adr-0190-mutual-tls-for-internal-telnet-forwarding.md) records the change to internal Telnet edge forwarding. The approval excludes deployment and public plaintext admission.
 
 ## Context
 
