@@ -395,14 +395,14 @@ final class GameSessionAuthorityNoticesPostgresIntegrationTest {
     boolean scheduled = change.equals("scheduled");
     return Rfc8785CanonicalJson.canonicalizeUtf8(
         """
-        {"schemaVersion":"account-hosting-subscription-event/v1","eventType":"SubscriptionStatusChanged",
-         "eventTypes":["SubscriptionStatusChanged"%s],"tenantBillingStateChanged":%s,
-         "tenantId":"%s","requestId":"%s","requestDigest":"%s","tenantBillingSequence":"%d","eventId":"%s",
-         "receipt":{"schemaVersion":"account-hosting-current-receipt/v1",
-           "tenantId":"%s","requestId":"%s","requestDigest":"%s",
-           "authorityGeneration":"%d","authoritySourceVersion":"%d",
-           "subscriptionStatus":"%s","hardCutoff":%s,
-           "providerFacts":{"cancelAtPeriodEnd":%s,"periodEnd":"2099-01-01T00:00:00Z"}}}
+        {"schemaVersion":"account-hosting-subscription-event/v1","eventType":"SubscriptionStatusChanged",\
+         "eventTypes":["SubscriptionStatusChanged"%s],"tenantBillingStateChanged":%s,\
+         "tenantId":"%s","requestId":"%s","requestDigest":"%s","tenantBillingSequence":"%d","eventId":"%s",\
+         "receipt":{"schemaVersion":"account-hosting-current-receipt/v1",\
+           "tenantId":"%s","requestId":"%s","requestDigest":"%s",\
+           "authorityGeneration":"%d","authoritySourceVersion":"%d",\
+           "subscriptionStatus":"%s","hardCutoff":%s,\
+           "providerFacts":{"cancelAtPeriodEnd":%s,"periodEnd":"2099-01-01T00:00:00Z"}}}\
         """
             .formatted(
                 hard ? ",\"TenantBillingStateChanged\"" : "",
