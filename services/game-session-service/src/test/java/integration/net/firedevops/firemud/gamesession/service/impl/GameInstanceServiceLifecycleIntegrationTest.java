@@ -110,6 +110,8 @@ class GameInstanceServiceLifecycleIntegrationTest {
   @MockitoBean
   private org.springframework.data.redis.core.RedisTemplate<String, Object> redisTemplate;
 
+  @MockitoBean private org.springframework.data.redis.core.StringRedisTemplate lockRedisTemplate;
+
   @MockitoBean private GameInstanceMapper gameInstanceMapper;
 
   @MockitoBean
