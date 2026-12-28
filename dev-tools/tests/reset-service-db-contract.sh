@@ -170,9 +170,9 @@ expect() {
 }
 
 CLOSED_RESTORE="close restart restore open restart"
-for command in "restore-db.sh $FAKE_DUMP" restore-latest-db.sh; do
-  read -r -a restore <<<"$command"
-  restore[0]="$RESTORES/${restore[0]}"
+for command in restore-db.sh restore-latest-db.sh; do
+  restore=("$RESTORES/$command")
+  if [[ "$command" == restore-db.sh ]]; then restore+=("$FAKE_DUMP"); fi
   expect pass "$CLOSED_RESTORE" -- "${restore[@]}"
   expect pass "$CLOSED_RESTORE" FIREMUD_POSTGRES_DB=restore_target FAKE_EXPECT_DB=restore_target -- "${restore[@]}"
   # A libpq connection string is not a database name and could override the local socket.
@@ -220,7 +220,7 @@ for selector in 'host=other.example dbname=firemud' 'postgresql://other.example/
   grep -q 'must be a database name, not a connection string' "$TMP_DIR/output"
 done
 : >"$RESET_TRACE"
-expect pass "close restart restore open restart migrate" "FAKE_RESET_TRACE=$RESET_TRACE" FIREMUD_POSTGRES_DB=restore_target FAKE_EXPECT_DB=restore_target -- "$RESET_SCRIPT" account-service
+expect pass "close restart restore open restart migrate" "FAKE_RESET_TRACE=$RESET_TRACE" FIREMUD_POSTGRES_PORT=5432 FIREMUD_POSTGRES_DB=restore_target FAKE_EXPECT_DB=restore_target -- "$RESET_SCRIPT" account-service
 grep -q ' stop account-service$' "$RESET_TRACE"
 grep -q '^flock$' "$RESET_TRACE"
 grep -q ' up -d --no-deps account-service$' "$RESET_TRACE"

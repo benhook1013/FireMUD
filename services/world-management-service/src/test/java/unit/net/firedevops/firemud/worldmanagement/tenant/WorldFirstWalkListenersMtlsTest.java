@@ -158,13 +158,15 @@ class WorldFirstWalkListenersMtlsTest {
             Status.Code.UNAVAILABLE,
             () -> call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send)));
         assertThat(appender.list)
-            .anySatisfy(event -> {
-              assertThat(event.getFormattedMessage())
-                  .contains(
-                      "ApplyMoveBatch",
-                      "RegistryUnavailableException",
-                      "CannotCreateTransactionException")
-                  .doesNotContain("storage", "connection lost");
+            .anySatisfy(event ->
+                assertThat(event.getFormattedMessage())
+                    .contains(
+                        "ApplyMoveBatch",
+                        "RegistryUnavailableException",
+                        "CannotCreateTransactionException"));
+        assertThat(appender.list)
+            .allSatisfy(event -> {
+              assertThat(event.getFormattedMessage()).doesNotContain("storage", "connection lost");
               assertThat(event.getThrowableProxy()).isNull();
             });
       } finally {

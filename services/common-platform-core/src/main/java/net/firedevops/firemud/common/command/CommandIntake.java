@@ -178,14 +178,19 @@ public final class CommandIntake {
       throw new IllegalArgumentException(
           "Only the governing binding can replay a settled sequence");
     }
-    boolean expired = window.pastCutoff(command.getCommandId());
-    if ((!expired && !window.accepts(command.getCommandId())) || !validContent(command)) {
+    if (!isV7(command.getCommandId()) || !validContent(command)) {
       return RepeatAnswer.REFUSED_ID;
     }
+    // A matching settled record is read-only replay, even if the database
+    // clock has moved back past its original admission time.
     if (known.isPresent()) {
       return known.get().equals(Binding.of(command))
           ? RepeatAnswer.RETURN_EXISTING
           : RepeatAnswer.REFUSED_ID;
+    }
+    boolean expired = window.pastCutoff(command.getCommandId());
+    if (!expired && !window.accepts(command.getCommandId())) {
+      return RepeatAnswer.REFUSED_ID;
     }
     return expired ? RepeatAnswer.EXPIRED_UNKNOWN : RepeatAnswer.REFUSED_NEVER_SAVED;
   }

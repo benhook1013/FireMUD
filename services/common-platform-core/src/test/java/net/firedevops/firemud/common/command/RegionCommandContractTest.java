@@ -790,6 +790,41 @@ class RegionCommandContractTest {
   }
 
   @Test
+  void repeatedSequenceReturnsExactRetainedResultAfterDatabaseClockRollback() {
+    var rolledBack =
+        new CommandIntake.IdWindow(
+            CREATED.minusSeconds(2), WINDOW.refuseBefore(), WINDOW.futureAllowance());
+    var settled = new Locked(SEVEN, Optional.of("1"), 1, 1, true, 0, 0);
+    var saved = Optional.of(Binding.of(FIRST));
+    assertFalse(rolledBack.accepts(FIRST.getCommandId()));
+    assertEquals(
+        Admission.REPEATED, CommandIntake.admission(rolledBack, FIRST, true, saved, settled));
+    assertEquals(
+        CommandIntake.RepeatAnswer.RETURN_EXISTING,
+        CommandIntake.repeatedAnswer(rolledBack, FIRST, saved, settled));
+    assertEquals(
+        CommandIntake.RepeatAnswer.REFUSED_ID,
+        CommandIntake.repeatedAnswer(rolledBack, FIRST, Optional.empty(), settled));
+    assertEquals(
+        CommandIntake.RepeatAnswer.REFUSED_ID,
+        CommandIntake.repeatedAnswer(rolledBack, FIRST, Optional.of(Binding.of(SECOND)), settled));
+    var malformed = FIRST.toBuilder().setCommandId("not-a-canonical-v7").build();
+    assertEquals(
+        CommandIntake.RepeatAnswer.REFUSED_ID,
+        CommandIntake.repeatedAnswer(rolledBack, malformed, saved, settled));
+    var changed = FIRST.toBuilder().setNormalizedRequest(SECOND.getNormalizedRequest()).build();
+    assertEquals(
+        CommandIntake.RepeatAnswer.REFUSED_ID,
+        CommandIntake.repeatedAnswer(rolledBack, changed, saved, settled));
+    assertEquals(
+        Admission.REFUSED_ID,
+        CommandIntake.admission(rolledBack, FIRST, true, Optional.empty(), OPEN));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CommandIntake.repeatedAnswer(rolledBack, FIRST, saved, TRANSFERRED));
+  }
+
+  @Test
   void lateFinishNeedsItsPieceAndStartsASeparateResultWindow() {
     var keep = Duration.ofHours(2);
     var cutoff = CREATED.plusSeconds(14 * 60);
