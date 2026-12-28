@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -266,6 +267,38 @@ final class AdmittedSessionsTest {
     sessions.recheck();
     assertThat(banned.calls).hasValue(1);
     assertThat(other.ended.getCount()).isOne();
+  }
+
+  @Test
+  void theCheckIntervalLeavesTimeToCloseTheConnection() {
+    AdmittedSessions.requireRecheckInterval("5000");
+    AdmittedSessions.requireRecheckInterval("1s");
+    for (String interval : List.of("0", "-1", "5001", "PT5.001S", "30s")) {
+      assertThatIllegalArgumentException()
+          .isThrownBy(() -> AdmittedSessions.requireRecheckInterval(interval))
+          .withMessageContaining("recheck-ms");
+    }
+  }
+
+  @Test
+  void omittedAnswersDoNotRenewTheLastConfirmation() throws Exception {
+    var player = new Player();
+    pass(AdmittedSessions.RECHECK_AFTER);
+    sessions.recheck();
+    assertThat(until(player)).isEqualTo(NOW.plus(AdmittedSessions.UNCONFIRMED_LIMIT));
+
+    answer = lineages -> new LineageCheck(Set.of(), Set.of());
+    pass(AdmittedSessions.RECHECK_AFTER);
+    sessions.recheck();
+    pass(Duration.ofSeconds(24));
+    sessions.recheck();
+    assertThat(asked).hasSize(3);
+    assertThat(until(player)).isEqualTo(NOW.plusSeconds(1));
+    pass(Duration.ofSeconds(1));
+    sessions.recheck();
+    assertThat(asked).hasSize(3);
+    assertThat(player.ended.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(player.reason).isEqualTo(EndReason.UNCONFIRMED);
   }
 
   @Test
