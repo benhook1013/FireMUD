@@ -122,11 +122,14 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
     if (work.state() == State.SETTLING) {
       physical.retireRegionBinding(work);
       physical.retireAccountMember(work);
-      CanonicalGameplayIssuerPartitionBusyException.whileBusy(() -> {
-        var release = releases.prepareOrResume(transitionId);
-        releases.completeWithReadback(release, releaseRedis.releaseAndRead(release));
-      });
-      CanonicalGameplayIssuerPartitionBusyException.whileBusy(
+      issuerStep(
+          deliverReceipt,
+          () -> {
+            var release = releases.prepareOrResume(transitionId);
+            releases.completeWithReadback(release, releaseRedis.releaseAndRead(release));
+          });
+      issuerStep(
+          deliverReceipt,
           () -> retirementRedis.retireAndRead(retirements.prepareOrResume(transitionId)));
       teardowns.complete(work);
       work = required(transitionId);
@@ -134,6 +137,15 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
     return work.state() == State.TERMINAL || work.state() == State.RETIRED
         ? Outcome.ENDED
         : Outcome.CLOSING;
+  }
+
+  /** A sweep must leave busy work for the next pass rather than delay other admissions. */
+  private static void issuerStep(boolean foreground, Runnable step) {
+    if (foreground) {
+      CanonicalGameplayIssuerPartitionBusyException.whileBusy(step);
+    } else {
+      step.run();
+    }
   }
 
   /**

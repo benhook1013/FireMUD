@@ -59,7 +59,9 @@ public class AccountController {
     if (!registrationOpen) {
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Registration is closed");
     }
-    AccountDto dto = signInLimits.bounded(() -> accountService.createAccount(request));
+    AccountDto dto =
+        HttpPasswordWork.retryLockContention(() ->
+            signInLimits.bounded(() -> accountService.createAccountWithBoundedLockWait(request)));
     return ResponseEntity.ok(ApiResponse.success(dto));
   }
 
