@@ -213,7 +213,7 @@ class ResetRestoreLockContract(unittest.TestCase):
         self.release = self.root / "release"
         self.started = self.root / "started"
         self.state = self.root / "state"
-        self.state.write_text(json.dumps(dict(closed=False, run=1, recreated=False, service_running=True)))
+        self.state.write_text(json.dumps({"closed": False, "run": 1, "recreated": False, "service_running": True}))
         self.children = []
         self.addCleanup(self.stop_children)
 
@@ -374,7 +374,7 @@ class ResetRestoreLockContract(unittest.TestCase):
         for fault in ("mismatch", "unreadable", "wrong-port", "remote-context", "ambiguous", "recreated"):
             with self.subTest(fault=fault):
                 self.trace.write_text("")
-                self.state.write_text(json.dumps(dict(closed=False, run=1, recreated=False, service_running=True)))
+                self.state.write_text(json.dumps({"closed": False, "run": 1, "recreated": False, "service_running": True}))
                 self.assert_identity_refusal(fault=fault)
 
     def test_reset_refuses_ambiguous_or_recreated_identity(self):
@@ -382,7 +382,7 @@ class ResetRestoreLockContract(unittest.TestCase):
             for fault in ("mismatch", "unreadable", "recreated"):
                 with self.subTest(service=service, fault=fault):
                     self.trace.write_text("")
-                    self.state.write_text(json.dumps(dict(closed=False, run=1, recreated=False, service_running=True)))
+                    self.state.write_text(json.dumps({"closed": False, "run": 1, "recreated": False, "service_running": True}))
                     self.assert_identity_refusal(service, fault=fault)
 
     def test_explicit_target_required_without_guessing(self):
@@ -397,7 +397,7 @@ class ResetRestoreLockContract(unittest.TestCase):
                 self.assertEqual(self.events(), [])
 
     def test_already_closed_target_is_not_automatically_reopened(self):
-        self.state.write_text(json.dumps(dict(closed=True, run=1, recreated=False, service_running=True)))
+        self.state.write_text(json.dumps({"closed": True, "run": 1, "recreated": False, "service_running": True}))
         self.assert_identity_refusal()
         self.assertTrue(json.loads(self.state.read_text())["closed"])
 
@@ -413,7 +413,7 @@ class ResetRestoreLockContract(unittest.TestCase):
                       "custom-entrypoint", "custom-mount"):
             with self.subTest(fault=fault):
                 self.trace.write_text("")
-                self.state.write_text(json.dumps(dict(closed=False, run=1, recreated=False, service_running=True)))
+                self.state.write_text(json.dumps({"closed": False, "run": 1, "recreated": False, "service_running": True}))
                 self.assert_identity_refusal("gateway", fault=fault)
                 self.assertTrue(json.loads(self.state.read_text())["service_running"])
 
@@ -425,7 +425,7 @@ class ResetRestoreLockContract(unittest.TestCase):
         self.assertIn("first service-restart", self.events())
 
     def test_previously_stopped_service_remains_stopped(self):
-        self.state.write_text(json.dumps(dict(closed=False, run=1, recreated=False, service_running=False)))
+        self.state.write_text(json.dumps({"closed": False, "run": 1, "recreated": False, "service_running": False}))
         child = self.launch("first", "gateway")
         self.finish(child)
         self.assertIn("first migrate-end", self.events())

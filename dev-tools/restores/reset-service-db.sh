@@ -402,6 +402,8 @@ reset_service_db() {
   done
 
   reset_owned_tables() {
+    # Read by compose_target_refusal in the sourced helper after this mutation.
+    # shellcheck disable=SC2034
     COMPOSE_OPERATION_MUTATED=1
     compose_postgres_database "$FIREMUD_POSTGRES_DB" psql \
       -v ON_ERROR_STOP=1 -c "$SQL" >/dev/null

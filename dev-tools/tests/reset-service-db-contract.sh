@@ -344,7 +344,10 @@ service_container="$(printf 'd%.0s' {1..64})"
 grep -q " stop $service_container$" "$RESET_TRACE"
 grep -q '^flock$' "$RESET_TRACE"
 grep -q " start $service_container$" "$RESET_TRACE"
-! grep -q ' up -d --no-deps account-service$' "$RESET_TRACE"
+if grep -q ' up -d --no-deps account-service$' "$RESET_TRACE"; then
+  echo "Reset must not recreate the existing service container" >&2
+  exit 1
+fi
 
 # Hold one real script at the load boundary. The second script must contend on
 # the actual OS lock even when it selects another database, or is the Account reset.
