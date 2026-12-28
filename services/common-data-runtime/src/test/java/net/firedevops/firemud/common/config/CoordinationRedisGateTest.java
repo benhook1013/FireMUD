@@ -220,28 +220,26 @@ class CoordinationRedisGateTest {
   }
 
   private static final class DelayedClose extends ChannelOutboundHandlerAdapter {
-    private ChannelHandlerContext context;
-    private ChannelPromise promise;
+    private Runnable pendingClose;
     private boolean requested;
 
     @Override
     public void close(ChannelHandlerContext ctx, ChannelPromise closePromise) {
       if (requested) {
-        if (promise != null) {
+        if (pendingClose != null) {
           finish();
         }
         ctx.close(closePromise);
         return;
       }
       requested = true;
-      context = ctx;
-      promise = closePromise;
+      pendingClose = () -> ctx.close(closePromise);
     }
 
     void finish() {
-      var closing = promise;
-      promise = null;
-      context.close(closing);
+      var closing = pendingClose;
+      pendingClose = null;
+      closing.run();
     }
   }
 
