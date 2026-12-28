@@ -91,14 +91,14 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       if (work == null)
         throw new IllegalStateException("Recovered FINAL has no retained admission");
     }
-    Outcome outcome = release(work);
+    Outcome outcome = release(work, true);
     if (outcome == Outcome.ENDED && teardowns.claimReceipt(transitionId)) {
       deliver(required(transitionId));
     }
     return outcome;
   }
 
-  private Outcome release(Work work) {
+  private Outcome release(Work work, boolean foreground) {
     UUID transitionId = work.transitionId();
     if (work.logoutId() == null) {
       // One admission has one logout identity, so concurrent LOGOUT, close and expiry agree.
@@ -123,13 +123,13 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       physical.retireRegionBinding(work);
       physical.retireAccountMember(work);
       issuerStep(
-          deliverReceipt,
+          foreground,
           () -> {
             var release = releases.prepareOrResume(transitionId);
             releases.completeWithReadback(release, releaseRedis.releaseAndRead(release));
           });
       issuerStep(
-          deliverReceipt,
+          foreground,
           () -> retirementRedis.retireAndRead(retirements.prepareOrResume(transitionId)));
       teardowns.complete(work);
       work = required(transitionId);
@@ -187,7 +187,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       }
       case RELEASE -> {
         Work work = teardowns.read(transitionId);
-        yield work != null && release(work) == Outcome.ENDED;
+        yield work != null && release(work, false) == Outcome.ENDED;
       }
       case RECEIPT -> deliver(required(transitionId));
     };
