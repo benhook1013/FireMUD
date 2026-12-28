@@ -38,21 +38,28 @@ public final class RedisDisconnectDeduplicationService implements DisconnectDedu
     if (!StringUtils.hasText(proxyConnectionId) || disconnectSequence <= 0L) {
       return true;
     }
+    Long accepted;
     try {
-      Long accepted =
+      accepted =
           redisTemplate.execute(
               DEDUP_SCRIPT,
               List.of(key(proxyConnectionId)),
               String.valueOf(disconnectSequence),
               String.valueOf(ttl.toMillis()));
-      return Long.valueOf(1L).equals(accepted);
     } catch (RuntimeException ex) {
       logger.warn(
           "Failed to apply Redis disconnect deduplication for proxyConnectionId={}",
           proxyConnectionId,
           ex);
+      throw new DisconnectDeduplicationService.Unavailable(ex);
+    }
+    if (Long.valueOf(1L).equals(accepted)) {
       return true;
     }
+    if (Long.valueOf(0L).equals(accepted)) {
+      return false;
+    }
+    throw new DisconnectDeduplicationService.Unavailable(null);
   }
 
   private static DefaultRedisScript<Long> buildScript() {

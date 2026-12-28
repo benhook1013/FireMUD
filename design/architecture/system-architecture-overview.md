@@ -359,7 +359,7 @@ The architecture also relies on explicit asynchronous contracts that are separat
 
 | Flow | Delivery semantics | Authority and safety rules |
 | --- | --- | --- |
-| TCP Proxy Service → Game Session Service `NotifyDisconnect` | At-least-once best-effort gRPC event sink | Advisory only; dedupe key `{proxyConnectionId, disconnectSequence}`; Redis + gameplay activity remain liveness source of truth. |
+| TCP Proxy Service → Game Session Service `NotifyDisconnect` | Best-effort gRPC event sink; current single bounded attempt, target tolerates at-least-once | Advisory only; dedupe key `{proxyConnectionId, disconnectSequence}`; Redis + gameplay activity remain liveness source of truth. |
 | Game Session → domain owners for cross-region effects | Durable asynchronous effect legs with at-least-once delivery | Root/participant identities and durable outcomes are reconciled by Game Session; target execution is fenced to the current region epoch and executor. |
 | Account/Domain services → Logging & Admin (audit/moderation/saga events) | Durable domain events/saga-step updates with at-least-once delivery | Event envelopes must carry a stable dedupe identity (for example `{tenantId, producerService, eventType, eventId}`), `occurredAt`, and a schema version; consumers must process idempotently. Logging & Admin is a control-plane consumer; runtime enforcement still occurs in owning domain services. |
 | Game Session Service → Logging & Admin (session lifecycle/coordination health signals) | Streaming metrics/events | Used for operator workflows and automation; does not transfer gameplay state authority away from Game Session. |
