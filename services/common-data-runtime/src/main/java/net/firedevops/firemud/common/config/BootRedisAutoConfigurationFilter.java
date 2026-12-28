@@ -12,7 +12,8 @@ import org.springframework.core.env.Environment;
  */
 final class BootRedisAutoConfigurationFilter
     implements AutoConfigurationImportFilter, EnvironmentAware {
-  private static final String BOOT_REDIS_PACKAGE = "org.springframework.boot.data.redis.";
+  private static final String BOOT_REDIS =
+      "org.springframework.boot.data.redis.autoconfigure.DataRedisAutoConfiguration";
 
   private boolean bootClientConfigured;
 
@@ -26,8 +27,7 @@ final class BootRedisAutoConfigurationFilter
     var matches = new boolean[autoConfigurationClasses.length];
     for (int i = 0; i < matches.length; i++) {
       var candidate = autoConfigurationClasses[i];
-      matches[i] =
-          bootClientConfigured || candidate == null || !candidate.startsWith(BOOT_REDIS_PACKAGE);
+      matches[i] = bootClientConfigured || candidate == null || !candidate.equals(BOOT_REDIS);
     }
     return matches;
   }
