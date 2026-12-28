@@ -66,6 +66,10 @@ final class IssuerReadRelay implements AutoCloseable {
     return stalled.await(4, TimeUnit.SECONDS);
   }
 
+  long remainingStalls() {
+    return stalled.getCount();
+  }
+
   boolean clientsDisconnected() {
     return disconnected.getCount() == 0;
   }

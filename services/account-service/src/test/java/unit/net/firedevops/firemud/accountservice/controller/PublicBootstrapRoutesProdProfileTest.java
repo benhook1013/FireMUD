@@ -65,7 +65,7 @@ class PublicBootstrapRoutesProdProfileTest {
   void accountCreationRemainsPublicInProdProfile() throws Exception {
     CreateAccountRequest request =
         new CreateAccountRequest("demo", "demo@example.com", "swordfish");
-    when(accountService.createAccount(request))
+    when(accountService.createAccountWithBoundedLockWait(request))
         .thenReturn(
             new AccountDto(
                 "4cae05e8-7a6b-4b14-9d44-665e3eec450b",
