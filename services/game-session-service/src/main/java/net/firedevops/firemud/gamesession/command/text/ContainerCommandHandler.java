@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 import net.firedevops.firemud.entitymanagement.v1.ContainerItem;
 import net.firedevops.firemud.entitymanagement.v1.InventoryItem;
 import net.firedevops.firemud.entitymanagement.v1.ListContainerContentsResponse;
@@ -46,14 +47,14 @@ public class ContainerCommandHandler {
   }
 
   public TextCommandInterpretationResult handle(
-      SessionContext context, TextCommand command, String effectId) {
+      SessionContext context, TextCommand command, Supplier<String> dispatch) {
     Objects.requireNonNull(context, "context must not be null");
     Objects.requireNonNull(command, "command must not be null");
 
     return switch (command.type()) {
       case CONTAINER -> describeContainer(context, command);
-      case PUT -> putIntoContainer(context, command, effectId);
-      case TAKE -> takeFromContainer(context, command, effectId);
+      case PUT -> putIntoContainer(context, command, dispatch);
+      case TAKE -> takeFromContainer(context, command, dispatch);
       default ->
           new TextCommandInterpretationResult(
               CommandEnqueueResult.failure("INVALID_COMMAND", "Unsupported container command"),
@@ -96,7 +97,7 @@ public class ContainerCommandHandler {
   }
 
   private TextCommandInterpretationResult putIntoContainer(
-      SessionContext context, TextCommand command, String effectId) {
+      SessionContext context, TextCommand command, Supplier<String> dispatch) {
     if (command.containerTransferPayload().isEmpty()) {
       return invalidArgument("PUT <item> INTO <container>");
     }
@@ -144,7 +145,7 @@ public class ContainerCommandHandler {
       String selectedStackFamilyKey = stackFamilyKey(inventoryItem, transfer.itemReference());
       String containerInstanceId = resolvedContainer.orElseThrow().containerInstanceId();
       var response =
-          StringUtils.hasText(effectId)
+          dispatch != null
               ? gameLogicClient.putItemIntoContainer(
                   context,
                   containerInstanceId,
@@ -152,7 +153,7 @@ public class ContainerCommandHandler {
                   selectedItemInstanceId,
                   selectedStackFamilyKey,
                   transfer.quantity(),
-                  effectId)
+                  dispatch.get())
               : gameLogicClient.putItemIntoContainer(
                   context,
                   containerInstanceId,
@@ -198,7 +199,7 @@ public class ContainerCommandHandler {
   }
 
   private TextCommandInterpretationResult takeFromContainer(
-      SessionContext context, TextCommand command, String effectId) {
+      SessionContext context, TextCommand command, Supplier<String> dispatch) {
     if (command.containerTransferPayload().isEmpty()) {
       return invalidArgument("TAKE <item> FROM <container>");
     }
@@ -254,7 +255,7 @@ public class ContainerCommandHandler {
       String selectedStackFamilyKey = stackFamilyKey(containerItem, transfer.itemReference());
       String containerInstanceId = resolvedContainer.orElseThrow().containerInstanceId();
       var response =
-          StringUtils.hasText(effectId)
+          dispatch != null
               ? gameLogicClient.takeItemFromContainer(
                   context,
                   containerInstanceId,
@@ -262,7 +263,7 @@ public class ContainerCommandHandler {
                   selectedItemInstanceId,
                   selectedStackFamilyKey,
                   transfer.quantity(),
-                  effectId)
+                  dispatch.get())
               : gameLogicClient.takeItemFromContainer(
                   context,
                   containerInstanceId,
