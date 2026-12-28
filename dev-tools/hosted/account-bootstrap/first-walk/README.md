@@ -115,6 +115,8 @@ First it checks everything that can be known beforehand and changes nothing. The
 
 Before changing any manifests, the tool syncs the finished copy under its final name and records in the installation journal that recovery needs it. If that copy is missing, recovery keeps the services stopped. An interruption before copying starts can still restart the unchanged version.
 
+Use Account images built with the [browser logout checks](../../../../design/architecture/infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) on both sides of the update. A missing or incorrect logout label on either image stops the update with exit 10. If recovery cannot verify the saved or deployed Account image, it keeps services stopped with exit 30. Keep the folder and the node, recover the exact pinned image and retry recovery before opening play. Never relabel an old image to make it pass.
+
 Data that was put back is marked before Game Session starts, so that it keeps every old command record ([retention and recovery](../../../../design/architecture/system-architecture-ticks.md#command-retention-and-recovery)). The next registration removes the mark once no command from that data is open.
 
 | Exit code | Meaning |
