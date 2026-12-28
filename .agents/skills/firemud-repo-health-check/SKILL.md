@@ -1,12 +1,17 @@
-# Repository Health Check
+---
+name: firemud-repo-health-check
+description: Use when the user requests a FireMUD repo health check, repository health check or repo maintenance process. For PR review reporting or convergence questions, see firemud-pr-report.
+---
 
-Run this workflow when the human explicitly requests a repository health check or asks to run repo maintenance, including a request for the repo maintenance process. This is a bounded manual check, not a calendar-driven job, a per-PR checklist, or a replacement for product, architecture, PR-lifecycle, validation, or infrastructure procedures.
+# FireMUD repository health check
+
+Run this check only at the user's request. It has no schedule and is separate from routine PR review.
 
 ## Scope And Inspection Window
 
 Use a period specified by the human when provided. Otherwise, when the previous completed health check is known, inspect the gap since that check; use the preceding seven days as the routine fallback when the previous check is unknown. Establish the current `main` and `develop` heads before interpreting historical results, and inspect the latest relevant run even when it falls outside the selected period so an old failure is not mistaken for current state. Treat a queued or running job as potentially stalled after 60 minutes or when it materially exceeds comparable recent runs.
 
-Use [AGENTS.md](../../AGENTS.md) as the always-on authority. Reuse [PR lifecycle](./pr-lifecycle.md) for GitHub Actions and Renovate mechanics, [validation and runtime proof](./validation-and-runtime-proof.md) for repository changes, and the infrastructure documentation for hosted-environment behavior. This workflow coordinates those checks without duplicating their detailed procedures.
+Follow [AGENTS.md](../../../AGENTS.md), [PR lifecycle](../../../design/developer-workflows/pr-lifecycle.md), [validation and runtime proof](../../../design/developer-workflows/validation-and-runtime-proof.md) and the [infrastructure docs](../../../design/architecture/infrastructure/README.md). Use `firecontroller-use` for notes and jobs and `firecontroller-reviews` for PRs and findings.
 
 ## Mistakes Log
 
@@ -32,13 +37,13 @@ When checking dependency management, compare actual native Renovate extraction w
 
 ## Worktrees And Branches
 
-Include branch and worktree cleanup in the maintenance pass. Follow the Shared PC rule in [AGENTS.md](../../AGENTS.md#firm-limits) and use `bash dev-tools/validation/report-worktree-pr-topology.sh --json` for the canonical inventory; do not delete by age alone.
+Include branch and worktree cleanup in the maintenance pass. Follow the Shared PC rule in [AGENTS.md](../../../AGENTS.md#firm-limits) and use `bash dev-tools/validation/report-worktree-pr-topology.sh --json` for the canonical inventory; do not delete by age alone.
 
 Before removal, check for dependent open PRs, active worktrees, live controller or service pins, and retained unrecovered review evidence. Preserve dirty, unpublished, and unmerged work. Report removals and the specific reason each candidate was retained.
 
 ## Recurring Operational Friction
 
-Compare only evidence encountered during the mistakes log, CI, hosted-environment, and Renovate checks. Treat a pattern as recurring only when at least two independent examples support the same underlying cause. Report the shared seam, examples, operational cost, and likely durable prevention. Route a human-accepted follow-up through [recurring code-review sweeps](../project-management/recurring-code-review-sweeps.md) rather than creating another sweep process.
+Compare only evidence encountered during the mistakes log, CI, hosted-environment, and Renovate checks. Treat a pattern as recurring only when at least two independent examples support the same underlying cause. Report the shared seam, examples, operational cost, and likely durable prevention. Route a human-accepted follow-up through [recurring code-review sweeps](../../../design/project-management/recurring-code-review-sweeps.md) rather than creating another sweep process.
 
 ## Report
 
