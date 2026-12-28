@@ -301,6 +301,10 @@ class EntityManagementGrpcServiceTest {
   }
 
   private GameplaySessionAttestationClaims attestationClaims(String characterId) {
+    return attestationClaims(characterId, "R-1");
+  }
+
+  private GameplaySessionAttestationClaims attestationClaims(String characterId, String room) {
     return new GameplaySessionAttestationClaims(
         "GAMEPLAY_SESSION",
         "1",
@@ -308,7 +312,7 @@ class EntityManagementGrpcServiceTest {
         "test-account",
         characterId,
         "GI-1",
-        "R-1",
+        room,
         "demo",
         "production",
         "17",
@@ -2773,6 +2777,64 @@ class EntityManagementGrpcServiceTest {
     assertEquals(digests.get(0), digests.get(1), "Identical retry");
     assertEquals(digests.get(0), digests.get(2), "Renewed attestation with the same claims");
     assertNotEquals(digests.get(0), digests.get(3), "Changed mutation under the same effect ID");
+  }
+
+  @Test
+  void containerTransfersBindTheAttestedRoomButAllowTokenRenewal() {
+    var replay = Mockito.mock(EntityMutationEffectReplayService.class);
+    Mockito.when(
+            replay.execute(
+                eq(1L),
+                eq("effect-1"),
+                eq("PutItemIntoContainer"),
+                Mockito.anyString(),
+                any(),
+                any()))
+        .thenReturn(PutItemIntoContainerResponse.getDefaultInstance());
+    Mockito.when(
+            replay.execute(
+                eq(1L),
+                eq("effect-1"),
+                eq("TakeItemFromContainer"),
+                Mockito.anyString(),
+                any(),
+                any()))
+        .thenReturn(TakeItemFromContainerResponse.getDefaultInstance());
+    var attestations = attestationService();
+    Mockito.when(attestations.requireValid("moved")).thenReturn(attestationClaims("7", "R-2"));
+    var service = mutationDigestService(replay, attestations);
+    var put =
+        PutItemIntoContainerRequest.newBuilder()
+            .setTenantId("1")
+            .setCharacterId("7")
+            .setGameInstanceId("GI-1")
+            .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+            .setContainerInstanceId("10")
+            .setItemId("11")
+            .setQuantity(1)
+            .setEffectId("effect-1");
+    var take =
+        TakeItemFromContainerRequest.newBuilder()
+            .setTenantId("1")
+            .setCharacterId("7")
+            .setGameInstanceId("GI-1")
+            .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+            .setContainerInstanceId("10")
+            .setItemId("11")
+            .setQuantity(1)
+            .setEffectId("effect-1");
+    SessionContext.setContext(
+        "test-account", List.of(), Map.of(), true, "game-session-service", "test-instance");
+    try {
+      for (String token : List.of("original", "original", "renewed", "moved")) {
+        service.putItemIntoContainer(put.setSessionAttestation(token).build(), Mockito.mock());
+        service.takeItemFromContainer(take.setSessionAttestation(token).build(), Mockito.mock());
+      }
+      assertMutationDigests(replay, "PutItemIntoContainer");
+      assertMutationDigests(replay, "TakeItemFromContainer");
+    } finally {
+      SessionContext.clear();
+    }
   }
 
   @Test

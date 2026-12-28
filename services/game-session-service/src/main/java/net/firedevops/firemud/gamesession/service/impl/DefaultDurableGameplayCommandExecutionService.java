@@ -165,8 +165,7 @@ public final class DefaultDurableGameplayCommandExecutionService
     if (effect.entityDispatched()
         && (effect.getCompletedAt() == null
             || !matchesCommandIdentity(context, command)
-            || command.getSessionId() == null
-            || command.getSessionId() <= 0
+            || !hasOriginalSession(command)
             || (command.getAccountUuid() != null
                 && !command.getAccountUuid().toString().equals(context.accountId())))) {
       return Optional.of(pendingEntityResult(command, effect));
@@ -265,7 +264,7 @@ public final class DefaultDurableGameplayCommandExecutionService
   }
 
   private Optional<SessionContext> resolveExecutionContext(GameplayCommand command) {
-    if (command.getSessionId() != null && command.getSessionId() > 0) {
+    if (hasOriginalSession(command)) {
       Optional<SessionContext> bySession =
           sessionAuthenticationService.resolveUnverifiedSessionContext(
               Long.toString(command.getSessionId()));
@@ -290,16 +289,30 @@ public final class DefaultDurableGameplayCommandExecutionService
 
   private DurableGameplayCommandExecutionResult executeItemMutation(
       SessionContext context, TextCommand parsed, GameplayCommand command, TickEffect effect) {
-    if (originalSessionId(context, command) != context.sessionId()) {
+    boolean mutation = ItemCommandHandler.isMutation(parsed.type());
+    if (effect.entityDispatched() && !mutation) {
+      return pendingEntityResult(command, effect);
+    }
+    boolean sameSession =
+        hasOriginalSession(command) ? command.getSessionId() == context.sessionId() : !mutation;
+    if (!sameSession) {
       return replacedSessionResult(command, effect);
     }
     boolean retry = effect.entityDispatched();
     if (!retry) {
       publishCommandEventForLiveExecution(context, command);
-      beginEntityDispatch(effect);
     }
+    // Record dispatch only when local checks and item lookups have succeeded.
     TextCommandInterpretationResult result =
-        itemCommandHandler.handle(context, parsed, effect.getEffectId());
+        itemCommandHandler.handle(
+            context,
+            parsed,
+            () -> {
+              if (!retry) {
+                beginEntityDispatch(effect);
+              }
+              return effect.getEffectId();
+            });
     if (uncertainEntityResult(result.commandResult(), retry)) {
       return pendingEntityResult(command, effect);
     }
@@ -321,7 +334,7 @@ public final class DefaultDurableGameplayCommandExecutionService
               "STALE_SESSION_CONTEXT",
               "The gameplay session identity changed before the authored action could execute"));
     }
-    if (command.getSessionId() == null || command.getSessionId() <= 0L) {
+    if (!hasOriginalSession(command)) {
       return recordResult(
           command,
           new DurableGameplayCommandExecutionResult(
@@ -447,9 +460,8 @@ public final class DefaultDurableGameplayCommandExecutionService
     return command.getDeclaredEffectsJson() != null && !command.getDeclaredEffectsJson().isBlank();
   }
 
-  private long originalSessionId(SessionContext context, GameplayCommand command) {
-    Long id = command.getSessionId();
-    return id != null && id > 0 ? id : context.sessionId();
+  private boolean hasOriginalSession(GameplayCommand command) {
+    return command.getSessionId() != null && command.getSessionId() > 0;
   }
 
   // BLOCK asks for its dispatch time only after local argument validation succeeds.
@@ -478,7 +490,7 @@ public final class DefaultDurableGameplayCommandExecutionService
             "COMPLETED",
             "NOT_APPLIED",
             "STALE_SESSION_CONTEXT",
-            "The original gameplay session ended before the command could execute"));
+            "The original gameplay session is unavailable for this command"));
   }
 
   private DurableGameplayCommandExecutionResult pendingEntityResult(
@@ -514,7 +526,10 @@ public final class DefaultDurableGameplayCommandExecutionService
       boolean entityAction,
       Supplier<ReplayBackedMutationResult> liveExecution) {
     String effectId = effect.getEffectId();
-    long replaySessionId = entityAction ? originalSessionId(context, command) : context.sessionId();
+    if (entityAction && !hasOriginalSession(command)) {
+      return replacedSessionResult(command, effect);
+    }
+    long replaySessionId = entityAction ? command.getSessionId() : context.sessionId();
     Optional<DurableGameplayReplayService.ReplayRecord> replay =
         durableGameplayReplayService.find(context.tenantId(), replaySessionId, effectId);
     if (replay.isPresent()) {
