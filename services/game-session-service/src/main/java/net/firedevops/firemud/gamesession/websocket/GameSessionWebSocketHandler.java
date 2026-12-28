@@ -514,7 +514,7 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
       outputs = outputs.subList(1, outputs.size());
     }
     for (var output : outputs) {
-      lines.add(outputProjector.renderClassicPlayerOutput(output, locale, presentation));
+      lines.add(outputProjector.renderContinuation(output, locale, presentation));
     }
     try {
       sendProtocolMessage(session, lines.toString());
