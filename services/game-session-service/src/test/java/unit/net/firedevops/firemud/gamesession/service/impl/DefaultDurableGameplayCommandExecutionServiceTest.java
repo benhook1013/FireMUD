@@ -11,6 +11,9 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Instant;
 import java.util.Optional;
 import net.firedevops.firemud.entitymanagement.v1.ApplyActorConditionResponse;
+import net.firedevops.firemud.entitymanagement.v1.DropItemToRoomResponse;
+import net.firedevops.firemud.entitymanagement.v1.ListRoomGroundInventoryResponse;
+import net.firedevops.firemud.entitymanagement.v1.QueryInventoryResponse;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
 import net.firedevops.firemud.gamesession.command.text.ActionStateCommandHandler;
 import net.firedevops.firemud.gamesession.command.text.ActionStateCommandHandlingResult;
@@ -18,6 +21,9 @@ import net.firedevops.firemud.gamesession.command.text.AdmittedTextCommandRegist
 import net.firedevops.firemud.gamesession.command.text.AfkCommandHandler;
 import net.firedevops.firemud.gamesession.command.text.BuiltInTextCommandMetadataResolvers;
 import net.firedevops.firemud.gamesession.command.text.CommunicationCommandHandler;
+import net.firedevops.firemud.gamesession.command.text.ContainerCommandHandler;
+import net.firedevops.firemud.gamesession.command.text.EquipmentCommandHandler;
+import net.firedevops.firemud.gamesession.command.text.InventoryCommandHandler;
 import net.firedevops.firemud.gamesession.command.text.ItemCommandHandler;
 import net.firedevops.firemud.gamesession.command.text.MoveCommandHandler;
 import net.firedevops.firemud.gamesession.command.text.PreparedMoveCommandResult;
@@ -87,12 +93,28 @@ class DefaultDurableGameplayCommandExecutionServiceTest {
 
   private DefaultDurableGameplayCommandExecutionService serviceWithActions(
       ActionStateCommandHandler actions) {
+    return serviceWithHandlers(actions, itemCommandHandler);
+  }
+
+  private DefaultDurableGameplayCommandExecutionService serviceWithItems(GameLogicClient client) {
+    return serviceWithHandlers(
+        actionStateCommandHandler,
+        new ItemCommandHandler(
+            new InventoryCommandHandler(client),
+            new EquipmentCommandHandler(client),
+            new ContainerCommandHandler(client),
+            meterRegistry,
+            scriptEventPublisher));
+  }
+
+  private DefaultDurableGameplayCommandExecutionService serviceWithHandlers(
+      ActionStateCommandHandler actions, ItemCommandHandler items) {
     return new DefaultDurableGameplayCommandExecutionService(
         meterRegistry,
         parser,
         sessionAuthenticationService,
         moveCommandHandler,
-        itemCommandHandler,
+        items,
         communicationCommandHandler,
         afkCommandHandler,
         actions,
@@ -255,7 +277,7 @@ class DefaultDurableGameplayCommandExecutionServiceTest {
     when(parser.parse("GET torch")).thenReturn(parsed);
     when(sessionAuthenticationService.resolveUnverifiedSessionContext("42"))
         .thenReturn(Optional.of(context));
-    when(itemCommandHandler.handle(context, parsed, "tfx-2"))
+    when(itemCommandHandler.handle(Mockito.eq(context), Mockito.eq(parsed), Mockito.any()))
         .thenReturn(
             new TextCommandInterpretationResult(
                 CommandEnqueueResult.success(), java.util.List.of(output)));
@@ -297,7 +319,7 @@ class DefaultDurableGameplayCommandExecutionServiceTest {
     when(parser.parse("PUT ration INTO torch")).thenReturn(parsed);
     when(sessionAuthenticationService.resolveUnverifiedSessionContext("42"))
         .thenReturn(Optional.of(context));
-    when(itemCommandHandler.handle(context, parsed, "tfx-3"))
+    when(itemCommandHandler.handle(Mockito.eq(context), Mockito.eq(parsed), Mockito.any()))
         .thenReturn(
             new TextCommandInterpretationResult(
                 CommandEnqueueResult.failure(
@@ -438,7 +460,7 @@ class DefaultDurableGameplayCommandExecutionServiceTest {
     when(parser.parse("GET torch")).thenReturn(parsed);
     when(sessionAuthenticationService.resolveUnverifiedSessionContext("42"))
         .thenReturn(Optional.of(cleared));
-    when(itemCommandHandler.handle(cleared, parsed, "tfx-stale"))
+    when(itemCommandHandler.handle(Mockito.eq(cleared), Mockito.eq(parsed), Mockito.any()))
         .thenReturn(
             new TextCommandInterpretationResult(
                 CommandEnqueueResult.failure("INVALID_ARGUMENT", "You are not in the game."),
@@ -448,7 +470,7 @@ class DefaultDurableGameplayCommandExecutionServiceTest {
 
     assertThat(result.effectStatus()).isEqualTo("REJECTED");
     assertThat(result.gameplayResult()).isEqualTo("NOT_APPLIED");
-    verify(itemCommandHandler).handle(cleared, parsed, "tfx-stale");
+    verify(itemCommandHandler).handle(Mockito.eq(cleared), Mockito.eq(parsed), Mockito.any());
     verify(playerOutputDeliveryService).deliver(cleared, java.util.List.of(output), true);
   }
 
@@ -747,6 +769,105 @@ class DefaultDurableGameplayCommandExecutionServiceTest {
             java.util.List.of(PlayerOutput.notice("You brace for the next blow.")));
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"GET", "DROP", "WEAR", "REMOVE", "PUT", "TAKE"})
+  void invalidItemCanBeRejectedAgainAfterLostFinalization(String name) {
+    var context = GameplayCommandTestFixtures.durableDemo();
+    var command = gameplayCommand(name, name);
+    var effect = tickEffect("invalid", "cmd-1");
+    var client = Mockito.mock(GameLogicClient.class);
+    var executor = serviceWithItems(client);
+    when(parser.parse(name))
+        .thenReturn(new TextCommand(TextCommandType.valueOf(name), java.util.List.of(), name));
+    when(sessionAuthenticationService.resolveUnverifiedSessionContext("42"))
+        .thenReturn(Optional.of(context));
+
+    // Lose the terminal write and execute the same unfinished effect again.
+    for (int attempt = 0; attempt < 2; attempt++) {
+      var result = executor.execute(effect, command).orElseThrow();
+      assertThat(result.effectStatus()).isEqualTo("REJECTED");
+      assertThat(result.failureCode()).isEqualTo("INVALID_ARGUMENT");
+      assertThat(effect.getStatus()).isEqualTo("DRAINED");
+    }
+    verifyNoInteractions(client, tickEffectRepository);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"BLOCK", "DROP"})
+  void sessionlessMutationCannotBorrowTheLivePlayersSession(String name) {
+    var context = GameplayCommandTestFixtures.durableDemo();
+    var command = gameplayCommand(name, "BLOCK".equals(name) ? "BLOCK" : "DROP torch");
+    command.setSessionId(0L);
+    command.setAccountUuid(null);
+    var args = "BLOCK".equals(name) ? java.util.List.<String>of() : java.util.List.of("torch");
+    when(parser.parse(command.getCommandText()))
+        .thenReturn(new TextCommand(TextCommandType.valueOf(name), args, command.getCommandText()));
+    when(sessionAuthenticationService.resolveByGameplayIdentity(
+            context.tenantId(), context.gameInstanceId(), context.characterId()))
+        .thenReturn(Optional.of(context));
+
+    var fresh = service.execute(tickEffect("unsent", "cmd-1"), command).orElseThrow();
+    assertThat(fresh.effectStatus()).isEqualTo("REJECTED");
+    assertThat(fresh.failureCode()).isEqualTo("STALE_SESSION_CONTEXT");
+    var retry = service.execute(dispatchedEffect("uncertain"), command).orElseThrow();
+    assertThat(retry.gameplayResult()).isEqualTo("PENDING");
+    verifyNoInteractions(
+        actionStateCommandHandler,
+        itemCommandHandler,
+        tickEffectRepository,
+        durableGameplayReplayService,
+        scriptEventPublisher,
+        playerOutputDeliveryService);
+  }
+
+  @Test
+  void rereadingInventoryCannotSettleAnUncertainMutation() {
+    var context = GameplayCommandTestFixtures.durableDemo();
+    var command = gameplayCommand("INVENTORY", "INVENTORY");
+    when(parser.parse("INVENTORY"))
+        .thenReturn(new TextCommand(TextCommandType.INVENTORY, java.util.List.of(), "INVENTORY"));
+    when(sessionAuthenticationService.resolveUnverifiedSessionContext("42"))
+        .thenReturn(Optional.of(context));
+
+    var result = service.execute(dispatchedEffect("drop"), command).orElseThrow();
+
+    assertThat(result.gameplayResult()).isEqualTo("PENDING");
+    verifyNoInteractions(itemCommandHandler, tickEffectRepository, playerOutputDeliveryService);
+  }
+
+  @Test
+  void missingItemAfterLostDropReplyCannotDisproveAnEarlierCommit() {
+    var context = GameplayCommandTestFixtures.durableDemo();
+    var command = gameplayCommand("DROP", "DROP torch");
+    var effect = tickEffect("drop", "cmd-1");
+    var client = Mockito.mock(GameLogicClient.class);
+    var executor = serviceWithItems(client);
+    when(parser.parse("DROP torch"))
+        .thenReturn(
+            new TextCommand(TextCommandType.DROP, java.util.List.of("torch"), "DROP torch"));
+    when(sessionAuthenticationService.resolveUnverifiedSessionContext("42"))
+        .thenReturn(Optional.of(context));
+    when(client.dropCarriedItem(context, "torch", 1, "drop"))
+        .thenReturn(
+            DropItemToRoomResponse.newBuilder()
+                .setError(ErrorDetail.newBuilder().setCode("INVENTORY_UNAVAILABLE"))
+                .build(),
+            DropItemToRoomResponse.newBuilder()
+                .setError(
+                    ErrorDetail.newBuilder()
+                        .setCode("INVALID_ARGUMENT")
+                        .setMessage("No carried item matches torch"))
+                .build());
+    for (int attempt = 0; attempt < 2; attempt++) {
+      var result = executor.execute(effect, command).orElseThrow();
+      assertThat(result.gameplayResult()).isEqualTo("PENDING");
+      assertThat(effect.entityDispatched()).isTrue();
+    }
+    verify(client, Mockito.times(2)).dropCarriedItem(context, "torch", 1, "drop");
+    verify(tickEffectRepository, Mockito.only()).beginEntityDispatch(effect);
+    verifyNoInteractions(playerOutputDeliveryService);
+  }
+
   @Test
   void resumedDropCannotReplaceTheOriginalSessionAfterLostFinalization() {
     SessionContext context = GameplayCommandTestFixtures.durableDemo();
@@ -755,23 +876,33 @@ class DefaultDurableGameplayCommandExecutionServiceTest {
     when(parser.parse("DROP torch")).thenReturn(parsed);
     when(sessionAuthenticationService.resolveUnverifiedSessionContext("42"))
         .thenReturn(Optional.of(context));
-    when(itemCommandHandler.handle(context, parsed, "drop"))
-        .thenReturn(new TextCommandInterpretationResult(CommandEnqueueResult.success()));
+    var client = Mockito.mock(GameLogicClient.class);
+    var executor = serviceWithItems(client);
+    when(client.dropCarriedItem(context, "torch", 1, "drop"))
+        .thenReturn(DropItemToRoomResponse.getDefaultInstance());
+    when(client.queryInventory(context)).thenReturn(QueryInventoryResponse.getDefaultInstance());
+    when(client.listRoomGroundInventory(context, context.roomInstanceId()))
+        .thenReturn(ListRoomGroundInventoryResponse.getDefaultInstance());
     var first = tickEffect("drop", "cmd-1");
-    assertThat(service.execute(first, command).orElseThrow().gameplayResult()).isEqualTo("APPLIED");
+    assertThat(executor.execute(first, command).orElseThrow().gameplayResult())
+        .isEqualTo("APPLIED");
 
     resumeOnReplacementSession();
     var uncertain = dispatchedEffect("drop");
-    var resumed = service.execute(uncertain, command).orElseThrow();
+    var resumed = executor.execute(uncertain, command).orElseThrow();
     assertThat(resumed.gameplayResult()).isEqualTo("PENDING");
     assertThat(resumed.effectStatus()).isEqualTo(TickEffect.ENTITY_DISPATCHED);
-    verify(itemCommandHandler).handle(context, parsed, "drop");
-    Mockito.verifyNoMoreInteractions(itemCommandHandler);
+    var order = Mockito.inOrder(tickEffectRepository, client);
+    order.verify(tickEffectRepository).beginEntityDispatch(first);
+    order.verify(client).dropCarriedItem(context, "torch", 1, "drop");
+    order.verify(client).queryInventory(context);
+    order.verify(client).listRoomGroundInventory(context, context.roomInstanceId());
+    order.verifyNoMoreInteractions();
     when(sessionAuthenticationService.resolveUnverifiedSessionContext("42"))
         .thenReturn(Optional.of(context));
-    assertThat(service.execute(uncertain, command).orElseThrow().gameplayResult())
+    assertThat(executor.execute(uncertain, command).orElseThrow().gameplayResult())
         .isEqualTo("APPLIED");
-    verify(itemCommandHandler, Mockito.times(2)).handle(context, parsed, "drop");
+    verify(client, Mockito.times(2)).dropCarriedItem(context, "torch", 1, "drop");
     verify(tickEffectRepository).beginEntityDispatch(Mockito.any());
     verify(scriptEventPublisher).publishCommandEvent(context, command);
   }

@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import net.firedevops.firemud.entitymanagement.v1.InventoryItem;
@@ -33,14 +34,14 @@ public class InventoryCommandHandler {
   }
 
   public InventoryCommandHandlingResult handle(
-      SessionContext context, TextCommand command, String effectId) {
+      SessionContext context, TextCommand command, Supplier<String> dispatch) {
     Objects.requireNonNull(context, "context must not be null");
     Objects.requireNonNull(command, "command must not be null");
 
     return switch (command.type()) {
       case INVENTORY -> describeInventorySurface(context, command);
-      case GET -> mutateItem(context, command, true, effectId);
-      case DROP -> mutateItem(context, command, false, effectId);
+      case GET -> mutateItem(context, command, true, dispatch);
+      case DROP -> mutateItem(context, command, false, dispatch);
       default ->
           new InventoryCommandHandlingResult(
               CommandEnqueueResult.failure("INVALID_COMMAND", "Unsupported inventory command"),
@@ -171,7 +172,7 @@ public class InventoryCommandHandler {
   }
 
   private InventoryCommandHandlingResult mutateItem(
-      SessionContext context, TextCommand command, boolean pickup, String effectId) {
+      SessionContext context, TextCommand command, boolean pickup, Supplier<String> dispatch) {
     String verb = pickup ? "GET" : "DROP";
     if (command.itemReferencePayload().isEmpty()) {
       return new InventoryCommandHandlingResult(
@@ -192,9 +193,9 @@ public class InventoryCommandHandler {
     try {
       if (pickup) {
         var response =
-            StringUtils.hasText(effectId)
+            dispatch != null
                 ? gameLogicClient.pickupVisibleRoomItem(
-                    context, itemReferenceValue, itemReference.quantity(), effectId)
+                    context, itemReferenceValue, itemReference.quantity(), dispatch.get())
                 : gameLogicClient.pickupVisibleRoomItem(
                     context, itemReferenceValue, itemReference.quantity());
         if (response.hasError()) {
@@ -218,9 +219,9 @@ public class InventoryCommandHandler {
       }
 
       var response =
-          StringUtils.hasText(effectId)
+          dispatch != null
               ? gameLogicClient.dropCarriedItem(
-                  context, itemReferenceValue, itemReference.quantity(), effectId)
+                  context, itemReferenceValue, itemReference.quantity(), dispatch.get())
               : gameLogicClient.dropCarriedItem(
                   context, itemReferenceValue, itemReference.quantity());
       if (response.hasError()) {
