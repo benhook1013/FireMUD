@@ -85,6 +85,74 @@ class AccountCredentialAbuseRedisIntegrationTest {
   }
 
   @Test
+  void sharedPlayerSubjectCeilingReservesNewOperatorAdmissionUntilTotalCapacity()
+      throws InterruptedException {
+    // Small proportional limits let real scripts exhaust both ceilings in a few operations.
+    // Use the same memory and bucket envelopes for all policies, as in playable-dev.
+    var player = reservePolicy("players", 8);
+    var shared = reservePolicy("shared-entry", 8);
+    var operator = reservePolicy("operator", 10);
+    try (var key = key();
+        var connection = application.connect(ByteArrayCodec.INSTANCE);
+        var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
+      Instant sample = freshWindowSample(inspector, player);
+      var publicPlayers = atSample(player, key, connection, sample);
+      var sharedPlayers = atSample(shared, key, connection, sample);
+      var operators = atSample(operator, key, connection, sample);
+
+      assertThat(failOnce(publicPlayers, source("192.0.2.1"), "first@example.test"))
+          .isEqualTo(Outcome.FAILURE_RECORDED);
+      assertThat(failOnce(sharedPlayers, source("0.0.0.0"), "shared@example.test"))
+          .isEqualTo(Outcome.FAILURE_RECORDED);
+      assertThat(failOnce(publicPlayers, source("192.0.2.2"), "second@example.test"))
+          .isEqualTo(Outcome.FAILURE_RECORDED);
+      assertThat(inspector.sync().dbsize()).isEqualTo(8);
+      assertEnvelope(inspector, player);
+
+      assertThat(publicPlayers.admit(source("192.0.2.3"), "fresh@example.test").outcome())
+          .isEqualTo(Outcome.UNAVAILABLE);
+      assertThat(sharedPlayers.admit(source("0.0.0.0"), "fresh@example.test").outcome())
+          .isEqualTo(Outcome.UNAVAILABLE);
+
+      // A fresh operator reaches the credential-verification boundary, with no
+      // previously retained operator keys. Admission alone is not password proof.
+      assertThat(operators.admit(source("198.51.100.1"), "owner@example.test").outcome())
+          .isEqualTo(Outcome.ADMITTED);
+      assertThat(inspector.sync().dbsize()).isEqualTo(9);
+
+      // The operator itself remains bounded by the original total ceiling.
+      assertThat(failOnce(operators, source("198.51.100.2"), "wrong@example.test"))
+          .isEqualTo(Outcome.UNAVAILABLE);
+      assertThat(inspector.sync().dbsize()).isEqualTo(10);
+      assertThat(operators.admit(source("198.51.100.3"), "new-owner@example.test").outcome())
+          .isEqualTo(Outcome.UNAVAILABLE);
+      assertEnvelope(inspector, operator);
+      assertProbeStayedCurrent(sample, inspector, operator);
+    }
+  }
+
+  private static AccountCredentialAbusePolicy reservePolicy(String scope, long maximumSubjects) {
+    var template = policy(4_096);
+    return new AccountCredentialAbusePolicy(
+        scope,
+        template.validFrom(),
+        template.validUntil(),
+        template.window(),
+        template.timeToLive(),
+        template.maximumLiveWindows(),
+        maximumSubjects,
+        template.maximumMemoryBytes(),
+        template.maximumBucketMemoryBytes(),
+        template.maximumAdmissionsPerWindow(),
+        template.maximumCounter(),
+        template.decisionTimeout(),
+        template.maximumSignalSkew(),
+        template.maximumRetry(),
+        template.unavailableRetry(),
+        template.rules());
+  }
+
+  @Test
   void boundsActualKeysAfterPressureCounterLossAndFullReset() throws InterruptedException {
     var policy = policy(4_096);
     try (var key = key();
@@ -555,21 +623,53 @@ class AccountCredentialAbuseRedisIntegrationTest {
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
-      var service = atSample(policy, key, connection, freshWindowSample(inspector, policy));
-      for (int i = 0; i < 3; i++) {
-        assertThat(failOnce(service, source("192.0.2.1"), "wrong" + i + "@example.test"))
-            .isEqualTo(Outcome.FAILURE_RECORDED);
+      for (int phase = 0; phase < 2; phase++) {
+        if (phase > 0) inspector.sync().flushdb();
+        if (proveSourceBudgetInOneWindow(policy, key, connection, inspector)) return;
       }
-      long keys = inspector.sync().dbsize();
-      assertThat(keys).isEqualTo(5).isLessThan(policy.maximumActiveSubjects());
-      for (int i = 0; i < 4 * policy.maximumActiveSubjects(); i++) {
-        assertThat(service.admit(source("192.0.2.1"), "refused" + i + "@example.test").outcome())
-            .isEqualTo(Outcome.RETRY_LATER);
-      }
-      assertThat(service.admit(source("198.51.100.1"), "player@example.test").outcome())
-          .isEqualTo(Outcome.ADMITTED);
-      assertThat(inspector.sync().dbsize()).isEqualTo(keys);
+      throw new AssertionError("Source-budget proof did not stay in its Redis fixture window");
     }
+  }
+
+  private static boolean proveSourceBudgetInOneWindow(
+      AccountCredentialAbusePolicy policy,
+      AccountCredentialAbuseSubjectKeys.DigestKey key,
+      StatefulRedisConnection<byte[], byte[]> connection,
+      StatefulRedisConnection<byte[], byte[]> inspector)
+      throws InterruptedException {
+    long windowMillis = policy.window().toMillis();
+    long window = Math.floorDiv(freshWindowSample(inspector, policy).toEpochMilli(), windowMillis);
+    for (int i = 0; i < 3; i++) {
+      Instant sample = redisNow(inspector);
+      if (Math.floorDiv(sample.toEpochMilli(), windowMillis) != window) return false;
+      var outcome =
+          failOnce(
+              atSample(policy, key, connection, sample),
+              source("192.0.2.1"),
+              "wrong" + i + "@example.test");
+      if (!replicaProbeIsCurrent(sample, inspector, policy)) return false;
+      assertThat(outcome).isEqualTo(Outcome.FAILURE_RECORDED);
+    }
+    long keys = inspector.sync().dbsize();
+    assertThat(keys).isEqualTo(5).isLessThan(policy.maximumActiveSubjects());
+    for (int i = 0; i < 4 * policy.maximumActiveSubjects(); i++) {
+      Instant sample = redisNow(inspector);
+      if (Math.floorDiv(sample.toEpochMilli(), windowMillis) != window) return false;
+      var outcome =
+          atSample(policy, key, connection, sample)
+              .admit(source("192.0.2.1"), "refused" + i + "@example.test");
+      if (!replicaProbeIsCurrent(sample, inspector, policy)) return false;
+      assertThat(outcome.outcome()).isEqualTo(Outcome.RETRY_LATER);
+    }
+    Instant sample = redisNow(inspector);
+    if (Math.floorDiv(sample.toEpochMilli(), windowMillis) != window) return false;
+    var admitted =
+        atSample(policy, key, connection, sample)
+            .admit(source("198.51.100.1"), "player@example.test");
+    if (!replicaProbeIsCurrent(sample, inspector, policy)) return false;
+    assertThat(admitted.outcome()).isEqualTo(Outcome.ADMITTED);
+    assertThat(inspector.sync().dbsize()).isEqualTo(keys);
+    return true;
   }
 
   @Test
@@ -578,39 +678,55 @@ class AccountCredentialAbuseRedisIntegrationTest {
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
-      Instant now = freshWindowSample(inspector, policy);
-      long current = now.toEpochMilli() / policy.window().toMillis();
-      var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), key);
-      String script =
-          new AccountCredentialAbuseRedisScriptContribution()
-              .descriptors().stream()
-                  .filter(descriptor ->
-                      descriptor
-                          .scriptId()
-                          .equals(AccountCredentialAbuseRedisScriptContribution.BUCKET_ID))
-                  .findFirst()
-                  .orElseThrow()
-                  .resourcePath();
-      for (long window : new long[] {current - 1, current + 1}) {
-        var subject = keys.source("192.0.2.1", window);
-        for (String operation : List.of("READ", "FAIL")) {
-          var result =
-              invokeOwnedScript(
-                  connection,
-                  script,
-                  policy,
-                  now,
-                  window,
-                  subject.redisKey(),
-                  subject.collisionWitness(),
-                  operation);
-          assertThat(new String((byte[]) result.getFirst(), StandardCharsets.US_ASCII))
-              .isEqualTo(window < current && "FAIL".equals(operation) ? "APPLIED" : "UNAVAILABLE");
-        }
+      for (int phase = 0; phase < 2; phase++) {
+        if (phase > 0) inspector.sync().flushdb();
+        if (proveEndedWindowInOneWindow(policy, key, connection, inspector)) return;
       }
-      assertProbeStayedCurrent(now, inspector, policy);
-      assertThat(inspector.sync().dbsize()).isEqualTo(1);
+      throw new AssertionError("Ended-window proof did not stay in its Redis fixture window");
     }
+  }
+
+  private static boolean proveEndedWindowInOneWindow(
+      AccountCredentialAbusePolicy policy,
+      AccountCredentialAbuseSubjectKeys.DigestKey key,
+      StatefulRedisConnection<byte[], byte[]> connection,
+      StatefulRedisConnection<byte[], byte[]> inspector)
+      throws Exception {
+    long windowMillis = policy.window().toMillis();
+    long current = Math.floorDiv(freshWindowSample(inspector, policy).toEpochMilli(), windowMillis);
+    var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), key);
+    String script =
+        new AccountCredentialAbuseRedisScriptContribution()
+            .descriptors().stream()
+                .filter(descriptor ->
+                    descriptor
+                        .scriptId()
+                        .equals(AccountCredentialAbuseRedisScriptContribution.BUCKET_ID))
+                .findFirst()
+                .orElseThrow()
+                .resourcePath();
+    for (long window : new long[] {current - 1, current + 1}) {
+      var subject = keys.source("192.0.2.1", window);
+      for (String operation : List.of("READ", "FAIL")) {
+        Instant now = redisNow(inspector);
+        if (Math.floorDiv(now.toEpochMilli(), windowMillis) != current) return false;
+        var result =
+            invokeOwnedScript(
+                connection,
+                script,
+                policy,
+                now,
+                window,
+                subject.redisKey(),
+                subject.collisionWitness(),
+                operation);
+        if (!replicaProbeIsCurrent(now, inspector, policy)) return false;
+        assertThat(new String((byte[]) result.getFirst(), StandardCharsets.US_ASCII))
+            .isEqualTo(window < current && "FAIL".equals(operation) ? "APPLIED" : "UNAVAILABLE");
+      }
+    }
+    assertThat(inspector.sync().dbsize()).isEqualTo(1);
+    return true;
   }
 
   @Test
