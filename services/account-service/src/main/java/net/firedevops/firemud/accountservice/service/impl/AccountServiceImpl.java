@@ -290,6 +290,18 @@ public class AccountServiceImpl implements AccountService {
   @Transactional
   @Timed(value = "account.create")
   public AccountDto createAccount(CreateAccountRequest request) {
+    return createAccountInTransaction(request);
+  }
+
+  @Override
+  @Transactional
+  @Timed(value = "account.create")
+  public AccountDto createAccountWithBoundedLockWait(CreateAccountRequest request) {
+    accountRepository.limitGameplayLoginPreparationLockWait();
+    return createAccountInTransaction(request);
+  }
+
+  private AccountDto createAccountInTransaction(CreateAccountRequest request) {
     logger.info("Creating global account {}", request.username());
     Account account = new Account();
     account.setUsername(request.username());
@@ -372,6 +384,7 @@ public class AccountServiceImpl implements AccountService {
   @Timed(value = "account.authenticate")
   public net.firedevops.firemud.accountservice.dto.AuthenticationResult authenticate(
       String username, String password) {
+    accountRepository.limitGameplayLoginPreparationLockWait();
     PrimaryAuthentication authentication = authenticateAccountIdentity(username, password, true);
     Account account = authentication.account();
     String accountUuid = requireAuthenticationAccountUuid(account).toString();
@@ -488,6 +501,7 @@ public class AccountServiceImpl implements AccountService {
   @Transactional
   @Timed(value = "account.player_bootstrap")
   public PlayerBootstrapResult issuePlayerBootstrap(String accountIdentifier, String secret) {
+    accountRepository.limitGameplayLoginPreparationLockWait();
     PrimaryAuthentication authentication =
         authenticateAccountIdentity(accountIdentifier, secret, true);
     Account account = authentication.account();
@@ -1394,6 +1408,11 @@ public class AccountServiceImpl implements AccountService {
                 throw new AuthenticationException(
                     "CONNECT_SCOPE_MISMATCH", STALE_CONNECT_SCOPE_MESSAGE);
               }
+              requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
+              // Revalidate the original prepared membership and entitlement after the final
+              // target read. The committed token does not itself prove current authority.
+              requireBootstrapCharacterAuthority(
+                  consumers, scope, prepared, observeBootstrapCharacterSource(consumers, prepared));
               requireCanonicalScopeFresh(consumers, scope);
               requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
             });
@@ -2371,6 +2390,17 @@ public class AccountServiceImpl implements AccountService {
   @Override
   @Timed(value = "account.complete_password_reset")
   public void completePasswordReset(CompletePasswordResetRequest request) {
+    completePasswordReset(request, false);
+  }
+
+  @Override
+  @Timed(value = "account.complete_password_reset")
+  public void completePasswordResetWithBoundedLockWait(CompletePasswordResetRequest request) {
+    completePasswordReset(request, true);
+  }
+
+  private void completePasswordReset(
+      CompletePasswordResetRequest request, boolean boundedLockWait) {
     if (request == null
         || request.token() == null
         || request.token().isBlank()
@@ -2380,8 +2410,11 @@ public class AccountServiceImpl implements AccountService {
     String tokenHash = sha256Hex(request.token());
     String candidatePasswordVerifier = hashPassword(request.newPassword());
     PasswordResetAttempt attempt =
-        passwordResetOwnerTransaction.execute(status ->
-            completePasswordResetInOwnerTransaction(request, tokenHash, candidatePasswordVerifier));
+        passwordResetOwnerTransaction.execute(status -> {
+          if (boundedLockWait) accountRepository.limitGameplayLoginPreparationLockWait();
+          return completePasswordResetInOwnerTransaction(
+              request, tokenHash, candidatePasswordVerifier);
+        });
     if (attempt == null) {
       throw new IllegalStateException("Password-reset owner transaction returned no result");
     }
@@ -2394,11 +2427,13 @@ public class AccountServiceImpl implements AccountService {
     PasswordResetReceipt committed =
         Objects.requireNonNull(attempt.receipt(), "Committed password-reset receipt is required");
     PasswordResetReceipt postCommitReadback =
-        passwordResetOwnerTransaction.execute(status ->
-            passwordResetOperationRepository
-                .findByTokenHash(tokenHash)
-                .orElseThrow(() ->
-                    new IllegalStateException("Password-reset receipt disappeared after commit")));
+        passwordResetOwnerTransaction.execute(status -> {
+          if (boundedLockWait) accountRepository.limitGameplayLoginPreparationLockWait();
+          return passwordResetOperationRepository
+              .findByTokenHash(tokenHash)
+              .orElseThrow(() ->
+                  new IllegalStateException("Password-reset receipt disappeared after commit"));
+        });
     if (!committed.equals(postCommitReadback)) {
       throw new IllegalStateException("Password-reset committed receipt readback differs");
     }

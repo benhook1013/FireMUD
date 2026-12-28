@@ -10,7 +10,6 @@ import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -114,23 +113,98 @@ class OrdinaryGameplayRegionCustodyTest {
 
   @Test
   void idleRegionIsRenewedUntilItsGrantIsProvedLost() throws Exception {
+    enum RenewalPhase {
+      LIVE,
+      UNREACHABLE,
+      LOST
+    }
+    var phase = new java.util.concurrent.atomic.AtomicReference<>(RenewalPhase.LIVE);
+    var renewed = new CountDownLatch(2);
+    var unreachableReads = new CountDownLatch(2);
     var held = custody(null, Duration.ofMillis(20));
     var installed = installation(first, grant(), true);
     when(owner.installForTransition(null, first, request, null, deadline)).thenReturn(installed);
+    // Install the answers before starting renewal; never restub a mock used by its worker.
+    org.mockito.Mockito.doAnswer(
+            ignored -> {
+              if (phase.get() != RenewalPhase.LIVE) {
+                throw new IllegalStateException("Renewal");
+              }
+              renewed.countDown();
+              return null;
+            })
+        .when(owner)
+        .renewRegionGrant(installed);
+    when(owner.isRegionGrantLive(eq(installed), anyLong()))
+        .thenAnswer(ignored -> {
+          return switch (phase.get()) {
+            case LIVE -> true;
+            case UNREACHABLE -> {
+              unreachableReads.countDown();
+              throw new IllegalStateException("Redis");
+            }
+            case LOST -> false;
+          };
+        });
     held.install(identity, first, request, deadline);
-    verify(owner, timeout(5_000).atLeast(2)).renewRegionGrant(installed);
+    assertThat(renewed.await(5, TimeUnit.SECONDS)).isTrue();
 
     // An unreachable owner is not loss: the region stays held and renewal continues.
-    when(owner.isRegionGrantLive(eq(installed), anyLong()))
-        .thenThrow(new IllegalStateException("Redis"));
-    doThrow(new IllegalStateException("Renewal")).when(owner).renewRegionGrant(installed);
-    verify(owner, timeout(5_000).atLeast(2)).isRegionGrantLive(eq(installed), anyLong());
+    phase.set(RenewalPhase.UNREACHABLE);
+    assertThat(unreachableReads.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(held.serving(Region.of(identity))).containsSame(installed);
 
-    org.mockito.Mockito.doReturn(false).when(owner).isRegionGrantLive(eq(installed), anyLong());
+    phase.set(RenewalPhase.LOST);
     org.awaitility.Awaitility.await()
         .atMost(Duration.ofSeconds(5))
         .until(() -> held.serving(Region.of(identity)).isEmpty());
+  }
+
+  @Test
+  void staleRenewalLossCannotClearTheReplacementGrantsLossMarker() throws Exception {
+    var held = custody(transfers, Duration.ofMillis(20));
+    var original = installation(first, grant(), true);
+    var replacement = installation(second, grant(), true);
+    var third = UUID.randomUUID();
+    var oldReadEntered = new CountDownLatch(1);
+    var finishOldRead = new CountDownLatch(1);
+    var oldRenewal = new java.util.concurrent.atomic.AtomicReference<Thread>();
+    when(owner.installForTransition(null, first, request, transfers, deadline))
+        .thenReturn(original);
+    when(owner.installForTransition(original, second, request, null, deadline))
+        .thenThrow(new IllegalStateException("Original lease unavailable"));
+    when(owner.installForTransition(null, second, request, transfers, deadline))
+        .thenReturn(replacement);
+    when(owner.installForTransition(replacement, third, request, null, deadline))
+        .thenThrow(new IllegalStateException("Replacement lease unavailable"));
+    when(owner.installForTransition(null, third, request, transfers, deadline))
+        .thenThrow(new IllegalStateException("Replacement transfer refused"));
+    doThrow(new IllegalStateException("Original renewal unavailable"))
+        .when(owner)
+        .renewRegionGrant(original);
+    when(owner.isRegionGrantLive(original, Long.MAX_VALUE))
+        .thenAnswer(ignored -> {
+          oldRenewal.set(Thread.currentThread());
+          oldReadEntered.countDown();
+          assertThat(finishOldRead.await(5, TimeUnit.SECONDS)).isTrue();
+          return false;
+        });
+    when(owner.isRegionGrantLive(original, deadline)).thenReturn(false);
+    when(owner.isRegionGrantLive(replacement, deadline)).thenReturn(false);
+
+    held.install(identity, first, request, deadline);
+    try {
+      assertThat(oldReadEntered.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(held.install(identity, second, request, deadline)).isSameAs(replacement);
+      assertThatThrownBy(() -> held.install(identity, third, request, deadline))
+          .hasMessage("Replacement transfer refused");
+      assertThat(held.serving(Region.of(identity))).isEmpty();
+    } finally {
+      finishOldRead.countDown();
+    }
+    oldRenewal.get().join(5_000);
+    assertThat(oldRenewal.get().isAlive()).isFalse();
+    assertThat(held.serving(Region.of(identity))).isEmpty();
   }
 
   @Test
