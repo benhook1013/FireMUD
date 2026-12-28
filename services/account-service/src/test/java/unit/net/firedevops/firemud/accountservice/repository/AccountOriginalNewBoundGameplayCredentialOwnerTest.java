@@ -4,25 +4,34 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 import io.grpc.Context;
 import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
@@ -111,10 +120,11 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
             return 0L;
           }
         };
-    try (var scheduler = Executors.newSingleThreadScheduledExecutor();
-        var caller =
-            Context.current()
-                .withDeadline(Deadline.after(1_200, TimeUnit.MILLISECONDS, ticker), scheduler)) {
+    try (var caller =
+        Context.current()
+            .withDeadline(
+                Deadline.after(1_200, TimeUnit.MILLISECONDS, ticker),
+                controlledDeadlineScheduler())) {
       var answer =
           caller.call(() ->
               AccountOriginalNewBoundGameplayCredentialOwner.completeLineageCheck(
@@ -158,6 +168,86 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
   }
 
   @Test
+  void cancelledBatchReadsKeepSharedSlotsUntilLateConnectionsClose() throws Exception {
+    var pool = mock(DataSource.class);
+    var borrowing = new CountDownLatch(4);
+    var closing = new CountDownLatch(4);
+    var allowBorrow = new Semaphore(0);
+    var allowClose = new Semaphore(0);
+    var borrowers = new ConcurrentLinkedQueue<Thread>();
+    var loans = new ConcurrentLinkedQueue<Connection>();
+    for (int i = 0; i < 4; i++) {
+      var loan = mock(Connection.class);
+      doAnswer(
+              ignored -> {
+                closing.countDown();
+                allowClose.acquireUninterruptibly();
+                return null;
+              })
+          .when(loan)
+          .close();
+      loans.add(loan);
+    }
+    when(pool.getConnection())
+        .thenAnswer(ignored -> {
+          var loan = loans.poll();
+          if (loan == null) throw new SQLException("Unexpected fifth borrow");
+          borrowers.add(Thread.currentThread());
+          borrowing.countDown();
+          allowBorrow.acquireUninterruptibly();
+          return loan;
+        });
+    var owner =
+        new AccountOriginalNewBoundGameplayCredentialOwner(
+            pool,
+            "test",
+            mock(AccountGameplayAdmissionCallerVerifier.class),
+            mock(AccountGameplayDelegationSigner.class),
+            mock(AccountGameplayDelegationTokenRegistry.class),
+            mock(AccountResponseEnvelopeCryptography.class),
+            Clock.systemUTC());
+    var peer =
+        GrpcPeerIdentity.parseUri("spiffe://firemud/ns/test/sa/game-session-service").orElseThrow();
+    var authenticated = Context.current().withValue(GrpcPeerIdentity.CONTEXT_KEY, peer);
+    var lineage = lineage();
+    try (var handlers = Executors.newFixedThreadPool(4);
+        var caller = authenticated.withCancellation()) {
+      try {
+        var calls = new ArrayList<Future<?>>();
+        for (int i = 0; i < 4; i++) {
+          calls.add(
+              handlers.submit(() -> caller.call(() -> owner.checkLineages(List.of(lineage)))));
+        }
+        assertThat(borrowing.await(4, TimeUnit.SECONDS)).isTrue();
+        caller.cancel(null);
+        // The callers must return even though the pool ignores interruption.
+        for (var call : calls) {
+          assertThatThrownBy(() -> call.get(4, TimeUnit.SECONDS))
+              .isInstanceOf(ExecutionException.class)
+              .cause()
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessage("Original-new bound gameplay credential is unavailable");
+        }
+        allowBorrow.release(4);
+        assertThat(closing.await(4, TimeUnit.SECONDS)).isTrue();
+        // A fresh exact read must still see all four slots in use during cleanup.
+        assertThatThrownBy(() -> authenticated.run(() -> owner.requireActiveLineage(lineage)))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("Original-new bound gameplay credential is unavailable");
+        verify(pool, times(4)).getConnection();
+      } finally {
+        allowBorrow.release(4);
+        allowClose.release(4);
+      }
+    } finally {
+      for (var borrower : borrowers) {
+        borrower.join(TimeUnit.SECONDS.toMillis(4));
+        assertThat(borrower.isAlive()).isFalse();
+      }
+    }
+  }
+
+  @Test
   void cancelledLineageCallerDoesNotAcquireSqlOrReadRegistry() {
     DataSource dataSource = mock(DataSource.class);
     AccountGameplayAdmissionCallerVerifier callerVerifier = mock();
@@ -179,10 +269,14 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
     try (var caller =
         Context.current().withValue(GrpcPeerIdentity.CONTEXT_KEY, peer).withCancellation()) {
       caller.cancel(null);
-      caller.run(() ->
-          assertThatThrownBy(() -> owner.requireActiveLineage(lineage))
-              .isInstanceOf(IllegalStateException.class)
-              .hasMessage("Original-new bound gameplay credential is unavailable"));
+      caller.run(() -> {
+        assertThatThrownBy(() -> owner.requireActiveLineage(lineage))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("Original-new bound gameplay credential is unavailable");
+        assertThatThrownBy(() -> owner.checkLineages(List.of(lineage)))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("Original-new bound gameplay credential is unavailable");
+      });
     }
     verifyNoInteractions(dataSource, callerVerifier, signer, tokenRegistry, responseCryptography);
   }
