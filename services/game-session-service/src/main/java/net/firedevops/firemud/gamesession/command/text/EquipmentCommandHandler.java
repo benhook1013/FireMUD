@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 import net.firedevops.firemud.entitymanagement.v1.EquipmentItem;
 import net.firedevops.firemud.entitymanagement.v1.InventoryItem;
 import net.firedevops.firemud.entitymanagement.v1.ListEquipmentResponse;
@@ -40,14 +41,14 @@ public class EquipmentCommandHandler {
   }
 
   public TextCommandInterpretationResult handle(
-      SessionContext context, TextCommand command, String effectId) {
+      SessionContext context, TextCommand command, Supplier<String> dispatch) {
     Objects.requireNonNull(context, "context must not be null");
     Objects.requireNonNull(command, "command must not be null");
 
     return switch (command.type()) {
       case EQUIPMENT -> describeEquipment(context);
-      case WEAR -> wear(context, command, effectId);
-      case REMOVE -> remove(context, command, effectId);
+      case WEAR -> wear(context, command, dispatch);
+      case REMOVE -> remove(context, command, dispatch);
       default ->
           new TextCommandInterpretationResult(
               CommandEnqueueResult.failure("INVALID_COMMAND", "Unsupported equipment command"),
@@ -83,7 +84,7 @@ public class EquipmentCommandHandler {
   }
 
   private TextCommandInterpretationResult wear(
-      SessionContext context, TextCommand command, String effectId) {
+      SessionContext context, TextCommand command, Supplier<String> dispatch) {
     if (command.itemReferencePayload().isEmpty()) {
       return new TextCommandInterpretationResult(
           CommandEnqueueResult.failure("INVALID_ARGUMENT", "WEAR command requires an item"),
@@ -110,9 +111,9 @@ public class EquipmentCommandHandler {
 
     InventoryItem carried = resolution.item().orElseThrow();
     WearEquipmentItemResponse response =
-        StringUtils.hasText(effectId)
+        dispatch != null
             ? gameLogicClient.wearEquipment(
-                context, carried.getItemId(), carried.getItemInstanceId(), effectId)
+                context, carried.getItemId(), carried.getItemInstanceId(), dispatch.get())
             : gameLogicClient.wearEquipment(
                 context, carried.getItemId(), carried.getItemInstanceId());
     if (response.hasError()) {
@@ -133,7 +134,7 @@ public class EquipmentCommandHandler {
   }
 
   private TextCommandInterpretationResult remove(
-      SessionContext context, TextCommand command, String effectId) {
+      SessionContext context, TextCommand command, Supplier<String> dispatch) {
     if (command.itemReferencePayload().isEmpty()) {
       return new TextCommandInterpretationResult(
           CommandEnqueueResult.failure("INVALID_ARGUMENT", "REMOVE command requires an item"),
@@ -161,8 +162,8 @@ public class EquipmentCommandHandler {
     }
     EquipmentItem worn = resolved.orElseThrow();
     RemoveEquipmentResponse response =
-        StringUtils.hasText(effectId)
-            ? gameLogicClient.removeEquipment(context, worn.getSlot(), effectId)
+        dispatch != null
+            ? gameLogicClient.removeEquipment(context, worn.getSlot(), dispatch.get())
             : gameLogicClient.removeEquipment(context, worn.getSlot());
     if (response.hasError()) {
       return equipmentFailure(response.getError().getCode(), response.getError().getMessage());
