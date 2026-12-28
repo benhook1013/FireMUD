@@ -37,4 +37,6 @@ message IssuePlayerBootstrapResponse {
     BrowserBootstrap bootstrap = 1;
     BrowserSignInRefusal refusal = 2;
   }
+  // Exactly one bounded Account-owned hint for RETRY_LATER; absent otherwise. Reject duplicates.
+  repeated int64 retry_after_millis = 3;
 }
