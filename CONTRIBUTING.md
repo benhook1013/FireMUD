@@ -13,7 +13,7 @@ Thank you for your interest in improving the FireMUD Game Platform! This documen
 
 If you're setting up the project for the first time, follow these steps:
 
-1. Review prerequisites in [**Developer Setup**](DEVELOPER_SETUP.md) and install Java, Docker, Node.js, and other tools.
+1. Review prerequisites in [**Developer Setup**](DEVELOPER_SETUP.md) and install Java, Docker, Node.js, and other tools. Local Gradle validation also requires a Linux environment with `/proc`, working kernel pidfds, and Python 3 providing `os.pidfd_open` and `signal.pidfd_send_signal` (see the [validation tools prerequisites](dev-tools/validation/README.md#local-gradle-wrapper-internals)). On Windows use the documented [WSL setup](DEVELOPER_SETUP.md#windows--wsl-tooling) with Linux-native tools; on other non-Linux hosts run the same workflow in a Linux development environment that meets these prerequisites.
 2. Clone the repository and confirm the root Gradle wrapper works with `bash dev-tools/validation/run-locked-gradle.sh help`.
 3. If you want to customize local Docker Compose settings, copy `.env.sample` to `.env` and adjust values as needed.
 4. Start the local stack with `bash dev-tools/validation/run-locked-gradle.sh devUp` when you need the full source-built environment.
