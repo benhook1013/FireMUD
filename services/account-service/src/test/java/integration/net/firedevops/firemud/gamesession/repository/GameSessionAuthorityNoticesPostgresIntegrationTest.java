@@ -163,7 +163,7 @@ final class GameSessionAuthorityNoticesPostgresIntegrationTest {
     player.append("demo-on");
     assertThat(player.check().active()).containsExactly(player.lineage);
     player.append("demo-off");
-    // A new entitlement version can leave gameplay enabled.
+    // The restored entitlement is for future admissions.
     player.append("demo-on");
     assertThat(player.check().ended()).containsExactly(player.lineage);
   }
