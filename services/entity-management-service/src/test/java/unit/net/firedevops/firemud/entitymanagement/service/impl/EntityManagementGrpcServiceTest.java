@@ -1,7 +1,9 @@
 package net.firedevops.firemud.entitymanagement.service.impl;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
@@ -63,6 +65,7 @@ import net.firedevops.firemud.entitymanagement.v1.PickupItemFromRoomRequest;
 import net.firedevops.firemud.entitymanagement.v1.PickupItemFromRoomResponse;
 import net.firedevops.firemud.entitymanagement.v1.PingRequest;
 import net.firedevops.firemud.entitymanagement.v1.PingResponse;
+import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PutItemIntoContainerRequest;
 import net.firedevops.firemud.entitymanagement.v1.PutItemIntoContainerResponse;
 import net.firedevops.firemud.entitymanagement.v1.QueryActorStateRequest;
@@ -79,6 +82,7 @@ import net.firedevops.firemud.entitymanagement.v1.ValidateEntityUpgradeMappingsR
 import net.firedevops.firemud.entitymanagement.v1.WearEquipmentItemRequest;
 import net.firedevops.firemud.entitymanagement.v1.WearEquipmentItemResponse;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.springframework.data.domain.Pageable;
 import org.springframework.http.HttpStatus;
@@ -292,21 +296,23 @@ class EntityManagementGrpcServiceTest {
   private GameplaySessionAttestationService attestationService() {
     GameplaySessionAttestationService service =
         Mockito.mock(GameplaySessionAttestationService.class);
-    Mockito.when(service.requireValid(Mockito.anyString()))
-        .thenReturn(
-            new GameplaySessionAttestationClaims(
-                "GAMEPLAY_SESSION",
-                "1",
-                "41",
-                "test-account",
-                "7",
-                "GI-1",
-                "R-1",
-                "demo",
-                "production",
-                "17",
-                "SHARED"));
+    Mockito.when(service.requireValid(Mockito.anyString())).thenReturn(attestationClaims("7"));
     return service;
+  }
+
+  private GameplaySessionAttestationClaims attestationClaims(String characterId) {
+    return new GameplaySessionAttestationClaims(
+        "GAMEPLAY_SESSION",
+        "1",
+        "41",
+        "test-account",
+        characterId,
+        "GI-1",
+        "R-1",
+        "demo",
+        "production",
+        "17",
+        "SHARED");
   }
 
   private EntityMutationEffectReplayService effectReplayService() {
@@ -2742,6 +2748,78 @@ class EntityManagementGrpcServiceTest {
     verifyNoInteractions(actorStateService);
   }
 
+  private EntityManagementGrpcService mutationDigestService(
+      EntityMutationEffectReplayService replay, GameplaySessionAttestationService attestations) {
+    return new EntityManagementGrpcService(
+        Mockito.mock(PingService.class),
+        Mockito.mock(CharacterService.class),
+        Mockito.mock(EntityDraftDesignDigestService.class),
+        Mockito.mock(EquipmentService.class),
+        Mockito.mock(InventoryService.class),
+        Mockito.mock(ContainerService.class),
+        Mockito.mock(RoomEntityService.class),
+        replay,
+        Mockito.mock(EntityUpgradeValidationService.class),
+        attestations,
+        new SimpleMeterRegistry());
+  }
+
+  private void assertMutationDigests(EntityMutationEffectReplayService replay, String operation) {
+    ArgumentCaptor<String> digest = ArgumentCaptor.forClass(String.class);
+    verify(replay, Mockito.times(4))
+        .execute(eq(1L), eq("effect-1"), eq(operation), digest.capture(), any(), any());
+    List<String> digests = digest.getAllValues();
+    assertTrue(digests.stream().allMatch(value -> value != null && !value.isBlank()));
+    assertEquals(digests.get(0), digests.get(1), "Identical retry");
+    assertEquals(digests.get(0), digests.get(2), "Renewed attestation with the same claims");
+    assertNotEquals(digests.get(0), digests.get(3), "Changed mutation under the same effect ID");
+  }
+
+  @Test
+  void applyActorConditionDigestBindsCharacter() {
+    var replay = Mockito.mock(EntityMutationEffectReplayService.class);
+    Mockito.when(
+            replay.execute(
+                eq(1L),
+                eq("effect-1"),
+                eq("ApplyActorCondition"),
+                Mockito.anyString(),
+                any(),
+                any()))
+        .thenReturn(ApplyActorConditionResponse.getDefaultInstance());
+    var attestations = attestationService();
+    Mockito.when(attestations.requireValid("actor-8")).thenReturn(attestationClaims("8"));
+    var service = mutationDigestService(replay, attestations);
+    var request =
+        ApplyActorConditionRequest.newBuilder()
+            .setTenantId("1")
+            .setCharacterId("7")
+            .setGameInstanceId("GI-1")
+            .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+            .setSessionAttestation("attestation")
+            .setConditionKey("blocking")
+            .setStackCount(1)
+            .setSourceType("ACTION_STATE")
+            .setSourceId("effect-1")
+            .setEffectPayloadJson("{\"modifiers\":[]}")
+            .build();
+
+    SessionContext.setContext(
+        "test-account", List.of(), Map.of(), true, "game-session-service", "test-instance");
+    try {
+      service.applyActorCondition(request, Mockito.mock());
+      service.applyActorCondition(request, Mockito.mock());
+      service.applyActorCondition(
+          request.toBuilder().setSessionAttestation("renewed").build(), Mockito.mock());
+      service.applyActorCondition(
+          request.toBuilder().setCharacterId("8").setSessionAttestation("actor-8").build(),
+          Mockito.mock());
+      assertMutationDigests(replay, "ApplyActorCondition");
+    } finally {
+      SessionContext.clear();
+    }
+  }
+
   @Test
   void applyActorConditionPersistsGameplayAttestedCondition() {
     PingService pingService = Mockito.mock(PingService.class);
@@ -3813,6 +3891,41 @@ class EntityManagementGrpcServiceTest {
 
     assertEquals("Torch", ref.get().getInventoryItem().getItemName());
     assertEquals(2, ref.get().getInventoryItem().getQuantity());
+  }
+
+  @Test
+  void dropItemToRoomDigestBindsQuantity() {
+    var replay = Mockito.mock(EntityMutationEffectReplayService.class);
+    Mockito.when(
+            replay.execute(
+                eq(1L), eq("effect-1"), eq("DropItemToRoom"), Mockito.anyString(), any(), any()))
+        .thenReturn(DropItemToRoomResponse.getDefaultInstance());
+    var service = mutationDigestService(replay, attestationService());
+    var request =
+        DropItemToRoomRequest.newBuilder()
+            .setTenantId("1")
+            .setCharacterId("7")
+            .setGameInstanceId("GI-1")
+            .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+            .setRoomInstanceId("R-1")
+            .setItemId("99")
+            .setQuantity(1)
+            .setEffectId("effect-1")
+            .setSessionAttestation("attestation")
+            .build();
+
+    SessionContext.setContext(
+        "test-account", List.of(), Map.of(), true, "game-session-service", "test-instance");
+    try {
+      service.dropItemToRoom(request, Mockito.mock());
+      service.dropItemToRoom(request, Mockito.mock());
+      service.dropItemToRoom(
+          request.toBuilder().setSessionAttestation("renewed").build(), Mockito.mock());
+      service.dropItemToRoom(request.toBuilder().setQuantity(2).build(), Mockito.mock());
+      assertMutationDigests(replay, "DropItemToRoom");
+    } finally {
+      SessionContext.clear();
+    }
   }
 
   @Test
