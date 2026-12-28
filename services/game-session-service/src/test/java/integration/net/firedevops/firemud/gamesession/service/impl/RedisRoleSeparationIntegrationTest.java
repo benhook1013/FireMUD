@@ -26,6 +26,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.config.RedisRoleAutoConfiguration;
@@ -276,8 +277,13 @@ class RedisRoleSeparationIntegrationTest {
         var listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         var forwarding = Executors.newVirtualThreadPerTaskExecutor()) {
       replacement.start();
-      var server = new AtomicReference<GenericContainer<?>>(COORDINATION);
-      forwarding.execute(() -> acceptRedis(listener, forwarding, server::get));
+      // Only the startup check reaches the original server. The background gauge can
+      // open the shared client before the test callback runs, ahead of the first write.
+      var startup = new AtomicBoolean(true);
+      var server = new AtomicReference<GenericContainer<?>>(CACHE);
+      forwarding.execute(() ->
+          acceptRedis(
+              listener, forwarding, () -> startup.getAndSet(false) ? COORDINATION : server.get()));
       try {
         gameSession
             .withUserConfiguration(Consumers.class)
@@ -290,10 +296,11 @@ class RedisRoleSeparationIntegrationTest {
                   context.getBean("coordinationRedisHealthIndicator", HealthIndicator.class);
               var queue = context.getBean(TickQueueControlService.class);
 
-              // Startup has checked COORDINATION, but the client has not connected yet.
-              server.set(CACHE);
+              assertThat(startup).isFalse();
               assertThatThrownBy(() -> enqueue(queue, "before-the-first-write"))
                   .hasStackTraceContaining("may evict keys");
+              assertThat(redis(CACHE, "KEYS", "*")).isBlank();
+              assertThat(redis(COORDINATION, "KEYS", "*")).isBlank();
               assertThat(status(check)).isEqualTo(Status.DOWN);
 
               server.set(COORDINATION);
