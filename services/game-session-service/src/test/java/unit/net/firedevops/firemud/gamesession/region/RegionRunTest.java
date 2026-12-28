@@ -99,7 +99,7 @@ final class RegionRunTest {
   private RegionOwner installed;
   private Sealed open;
   private MoveBatchAnswers stored;
-  private long lastTick = -1;
+  private volatile long lastTick = -1;
   private String outcome;
 
   RegionRunTest() {
