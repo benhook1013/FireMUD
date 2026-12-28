@@ -158,7 +158,7 @@ public class AuthController {
   public ResponseEntity<ApiResponse<Void>> completePasswordReset(
       @Valid @RequestBody CompletePasswordResetRequest request) {
     HttpPasswordWork.retryLockContention(() ->
-        signInLimits.bounded(() -> {
+        signInLimits.boundedAnonymousPasswordWork(() -> {
           accountService.completePasswordResetWithBoundedLockWait(request);
           return null;
         }));
