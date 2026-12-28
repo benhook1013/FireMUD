@@ -6,17 +6,24 @@ import static org.mockito.Mockito.mock;
 
 import integration.net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationPostgresIntegrationTest;
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
+import io.grpc.Context;
+import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import javax.sql.DataSource;
 import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse.Kind;
+import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementEventV1Codec;
+import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository;
@@ -30,9 +37,15 @@ import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmi
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationSigner;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationTokenRegistry;
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeCryptography;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.LineageCheck;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
+import net.firedevops.firemud.common.account.authority.TenantAuthorityEventV1Codec;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
+import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions.EndReason;
@@ -44,13 +57,17 @@ import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Measures from PostgreSQL commit acknowledgement to the actual Game Session end callback. */
+/**
+ * Checks admitted lineages and measures from PostgreSQL commit to the Game Session end callback.
+ */
 final class GameSessionAuthorityNoticesPostgresIntegrationTest {
   private static final int PLAYERS = 5_000;
   private static final String NS = "playable-dev";
@@ -66,22 +83,10 @@ final class GameSessionAuthorityNoticesPostgresIntegrationTest {
     var source = databases.checkout();
     var dsl = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     var transaction = new TransactionTemplate(new DataSourceTransactionManager(source));
-    var sources =
-        new AccountAuthoritySourceEvidenceRepository(
-            dsl,
-            new AccountAuthorityGenerationRepository(dsl),
-            new AccountAuthorityOutboxRepository(dsl));
-    var target = new Account();
-    target.setUsername(UUID.randomUUID().toString());
-    target.setEmail(target.getUsername() + "@example.test");
-    target.setPasswordHash("test-only");
-    target.setRole("player");
-    transaction.executeWithoutResult(status -> {
-      sources.initializeIssuerIfAbsent(ISSUER);
-      new AccountRepository(dsl).save(target);
-    });
+    var sources = sources(dsl);
+    var target = createPlayer(dsl, transaction, sources);
     var tenant = UUID.randomUUID();
-    transaction.executeWithoutResult(status -> seed(dsl, target.getAccountUuid(), tenant));
+    transaction.executeWithoutResult(status -> seed(dsl, target.getAccountUuid(), tenant, PLAYERS));
     var players = players(dsl, target.getAccountUuid(), tenant);
     assertThat(players).hasSize(PLAYERS + 1);
     var pki =
@@ -90,16 +95,7 @@ final class GameSessionAuthorityNoticesPostgresIntegrationTest {
             "Authority notices test CA",
             new LoopbackMtlsTestPki.IdentitySpec("account", PEER + "account-service", true),
             new LoopbackMtlsTestPki.IdentitySpec("gs", GAME_SESSION, false));
-    // The check uses the actual credential owner and SQL. No credential is issued by this test.
-    var owner =
-        new AccountOriginalNewBoundGameplayCredentialOwner(
-            source,
-            NS,
-            mock(AccountGameplayAdmissionCallerVerifier.class),
-            mock(AccountGameplayDelegationSigner.class),
-            mock(AccountGameplayDelegationTokenRegistry.class),
-            mock(AccountResponseEnvelopeCryptography.class),
-            Clock.systemUTC());
+    var owner = credentialOwner(source);
     try (var notices = new AccountAuthorityNotices(source)) {
       notices.start();
       var server =
@@ -141,6 +137,324 @@ final class GameSessionAuthorityNoticesPostgresIntegrationTest {
         assertThat(server.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
       }
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"suspended", "canceled"})
+  void connectedPlayerSurvivesSoftBillingChangesButNotARecoveredCutoff(String hardStatus)
+      throws Exception {
+    var player = new ConnectedTenant("active");
+    player.append("past_due");
+    assertThat(player.check().active()).containsExactly(player.lineage);
+    player.append("grace");
+    assertThat(player.check().active()).containsExactly(player.lineage);
+    player.append("scheduled");
+    assertThat(player.check().active()).containsExactly(player.lineage);
+    // Both commits precede the next check. Looking only at the latest event would miss the cutoff.
+    player.append(hardStatus);
+    player.append("active");
+    assertThat(player.check().ended()).containsExactly(player.lineage);
+  }
+
+  @Test
+  void restoringDemoGameplayDoesNotReviveAConnectedLineage() throws Exception {
+    var player = new ConnectedTenant("demo-on");
+    // A new entitlement version can leave gameplay enabled.
+    player.append("demo-on");
+    assertThat(player.check().active()).containsExactly(player.lineage);
+    player.append("demo-off");
+    // A new entitlement version can leave gameplay enabled.
+    player.append("demo-on");
+    assertThat(player.check().ended()).containsExactly(player.lineage);
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "DELETE FROM account_authority_outbox_events WHERE outbox_stream_key LIKE"
+            + " 'account:auth-authority:v1:tenant/%' AND outbox_sequence = 2",
+        "DELETE FROM account_tenant_entitlement_outbox_events WHERE tenant_billing_sequence = 2",
+        "UPDATE account_tenant_entitlement_outbox_events SET request_id = gen_random_uuid() WHERE"
+            + " tenant_billing_sequence = 2",
+        "UPDATE account_tenant_entitlement_outbox_events SET event_id = gen_random_uuid() WHERE"
+            + " tenant_billing_sequence = 2",
+        "UPDATE account_tenant_entitlement_outbox_events SET event_digest = 'sha256:' ||"
+            + " repeat('0',64) WHERE tenant_billing_sequence = 2",
+        "UPDATE account_tenant_entitlement_outbox_events SET tenant_billing_sequence = 4 WHERE"
+            + " tenant_billing_sequence = 2"
+      })
+  void aBrokenBillingHistoryCannotAuthorizeAConnectedPlayer(String damage) throws Exception {
+    var player = new ConnectedTenant("active");
+    player.append("past_due");
+    player.append("grace");
+    assertThat(player.check().active()).containsExactly(player.lineage);
+    player.transaction.executeWithoutResult(status -> {
+      player.dsl.execute("SET LOCAL session_replication_role = replica");
+      assertThat(player.dsl.execute(damage)).isOne();
+    });
+    assertThat(player.check().active()).isEmpty();
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "tenantAuthorityGeneration",
+        "outboxStreamKey",
+        "outboxSequence",
+        "tenantBillingSequence"
+      })
+  void theOriginalBillingCutoffMustMatchBeforeFollowingSoftChanges(String field) throws Exception {
+    var player = new ConnectedTenant("active");
+    player.append("past_due");
+    assertThat(player.check().active()).containsExactly(player.lineage);
+    player.transaction.executeWithoutResult(status -> {
+      player.dsl.execute("SET LOCAL session_replication_role = replica");
+      assertThat(
+              player.dsl.execute(
+                  """
+                  UPDATE account_original_new_bound_gameplay_issuances SET authority_tuple_canonical_bytes =
+                    convert_to(jsonb_set(convert_from(authority_tuple_canonical_bytes,'UTF8')::jsonb,
+                      ARRAY['tenantBillingCutoff', ?::text, ?::text], to_jsonb('9'::text))::text,'UTF8')
+                  """,
+                  player.tenant,
+                  field))
+          .isOne();
+    });
+    assertThat(player.check().active()).isEmpty();
+  }
+
+  /** One admitted player in a private database. Only the tenant advances after admission. */
+  private final class ConnectedTenant {
+    private final DataSource source = databases.checkout();
+    private final DSLContext dsl =
+        DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
+    private final TransactionTemplate transaction =
+        new TransactionTemplate(new DataSourceTransactionManager(source));
+    private final AccountOriginalNewBoundGameplayCredentialOwner owner = credentialOwner(source);
+    private final UUID tenant = UUID.randomUUID();
+    private final FreshTenantCreationEvidence creation = creationEvidence(tenant);
+    private final OriginalNewLineage lineage;
+    private long sequence;
+
+    ConnectedTenant(String initial) throws Exception {
+      var account = createPlayer(dsl, transaction, sources(dsl));
+      transaction.executeWithoutResult(status -> seed(dsl, account.getAccountUuid(), tenant, 0));
+      append(initial);
+      // Admission follows the first tenant change (generation 2, both streams at position 1).
+      transaction.executeWithoutResult(status -> {
+        dsl.execute("SET LOCAL session_replication_role = replica");
+        dsl.execute(
+            """
+            UPDATE account_original_new_bound_gameplay_issuances SET
+              authority_tuple_canonical_bytes = convert_to((
+                convert_from(authority_tuple_canonical_bytes,'UTF8')::jsonb || jsonb_build_object(
+                  'tenantAuthorityGeneration', jsonb_build_object(?::uuid,'2'),
+                  'tenantBillingCutoff', jsonb_build_object(?::uuid, jsonb_build_object(
+                    'tenantAuthorityGeneration','2', 'outboxStreamKey',?::text,
+                    'outboxSequence','1', 'tenantBillingSequence','1'))))::text,'UTF8'),
+              outbox_checkpoints_canonical_bytes = convert_to((
+                SELECT jsonb_agg(CASE WHEN checkpoint ->> 'outboxStreamKey' = ?::text
+                  THEN checkpoint || jsonb_build_object('outboxSequence','1') ELSE checkpoint END)
+                FROM jsonb_array_elements(convert_from(outbox_checkpoints_canonical_bytes,'UTF8')::jsonb)
+                  AS entry(checkpoint))::text,'UTF8')
+            """,
+            tenant,
+            tenant,
+            TenantAuthorityEventV1Codec.streamKey(tenant),
+            TenantAuthorityEventV1Codec.streamKey(tenant));
+      });
+      lineage = players(dsl, account.getAccountUuid(), tenant).getFirst().lineage();
+      assertThat(check().active()).containsExactly(lineage);
+    }
+
+    LineageCheck check() throws Exception {
+      return Context.current()
+          .withValue(
+              GrpcPeerIdentity.CONTEXT_KEY, GrpcPeerIdentity.parseUri(GAME_SESSION).orElseThrow())
+          .call(() -> owner.checkLineages(List.of(lineage)));
+    }
+
+    void append(String change) throws Exception {
+      long position = ++sequence;
+      long generation = position + 1;
+      var request = UUID.randomUUID();
+      var eventId = TenantAuthorityEventV1Codec.tenantBillingEventId(request);
+      String requestDigest;
+      byte[] payload;
+      String digest;
+      if (change.startsWith("demo-")) {
+        var demo =
+            new DemoTenantEntitlementRequest(
+                request,
+                tenant,
+                creation.creationRequestId(),
+                creation.requestDigest(),
+                position == 1 ? null : position - 1,
+                position == 1 ? null : position,
+                position == 1 ? null : position,
+                change.equals("demo-on"),
+                false,
+                true,
+                true,
+                new DemoTenantEntitlementRequest.Quotas(3, 2, 4096));
+        var event =
+            DemoTenantEntitlementEventV1Codec.seal(
+                demo, creation, position, generation, generation, position);
+        requestDigest = event.requestDigest();
+        payload = event.payload();
+        digest = event.eventDigest();
+      } else {
+        requestDigest = "sha256:" + "b".repeat(64);
+        payload = hostingEvent(tenant, request, requestDigest, eventId, position, change);
+        digest =
+            "sha256:"
+                + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(payload));
+      }
+      var authority =
+          TenantAuthorityEventV1Codec.seal(
+              new TenantAuthorityEventV1Codec.AuthorityRequest(
+                  request,
+                  requestDigest,
+                  tenant,
+                  creation.creationRequestId(),
+                  creation.requestDigest()),
+              creation,
+              generation,
+              generation,
+              position,
+              new TenantAuthorityEventV1Codec.BillingReceipt(
+                  tenant,
+                  request,
+                  requestDigest,
+                  TenantAuthorityEventV1Codec.tenantBillingStreamKey(tenant),
+                  position,
+                  eventId,
+                  digest));
+      transaction.executeWithoutResult(status -> {
+        dsl.execute("SET LOCAL session_replication_role = replica");
+        dsl.execute(
+            """
+            UPDATE account_authority_generations SET generation = ?, source_version = ?
+            WHERE scope_kind = 'TENANT' AND tenant_uuid = ?
+            """,
+            generation,
+            generation,
+            tenant);
+        dsl.execute(
+            """
+            INSERT INTO account_tenant_entitlement_outbox_streams(tenant_uuid,last_sequence) VALUES (?,?)
+            ON CONFLICT (tenant_uuid) DO UPDATE SET last_sequence = excluded.last_sequence
+            """,
+            tenant,
+            position);
+        dsl.execute(
+            """
+            INSERT INTO account_tenant_entitlement_outbox_events(tenant_uuid,tenant_billing_sequence,
+              request_id,event_id,event_digest,payload) VALUES (?,?,?,?,?,?)
+            """,
+            tenant,
+            position,
+            request,
+            eventId,
+            digest,
+            payload);
+        new AccountAuthorityOutboxRepository(dsl)
+            .append(
+                authority.outboxStreamKey(),
+                request.toString(),
+                authority.eventId().toString(),
+                authority.eventDigest(),
+                authority.payload());
+      });
+    }
+  }
+
+  private static FreshTenantCreationEvidence creationEvidence(UUID tenant) {
+    var request = UUID.randomUUID();
+    var operation = UUID.randomUUID();
+    var digest = "sha256:" + "a".repeat(64);
+    return new FreshTenantCreationEvidence(
+        1,
+        NS,
+        request,
+        operation,
+        digest,
+        tenant,
+        1,
+        "game",
+        "NEW_GAME_ROW",
+        GameTenantCreationDigest.evidenceDigest(
+            NS, request, operation, digest, tenant, 1, "game", "NEW_GAME_ROW"));
+  }
+
+  // Model only the receipt fields relevant to connected play, without creating a paid subscription.
+  private static byte[] hostingEvent(
+      UUID tenant, UUID request, String digest, UUID event, long position, String change)
+      throws IOException {
+    boolean hard = change.equals("suspended") || change.equals("canceled");
+    boolean scheduled = change.equals("scheduled");
+    return Rfc8785CanonicalJson.canonicalizeUtf8(
+        """
+        {"schemaVersion":"account-hosting-subscription-event/v1","eventType":"SubscriptionStatusChanged",
+         "eventTypes":["SubscriptionStatusChanged"%s],"tenantBillingStateChanged":%s,
+         "tenantId":"%s","requestId":"%s","requestDigest":"%s","tenantBillingSequence":"%d","eventId":"%s",
+         "receipt":{"schemaVersion":"account-hosting-current-receipt/v1",
+           "tenantId":"%s","requestId":"%s","requestDigest":"%s",
+           "authorityGeneration":"%d","authoritySourceVersion":"%d",
+           "subscriptionStatus":"%s","hardCutoff":%s,
+           "providerFacts":{"cancelAtPeriodEnd":%s,"periodEnd":"2099-01-01T00:00:00Z"}}}
+        """
+            .formatted(
+                hard ? ",\"TenantBillingStateChanged\"" : "",
+                hard,
+                tenant,
+                request,
+                digest,
+                position,
+                event,
+                tenant,
+                request,
+                digest,
+                position + 1,
+                position + 1,
+                scheduled ? "active" : change,
+                hard,
+                scheduled));
+  }
+
+  private static AccountAuthoritySourceEvidenceRepository sources(DSLContext dsl) {
+    return new AccountAuthoritySourceEvidenceRepository(
+        dsl,
+        new AccountAuthorityGenerationRepository(dsl),
+        new AccountAuthorityOutboxRepository(dsl));
+  }
+
+  private static Account createPlayer(
+      DSLContext dsl,
+      TransactionTemplate transaction,
+      AccountAuthoritySourceEvidenceRepository sources) {
+    var target = new Account();
+    target.setUsername(UUID.randomUUID().toString());
+    target.setEmail(target.getUsername() + "@example.test");
+    target.setPasswordHash("test-only");
+    target.setRole("player");
+    transaction.executeWithoutResult(status -> {
+      sources.initializeIssuerIfAbsent(ISSUER);
+      new AccountRepository(dsl).save(target);
+    });
+    return target;
+  }
+
+  private static AccountOriginalNewBoundGameplayCredentialOwner credentialOwner(DataSource source) {
+    // The check uses the actual credential owner and SQL. No credential is issued by this test.
+    return new AccountOriginalNewBoundGameplayCredentialOwner(
+        source,
+        NS,
+        mock(AccountGameplayAdmissionCallerVerifier.class),
+        mock(AccountGameplayDelegationSigner.class),
+        mock(AccountGameplayDelegationTokenRegistry.class),
+        mock(AccountResponseEnvelopeCryptography.class),
+        Clock.systemUTC());
   }
 
   private static long commit(TransactionTemplate transaction, Runnable mutation) {
@@ -270,7 +584,7 @@ final class GameSessionAuthorityNoticesPostgresIntegrationTest {
    * Bulk load only the rows read by the production check in this test's private migrated database.
    * The two measured writes run in fresh transactions with all the ordinary guards enabled.
    */
-  private static void seed(DSLContext dsl, UUID target, UUID tenant) {
+  private static void seed(DSLContext dsl, UUID target, UUID tenant, int additionalPlayers) {
     dsl.execute("SET LOCAL session_replication_role = replica");
     dsl.execute(
         """
@@ -283,7 +597,7 @@ final class GameSessionAuthorityNoticesPostgresIntegrationTest {
         """,
         target,
         tenant,
-        PLAYERS);
+        additionalPlayers);
     dsl.execute(
         """
         INSERT INTO account_authority_generations(scope_kind, account_uuid, tenant_uuid, generation, source_version)
