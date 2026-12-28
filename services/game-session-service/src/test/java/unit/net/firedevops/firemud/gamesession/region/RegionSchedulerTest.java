@@ -8,7 +8,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
@@ -29,6 +28,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -640,11 +640,28 @@ class RegionSchedulerTest {
     }
   }
 
+  // These cases drive pulses directly; no periodic clock or discovery is started.
+  // Drain the whole recovery executor, including any queued INSTALL work, before
+  // inspecting the mocks. A single sentinel would not join every worker.
+  private static void awaitRecoveryWork(RegionScheduler scheduler) throws Exception {
+    var poolField = RegionScheduler.class.getDeclaredField("recovery");
+    poolField.setAccessible(true);
+    var pool = poolField.get(scheduler);
+    var workersField = pool.getClass().getDeclaredField("workers");
+    workersField.setAccessible(true);
+    var workers = (ExecutorService) workersField.get(pool);
+    workers.shutdown();
+    assertThat(workers.awaitTermination(5, TimeUnit.SECONDS))
+        .as("all submitted recovery work completed")
+        .isTrue();
+  }
+
   @Test
-  void startupRefusesAnInEpochCadenceChange() {
+  void startupRefusesAnInEpochCadenceChange() throws Exception {
     try (var scheduler = clock(250)) {
       scheduler.reconcile(List.of(target(REGION, 100)));
       scheduler.pulse();
+      awaitRecoveryWork(scheduler);
       verify(leases, never()).acquire(any(), anyLong(), anyLong());
     }
 
@@ -654,7 +671,8 @@ class RegionSchedulerTest {
         scheduler.reconcile(List.of(prior));
         scheduler.pulse();
       }
-      verify(leases, after(50).never()).acquire(any(), anyLong(), anyLong());
+      awaitRecoveryWork(scheduler);
+      verify(leases, never()).acquire(any(), anyLong(), anyLong());
       verify(recovery, never()).install(any(), any(), anyString());
     }
   }
