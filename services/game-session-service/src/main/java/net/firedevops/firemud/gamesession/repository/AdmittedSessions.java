@@ -261,7 +261,7 @@ public final class AdmittedSessions implements AutoCloseable {
   }
 
   /** A slow Account must not delay the game tick or the end of an overdue session. */
-  @Scheduled(fixedDelayString = RECHECK_INTERVAL)
+  @Scheduled(fixedDelayString = RECHECK_INTERVAL, scheduler = "admittedSessionRecheckScheduler")
   synchronized void start() {
     endOverdue();
     if (sessions.isEmpty() || checker.isShutdown() || !checking.compareAndSet(false, true)) return;

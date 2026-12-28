@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -13,6 +14,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -25,13 +27,24 @@ import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
 import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse.Kind;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.LineageCheck;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
+import net.firedevops.firemud.common.config.FiremudCommandHistoryProperties;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
+import net.firedevops.firemud.gamesession.config.AsyncConfig;
+import net.firedevops.firemud.gamesession.config.EffectiveCommandHistorySettingsResolver;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions.EndReason;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions.Ended;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions.Served;
+import net.firedevops.firemud.gamesession.service.PlayerCommandHistoryRetentionSweepJob;
+import net.firedevops.firemud.gamesession.service.PlayerCommandHistoryStorageService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.scheduling.TaskScheduler;
+import org.springframework.scheduling.annotation.EnableScheduling;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 final class AdmittedSessionsTest {
   private static final Instant NOW = Instant.parse("2026-12-26T00:00:00Z");
@@ -561,6 +574,76 @@ final class AdmittedSessionsTest {
     assertThat(asked).isEmpty();
     assertThat(player.calls).hasValue(0);
   }
+
+  @Test
+  void periodicAdmissionExpiryRunsWhileTranscriptRetentionIsBlocked() throws Exception {
+    var retentionEntered = new CountDownLatch(1);
+    var releaseRetention = new CountDownLatch(1);
+    var repository = mock(PlayerCommandHistoryRepository.class);
+    var storage = mock(PlayerCommandHistoryStorageService.class);
+    var settings = mock(EffectiveCommandHistorySettingsResolver.class);
+    var scope = new PlayerCommandHistoryRepository.HistoryScope(1, 2, 3);
+    when(repository.tryLockRetentionSweep()).thenReturn(true);
+    when(repository.retentionSweepState())
+        .thenReturn(new PlayerCommandHistoryRepository.RetentionSweepState(null, 0));
+    when(repository.findDistinctScopesAfter(null, 500)).thenReturn(List.of(scope));
+    when(settings.commandHistory(1, 2)).thenReturn(new FiremudCommandHistoryProperties(10));
+    doAnswer(
+            invocation -> {
+              retentionEntered.countDown();
+              if (!releaseRetention.await(10, TimeUnit.SECONDS)) {
+                throw new AssertionError("Controlled transcript purge never released");
+              }
+              return null;
+            })
+        .when(storage)
+        .trimToMaxEntries(1, 2, 3, 10);
+
+    ThreadPoolTaskScheduler admissionTrigger;
+    try (var context = new AnnotationConfigApplicationContext()) {
+      context
+          .getEnvironment()
+          .getPropertySources()
+          .addFirst(
+              new MapPropertySource(
+                  "scheduler-test",
+                  Map.of(
+                      "firemud.game-session.admitted-sessions.recheck-ms", "10",
+                      "firemud.command-history.retention-sweep-ms", "60000")));
+      context.register(AsyncConfig.class, ScheduledMethods.class);
+      context.registerBean(AdmittedSessions.class, () -> sessions);
+      context.registerBean(
+          PlayerCommandHistoryRetentionSweepJob.class,
+          () -> new PlayerCommandHistoryRetentionSweepJob(repository, storage, settings));
+      context.refresh();
+      try {
+        assertThat(retentionEntered.await(5, TimeUnit.SECONDS)).isTrue();
+        // The new scheduler must not reroute other unqualified scheduled jobs.
+        assertThat(context.getBean(TaskScheduler.class))
+            .isSameAs(context.getBean("commandHistoryRetentionScheduler"));
+        var player = new Player();
+        player.assertServed();
+        // No authority notice or direct recheck: only the real scheduled
+        // admission trigger may notice this synthetic monotonic deadline.
+        pass(AdmittedSessions.UNCONFIRMED_LIMIT);
+        assertThat(player.ended.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(releaseRetention.getCount()).isOne();
+        assertThat(player.reason).isEqualTo(EndReason.UNCONFIRMED);
+        assertThat(player.calls).hasValue(1);
+        assertThat(sessions.current(player.session)).isEqualTo(new Ended(EndReason.NOT_SERVED));
+        admissionTrigger =
+            context.getBean("admittedSessionRecheckScheduler", ThreadPoolTaskScheduler.class);
+        assertThat(admissionTrigger.getScheduledThreadPoolExecutor().getCorePoolSize()).isOne();
+      } finally {
+        releaseRetention.countDown();
+      }
+    }
+    assertThat(admissionTrigger.getScheduledThreadPoolExecutor().isShutdown()).isTrue();
+  }
+
+  @TestConfiguration(proxyBeanMethods = false)
+  @EnableScheduling
+  static class ScheduledMethods {}
 
   private void pass(Duration time) {
     nanos.addAndGet(time.toNanos());
