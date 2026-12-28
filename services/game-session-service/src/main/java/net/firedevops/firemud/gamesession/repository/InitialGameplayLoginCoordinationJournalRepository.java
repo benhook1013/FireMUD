@@ -288,7 +288,7 @@ public final class InitialGameplayLoginCoordinationJournalRepository {
               UPDATE game_session_initial_gameplay_login_journal j SET next_try_at = untouched.due_at
               FROM untouched WHERE j.request_id = untouched.request_id
               """
-                  .formatted(values),
+                  .replace("%s", values),
               arguments.toArray());
     });
   }

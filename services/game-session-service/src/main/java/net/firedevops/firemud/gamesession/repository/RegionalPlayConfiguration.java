@@ -129,6 +129,7 @@ class RegionalPlayConfiguration {
       AdmittedSessions admissions,
       DSLContext db,
       RegionLookClient client,
+      @Value("${firemud.movement.post-move-look-enabled:true}") boolean postMoveLook,
       @Value("${firemud.movement.step-delay-ms:1000}") long delay) {
     return new RegionalPlay(
         roster,
@@ -137,7 +138,7 @@ class RegionalPlayConfiguration {
         workers,
         scheduler,
         admissions,
-        new RegionPlayerLook(db, client),
+        new RegionPlayerLook(db, client, postMoveLook),
         delay);
   }
 }
