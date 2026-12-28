@@ -19,10 +19,14 @@ import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesResponse;
 import net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.SettleRegionRequest;
 import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Bound only on the private World listener, never as a public Spring service. */
 public final class RegionMovesGrpcService
     extends RegionMovesServiceGrpc.RegionMovesServiceImplBase {
+  private static final Logger LOG = LoggerFactory.getLogger(RegionMovesGrpcService.class);
+
   @FunctionalInterface
   public interface LookRoomHandler {
     ReadLookRoomResponse read(ReadLookRoomRequest request);
@@ -98,6 +102,13 @@ public final class RegionMovesGrpcService
       response.onError(Status.INVALID_ARGUMENT.asRuntimeException());
       return;
     } catch (RuntimeException failed) {
+      // Database exception messages may contain player data. Keep only the failure types.
+      var cause = failed.getCause();
+      LOG.error(
+          "World RPC {} unavailable (failure={}, cause={})",
+          method.getFullMethodName(),
+          failed.getClass().getName(),
+          cause == null ? "none" : cause.getClass().getName());
       // An ambiguous commit is never proof that a command failed.
       response.onError(Status.UNAVAILABLE.asRuntimeException());
       return;

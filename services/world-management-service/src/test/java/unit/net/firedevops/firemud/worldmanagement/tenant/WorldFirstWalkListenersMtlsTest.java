@@ -8,6 +8,9 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.google.protobuf.ByteString;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
@@ -56,6 +59,7 @@ import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkInstallationOpera
 import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkIssuerCohortReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldStartSessionExecutionTerminalReadServiceGrpc;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.transaction.CannotCreateTransactionException;
 
 /** Real loopback mTLS for the private first-walk listeners; World storage is mocked. */
@@ -131,10 +135,29 @@ class WorldFirstWalkListenersMtlsTest {
       org.mockito.Mockito.verify(repository).apply(send.getBatch());
       org.mockito.Mockito.verify(repository).settle(settle);
       when(repository.apply(any())).thenThrow(storageLost());
-      assertThatThrownBy(
-              () -> call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send)))
-          .isInstanceOf(io.grpc.StatusRuntimeException.class)
-          .hasMessage("UNAVAILABLE");
+      var logger = (Logger) LoggerFactory.getLogger(RegionMovesGrpcService.class);
+      var appender = new ListAppender<ILoggingEvent>();
+      appender.start();
+      logger.addAppender(appender);
+      try {
+        assertThatThrownBy(
+                () -> call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send)))
+            .isInstanceOf(io.grpc.StatusRuntimeException.class)
+            .hasMessage("UNAVAILABLE");
+        assertThat(appender.list)
+            .anySatisfy(event -> {
+              assertThat(event.getFormattedMessage())
+                  .contains(
+                      "ApplyMoveBatch",
+                      "RegistryUnavailableException",
+                      "CannotCreateTransactionException")
+                  .doesNotContain("storage", "connection lost");
+              assertThat(event.getThrowableProxy()).isNull();
+            });
+      } finally {
+        logger.detachAppender(appender);
+        appender.stop();
+      }
     } finally {
       stop(server);
     }
