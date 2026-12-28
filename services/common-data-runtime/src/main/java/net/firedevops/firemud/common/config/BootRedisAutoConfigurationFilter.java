@@ -23,6 +23,7 @@ final class BootRedisAutoConfigurationFilter
   public void setEnvironment(Environment environment) {
     bootClientConfigured =
         environment.containsProperty("spring.data.redis.host")
+            || environment.containsProperty("spring.data.redis.port")
             || environment.containsProperty("spring.data.redis.url")
             || environment.containsProperty("spring.data.redis.sentinel.master")
             || configuresNodes(environment, "spring.data.redis.sentinel.nodes")

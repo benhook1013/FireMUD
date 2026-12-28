@@ -141,6 +141,34 @@ class RedisRoleAutoConfigurationTest {
   }
 
   @Test
+  void discoveredExplicitBootPortStillWorksWithoutRoles() {
+    discoveredService
+        .withPropertyValues("firemud.redis.enabled=false", "spring.data.redis.port=16379")
+        .run(context -> {
+          assertThat(context).hasNotFailed().hasSingleBean(RedisConnectionFactory.class);
+          var factory = context.getBean(LettuceConnectionFactory.class);
+          assertThat(factory.getHostName()).isEqualTo("localhost");
+          assertThat(factory.getPort()).isEqualTo(16379);
+          assertThat(context.getBean(ReactiveStringRedisTemplate.class).getConnectionFactory())
+              .isSameAs(factory);
+        });
+  }
+
+  @Test
+  void discoveredExplicitBootPortCannotCoexistWithNamedRole() {
+    discoveredService
+        .withUserConfiguration(CacheRedisConfiguration.class)
+        .withPropertyValues(
+            "firemud.redis.cache.host=cache.invalid", "spring.data.redis.port=16379")
+        .run(context ->
+            assertThat(context)
+                .getFailure()
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(
+                    "Named FireMUD Redis roles cannot share a context with an ambient Redis connection factory"));
+  }
+
+  @Test
   void discoveredExplicitBootUrlStillWorksWithoutRoles() {
     discoveredService
         .withPropertyValues(
@@ -525,6 +553,9 @@ class RedisRoleAutoConfigurationTest {
     assertThat(filter.match(candidates, null)).containsExactly(false, true, true);
 
     filter.setEnvironment(new MockEnvironment().withProperty("spring.data.redis.host", "cache"));
+    assertThat(filter.match(candidates, null)).containsExactly(true, true, true);
+
+    filter.setEnvironment(new MockEnvironment().withProperty("spring.data.redis.port", "16379"));
     assertThat(filter.match(candidates, null)).containsExactly(true, true, true);
 
     filter.setEnvironment(
