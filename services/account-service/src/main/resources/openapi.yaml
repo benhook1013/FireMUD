@@ -264,11 +264,14 @@ components:
       type: object
       properties:
         accountId:
-          type: integer
+          type: string
+          format: uuid
         tenantId:
-          type: integer
+          type: string
+          format: uuid
         gameInstanceId:
-          type: integer
+          type: string
+          format: uuid
         realmSlug:
           type: string
         connectScopeId:

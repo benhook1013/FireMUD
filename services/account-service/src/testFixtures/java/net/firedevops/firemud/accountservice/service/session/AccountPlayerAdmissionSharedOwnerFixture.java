@@ -298,6 +298,13 @@ public final class AccountPlayerAdmissionSharedOwnerFixture {
     return new AccountGameplayAuthenticateReceiver(login, verifier, namespace, disposal);
   }
 
+  /** The same receiver with browser connections switched on. */
+  AccountGameplayAuthenticateReceiver browserReceiver(
+      String namespace, AccountConnectTokenLoginVerifier connectLogins) {
+    return new AccountGameplayAuthenticateReceiver(
+        login, verifier, namespace, disposal, null, connectLogins);
+  }
+
   /** Binds the receiver as the Authenticate/Retire surface of AccountService for test servers. */
   public io.grpc.BindableService authenticateService(String namespace) {
     var receiver = authenticateReceiver(namespace);

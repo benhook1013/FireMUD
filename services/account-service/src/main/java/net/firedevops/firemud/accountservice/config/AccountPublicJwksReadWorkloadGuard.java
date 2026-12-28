@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.config;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.config.AccountJwtSignerMaterializerTrustBinding.Binding;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
@@ -11,6 +12,9 @@ import net.firedevops.firemud.common.security.SessionContext;
 
 /** Exact method-local workload authorization, independent of finite rotation-readiness plans. */
 public final class AccountPublicJwksReadWorkloadGuard {
+  /** Game Session verifies delegations; Gateway verifies only single-use connect tokens. */
+  private static final Set<String> READERS = Set.of("game-session-service", "spring-cloud-gateway");
+
   private final Supplier<Optional<Binding>> materializer;
   private final Supplier<AccountJwtJwksApiBinding.ParsedBinding> api;
   private final String namespace;
@@ -44,7 +48,9 @@ public final class AccountPublicJwksReadWorkloadGuard {
       var currentApi = Objects.requireNonNull(api.get());
       GrpcPeerIdentity peer = GrpcPeerIdentity.current();
       if (peer == null
-          || !("spiffe://firemud/ns/" + namespace + "/sa/game-session-service").equals(peer.uri())
+          || READERS.stream()
+              .noneMatch(reader ->
+                  ("spiffe://firemud/ns/" + namespace + "/sa/" + reader).equals(peer.uri()))
           || !namespace.equals(trust.namespace())
           || !namespace.equals(currentApi.namespace())
           || !trust.environmentId().equals(currentApi.environmentId())
@@ -86,7 +92,7 @@ public final class AccountPublicJwksReadWorkloadGuard {
 
   public static final class ReadDeniedException extends SecurityException {
     public ReadDeniedException() {
-      super("Authenticated same-namespace Game Session public JWKS reader required");
+      super("Authenticated same-namespace public JWKS reader required");
     }
   }
 }

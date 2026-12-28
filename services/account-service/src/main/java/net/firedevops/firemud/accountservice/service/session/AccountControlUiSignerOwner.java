@@ -192,6 +192,17 @@ public final class AccountControlUiSignerOwner {
         candidateConsumer);
   }
 
+  /** Signs one connect token with exactly the captured key; never inside an SQL transaction. */
+  String signConnectToken(Capture committed, java.util.Map<String, Object> claims) {
+    return AccountMountedJwtSignerBundle.signCommittedConnectToken(
+        privateRoot,
+        Path.of("current.key"),
+        publicRoot,
+        Path.of("jwks.json"),
+        committed.expected,
+        claims);
+  }
+
   public static final class Capture {
     private final AccountMountedJwtSignerBundle.ExpectedIdentity expected;
     private final byte[] receipt;

@@ -208,7 +208,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     return new VerifiedContext(keyId, context);
   }
 
-  private static void verifySignature(CompactParts parts, RSAPublicKey key) {
+  static void verifySignature(CompactParts parts, RSAPublicKey key) {
     try {
       Signature verifier = Signature.getInstance("SHA256withRSA");
       verifier.initVerify(key);
@@ -234,7 +234,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     return keyId;
   }
 
-  private static CompactParts splitCompact(String compact) {
+  static CompactParts splitCompact(String compact) {
     if (compact == null || compact.isEmpty() || compact.length() > MAX_COMPACT_BYTES) {
       throw reject(FailureReason.MALFORMED_COMPACT);
     }
@@ -274,7 +274,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     }
   }
 
-  private static Map<String, Object> parseObject(byte[] bytes, int maximumBytes) {
+  static Map<String, Object> parseObject(byte[] bytes, int maximumBytes) {
     if (bytes.length == 0 || bytes.length > maximumBytes) {
       throw reject(FailureReason.MALFORMED_JSON);
     }
@@ -298,7 +298,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     }
   }
 
-  private static byte[] canonicalJson(Object value) {
+  static byte[] canonicalJson(Object value) {
     try {
       return Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(value));
     } catch (IOException | RuntimeException failure) {
@@ -315,7 +315,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     }
   }
 
-  private static void requireAuthorityTupleBound(Map<String, Object> authorityTuple) {
+  static void requireAuthorityTupleBound(Map<String, Object> authorityTuple) {
     if (canonicalJson(authorityTuple).length
         > GameSessionAccountDelegationProfile.MAX_AUTHORITY_TUPLE_BYTES) {
       throw reject(FailureReason.INVALID_SCHEMA);
@@ -359,7 +359,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     }
   }
 
-  private static String requiredString(Map<String, Object> map, String field, int maxUtf8Bytes) {
+  static String requiredString(Map<String, Object> map, String field, int maxUtf8Bytes) {
     Object value = map.get(field);
     if (!(value instanceof String text)) {
       throw reject(FailureReason.INVALID_SCHEMA);
@@ -368,14 +368,14 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     return text;
   }
 
-  private static String optionalString(Map<String, Object> map, String field, int maxUtf8Bytes) {
+  static String optionalString(Map<String, Object> map, String field, int maxUtf8Bytes) {
     if (!map.containsKey(field)) {
       return null;
     }
     return requiredString(map, field, maxUtf8Bytes);
   }
 
-  private static long requiredPositiveSafeInteger(Map<String, Object> map, String field) {
+  static long requiredPositiveSafeInteger(Map<String, Object> map, String field) {
     Object value = map.get(field);
     if (!(value instanceof Number number)) {
       throw reject(FailureReason.INVALID_SCHEMA);
@@ -408,7 +408,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     return value;
   }
 
-  private static UUID parseUuid(Object value, String field) {
+  static UUID parseUuid(Object value, String field) {
     if (!(value instanceof String text) || !CANONICAL_UUID.matcher(text).matches()) {
       throw reject(FailureReason.INVALID_SCHEMA);
     }
@@ -437,7 +437,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     return value;
   }
 
-  private static String parsePositiveLongDecimal(Object value, String field) {
+  static String parsePositiveLongDecimal(Object value, String field) {
     if (!(value instanceof String text)) {
       throw reject(FailureReason.INVALID_SCHEMA);
     }
@@ -530,7 +530,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     return address[10] == (byte) 0xff && address[11] == (byte) 0xff;
   }
 
-  private static Map<String, String> parseStringCounterMap(Object value, String field) {
+  static Map<String, String> parseStringCounterMap(Object value, String field) {
     if (!(value instanceof Map<?, ?> source)) {
       throw reject(FailureReason.INVALID_SCHEMA);
     }
@@ -559,7 +559,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     }
   }
 
-  private static Map<String, Object> requireObject(Map<String, Object> parent, String field) {
+  static Map<String, Object> requireObject(Map<String, Object> parent, String field) {
     Object value = parent.get(field);
     if (!(value instanceof Map<?, ?> source)) {
       throw reject(FailureReason.INVALID_SCHEMA);
@@ -574,8 +574,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     return result;
   }
 
-  private static void exactFields(
-      Map<String, Object> object, Set<String> required, Set<String> optional) {
+  static void exactFields(Map<String, Object> object, Set<String> required, Set<String> optional) {
     Set<String> allowed = new LinkedHashSet<>(required);
     allowed.addAll(optional);
     if (!object.keySet().containsAll(required) || !allowed.containsAll(object.keySet())) {
@@ -583,7 +582,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     }
   }
 
-  private static void requireRsaKey(java.security.Key key) {
+  static void requireRsaKey(java.security.Key key) {
     int size =
         key instanceof RSAPublicKey publicKey
             ? publicKey.getModulus().bitLength()
@@ -597,7 +596,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     return new VerificationException(reason);
   }
 
-  private static String encode(byte[] bytes) {
+  static String encode(byte[] bytes) {
     return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
   }
 
@@ -791,7 +790,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
       }
     }
 
-    private Map<String, Object> toMap() {
+    public Map<String, Object> toMap() {
       Map<String, Object> result = new LinkedHashMap<>();
       result.put("issuerAuthGeneration", issuerAuthGeneration);
       result.put("accountAuthorityGeneration", accountAuthorityGeneration);
@@ -811,7 +810,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
       return Collections.unmodifiableMap(result);
     }
 
-    private static AuthorityTuple fromMap(Map<String, Object> source, UUID tenantId) {
+    static AuthorityTuple fromMap(Map<String, Object> source, UUID tenantId) {
       exactFields(
           source,
           AUTHORITY_REQUIRED_FIELDS,
@@ -1261,8 +1260,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     }
   }
 
-  private record CompactParts(
-      byte[] header, byte[] payload, byte[] signature, String signingInput) {}
+  record CompactParts(byte[] header, byte[] payload, byte[] signature, String signingInput) {}
 
   private static String accountStream(UUID accountId) {
     return "account:auth-authority:v1:account/" + accountId;

@@ -64,8 +64,16 @@ class EmailLinkConfigurationTest {
                   null))
           .as(resource)
           .isTrue();
+      // JOIN checks its own bootstrap token. As a session route, that token would become caller
+      // context, and the Game Session target read refuses any caller but the workload.
+      assertThat(
+              interceptor.preHandle(
+                  request("POST", "/auth/bootstrap/join"), new MockHttpServletResponse(), null))
+          .as(resource)
+          .isTrue();
       for (MockHttpServletRequest denied :
           List.of(
+              request("POST", "/auth/bootstrap/worlds"),
               request("GET", "/auth/verify-email"),
               request("GET", "/auth/reset-password"),
               request("POST", "/auth/verify-email/internal"))) {

@@ -35,6 +35,8 @@ import net.firedevops.firemud.springcloudgateway.health.TcpProxyTlsListenerHealt
 import net.firedevops.firemud.test.TlsTestSupport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.springframework.context.support.GenericApplicationContext;
@@ -66,6 +68,21 @@ class TcpProxyTlsListenerTest {
     } catch (Exception ex) {
       throw new ExceptionInInitializerError(ex);
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"on", "yes", "1", "TRUE", " false "})
+  void rejectsNonliteralFirstWalkEnabledBeforeStarting(String value) {
+    assertThat(
+            catchThrowable(() ->
+                new TcpProxyTlsListener(
+                    new GatewayTcpProxyListenerProperties(),
+                    mock(TcpProxyTrustPolicy.class),
+                    mock(HttpHandler.class),
+                    false,
+                    value)))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("firemud.first-walk.enabled must be true or false");
   }
 
   @Test
@@ -395,6 +412,26 @@ class TcpProxyTlsListenerTest {
   }
 
   @Test
+  void internalHandlerServesFirstWalkHealthOnlyInFirstWalkMode() {
+    HttpHandler delegate =
+        (request, response) -> {
+          response.setStatusCode(HttpStatus.NO_CONTENT);
+          return response.setComplete();
+        };
+    var path = "/actuator/health/firstWalk";
+    var closed = new MockServerHttpResponse();
+    new TcpProxyTlsListener.InternalOnlyHttpHandler(delegate, () -> true)
+        .handle(MockServerHttpRequest.get(path).build(), closed)
+        .block();
+    assertThat(closed.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+    var open = new MockServerHttpResponse();
+    new TcpProxyTlsListener.InternalOnlyHttpHandler(delegate, () -> true, path)
+        .handle(MockServerHttpRequest.get(path).build(), open)
+        .block();
+    assertThat(open.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
+  }
+
+  @Test
   void internalHandlerExposesOnlyGameplayAndHealthPaths() {
     AtomicBoolean delegated = new AtomicBoolean();
     HttpHandler delegate =
@@ -482,7 +519,8 @@ class TcpProxyTlsListenerTest {
           return response.setComplete();
         };
     TcpProxyTlsListener.InternalOnlyHttpHandler handler =
-        new TcpProxyTlsListener.InternalOnlyHttpHandler(delegate, tlsHealthy::get, true);
+        new TcpProxyTlsListener.InternalOnlyHttpHandler(
+            delegate, tlsHealthy::get, "/internal/gameplay/tcp/readiness");
 
     for (String path :
         new String[] {

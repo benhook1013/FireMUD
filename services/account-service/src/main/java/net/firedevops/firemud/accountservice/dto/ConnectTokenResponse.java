@@ -1,10 +1,12 @@
 package net.firedevops.firemud.accountservice.dto;
 
+import java.util.UUID;
+
 /** Browser-safe metadata returned after the connect token is set in a cookie. */
 public record ConnectTokenResponse(
-    long accountId,
-    long tenantId,
-    long gameInstanceId,
+    UUID accountId,
+    UUID tenantId,
+    UUID gameInstanceId,
     String realmSlug,
     String connectScopeId,
     String requestId,

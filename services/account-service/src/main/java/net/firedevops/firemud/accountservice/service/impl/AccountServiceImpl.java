@@ -119,6 +119,7 @@ import net.firedevops.firemud.accountservice.service.NotificationService;
 import net.firedevops.firemud.accountservice.service.exception.AccountAlreadyExistsException;
 import net.firedevops.firemud.accountservice.service.exception.AccountLifecycleException;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
+import net.firedevops.firemud.accountservice.service.session.AccountConnectTokenIssuanceOwner;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCanonicalLoginOwner.CredentialVerification;
 import net.firedevops.firemud.common.EmailCanonicalization;
 import net.firedevops.firemud.common.LoggingUtil;
@@ -127,6 +128,7 @@ import net.firedevops.firemud.common.account.authority.PasswordResetAuthorityEve
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.RetainedTargetSelector;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.common.security.JwtAuthProperties;
 import net.firedevops.firemud.common.security.JwtClaims;
 import net.firedevops.firemud.common.security.JwtUtil;
@@ -152,9 +154,11 @@ import org.springframework.web.server.ResponseStatusException;
 public class AccountServiceImpl implements AccountService {
   private static final Logger logger = LoggingUtil.getLogger(AccountServiceImpl.class);
   private static final String STALE_CONNECT_SCOPE_MESSAGE =
-      "Selected gameplay target is no longer admissible; rerun bootstrap discovery and request a fresh connect scope";
+      "Selected gameplay target is no longer admissible; rerun bootstrap discovery and request a"
+          + " fresh connect scope";
   private static final String INVALID_CONNECT_SCOPE_MESSAGE =
-      "Connect scope is invalid or expired; rerun bootstrap discovery and request a fresh connect scope";
+      "Connect scope is invalid or expired; rerun bootstrap discovery and request a fresh connect"
+          + " scope";
   private static final String JOIN_REQUIRED_CHARACTERS_MESSAGE =
       "Join the selected world before discovering characters";
   private static final String GAMEPLAY_DELEGATION_AUDIENCE = "account-service";
@@ -172,6 +176,7 @@ public class AccountServiceImpl implements AccountService {
   private volatile AccountCanonicalPublicRealmScopeOwner canonicalPublicRealmScopeOwner;
   private volatile CanonicalScopeConsumers canonicalScopeConsumers;
   private volatile AccountBootstrapRosterReadClient accountBootstrapRosterReadClient;
+  private volatile AccountConnectTokenIssuanceOwner connectTokenIssuanceOwner;
 
   private final AccountRepository accountRepository;
   private final AccountAuthorityGenerationRepository accountAuthorityGenerationRepository;
@@ -633,6 +638,7 @@ public class AccountServiceImpl implements AccountService {
     } catch (AuthenticationException failure) {
       throw failure;
     } catch (RuntimeException failure) {
+      logger.warn("Gameplay target read refused causes={}", FailureCauses.of(failure));
       throw new AuthenticationException(
           "ADMISSION_POINTER_UNAVAILABLE",
           "Gameplay target authority is unavailable; retry the same request",
@@ -867,6 +873,11 @@ public class AccountServiceImpl implements AccountService {
   /** Explicit non-admitting Entity projection; no default runtime client is registered here. */
   public void setAccountBootstrapRosterReadClient(AccountBootstrapRosterReadClient client) {
     accountBootstrapRosterReadClient = Objects.requireNonNull(client);
+  }
+
+  /** Installed only where browser connections are switched on; without it no token is issued. */
+  public void setConnectTokenIssuanceOwner(AccountConnectTokenIssuanceOwner owner) {
+    connectTokenIssuanceOwner = Objects.requireNonNull(owner);
   }
 
   private BootstrapCharacterAuthority prepareBootstrapCharacterAuthority(
@@ -1345,9 +1356,56 @@ public class AccountServiceImpl implements AccountService {
   public ConnectTokenResult issueConnectToken(String bootstrapToken, ConnectTokenRequest request) {
     CanonicalScopeConsumers consumers = requireCanonicalScopeConsumers();
     BootstrapContext bootstrapContext = requireBootstrapContext(bootstrapToken);
-    consumers.reader().read(bootstrapContext.accountUuid(), request.connectScopeId());
-    throw new AuthenticationException(
-        "AUTH_UNAVAILABLE", "Canonical gameplay connect-token authority is unavailable");
+    CanonicalJoinScopeV2 scope =
+        consumers.reader().read(bootstrapContext.accountUuid(), request.connectScopeId());
+    AccountConnectTokenIssuanceOwner issuer = connectTokenIssuanceOwner;
+    if (issuer == null) {
+      throw new AuthenticationException(
+          "AUTH_UNAVAILABLE", "Canonical gameplay connect-token authority is unavailable");
+    }
+    issuer.replayJoinRequired(scope, request.requestId());
+    PublishedRealmEvidence published = readCanonicalScopePublishedTarget(consumers, scope);
+    if (published.isRunOwnedFixture()) {
+      throw new AuthenticationException(
+          "REALM_UNAVAILABLE", "Browser connections do not support this realm");
+    }
+    BootstrapCharacterAuthority prepared = prepareBootstrapCharacterAuthority(consumers, scope);
+    try {
+      requireBootstrapCharacterAuthority(
+          consumers, scope, prepared, observeBootstrapCharacterSource(consumers, prepared));
+    } catch (AuthenticationException refusal) {
+      if (!"JOIN_REQUIRED".equals(refusal.getCode())) throw refusal;
+      // The membership-authority transaction has rolled back; persist the exact negative outcome
+      // in the issuer's separate transaction before returning it to the authenticated caller.
+      requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
+      throw issuer.recordJoinRequired(scope, request.requestId());
+    }
+    requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
+    ConnectTokenResult issued =
+        issuer.issue(
+            scope,
+            request.requestId(),
+            () -> {
+              // A token whose realm, scope or sign-in ended while it was made is never handed over.
+              if (!published
+                  .currentTarget()
+                  .equals(readCanonicalScopePublishedTarget(consumers, scope).currentTarget())) {
+                throw new AuthenticationException(
+                    "CONNECT_SCOPE_MISMATCH", STALE_CONNECT_SCOPE_MESSAGE);
+              }
+              requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
+              // Revalidate the original prepared membership and entitlement after the final
+              // target read. The committed token does not itself prove current authority.
+              requireBootstrapCharacterAuthority(
+                  consumers, scope, prepared, observeBootstrapCharacterSource(consumers, prepared));
+              requireCanonicalScopeFresh(consumers, scope);
+              requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
+            });
+    if (!consumers.clock().instant().isBefore(Instant.parse(issued.expiresAt()))) {
+      throw new AuthenticationException(
+          "RESPONSE_RECOVERY_EXPIRED", "This connect request has ended; send a new request ID");
+    }
+    return issued;
   }
 
   @Override
@@ -1735,6 +1793,16 @@ public class AccountServiceImpl implements AccountService {
     }
   }
 
+  /** The same locked, verified and active checks as a password LOGIN, without a password. */
+  @Transactional(
+      propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
+      noRollbackFor = AuthenticationException.class)
+  public void requireGameplayLoginEligible(Account lockedAccount) {
+    requireWritableGameplayCredentialTransaction();
+    requireAuthenticationPersistedIdentity(lockedAccount);
+    requireAuthenticationEligible(lockedAccount);
+  }
+
   /** Internal primary-credential hook for the unregistered canonical gameplay LOGIN owner. */
   @Transactional(
       propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
@@ -1792,7 +1860,8 @@ public class AccountServiceImpl implements AccountService {
   @SuppressFBWarnings(
       value = "AT_NONATOMIC_OPERATIONS_ON_SHARED_VARIABLE",
       justification =
-          "Each instance is confined to one synchronous credential-verification call; this counter is not shared")
+          "Each instance is confined to one synchronous credential-verification call; this counter"
+              + " is not shared")
   private final class GameplayCredentialVerificationWork {
     private final String secret;
     private String decoyVerifier;
@@ -2202,7 +2271,8 @@ public class AccountServiceImpl implements AccountService {
       Long accountId, UpdateAccountLoginAuthModesRequest request) {
     throw new ResponseStatusException(
         HttpStatus.NOT_IMPLEMENTED,
-        "Recent ordinary reauthentication is required; login-factor changes are unavailable until Account implements its evidence mechanism");
+        "Recent ordinary reauthentication is required; login-factor changes are unavailable until"
+            + " Account implements its evidence mechanism");
   }
 
   @Override

@@ -185,3 +185,7 @@ Startup must fail fast when `TCP_PROXY_GATEWAY_RECONNECT_WINDOW_MS <= 0`, `TCP_P
 
 - Scale the proxy horizontally and keep per-pod limits moderate rather than pushing a single instance to extreme totals.
 - Treat sustained increases in `tcpproxy.connections.limit.exceeded` and `tcpproxy.telnet.discarded` as signals to add capacity or block or throttle specific abusive IP ranges at the network or gateway layer.
+
+## Ordinary First Walk
+
+In an [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev), TCP Proxy refuses to start unless `GATEWAY_WS_URL` is `wss://spring-cloud-gateway-mtls.playable-dev.svc.cluster.local/ws/game`, every `TCP_PROXY_DEFAULT_*` world setting is unset so that the player chooses the world, and the fixture readiness probe is off. It admits Telnet players while the Gateway's `/actuator/health/firstWalk` answers on the private listener.
