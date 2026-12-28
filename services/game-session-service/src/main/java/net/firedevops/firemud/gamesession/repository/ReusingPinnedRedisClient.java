@@ -124,7 +124,20 @@ final class ReusingPinnedRedisClient extends PinnedRedisClient {
   private <K, V> StatefulRedisConnection<K, V> lease(
       StatefulRedisConnection<K, V> opened, Duration timeout) {
     var physical = (ActivationAwareConnection<K, V>) opened;
-    return new Lease<>(physical, new LeaseWriter(physical), timeout);
+    try {
+      // The physical writer expires commands, not the outer lease writer. The caller now
+      // exclusively owns this connection, including when its deadline differs from the last.
+      physical.setTimeout(timeout);
+      return new Lease<>(physical, new LeaseWriter(physical), timeout);
+    } catch (RuntimeException | Error failure) {
+      try {
+        // Failed setup must never return this connection to the reusable idle pool.
+        physical.closeAsync();
+      } catch (RuntimeException | Error closing) {
+        if (closing != failure) failure.addSuppressed(closing);
+      }
+      throw failure;
+    }
   }
 
   /** Ends one caller's use. The future completes once none of its commands can still run. */

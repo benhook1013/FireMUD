@@ -1,6 +1,6 @@
 ---
 name: firemud-repo-health-check
-description: Use when the user requests a FireMUD repo health check, repository health check or repo maintenance process. For review rounds on a PR, see firecontroller-review-health-check.
+description: Use when the user requests a FireMUD repo health check, repository health check or repo maintenance process. For PR review reporting or convergence questions, see firemud-pr-report.
 ---
 
 # FireMUD repository health check

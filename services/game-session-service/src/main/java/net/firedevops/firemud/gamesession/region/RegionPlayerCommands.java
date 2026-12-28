@@ -11,8 +11,11 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.command.CommandIntake;
@@ -33,10 +36,32 @@ import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
 
 /** One generation of an admitted player. No network or SQL work under the input lock. */
 public final class RegionPlayerCommands {
+  /** The prepared response may still lose its optional view before acquiring the socket. */
+  @FunctionalInterface
+  public interface Prepared {
+    TextCommandInterpretationResult atWrite();
+  }
+
   @FunctionalInterface
   public interface Answer {
     /** Check the original socket and binding at the write. False leaves the notice pending. */
     boolean write(TextCommandInterpretationResult result);
+
+    default boolean prepare(Supplier<Prepared> response) {
+      return write(response.get().atWrite());
+    }
+  }
+
+  /** Reserve the socket's output position before doing any optional destination read. */
+  @FunctionalInterface
+  public interface QueuedAnswer extends Answer {
+    @Override
+    boolean prepare(Supplier<Prepared> response);
+
+    @Override
+    default boolean write(TextCommandInterpretationResult result) {
+      return prepare(() -> () -> result);
+    }
   }
 
   @SuppressFBWarnings(
@@ -66,6 +91,7 @@ public final class RegionPlayerCommands {
   private record Step(
       ForwardedCommand command,
       String direction,
+      String locale,
       Answer reply,
       Runnable reportWait,
       Deadline slowAt) {}
@@ -167,6 +193,7 @@ public final class RegionPlayerCommands {
           var step =
               step(
                   payload.orElseThrow().direction(),
+                  locale == null ? "" : locale,
                   reply,
                   reportWait,
                   owner,
@@ -231,6 +258,7 @@ public final class RegionPlayerCommands {
 
   private Step step(
       String direction,
+      String locale,
       Answer reply,
       Runnable reportWait,
       RegionOwner destination,
@@ -252,7 +280,12 @@ public final class RegionPlayerCommands {
             .setContentFingerprint(CommandIntake.fingerprint(normalized))
             .build();
     return new Step(
-        command, direction, reply, reportWait, Deadline.after(SLOW_SECONDS, TimeUnit.SECONDS));
+        command,
+        direction,
+        locale,
+        reply,
+        reportWait,
+        Deadline.after(SLOW_SECONDS, TimeUnit.SECONDS));
   }
 
   private static String commandId() {
@@ -403,6 +436,9 @@ public final class RegionPlayerCommands {
           }
         } else if (result.state() == State.WAITING || result.state() == State.IN_BATCH)
           return false;
+        // The outbox can redeliver an earlier page after a later one. Keep the later
+        // result pending until its predecessor has reserved its output position.
+        if (unanswered.firstEntry().getValue() != step) return false;
       }
       if (!served()) return false;
       var response =
@@ -411,13 +447,74 @@ public final class RegionPlayerCommands {
                   PlayerOutput.message(
                       "You move " + step.direction() + ".", "message.gameplay.received"))
               : refusal(result.reason());
-      if (!step.reply().write(response)) return false;
+      if (result.state() == State.APPLIED && look.postMoveLookEnabled()) {
+        if (!step.reply().prepare(() -> withDestination(step, result, response))) return false;
+      } else if (!step.reply().write(response)) return false;
       synchronized (inputLock) {
         unanswered.remove(id);
         changed(step.command().getSessionSequence());
       }
       return true;
     }
+  }
+
+  // The move has already committed. One bounded snapshot may enrich its answer. Nothing
+  // about a missed, corrected or late LOOK can turn it into a refusal or resubmit it.
+  private Prepared withDestination(
+      Step step, Result result, TextCommandInterpretationResult moved) {
+    long destination = result.room().orElseThrow();
+    long version = result.appliedVersion().orElseThrow();
+    if (!currentRoom(destination, version)) return () -> moved;
+    var command = step.command();
+    var target =
+        lookTarget(command.getExpectedOwner().getRegionEpoch(), command.getSessionSequence(), true);
+    var deadline = Deadline.after(1, TimeUnit.SECONDS);
+    var read =
+        new FutureTask<>(() ->
+            look.attempt(
+                target,
+                destination,
+                step.locale(),
+                deadline,
+                () -> currentRoom(destination, version)));
+    try {
+      Thread.startVirtualThread(read);
+      if (read.get(deadline.timeRemaining(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS)
+              instanceof RegionPlayerLook.View view
+          && !deadline.isExpired()
+          && view.room() == destination
+          && currentRoom(destination, version)) {
+        var enriched =
+            new TextCommandInterpretationResult(
+                moved.commandResult(), List.of(moved.outputs().getFirst(), view.output()));
+        return () -> currentRoom(destination, version) ? enriched : moved;
+      }
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+    } catch (ExecutionException | TimeoutException | RuntimeException unavailable) {
+      // The original move line is still due.
+    } finally {
+      read.cancel(true);
+    }
+    return () -> moved;
+  }
+
+  private boolean currentRoom(long destination, long version) {
+    synchronized (inputLock) {
+      if (roomVersion != version || room != destination) return false;
+    }
+    return served();
+  }
+
+  private RegionPlayerLook.Target lookTarget(long epoch, long lastStep, boolean postMove) {
+    return new RegionPlayerLook.Target(
+        binding.player(),
+        address().holder(),
+        address().server(),
+        UUID.fromString(address().region().getRegionId()),
+        epoch,
+        lastStep,
+        postMove);
   }
 
   private final class Read implements Runnable {
@@ -429,18 +526,13 @@ public final class RegionPlayerCommands {
     private int remainingChecks = 6;
     private boolean running;
     private boolean dirty;
+    private RegionPlayerLook.View awaitingNotice;
+    private long observedVersion;
 
     Read(Answer reply, String locale, long epoch, long lastStep) {
       this.reply = reply;
       this.locale = locale == null ? "" : locale;
-      target =
-          new RegionPlayerLook.Target(
-              binding.player(),
-              address().holder(),
-              address().server(),
-              UUID.fromString(address().region().getRegionId()),
-              epoch,
-              lastStep);
+      target = lookTarget(epoch, lastStep, false);
     }
 
     void expire() {
@@ -473,7 +565,7 @@ public final class RegionPlayerCommands {
       }
       // A long run of steps can finish on consecutive ticks. Keep the last snapshot for
       // the end of that run. A step typed after LOOK never counts towards this wait.
-      if (!deadline.isExpired() && remainingChecks <= 1) {
+      if (awaitingNotice == null && !deadline.isExpired() && remainingChecks <= 1) {
         var first = unanswered.firstEntry();
         if (remainingChecks == 0
             || (first != null
@@ -491,13 +583,17 @@ public final class RegionPlayerCommands {
         if (stopped) return;
         dirty = false;
         hint = room;
+        if (awaitingNotice == null) observedVersion = roomVersion;
       }
       TextCommandInterpretationResult response;
       try {
-        var result =
-            remainingChecks == 0
-                ? RegionPlayerLook.Pending.STEP_UNDER_WAY
-                : look.attempt(target, hint, locale, deadline, RegionPlayerCommands.this::served);
+        RegionPlayerLook.Outcome result =
+            awaitingNotice != null
+                ? awaitingNotice
+                : remainingChecks == 0
+                    ? RegionPlayerLook.Pending.STEP_UNDER_WAY
+                    : look.attempt(
+                        target, hint, locale, deadline, RegionPlayerCommands.this::served);
         synchronized (inputLock) {
           if (result == RegionPlayerLook.Pending.WAIT
               || result == RegionPlayerLook.Pending.WAIT_INHERITED) {
@@ -512,8 +608,23 @@ public final class RegionPlayerCommands {
             return;
           }
           if (result instanceof RegionPlayerLook.View view) {
-            if (hint == room) room = view.room();
-            response = success(view.output());
+            // Finish can commit before the notice reaches this socket. Keep the snapshot,
+            // waiting only for committed predecessors, never a step waiting for its pace.
+            var first = unanswered.firstEntry();
+            boolean waitingForAnswer =
+                first != null
+                    && first.getValue().command().getSessionSequence() <= view.finishedThrough();
+            if (waitingForAnswer && !deadline.isExpired()) {
+              awaitingNotice = view;
+              running = false;
+              return;
+            }
+            if (waitingForAnswer || (roomVersion != observedVersion && room != view.room())) {
+              response = failure("STEP_UNDER_WAY", "Your step is still under way.");
+            } else {
+              room = view.room();
+              response = success(view.output());
+            }
           } else response = failure("STEP_UNDER_WAY", "Your step is still under way.");
         }
       } catch (RuntimeException failure) {

@@ -38,6 +38,16 @@ public final class AccountCredentialAbuseService {
 
   /** Called only after the receiving owner authenticates the workload and source carrier. */
   public Decision admit(CredentialSourceContext source, String candidate) {
+    return admit(source, candidate, false);
+  }
+
+  /** Used only by the player owner, whose exact username lookup supports stored legacy names. */
+  Decision admitPlayer(CredentialSourceContext source, String candidate) {
+    return admit(source, candidate, true);
+  }
+
+  private Decision admit(
+      CredentialSourceContext source, String candidate, boolean allowStoredUsernameControls) {
     AccountCredentialAbusePolicy policy = null;
     try {
       if (policies == null || store == null || source == null) return unavailable(null);
@@ -50,7 +60,9 @@ public final class AccountCredentialAbuseService {
       var buckets =
           new Buckets(
               keys.source(source.literalAddress(), window),
-              keys.candidate(candidate, window),
+              allowStoredUsernameControls
+                  ? keys.playerCandidate(candidate, window)
+                  : keys.candidate(candidate, window),
               keys.pressure(window),
               policy.expiryEpochMillis(window));
       return admitFromFacts(policy, buckets, now);
