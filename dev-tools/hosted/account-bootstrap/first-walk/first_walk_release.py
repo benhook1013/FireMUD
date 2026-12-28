@@ -7,13 +7,16 @@ images beforehand answers that without touching anything.
 import io
 import json
 import re
+import subprocess
 import zlib
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 import first_walk_layout as layout
 from kind_native_backing import require
+from kind_smoke_images import image_chain
 from kind_smoke_scope import DOCKER_ARGV_PREFIX
 
 SCHEMA = "firemud-playable-release/v1"
@@ -23,6 +26,19 @@ _REFERENCE = re.compile(r"[a-z0-9][a-z0-9.:/_-]*@sha256:[0-9a-f]{64}")
 _MIGRATION = re.compile(r"(?:.*/)?V([0-9]+(?:[._][0-9]+)*)__(.+)\.sql")
 _FOLDER = "db/migration/"
 _JAR = "/app/app.jar"
+
+
+def reads_browser_logout(ctr, reference, head):
+    """Read the Account image in the node, even if its original local tag is gone or has moved."""
+    if not isinstance(reference, str) or not _REFERENCE.fullmatch(reference):
+        return False
+    _, _, digest = image_chain(ctr, reference.split("@")[1])
+    raw = subprocess.check_output([*ctr, "content", "get", digest], timeout=12)
+    require("sha256:" + sha256(raw).hexdigest() == digest, "Account image configuration differs from its digest")
+    config = json.loads(raw).get("config")
+    labels = config.get("Labels") if isinstance(config, dict) else None
+    return (isinstance(labels, dict) and labels.get("net.firedevops.firemud.play.source") == head
+            and labels.get("net.firedevops.firemud.play.browser-logout") == "bootstrap-and-login-v1")
 
 
 def read_release(path):
