@@ -91,6 +91,11 @@ fi
 expected="${FAKE_EXPECT_DB}"
 if [[ " $* " == *" -h "* ]]; then expected="${FIREMUD_POSTGRES_DB:-firemud}"; fi
 [[ " $* " == *" -d $expected "* ]] || { echo "Expected restore database $expected, got $*" >&2; exit 2; }
+if [[ " $* " == *" -h "* ]]; then
+  [[ "${@: -1}" == "$FAKE_DUMP" ]] || exit 2
+else
+  cmp - "$FAKE_DUMP" || exit 2
+fi
 echo restore >>"$FAKE_CHANGES"
 if [[ -n "${FAKE_LOAD_STARTED:-}" ]]; then
   : >"$FAKE_LOAD_STARTED"
