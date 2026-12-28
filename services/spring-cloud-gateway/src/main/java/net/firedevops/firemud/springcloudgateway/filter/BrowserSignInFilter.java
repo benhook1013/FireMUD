@@ -13,6 +13,7 @@ import java.util.concurrent.TimeoutException;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.AccountBrowserSignInServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountBrowserSignInServiceGrpc.AccountBrowserSignInServiceBlockingStub;
+import net.firedevops.firemud.account.v1.BrowserSignInRefusal;
 import net.firedevops.firemud.account.v1.IssuePlayerBootstrapRequest;
 import net.firedevops.firemud.account.v1.IssuePlayerBootstrapResponse;
 import net.firedevops.firemud.common.ApiResponse;
@@ -48,6 +49,7 @@ public final class BrowserSignInFilter implements GlobalFilter, Ordered {
   private static final int MAX_BYTES = 8 * 1024;
   private static final Duration BODY_TIMEOUT = Duration.ofSeconds(5);
   private static final Duration CALL_TIMEOUT = Duration.ofSeconds(5);
+  private static final long MAX_RETRY_MILLIS = 9_007_199_254_740_991L;
   private static final JsonMapper JSON =
       JsonMapper.builder()
           .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
@@ -169,6 +171,10 @@ public final class BrowserSignInFilter implements GlobalFilter, Ordered {
 
   static Reply translate(IssuePlayerBootstrapResponse response) {
     if (!response.getUnknownFields().asMap().isEmpty()) return unavailable();
+    boolean retryLater =
+        response.hasRefusal()
+            && response.getRefusal() == BrowserSignInRefusal.BROWSER_SIGN_IN_REFUSAL_RETRY_LATER;
+    if (response.getRetryAfterMillisCount() != (retryLater ? 1 : 0)) return unavailable();
     if (response.hasBootstrap()) {
       var data = response.getBootstrap();
       if (!data.getUnknownFields().asMap().isEmpty()
@@ -183,7 +189,8 @@ public final class BrowserSignInFilter implements GlobalFilter, Ordered {
                   data.getAccountId(),
                   data.getBootstrapToken(),
                   data.getIssuedAt(),
-                  data.getExpiresAt())));
+                  data.getExpiresAt())),
+          null);
     }
     return switch (response.getRefusal()) {
       case BROWSER_SIGN_IN_REFUSAL_INVALID_CREDENTIALS ->
@@ -196,11 +203,7 @@ public final class BrowserSignInFilter implements GlobalFilter, Ordered {
               HttpStatus.UNAUTHORIZED,
               AuthenticationErrorCodes.ACCOUNT_LOCKED,
               "Account is locked");
-      case BROWSER_SIGN_IN_REFUSAL_RETRY_LATER ->
-          error(
-              HttpStatus.TOO_MANY_REQUESTS,
-              AuthenticationErrorCodes.RETRY_LATER,
-              "Authentication must be retried later");
+      case BROWSER_SIGN_IN_REFUSAL_RETRY_LATER -> retryLater(response);
       case BROWSER_SIGN_IN_REFUSAL_ABUSE_CONTROL_UNAVAILABLE ->
           error(
               HttpStatus.SERVICE_UNAVAILABLE,
@@ -208,6 +211,17 @@ public final class BrowserSignInFilter implements GlobalFilter, Ordered {
               "Authentication is unavailable");
       default -> unavailable();
     };
+  }
+
+  private static Reply retryLater(IssuePlayerBootstrapResponse response) {
+    long millis = response.getRetryAfterMillis(0);
+    if (millis < 1 || millis > MAX_RETRY_MILLIS) return unavailable();
+    return new Reply(
+        HttpStatus.TOO_MANY_REQUESTS,
+        ApiResponse.error(
+            new ErrorDetail(
+                AuthenticationErrorCodes.RETRY_LATER, "Authentication must be retried later")),
+        Math.ceilDiv(millis, 1_000L));
   }
 
   /** A transport failure remains a failure; only the known bounded code selects its HTTP detail. */
@@ -248,7 +262,7 @@ public final class BrowserSignInFilter implements GlobalFilter, Ordered {
   }
 
   private static Reply error(HttpStatus status, String code, String message) {
-    return new Reply(status, ApiResponse.error(new ErrorDetail(code, message)));
+    return new Reply(status, ApiResponse.error(new ErrorDetail(code, message)), null);
   }
 
   private record Bootstrap(
@@ -259,12 +273,15 @@ public final class BrowserSignInFilter implements GlobalFilter, Ordered {
     }
   }
 
-  record Reply(HttpStatus status, ApiResponse<?> body) {
+  record Reply(HttpStatus status, ApiResponse<?> body, Long retryAfterSeconds) {
     Mono<Void> write(ServerWebExchange exchange) {
       var response = exchange.getResponse();
       response.setStatusCode(status);
       response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
       response.getHeaders().setCacheControl("no-store");
+      if (retryAfterSeconds != null) {
+        response.getHeaders().set(HttpHeaders.RETRY_AFTER, Long.toString(retryAfterSeconds));
+      }
       return response.writeWith(
           Mono.just(response.bufferFactory().wrap(JSON.writeValueAsBytes(body))));
     }
