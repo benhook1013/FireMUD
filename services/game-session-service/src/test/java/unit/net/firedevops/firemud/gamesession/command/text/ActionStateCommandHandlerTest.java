@@ -41,7 +41,7 @@ class ActionStateCommandHandlerTest {
             context,
             new TextCommand(TextCommandType.BLOCK, java.util.List.of(), "BLOCK"),
             "effect-1",
-            NOW);
+            () -> NOW);
 
     assertThat(result.commandResult().accepted()).isTrue();
     assertThat(result.outputs())
@@ -64,7 +64,7 @@ class ActionStateCommandHandlerTest {
             context,
             new TextCommand(TextCommandType.BLOCK, java.util.List.of("now"), "BLOCK now"),
             "effect-1",
-            NOW);
+            () -> NOW);
 
     assertThat(result.commandResult().accepted()).isFalse();
     assertThat(result.commandResult().errorCode()).isEqualTo("INVALID_ARGUMENT");
@@ -113,7 +113,7 @@ class ActionStateCommandHandlerTest {
             partialContext,
             new TextCommand(TextCommandType.BLOCK, java.util.List.of(), "BLOCK"),
             "effect-1",
-            NOW);
+            () -> NOW);
 
     assertThat(result.commandResult().accepted()).isFalse();
     assertThat(result.commandResult().errorCode()).isEqualTo("NOT_PLAYING");
