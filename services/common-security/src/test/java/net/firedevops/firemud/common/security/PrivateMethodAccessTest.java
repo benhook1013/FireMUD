@@ -6,7 +6,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.protobuf.Empty;
 import io.grpc.CallOptions;
+import io.grpc.Contexts;
+import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
 import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -113,6 +118,95 @@ class PrivateMethodAccessTest {
     } finally {
       server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
     }
+  }
+
+  @Test
+  void rejectsServerSessionBeforeAuthorizedCertificateReachesHandler(@TempDir Path directory)
+      throws Exception {
+    var pki = sessionGuardPki(directory);
+    var access = new PrivateMethodAccess(Map.of(WORLD, Set.of(FIRST.getFullMethodName())));
+    var server =
+        sessionGuardBuilder(pki)
+            .intercept(
+                new ServerInterceptor() {
+                  @Override
+                  public <Q, R> ServerCall.Listener<Q> interceptCall(
+                      ServerCall<Q, R> call, Metadata headers, ServerCallHandler<Q, R> next) {
+                    return Contexts.interceptCall(
+                        SessionContext.grpcContextWith(sessionClaims()), call, headers, next);
+                  }
+                })
+            .addService(access.bind(service(access, FIRST)))
+            .build()
+            .start();
+    try {
+      assertRefused(server.getPort(), pki, "world", FIRST, Status.Code.PERMISSION_DENIED);
+      assertThat(handled).hasValue(0);
+    } finally {
+      server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
+  void rejectsSessionIntroducedInsideAuthorizedHandler(@TempDir Path directory) throws Exception {
+    var pki = sessionGuardPki(directory);
+    var access = new PrivateMethodAccess(Map.of(WORLD, Set.of(FIRST.getFullMethodName())));
+    var definition =
+        ServerServiceDefinition.builder(FIRST.getServiceName())
+            .addMethod(
+                FIRST,
+                ServerCalls.asyncUnaryCall((request, observer) -> {
+                  handled.incrementAndGet();
+                  assertThat(access.requireCaller(FIRST.getFullMethodName())).isEqualTo(WORLD);
+                  SessionContext.grpcContextWith(sessionClaims())
+                      .run(() -> {
+                        assertThat(SessionContext.hasAuthenticatedCallerContext()).isTrue();
+                        try {
+                          access.requireCaller(FIRST.getFullMethodName());
+                          observer.onNext(request);
+                          observer.onCompleted();
+                        } catch (StatusRuntimeException denied) {
+                          observer.onError(denied);
+                        }
+                      });
+                }))
+            .build();
+    var server = sessionGuardBuilder(pki).addService(access.bind(definition)).build().start();
+    try {
+      assertRefused(server.getPort(), pki, "world", FIRST, Status.Code.PERMISSION_DENIED);
+      assertThat(handled).hasValue(1);
+    } finally {
+      server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+    }
+  }
+
+  private static SessionClaims sessionClaims() {
+    return new SessionClaims(
+        "70b2554a-0b39-44c4-bfba-f178f61dbb60",
+        List.of("platformAdmin"),
+        Map.of(),
+        false,
+        null,
+        null);
+  }
+
+  private static Pki sessionGuardPki(Path directory) throws Exception {
+    return LoopbackMtlsTestPki.createWithDirectSignedLeafRead(
+        directory,
+        "Private RPC session test CA",
+        new IdentitySpec("server", "spiffe://firemud/ns/test/sa/entity-management-service", true),
+        new IdentitySpec("world", WORLD.uri(), false));
+  }
+
+  private static NettyServerBuilder sessionGuardBuilder(Pki pki) throws Exception {
+    var leaf = pki.identity("server");
+    return NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+        .sslContext(
+            GrpcSslContexts.configure(
+                    SslContextBuilder.forServer(leaf.privateKey(), leaf.certificate()))
+                .trustManager(pki.caCertificate())
+                .clientAuth(ClientAuth.REQUIRE)
+                .build());
   }
 
   private ServerServiceDefinition service(

@@ -115,6 +115,13 @@ class WorldFirstWalkListenersMtlsTest {
           .isEqualTo(Status.Code.PERMISSION_DENIED);
       assertThat(refusal(pki, "game-session", server, c -> moves(c).readLookRoom(room)))
           .isEqualTo(Status.Code.PERMISSION_DENIED);
+      for (String denied :
+          java.util.List.of("account", "other-namespace", "other-namespace-logic")) {
+        assertThat(refusal(pki, denied, server, c -> moves(c).readMoveRoutes(read)))
+            .isEqualTo(Status.Code.PERMISSION_DENIED);
+        assertThat(refusal(pki, denied, server, c -> moves(c).readLookRoom(room)))
+            .isEqualTo(Status.Code.PERMISSION_DENIED);
+      }
       assertThat(
               refusal(
                   pki,
@@ -462,6 +469,8 @@ class WorldFirstWalkListenersMtlsTest {
         new IdentitySpec("account", WORKLOAD + "account-service", false),
         new IdentitySpec(
             "other-namespace", "spiffe://firemud/ns/dev/sa/game-session-service", false),
+        new IdentitySpec(
+            "other-namespace-logic", "spiffe://firemud/ns/dev/sa/game-logic-service", false),
         new IdentitySpec("unnamed", null, false));
   }
 

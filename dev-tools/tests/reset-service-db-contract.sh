@@ -45,6 +45,9 @@ exec "$@"
 SH
 cat >"$TMP_DIR/bin/psql" <<'SH'
 #!/usr/bin/env bash
+if [[ -n "${FAKE_REMOTE_TRACE:-}" && " $* " == *" -h "* ]]; then
+  echo psql >>"$FAKE_REMOTE_TRACE"
+fi
 case "$*" in
   *"SELECT 1"*|*" SET listen_addresses"*|*"RESET listen_addresses"*|*current_setting*)
     # Control queries must not use the explicit restore target.
@@ -77,6 +80,9 @@ esac
 SH
 cat >"$TMP_DIR/bin/pg_restore" <<'SH'
 #!/usr/bin/env bash
+if [[ -n "${FAKE_REMOTE_TRACE:-}" && " $* " == *" -h "* ]]; then
+  echo pg_restore >>"$FAKE_REMOTE_TRACE"
+fi
 if [[ "$1" == "--list" ]]; then
   cat "$2"
   exit 0
@@ -190,6 +196,37 @@ for command in restore-db.sh restore-latest-db.sh; do
   expect pass restore FIREMUD_POSTGRES_HOST=db.example FIREMUD_POSTGRES_DB=remote_target -- "${restore[@]}"
   echo "CREATE SCHEMA account_service;" >"$FAKE_DUMP"
 done
+
+# Data-only dumps do not contain CREATE SCHEMA. Check both the SQL COPY
+# stream and the custom archive's TOC as inspected by pg_restore --list.
+# Record remote client entry independently of completion or payload validity.
+REMOTE_TRACE="$TMP_DIR/remote-trace"
+for schema in account_service world_management_service; do
+  outcome=pass
+  changes=restore
+  if [[ "$schema" == account_service ]]; then outcome=refuse; changes=""; fi
+
+  printf 'COPY %s.fixture (id) FROM stdin;\n1\n\\.\n' "$schema" >"$FAKE_DUMP"
+  : >"$REMOTE_TRACE"
+  expect "$outcome" "$changes" "FAKE_REMOTE_TRACE=$REMOTE_TRACE" FIREMUD_POSTGRES_HOST=db.example -- "$RESTORES/restore-latest-db.sh"
+  if [[ "$outcome" == refuse ]]; then
+    [[ ! -s "$REMOTE_TRACE" ]]
+    grep -q "This dump holds Account's data" "$TMP_DIR/output"
+  else
+    [[ "$(cat "$REMOTE_TRACE")" == psql ]]
+  fi
+
+  printf '1234; 0 12345 TABLE DATA %s fixture firemud\n' "$schema" >"$FAKE_DUMP"
+  : >"$REMOTE_TRACE"
+  expect "$outcome" "$changes" "FAKE_REMOTE_TRACE=$REMOTE_TRACE" FIREMUD_POSTGRES_HOST=db.example -- "$RESTORES/restore-db.sh" "$FAKE_DUMP"
+  if [[ "$outcome" == refuse ]]; then
+    [[ ! -s "$REMOTE_TRACE" ]]
+    grep -q "This dump holds Account's data" "$TMP_DIR/output"
+  else
+    [[ "$(cat "$REMOTE_TRACE")" == pg_restore ]]
+  fi
+done
+echo "CREATE SCHEMA account_service;" >"$FAKE_DUMP"
 
 expect refuse "" FAKE_FAULT=truncated -- "$RESTORES/restore-latest-db.sh"
 expect refuse "" FAKE_FAULT=truncated FIREMUD_POSTGRES_HOST=db.example -- "$RESTORES/restore-latest-db.sh"
