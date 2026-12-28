@@ -8,6 +8,8 @@ For the canonical, detailed design, see `design/architecture/system-architecture
 
 ## Implementation Notes
 
+The proposed [regional command contract](./system-architecture-ticks.md#proposed-regional-command-contract) uses PostgreSQL selection, seal and finish; its detailed rules remain pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md) and do not establish current activation. The Redis staging and cleanup phases on this page concern only the executor that writes Redis pending entries.
+
 This document describes the target execution model. The current live runtime is narrower:
 
 - the durable owner/status surface is currently `{tenantId, gameInstanceId}`-scoped rather than true region-scoped;
@@ -277,7 +279,9 @@ If a new work source cannot declare a lane, phase, cost class, and stable persis
 
 ### Commit Point and Replay Semantics (Conceptual)
 
-The canonical commit model uses the same two boundaries defined in `system-architecture-ticks.md`:
+The proposed [regional scheduler](./system-architecture-ticks.md#in-flight-clearance-boundary-scheduler-behavior), pending ADR 0191, advances after durable finish or a fenced idle commit. It never waits for Redis cleanup. A replacement owner must settle an open batch first.
+
+The durable commit boundary is shared by the existing staging executor and proposed regional path; `coordination_cleared` and the Redis-specific phases and crash windows below apply only to the Redis staging executor.
 
 - `durable_committed` – the target-state `RegionStatus.lastCommittedTickId` commit-authority boundary exposed by `GetRegionTickStatus`; a truly empty cadence boundary reaches it through the fenced one-tick status transition described above, while a non-empty boundary reaches it after its batch ledger is terminal. In the current-live deployment, the equivalent authority is the committed tick state on the `RuntimeOwnershipStatus` row read through `GetRuntimeOwnershipStatus`, while `ObserveRuntimeTickProgress` is a progress observation rather than a separate commit authority.
 - `coordination_cleared` – the “no longer in flight” Redis cleanup boundary.
@@ -400,7 +404,7 @@ From the perspective of the `(regionEpoch, tickId)` timeline:
     - Recovery pauses the region, marks the batch inconsistent, and requires reconcile tooling before ticks resume. Silent “best effort” continuation is not allowed.
 - If a crash occurs after `durable_committed` but before `coordination_cleared`, recovery must finish cleanup before the next tick stages new work; this window does not regress the durable commit watermark.
 
-The **TickScheduler** in Game Session enforces a **single in-flight tick per runtime region** invariant and derives tick positions from durable state:
+For the Redis staging executor, **TickScheduler** in Game Session enforces a **single in-flight tick per runtime region** invariant and derives tick positions from durable state:
 
 - A region is considered busy while prior durable or coordination state has not reached `coordination_cleared`: this includes an existing non-terminal `tick_batch`, any `SCHEDULED` ledger rows, or `tick:{tenantRegionTag}:pending` for an in-flight `tickId`. Missing Redis `pending` does not make unfinished durable work idle.
 - The scheduler does not start a new tick for that `<tenantId, gameInstanceId, regionId>` until the previous tick is `coordination_cleared` as part of normal cleanup or explicitly handled during crash recovery. Every admitted work item must exact-match that active instance's bound `playableStateNamespaceId`; namespace is sealed execution evidence, not a second tick timeline or scheduler partition.

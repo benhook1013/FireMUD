@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       restore:
-        description: 'Run restore test as well'
+        description: 'Run quarantined ConfigMap bootstrap and credential checks (not a full drill)'
         required: false
         default: 'false'
       namespace:
-        description: 'Namespace for restore test'
+        description: 'Prepared quarantine namespace for configuration bootstrap'
         required: false
         default: 'restore-test'
       backup_name:
@@ -125,7 +125,7 @@ jobs:
         run: |
           kubectl create namespace "${{ inputs.namespace }}" --dry-run=client -o yaml | kubectl apply -f -
 
-      - name: Run restore test
+      - name: Bootstrap configuration only (not a recovery drill)
         if: ${{ inputs.restore == 'true' }}
         env:
           FIREMUD_K8S_NAMESPACE: ${{ inputs.namespace }}
@@ -155,3 +155,22 @@ jobs:
           SANITIZATION_EVIDENCE_REF: ${{ inputs.sanitization_evidence_ref }}
         run: |
           dev-tools/restores/validate-external-credentials.sh "${{ inputs.restore_environment }}"
+
+      - name: Report backup verification scope
+        if: ${{ success() }}
+        env:
+          RESTORE_REQUESTED: ${{ inputs.restore }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Backup verification scope"
+            echo "- Backup existence/reachability checks passed."
+            if [[ "$RESTORE_REQUESTED" == "true" ]]; then
+              echo "- Quarantined ConfigMap-only bootstrap and external credential-binding evidence checks passed."
+              echo "- Bootstrap left workloads stopped and quarantine in place; this workflow does not release it."
+            else
+              echo "- Configuration bootstrap not requested."
+            fi
+            echo "- Full recovery drill: NOT ESTABLISHED. No canonical recovery record was produced."
+            echo "- Do not use this workflow as completed recovery-drill evidence."
+          } >> "$GITHUB_STEP_SUMMARY"

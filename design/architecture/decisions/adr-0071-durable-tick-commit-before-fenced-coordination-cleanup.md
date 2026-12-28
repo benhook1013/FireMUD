@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-Durable-first commit and independently fenced cleanup are target state; complete batch/source-claim ordering, heartbeat publication, cleanup fencing, and crash-window proof are not yet claimed.
+The durable commit protocol remains a target. Proof of batch and source-claim ordering, fenced empty ticks, heartbeat publication and crash recovery remains incomplete. Redis cleanup fencing applies only to paths that stage work in Redis.
 
 ## Canonical Design
 
@@ -32,8 +32,9 @@ Durable-first commit and independently fenced cleanup are target state; complete
 The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies.
 
 - Region execution stages nothing in Redis, so there is no pending state or lock to clear after a commit. `coordination_cleared` and its compare-and-delete no longer apply to it.
-- The gate for tick `N+1` is `durable_committed` alone: the batch, its results and the region's watermark are committed together under the current fence.
-- Recovery looks at the one open batch in PostgreSQL. It does not compare it with Redis.
+- The only completion gate for tick `N+1` is `durable_committed` for tick `N`. For a tick with work, the batch, its results and the region's watermark commit together in PostgreSQL under the current fence.
+- At a truly empty boundary, [ADR 0077's fenced watermark transaction](./adr-0077-durable-global-effect-fanout-and-lightweight-idle-ticks.md#idle-cadence) establishes `durable_committed` without a batch. Heartbeat publication follows the commit on both paths.
+- Recovery reads the committed watermark and any open batch in PostgreSQL. It does not compare them with Redis.
 - Durable-first order, effect identity, owner guards and the heartbeat rules are unchanged. Losing or clearing Redis still proves nothing about a commit.
 
 The [regional command contract](../system-architecture-ticks.md#proposed-regional-command-contract) holds the transitions.
@@ -93,7 +94,13 @@ Rejected because PostgreSQL commit and Redis cleanup cannot be one atomic bounda
 
 ## Implementation and Proof Obligations
 
-Proof for work-bearing ticks must cover durable batch creation before Redis staging; source discoverability before durable association; duplicate domain attempts with one guarded logical mutation; atomic terminal-ledger, batch-commit, and watermark visibility under the current fence; crash before and after every durable-commit step; heartbeat outbox or deterministic successor synthesis; duplicate heartbeat consumer handling; crash before heartbeat publication; heartbeat before cleanup; exact cleanup comparison across epoch, tick, batch, digest/count, ownership tokens, and fence relationship; stale-owner cleanup rejection; successor recovery cleanup; Redis pending with no batch; batch with no Redis pending; conflicting digest/count; Redis loss after commit; and rejection of tick `N+1` until both durable and coordination gates permit it. Empty-tick proof follows ADR 0077 and must cover the fenced watermark path and its admission/race boundary without a batch.
+For region execution, prove that `durable_committed` is the only completion gate between ticks `N` and `N+1`. Both batch and empty-tick commits proceed without Redis acknowledgement or cleanup. Verify that Redis loss cannot prevent recovery from recognizing a PostgreSQL commit and that Redis state alone cannot prove a commit. Lease loss or uncertainty still stops execution under [ADR 0052](./adr-0052-redis-liveness-lease-with-durable-executor-fence.md#revision-of-26-december-2026).
+
+- For work-bearing ticks, prove that source work stays discoverable until durably associated with its batch. Duplicate attempts must retain effect identity and produce only one logical mutation under the domain owner's guards. Verify atomic visibility of terminal ledger entries, batch completion and watermark advancement under the current epoch and fence. Reject stale writers.
+- For truly empty ticks, prove that the owner checks eligibility and advances the watermark by exactly one tick in a single fenced transaction without a batch. Race admission against that decision as specified in [ADR 0077](./adr-0077-durable-global-effect-fanout-and-lightweight-idle-ticks.md#idle-cadence).
+- On both paths, exercise crashes before and after each durable commit step, including a crash after commit but before heartbeat publication. Verify recovery from the durable watermark and any open batch, including after Redis loss. Prove that a transactional outbox or deterministic successor synthesis publishes only committed progress and that consumers deduplicate heartbeats.
+
+Only paths that stage work in Redis require the following additional proof. Verify that durable batch creation precedes staging and that a heartbeat can be published after commit while cleanup is outstanding. Check exact compare-and-delete across epoch, tick, batch, digest or count, ownership tokens and fence relationship. Exercise stale-owner rejection, fenced successor cleanup, pending state without a batch, a batch without pending state and conflicting digests or counts. On those paths, prove that tick `N+1` waits for both durable commit and matching cleanup.
 
 The current implementation and runtime proof are not claimed to satisfy this decision.
 

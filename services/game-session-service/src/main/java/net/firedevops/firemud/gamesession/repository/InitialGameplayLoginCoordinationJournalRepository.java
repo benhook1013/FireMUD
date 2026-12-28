@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 import net.firedevops.firemud.account.v1.InitialGameplayLoginTokenWitness;
 import net.firedevops.firemud.account.v1.RetireInitialGameplayLoginRequest;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
@@ -34,9 +35,32 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public final class InitialGameplayLoginCoordinationJournalRepository {
   private static final String TABLE = "game_session_initial_gameplay_login_journal";
   private final DSLContext dsl;
+  private final LongSupplier lockBudgetMillis;
+  private final long lockBudgetCapMillis;
 
   public InitialGameplayLoginCoordinationJournalRepository(DSLContext dsl) {
+    this(dsl, null, 5000);
+  }
+
+  private InitialGameplayLoginCoordinationJournalRepository(
+      DSLContext dsl, LongSupplier lockBudgetMillis, long lockBudgetCapMillis) {
     this.dsl = Objects.requireNonNull(dsl, "dsl");
+    this.lockBudgetMillis = lockBudgetMillis;
+    this.lockBudgetCapMillis = lockBudgetCapMillis;
+  }
+
+  /** A sweep-only view of the same journal; ordinary mutation lock waits stay unchanged. */
+  public InitialGameplayLoginCoordinationJournalRepository withLocalLockBudget(
+      LongSupplier remainingMillis) {
+    return new InitialGameplayLoginCoordinationJournalRepository(
+        dsl, Objects.requireNonNull(remainingMillis, "remainingMillis"), 1000);
+  }
+
+  /** Durable maintenance retains the ordinary five-second cap, limited by its remaining sweep. */
+  public InitialGameplayLoginCoordinationJournalRepository withDurableLockBudget(
+      LongSupplier remainingMillis) {
+    return new InitialGameplayLoginCoordinationJournalRepository(
+        dsl, Objects.requireNonNull(remainingMillis, "remainingMillis"), 5000);
   }
 
   public InitialGameplayLoginJournalSnapshot reserve(
@@ -381,7 +405,14 @@ public final class InitialGameplayLoginCoordinationJournalRepository {
       return null;
     });
     // One held row must fail its own attempt, not stop the cleanup sweep behind it.
-    dsl.execute("SET LOCAL lock_timeout = '5s'");
+    if (lockBudgetMillis == null) {
+      dsl.execute("SET LOCAL lock_timeout = '5s'");
+    } else {
+      // PostgreSQL treats zero as unlimited. Even after expiry, a receipt
+      // write may try its exact retained identity with a nonzero short bound.
+      long millis = Math.max(1, Math.min(lockBudgetCapMillis, lockBudgetMillis.getAsLong()));
+      dsl.fetch("SELECT set_config('lock_timeout', ?, true)", millis + "ms");
+    }
   }
 
   private static void requireConnection(Connection connection, boolean mutation)
@@ -394,7 +425,8 @@ public final class InitialGameplayLoginCoordinationJournalRepository {
     Record settings =
         DSL.using(connection, SQLDialect.POSTGRES)
             .fetchOne(
-                "SELECT pg_is_in_recovery() AS recovery, current_setting('synchronous_commit') AS durability");
+                "SELECT pg_is_in_recovery() AS recovery, current_setting('synchronous_commit') AS"
+                    + " durability");
     if (settings == null
         || !Boolean.FALSE.equals(settings.get("recovery", Boolean.class))
         || !List.of("on", "remote_write", "remote_apply")

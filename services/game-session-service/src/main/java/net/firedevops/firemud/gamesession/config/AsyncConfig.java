@@ -56,6 +56,17 @@ public class AsyncConfig {
     return scheduler;
   }
 
+  // The explicitly routed admission trigger must not change the default
+  // scheduler selection for unrelated, unqualified scheduled methods.
+  @Bean(name = "admittedSessionRecheckScheduler", defaultCandidate = false)
+  public ThreadPoolTaskScheduler admittedSessionRecheckScheduler() {
+    ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
+    scheduler.setPoolSize(1);
+    scheduler.setThreadNamePrefix("admitted-session-trigger-");
+    // Spring owns initialization and shutdown of this dedicated scheduler.
+    return scheduler;
+  }
+
   @Bean(name = "queueLockRenewalExecutor", destroyMethod = "shutdown")
   public ScheduledExecutorService queueLockRenewalExecutor() {
     return Executors.newSingleThreadScheduledExecutor(runnable -> {

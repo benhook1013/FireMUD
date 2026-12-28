@@ -28,14 +28,16 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.format.datetime.standard.DurationFormatterUtils;
 import org.springframework.scheduling.annotation.Scheduled;
 
 /**
  * The admissions this process serves, and how recently Account confirmed each of them.
  *
- * <p>A command looks its session up here, in memory. Account is asked in the background, many
- * sessions in one call. A session that Account ended, or has not confirmed for {@link
- * #UNCONFIRMED_LIMIT}, stops being served and is torn down.
+ * <p>Background Account rechecks, many sessions in one call, govern local serving and teardown. A
+ * session that Account ended, or has not confirmed for {@link #UNCONFIRMED_LIMIT}, stops being
+ * served and is torn down. Command authorization does not yet use this in-memory lookup; {@link
+ * OrdinaryGameplayAdmissionOwner} still requires the exact active Account lineage on each use.
  *
  * <p>Account compares each lineage with the generations it was granted on, which only rise. So a
  * ban that was lifted again before the check still ends the sessions from before it.
@@ -49,6 +51,9 @@ public final class AdmittedSessions implements AutoCloseable {
 
   /** Leaves several more attempts before the limit when a check fails. */
   static final Duration RECHECK_AFTER = Duration.ofSeconds(25);
+
+  static final String RECHECK_INTERVAL =
+      "${firemud.game-session.admitted-sessions.recheck-ms:5000}";
 
   private static final Logger LOG = LoggerFactory.getLogger(AdmittedSessions.class);
 
@@ -246,8 +251,17 @@ public final class AdmittedSessions implements AutoCloseable {
         TimeUnit.MILLISECONDS);
   }
 
+  static void requireRecheckInterval(String value) {
+    // Use the scheduler's duration grammar, including milliseconds without a unit.
+    Duration interval = DurationFormatterUtils.detectAndParse(value);
+    if (!interval.isPositive() || interval.compareTo(Duration.ofSeconds(5)) > 0) {
+      throw new IllegalArgumentException(
+          "firemud.game-session.admitted-sessions.recheck-ms must be positive and at most 5000 ms");
+    }
+  }
+
   /** A slow Account must not delay the game tick or the end of an overdue session. */
-  @Scheduled(fixedDelayString = "${firemud.game-session.admitted-sessions.recheck-ms:5000}")
+  @Scheduled(fixedDelayString = RECHECK_INTERVAL, scheduler = "admittedSessionRecheckScheduler")
   synchronized void start() {
     endOverdue();
     if (sessions.isEmpty() || checker.isShutdown() || !checking.compareAndSet(false, true)) return;
@@ -381,6 +395,10 @@ public final class AdmittedSessions implements AutoCloseable {
     private final long continuityExpiresAtMillis;
     private final Consumer<EndReason> onEnded;
     private final AtomicReference<EndReason> over = new AtomicReference<>();
+    // A command can observe the wall-clock expiry before a sweep. Keep
+    // that terminal observation even if the wall clock later rolls back;
+    // the sweep still owns removal and the exactly-once end callback.
+    private final AtomicBoolean continuityOver = new AtomicBoolean();
     private long doubt;
     private boolean retry;
     private volatile long confirmedAt;
@@ -407,7 +425,8 @@ public final class AdmittedSessions implements AutoCloseable {
       var reason = over.get();
       if (reason != null) return new Ended(reason);
       long now = clock.millis();
-      if (now >= continuityExpiresAtMillis) return new Ended(EndReason.CONTINUITY_OVER);
+      if (now >= continuityExpiresAtMillis) continuityOver.set(true);
+      if (continuityOver.get()) return new Ended(EndReason.CONTINUITY_OVER);
       long left = UNCONFIRMED_LIMIT.toNanos() - unconfirmedFor();
       if (left <= 0) return new Ended(EndReason.UNCONFIRMED);
       var until = Instant.ofEpochMilli(now).plusNanos(left);
