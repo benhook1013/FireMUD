@@ -12,6 +12,7 @@ import net.firedevops.firemud.gamesession.client.AutomationScriptingControlPlane
 import net.firedevops.firemud.gamesession.client.GameDesignClient;
 import net.firedevops.firemud.gamesession.config.GameSessionProperties;
 import net.firedevops.firemud.gamesession.entity.GameInstance;
+import net.firedevops.firemud.gamesession.region.RegionScheduler;
 import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
 import net.firedevops.firemud.gamesession.repository.ScriptPinMutationResult;
 import net.firedevops.firemud.gamesession.service.RuntimeVersionIdResolver;
@@ -51,6 +52,13 @@ final class GameSessionOperatorControlPlaneService {
 
   private final GameInstanceRepository gameInstanceRepository;
   private final TickService tickService;
+  private boolean regional;
+
+  @Autowired(required = false)
+  void regionalScheduler(RegionScheduler scheduler) {
+    regional = true;
+  }
+
   private final GameDesignClient gameDesignClient;
   private final AutomationScriptingControlPlaneClient automationScriptingControlPlaneClient;
   private final GameSessionProperties gameSessionProperties;
@@ -263,7 +271,18 @@ final class GameSessionOperatorControlPlaneService {
         .build();
   }
 
+  private static final ErrorDetail REGIONAL_TICKS_UNSUPPORTED =
+      ErrorDetail.newBuilder()
+          .setCode("FAILED_PRECONDITION")
+          .setMessage("Pause and resume are not supported for regional worlds yet.")
+          .build();
+
   PauseTicksForScopeResponse pauseTicksForScope(long tenantId, PauseTicksForScopeRequest request) {
+    if (regional)
+      return PauseTicksForScopeResponse.newBuilder()
+          .setSuccess(false)
+          .setError(REGIONAL_TICKS_UNSUPPORTED)
+          .build();
     requireText(request.getReason(), "reason is required");
     if (!request.getRegionId().isBlank()) {
       throw new IllegalArgumentException("region_id is not supported; set it empty");
@@ -278,6 +297,11 @@ final class GameSessionOperatorControlPlaneService {
 
   ResumeTicksForScopeResponse resumeTicksForScope(
       long tenantId, ResumeTicksForScopeRequest request) {
+    if (regional)
+      return ResumeTicksForScopeResponse.newBuilder()
+          .setSuccess(false)
+          .setError(REGIONAL_TICKS_UNSUPPORTED)
+          .build();
     requireText(request.getReason(), "reason is required");
     if (!request.getRegionId().isBlank()) {
       throw new IllegalArgumentException("region_id is not supported; set it empty");
