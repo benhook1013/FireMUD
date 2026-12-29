@@ -134,7 +134,11 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
     if (releases.isShutdown()) throw unavailable();
     var scope = scope(tenant, instance, region);
     var grant = new Grant(scope, epoch, 1, token, false);
-    if (!grant.current() || pending.putIfAbsent(scope, grant) != null) throw unavailable();
+    if (!grant.current()) throw unavailable();
+    var previous = pending.putIfAbsent(scope, grant);
+    if (previous != null
+        && (previous.fresh || previous.epoch != epoch || !previous.token.equals(token)))
+      throw unavailable();
   }
 
   @Override

@@ -1,7 +1,9 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -30,6 +32,8 @@ public final class RegionalPlay {
   private final RegionConnections connections;
   private final ScheduledExecutorService workers;
   private final RegionScheduler scheduler;
+  private final ConcurrentHashMap<Address, ScheduledFuture<?>> endRetries =
+      new ConcurrentHashMap<>();
   private final AdmittedSessions admissions;
   private final RegionIntake intake;
   private final RegionPlayerLook look;
@@ -166,12 +170,34 @@ public final class RegionalPlay {
 
   public void end(Address address, EndReason reason) {
     try {
-      scheduler.sessionEnded(address, reason);
+      finishEnd(address, reason);
     } catch (RuntimeException unavailable) {
-      // Output is already closed. Keep the generation until PostgreSQL has accepted the end.
-      LOG.warn("Regional session end will be retried");
-      if (!workers.isShutdown()) workers.schedule(() -> end(address, reason), 1, TimeUnit.SECONDS);
+      // Output is already closed. Keep one retry until PostgreSQL accepts this generation's end.
+      if (!workers.isShutdown()) {
+        endRetries.computeIfAbsent(
+            address,
+            key -> {
+              LOG.warn("Regional session end will be retried");
+              return workers.scheduleWithFixedDelay(
+                  () -> {
+                    try {
+                      finishEnd(key, reason);
+                    } catch (RuntimeException retryLater) {
+                      // Let the same task retry. Throwing here would cancel it.
+                    }
+                  },
+                  1,
+                  1,
+                  TimeUnit.SECONDS);
+            });
+      }
       if (reason == EndReason.LOGOUT) throw unavailable;
     }
+  }
+
+  private void finishEnd(Address address, EndReason reason) {
+    scheduler.sessionEnded(address, reason);
+    var retry = endRetries.remove(address);
+    if (retry != null) retry.cancel(false);
   }
 }

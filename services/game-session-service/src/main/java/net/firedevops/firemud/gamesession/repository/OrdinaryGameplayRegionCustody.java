@@ -9,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.FrozenTransferUnconfirmed;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
@@ -115,6 +116,7 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
     var region = Region.of(identity);
     if (closed) throw unavailable("closed");
     var slot = slots.computeIfAbsent(region, ignored -> new Slot());
+    var limit = OperationDeadline.start(clock, absoluteDeadlineMillis);
     lockWithin(slot, absoluteDeadlineMillis);
     try {
       if (closed || slot.released) throw unavailable("closed");
@@ -123,7 +125,9 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
       if (held != null && owner.scheduler() != null) {
         // A first PLAY can still be between provisional installation and FINAL.
         // Once handed off, never reuse a stale installation, even on this server.
-        boolean active = owner.scheduler().isActive(held.grant);
+        boolean active =
+            CanonicalGameplayRegionLeaseOwner.schedulerRead(
+                clock, limit, () -> owner.scheduler().isActive(held.grant));
         if (active) {
           slot.handedOff = held.grant;
           slot.lostGrant = null;

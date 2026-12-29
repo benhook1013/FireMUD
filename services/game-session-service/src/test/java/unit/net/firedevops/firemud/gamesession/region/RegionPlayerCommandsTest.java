@@ -595,6 +595,68 @@ class RegionPlayerCommandsTest {
   }
 
   @Test
+  void inheritedFinishCanLeaveOurOwnStepPacedOnTheLastSnapshot() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var checks = new java.util.concurrent.atomic.AtomicInteger();
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call ->
+            checks.incrementAndGet() < 6
+                ? RegionPlayerLook.Pending.WAIT_INHERITED
+                : new RegionPlayerLook.View(
+                    102, PlayerOutput.message("Room 102", "message.gameplay.received"), 0));
+    player.receive(step("north"), replies::add);
+    take();
+    player.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), replies::add);
+    assertThat(replies.poll(3, TimeUnit.SECONDS).commandResult().accepted()).isTrue();
+    assertThat(checks).hasValue(6);
+  }
+
+  @Test
+  void newerMoveBackToTheHintSupersedesADelayedRoomCorrection() throws Exception {
+    checkDelayedCorrection(true);
+  }
+
+  @Test
+  void expirySettlesABlockedLookOnceAndDiscardsItsLateCorrection() throws Exception {
+    checkDelayedCorrection(false);
+  }
+
+  private void checkDelayedCorrection(boolean move) throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var started = new CompletableFuture<Thread>();
+    var release = new CompletableFuture<Void>();
+    var hints = new LinkedBlockingQueue<Long>();
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          hints.add(call.getArgument(1));
+          started.complete(Thread.currentThread());
+          release.join();
+          return new RegionPlayerLook.View(
+              102, PlayerOutput.message("Room 102", "message.gameplay.received"), 0);
+        });
+    var command = new TextCommand(TextCommandType.LOOK, List.of(), "look");
+    player.receive(command, replies::add);
+    try {
+      var reader = started.get(1, TimeUnit.SECONDS);
+      if (move) {
+        player.receive(step("north"), ignored -> true);
+        assertThat(connections.deliver(notice(applied(take(), 101)))).isTrue();
+        release.complete(null);
+      }
+      assertThat(replies.poll(3, TimeUnit.SECONDS).commandResult().accepted()).isFalse();
+      release.complete(null);
+      reader.join(1000);
+      assertThat(reader.isAlive()).isFalse();
+      assertThat(replies).isEmpty();
+      player.receive(command, replies::add);
+      assertThat(replies.poll(1, TimeUnit.SECONDS).commandResult().accepted()).isTrue();
+      assertThat(hints).containsExactly(101L, 101L);
+    } finally {
+      release.complete(null);
+    }
+  }
+
+  @Test
   void manyEarlierFinishesLeaveRoomForBothRemoteReadsAndOneCorrection() throws Exception {
     var player = open(FIRST_SOCKET, this::save);
     var steps = new java.util.ArrayList<Input>();
