@@ -309,6 +309,7 @@ final class RegionalCommandDriver implements CommandDriver {
       var north = new CompletableFuture<Boolean>();
       var east = new CompletableFuture<Boolean>();
       var look = new CompletableFuture<String>();
+      var completionOrder = new ConcurrentLinkedQueue<TextCommandType>();
       long before = queries.sum();
       assertTrue(
           player.receive(
@@ -318,12 +319,16 @@ final class RegionalCommandDriver implements CommandDriver {
         assertTrue(
             player.receive(
                 new TextCommand(TextCommandType.MOVE, List.of("east"), "east"),
-                result -> east.complete(result.commandResult().accepted())));
+                result -> {
+                  completionOrder.add(TextCommandType.MOVE);
+                  return east.complete(result.commandResult().accepted());
+                }));
       }
       assertTrue(
           player.receive(
               new TextCommand(TextCommandType.LOOK, List.of(), "look"),
               result -> {
+                completionOrder.add(TextCommandType.LOOK);
                 if (result.outputs().getFirst().payload() instanceof LookViewOutput view)
                   return look.complete(view.roomId());
                 return look.complete("Refused");
@@ -334,8 +339,11 @@ final class RegionalCommandDriver implements CommandDriver {
           queries.sum() - before <= 8,
           "Session rechecks plus the two remote reads must fit ten queries");
       if (twoSteps) {
-        assertTrue(!east.isDone(), "LOOK must be returned during the walking delay");
         assertTrue(east.get(5, TimeUnit.SECONDS));
+        assertEquals(
+            TextCommandType.LOOK,
+            completionOrder.peek(),
+            "LOOK must be returned during the walking delay");
       } else assertTrue(send(0, Command.SOUTH));
       Thread.sleep(1100);
     }
