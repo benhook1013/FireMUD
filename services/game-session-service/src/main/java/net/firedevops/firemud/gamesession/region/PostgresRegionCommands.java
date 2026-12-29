@@ -214,7 +214,8 @@ public final class PostgresRegionCommands
     reconcile(tx, row, holders, Map.of(), true);
     tx.execute(
         "update gs_command_actor set"
-            + " region_epoch=?,last_served_tick=-1,deficit=0,last_step_tick=null where "
+            + " region_epoch=?,last_served_tick=-1,deficit=0,last_step_tick=null,"
+            + "next_step_tick=null where "
             + REGION,
         epoch,
         r.getTenantId(),

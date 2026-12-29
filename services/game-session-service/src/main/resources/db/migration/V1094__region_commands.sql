@@ -63,7 +63,7 @@ CREATE INDEX gs_teardown_owed ON gs_command_session (session_id, binding_generat
     WHERE end_reason IS NOT NULL;
 
 -- Survives an empty queue and connection replacement. When region_epoch
--- changes, reset last_served_tick to -1 and last_step_tick to NULL.
+-- changes, reset last_served_tick to -1 and both step ticks to NULL.
 -- Every break writes broken_path = GREATEST(broken_path, new_broken_path)
 -- under this actor lock, which also serializes allocation of actor_order.
 CREATE TABLE gs_command_actor (
@@ -77,6 +77,8 @@ CREATE TABLE gs_command_actor (
     FOREIGN KEY (tenant_id, game_instance_id, region_id) REFERENCES gs_command_region,
     last_served_tick BIGINT NOT NULL DEFAULT -1 CHECK (last_served_tick >= -1),
     last_step_tick BIGINT CHECK (last_step_tick BETWEEN 0 AND last_served_tick),
+    next_step_tick BIGINT CHECK (next_step_tick > last_step_tick),
+    CHECK ((last_step_tick IS NULL) = (next_step_tick IS NULL)),
     deficit BIGINT NOT NULL DEFAULT 0,
     last_actor_order BIGINT NOT NULL DEFAULT 0 CHECK (last_actor_order >= 0),
     open_binding_generation NUMERIC CHECK (open_binding_generation > 0

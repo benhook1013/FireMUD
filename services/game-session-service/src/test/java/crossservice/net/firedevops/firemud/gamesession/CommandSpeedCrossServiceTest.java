@@ -4,10 +4,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.util.Properties;
 import java.util.TreeMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import net.firedevops.firemud.gamesession.CommandScenario.Mode;
+import net.firedevops.firemud.gamesession.testsupport.GameplayAsyncAssertions;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -61,6 +65,50 @@ class CommandSpeedCrossServiceTest {
     checkCounts(quick, one, fifty, limits);
   }
 
+  @Test
+  void blockedAdmissionReleasesItsWorkerBeforeTheLockIsLifted() throws Exception {
+    var scenario = new CommandScenario(1, 1, Mode.BATCH);
+    withDriver(
+        scenario,
+        (driver, postgres) -> {
+          scenario.enter(driver);
+          // Close the blocker first on test failure, so a regression cannot hang test teardown.
+          try (var runner = Executors.newVirtualThreadPerTaskExecutor();
+              var blocker = postgres.createConnection("");
+              var sql = blocker.createStatement()) {
+            blocker.setAutoCommit(false);
+            sql.execute("LOCK TABLE gameplay_command IN ACCESS EXCLUSIVE MODE");
+            var result = runner.submit(() -> scenario.ticks(driver, Duration.ofSeconds(2)));
+            String waiting =
+                """
+                SELECT count(*) FROM pg_locks
+                WHERE relation = 'gameplay_command'::regclass AND NOT granted
+                  AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                """;
+            GameplayAsyncAssertions.assertEventually(
+                "admission blocked on gameplay_command",
+                Duration.ofSeconds(4),
+                () -> {
+                  try (var rows = sql.executeQuery(waiting)) {
+                    return rows.next() && rows.getInt(1) > 0;
+                  } catch (java.sql.SQLException failed) {
+                    throw new IllegalStateException(failed);
+                  }
+                });
+            var stalled = result.get(CommandWork.NETWORK_MS + 5000L, TimeUnit.MILLISECONDS);
+            assertTrue(stalled.jammed());
+            assertEquals(1, stalled.unanswered());
+            assertTrue(stalled.samples().isEmpty());
+            try (var rows = sql.executeQuery(waiting)) {
+              assertTrue(rows.next());
+              assertEquals(0, rows.getInt(1));
+            }
+            blocker.rollback();
+          }
+          return null;
+        });
+  }
+
   static Stream<CommandScenario> scenarios() {
     return Stream.concat(
         Stream.of(1, 100).map(worlds -> new CommandScenario(0, worlds, Mode.IDLE)),
@@ -87,14 +135,15 @@ class CommandSpeedCrossServiceTest {
             Integer.parseInt(env.getOrDefault("FIREMUD_SPEED_PLAYERS", "10")),
             Integer.parseInt(env.getOrDefault("FIREMUD_SPEED_WORLDS", "1")),
             Mode.STEADY);
-    var result = withDriver(scenario, driver -> SteadyLoad.run(driver, scenario, seconds));
+    var result =
+        withDriver(scenario, (driver, postgres) -> SteadyLoad.run(driver, scenario, seconds));
     System.out.println("COMMAND SPEED " + scenario + " seconds=" + seconds + " " + result.report());
   }
 
   private static CommandScenario.Result measure(CommandScenario scenario) throws Exception {
     return withDriver(
         scenario,
-        driver -> {
+        (driver, postgres) -> {
           var result = scenario.run(driver);
           System.out.println(
               "COMMAND SPEED "
@@ -107,13 +156,15 @@ class CommandSpeedCrossServiceTest {
 
   @FunctionalInterface
   private interface Run<T> {
-    T run(CommandDriver driver) throws Exception;
+    T run(CommandDriver driver, PostgreSQLContainer<?> postgres) throws Exception;
   }
 
   private static <T> T withDriver(CommandScenario scenario, Run<T> run) throws Exception {
     try (var network = Network.newNetwork();
         var postgres =
-            new PostgreSQLContainer<>(TestContainerImages.postgres()).withDatabaseName("firemud");
+            new PostgreSQLContainer<>(TestContainerImages.postgres())
+                .withDatabaseName("firemud")
+                .withCommand("postgres", "-c", "statement_timeout=" + CommandWork.STATEMENT_MS);
         var redis =
             new GenericContainer<>(TestContainerImages.redis())
                 .withExposedPorts(6379)
@@ -140,7 +191,7 @@ class CommandSpeedCrossServiceTest {
         if (!driver.supports(scenario)) {
           System.out.println("COMMAND SPEED UNSUPPORTED " + scenario);
         }
-        return run.run(driver);
+        return run.run(driver, postgres);
       }
     }
   }

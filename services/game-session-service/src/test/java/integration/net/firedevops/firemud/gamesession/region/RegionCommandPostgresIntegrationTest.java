@@ -297,6 +297,104 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
+  void statusKeepsTheBoundResultWhenTheDatabaseClockMovesBack() {
+    // Admit with a wider allowance, then read with the normal one to simulate clock rollback.
+    var earlier =
+        new PostgresRegionCommands(
+            db, "commands", () -> List.of(target(OWNER)), Duration.ofMinutes(10));
+    long future = System.currentTimeMillis() + Duration.ofMinutes(5).toMillis();
+    var c = player(OWNER, 1).toBuilder().setCommandId(id(future)).build();
+    var input = step(c);
+    var refused = new RegionIntake.Status(Optional.empty(), "REFUSED_ID");
+    assertThat(store.status(input)).isEqualTo(refused);
+    var saved = earlier.save(List.of(input)).getFirst().orElseThrow();
+    assertThat(saved.decision()).isEqualTo(Admission.ACCEPT);
+    assertThat(store.status(input).stored().orElseThrow().state()).isEqualTo(State.WAITING);
+    var batch = seal(pick(OWNER, 0), false);
+    assertThat(store.status(input).stored().orElseThrow().state()).isEqualTo(State.IN_BATCH);
+    var result = store.finish(OWNER, batch, answers(batch)).getFirst();
+    assertThat(result.state()).isEqualTo(State.APPLIED);
+    var expected = earlier.status(input).stored().orElseThrow();
+    assertThat(expected.state()).isEqualTo(State.APPLIED);
+    assertThat(expected.version()).isEqualTo(result.appliedVersion());
+    assertThat(store.status(input).stored()).contains(expected);
+    assertThat(save(c).stored()).contains(expected);
+
+    var east = RegionIntake.normalize("EAST");
+    var other = REGION.toBuilder().setGameInstanceId(uuid()).build();
+    for (var invalid :
+        List.of(
+            c.toBuilder()
+                .setExpectedOwner(OWNER.toBuilder().setRegion(other))
+                .setPlayer(c.getPlayer().toBuilder().setGameInstanceId(other.getGameInstanceId()))
+                .build(),
+            c.toBuilder().setPlayer(c.getPlayer().toBuilder().setAccountId(uuid())).build(),
+            c.toBuilder().setPlayer(c.getPlayer().toBuilder().setCharacterId(uuid())).build(),
+            c.toBuilder().setNormalizedRequest(east).build(),
+            c.toBuilder()
+                .setNormalizedRequest(east)
+                .setContentFingerprint(CommandIntake.fingerprint(east))
+                .build(),
+            c.toBuilder().setCommandId(id(future)).build(),
+            c.toBuilder().setCommandId(uuid()).build())) {
+      assertThat(store.status(step(invalid))).isEqualTo(refused);
+    }
+    assertThat(store.status(input).stored()).contains(expected);
+    assertThat(scalar("select count(*) from gs_command_history")).isOne();
+  }
+
+  @ParameterizedTest
+  @CsvSource({"1000,2000,0,4", "2000,1000,0,8", "1001,0,0,5", "0,1000,0,1", "1000,2000,9,9"})
+  void successfulPlanPacesStepsOnBothSidesOfFinish(
+      long plannedDelay, long incomingDelay, long due, int expected) {
+    var before = player(OWNER, 2);
+    var after = player(OWNER, 2);
+    save(before);
+    save(after);
+    var picked = pick(OWNER, 0);
+    var planned = plan(picked, false).toBuilder();
+    for (var move : planned.getPlansBuilderList()) move.setStepDelayMs(plannedDelay);
+    var batch = store.seal(picked, planned.build()).orElseThrow();
+    var queued = new Input(next(before, 2), Kind.STEP, null, 0, 1, due, incomingDelay);
+    var later = new Input(next(after, 2), Kind.STEP, null, 0, 1, due, incomingDelay);
+    assertThat(store.save(List.of(queued)).getFirst().orElseThrow().decision())
+        .isEqualTo(Admission.ACCEPT);
+    store.finish(OWNER, batch, answers(batch));
+    store = connect();
+    assertThat(store.save(List.of(later)).getFirst().orElseThrow().decision())
+        .isEqualTo(Admission.ACCEPT);
+    for (var command : List.of(queued, later))
+      assertThat(store.status(command).stored().orElseThrow().firstTick()).isEqualTo(expected);
+    for (int tick = 1; tick < expected; tick++)
+      assertThat(pick(OWNER, tick).getMovesList()).isEmpty();
+    assertThat(pick(OWNER, expected).getMovesCount()).isEqualTo(2);
+  }
+
+  @Test
+  void actorPaceSurvivesAnEmptyQueueTransferAndFailedStep() {
+    var c = player(OWNER, 1);
+    save(c);
+    var batch = seal(pick(OWNER, 0), false);
+    store.finish(OWNER, batch, answers(batch));
+    store.closeForTransfer(OWNER, address(c));
+    var successor =
+        next(c, 1).toBuilder()
+            .setBindingGeneration("2")
+            .setFrontEndGeneration(2)
+            .setPlayer(c.getPlayer().toBuilder().setSessionId(uuid()))
+            .build();
+    open(successor, 1);
+    var step = Input.move(successor, 0);
+    store.save(List.of(step));
+    assertThat(store.status(step).stored().orElseThrow().firstTick()).isEqualTo(4);
+    for (int tick = 1; tick < 4; tick++) assertThat(pick(OWNER, tick).getMovesList()).isEmpty();
+    var refused = seal(pick(OWNER, 4), true);
+    store.finish(OWNER, refused, Optional.empty());
+    assertThat(scalar("select last_step_tick from gs_command_actor")).isZero();
+    assertThat(scalar("select next_step_tick from gs_command_actor")).isEqualTo(4);
+  }
+
+  @Test
   void slotRacesAndLostRepliesCannotOverbookOrLeakResults() throws Exception {
     var c = player(OWNER, 1);
     var second = next(c, 2);

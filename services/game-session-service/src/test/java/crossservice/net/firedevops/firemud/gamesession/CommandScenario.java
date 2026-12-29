@@ -55,10 +55,33 @@ record CommandScenario(int players, int worlds, Mode mode) {
     };
   }
 
-  private Result ticks(CommandDriver driver, Duration stallLimit) throws Exception {
+  Result ticks(CommandDriver driver, Duration stallLimit) throws Exception {
     // Serial admission intentionally excludes producer contention and all enqueue work.
-    for (int player = 0; player < players; player++) {
-      driver.queueMove(player);
+    if (players > 0) {
+      long admissionStart = System.nanoTime();
+      var initial = driver.counts();
+      try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+        for (int player = 0; player < players; player++) {
+          int index = player;
+          var admission =
+              workers.submit(() -> {
+                driver.queueMove(index);
+                return null;
+              });
+          try {
+            admission.get(stallLimit.toNanos(), TimeUnit.NANOSECONDS);
+          } catch (TimeoutException jam) {
+            admission.cancel(true);
+            return new Result(
+                true,
+                0,
+                1,
+                System.nanoTime() - admissionStart,
+                List.of(),
+                delta(initial, driver.counts()));
+          }
+        }
+      }
     }
     var before = driver.counts();
     List<Long> samples = new ArrayList<>();
