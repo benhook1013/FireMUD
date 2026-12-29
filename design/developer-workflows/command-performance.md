@@ -17,6 +17,8 @@ These tests fail on excess work. Elapsed time on a shared runner is diagnostic.
 | `RegionPlayerLookIntegrationTest`, `RegionLookResolverTest`, `RegionRunTest` and `MovePlannerTest` | With the regional player path installed, a ready LOOK takes one Game Session query and one call to Game Logic, which reads World and Entity once each. MOVE plans and applies the batch once. The World plan check also covers LOOK. | The extra calls needed for corrections or recovery |
 | [CommandSpeedCrossServiceTest](../../services/game-session-service/src/test/java/crossservice/net/firedevops/firemud/gamesession/CommandSpeedCrossServiceTest.java) | `quick` limits [SQL, transactions, Redis and gRPC calls](../../services/game-session-service/src/test/resources/command-speed.properties) for 12 single moves and ticks of 1 and 50 moves on the earlier engine. Regional ordering, pacing and restart coverage (`regionalWalk`) is planned, not yet implemented. | A capacity estimate or sustained load |
 
+The earlier engine fixture stops after ten seconds without progress, including while queueing a batch one move at a time. It waits for cancelled workers to finish before returning the driver or closing its stores. The test database limits statements to 11 seconds. A 12-second JDBC read timeout covers a silent server. These are per-operation limits, so cleanup can extend past the measurement window.
+
 ## When the command path changes
 
 Run the player tests by hand with Docker. The regional driver and the `regionalOneWorld` and `regionalTenWorlds` scenarios below are planned, not available in the current test. Once implemented, run both arrival patterns in one world from the repository root. Use a duration divisible by four seconds.
