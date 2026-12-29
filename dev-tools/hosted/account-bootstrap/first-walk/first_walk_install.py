@@ -567,7 +567,9 @@ def require_reviewed_content(draft):
         elif "roomExit" in row:
             exits.append(row["roomExit"])
         else:
-            names.append(next(row[kind]["name"] for kind in ("region", "zone") if kind in row))
+            revision_kind = next((kind for kind in ("region", "zone") if kind in row), None)
+            require(revision_kind is not None, "The prepared Draft is not the reviewed school and forest")
+            names.append(row[revision_kind]["name"])
     found["exits"] = [
         {"from": rooms[row["fromRoomId"]], "direction": row["direction"], "to": rooms[row["toRoomId"]]} for row in exits
     ]
