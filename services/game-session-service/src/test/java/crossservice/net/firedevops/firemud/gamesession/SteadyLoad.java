@@ -9,6 +9,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 import net.firedevops.firemud.gamesession.CommandDriver.Command;
 
@@ -19,6 +20,13 @@ final class SteadyLoad {
   private SteadyLoad() {}
 
   private record Reply(Command command, boolean accepted, long due, long offered, long completed) {}
+
+  /** A direct worker interrupt observed after this harness starts cancelling outstanding work. */
+  private static final class ShutdownInterrupted extends Exception {
+    ShutdownInterrupted(InterruptedException cause) {
+      super(cause);
+    }
+  }
 
   static Result run(CommandDriver driver, CommandScenario scenario, int seconds) throws Exception {
     return run(driver, scenario, seconds, System::nanoTime);
@@ -43,6 +51,7 @@ final class SteadyLoad {
     Map<String, Long> counts;
     var workers = Executors.newVirtualThreadPerTaskExecutor();
     var replies = new ExecutorCompletionService<Reply>(workers);
+    var shuttingDown = new AtomicBoolean();
     try (workers) {
       try {
         while (true) {
@@ -75,8 +84,15 @@ final class SteadyLoad {
           if (!window.offer(offered)) {
             break;
           }
-          replies.submit(() ->
-              new Reply(command, driver.send(player, command), due, offered, clock.getAsLong()));
+          replies.submit(() -> {
+            try {
+              return new Reply(
+                  command, driver.send(player, command), due, offered, clock.getAsLong());
+            } catch (InterruptedException interrupted) {
+              if (shuttingDown.get()) throw new ShutdownInterrupted(interrupted);
+              throw interrupted;
+            }
+          });
           if (command == Command.LOOK) {
             looks++;
           }
@@ -86,6 +102,7 @@ final class SteadyLoad {
         elapsed = window.elapsed(clock.getAsLong());
         counts = CommandScenario.delta(before, driver.counts());
       } finally {
+        shuttingDown.set(true);
         workers.shutdownNow();
       }
     }
@@ -95,9 +112,12 @@ final class SteadyLoad {
       try {
         Reply reply = future.get();
         if (reply.completed() - start <= elapsed) measured.record(reply);
-      } catch (CancellationException | ExecutionException unfinished) {
-        // No reply to sample. The normal in-window poll still propagates worker failures;
-        // the final drain observes only successful replies, not shutdown interruptions.
+      } catch (CancellationException cancelled) {
+        // The future itself was cancelled; there is no reply to sample.
+      } catch (ExecutionException failure) {
+        // Preserve all genuine task failures, not just those observed in the normal poll.
+        // Only a direct interruption observed during our shutdown is expected here.
+        if (!(failure.getCause() instanceof ShutdownInterrupted)) throw failure;
       }
     }
     return new Result(

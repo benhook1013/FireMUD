@@ -8,14 +8,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class SteadyLoadMeasurementTest {
   private static final long START = 20_000_000_000L;
@@ -233,6 +236,111 @@ class SteadyLoadMeasurementTest {
                     new CommandScenario(1, 1, CommandScenario.Mode.STEADY),
                     1,
                     () -> time(reads.incrementAndGet() <= 5 ? 0 : 1001)));
+    assertSame(failure, thrown.getCause());
+  }
+
+  private enum FailureKind {
+    RUNTIME,
+    ASSERTION,
+    INTERRUPTED,
+    DRIVER_CANCELLED
+  }
+
+  @ParameterizedTest
+  @EnumSource(FailureKind.class)
+  void failedFutureAfterLastPollPreservesTheGenuineFailure(FailureKind kind) {
+    Throwable failure =
+        switch (kind) {
+          case RUNTIME -> new IllegalStateException("Synthetic worker failure");
+          case ASSERTION -> new AssertionError("Synthetic worker assertion");
+          case INTERRUPTED -> new InterruptedException("Synthetic independent interruption");
+          case DRIVER_CANCELLED -> new CancellationException("Synthetic driver cancellation");
+        };
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var worker = new AtomicReference<Thread>();
+    var reads = new AtomicInteger();
+    LongSupplier clock =
+        () ->
+            switch (reads.incrementAndGet()) {
+              case 1, 2, 3, 4 -> time(0);
+              case 5 -> {
+                await(entered);
+                yield time(500);
+              }
+              case 6 -> time(999);
+              case 7 -> {
+                release.countDown();
+                // The failure is published after the last poll, but before shutdown begins.
+                try {
+                  worker.get().join(2000);
+                } catch (InterruptedException interrupted) {
+                  Thread.currentThread().interrupt();
+                  throw new AssertionError(interrupted);
+                }
+                assertFalse(worker.get().isAlive());
+                yield time(1001);
+              }
+              case 8 -> time(1001);
+              default -> throw new AssertionError("Unexpected clock read");
+            };
+    var driver =
+        new SyntheticDriver() {
+          @Override
+          public boolean send(int player, Command command) throws Exception {
+            worker.set(Thread.currentThread());
+            entered.countDown();
+            await(release);
+            if (failure instanceof Error error) throw error;
+            throw (Exception) failure;
+          }
+        };
+    var thrown =
+        assertThrows(
+            ExecutionException.class,
+            () ->
+                SteadyLoad.run(
+                    driver, new CommandScenario(2, 1, CommandScenario.Mode.STEADY), 1, clock));
+    assertSame(failure, thrown.getCause());
+  }
+
+  @Test
+  void assertionDuringShutdownIsNotAnInterruptedReply() {
+    var entered = new CountDownLatch(1);
+    var reads = new AtomicInteger();
+    var failure = new AssertionError("Synthetic shutdown assertion");
+    LongSupplier clock =
+        () ->
+            switch (reads.incrementAndGet()) {
+              case 1, 2, 3, 4 -> time(0);
+              case 5 -> {
+                await(entered);
+                yield time(1000);
+              }
+              case 6, 7 -> time(1001);
+              default -> throw new AssertionError("Unexpected clock read");
+            };
+    var driver =
+        new SyntheticDriver() {
+          @Override
+          public boolean send(int player, Command command) throws InterruptedException {
+            entered.countDown();
+            try {
+              if (!new CountDownLatch(1).await(2, TimeUnit.SECONDS)) {
+                throw new AssertionError("Worker was not interrupted");
+              }
+              throw new AssertionError("Unexpected reply");
+            } catch (InterruptedException cancelled) {
+              throw failure;
+            }
+          }
+        };
+    var thrown =
+        assertThrows(
+            ExecutionException.class,
+            () ->
+                SteadyLoad.run(
+                    driver, new CommandScenario(1, 1, CommandScenario.Mode.STEADY), 1, clock));
     assertSame(failure, thrown.getCause());
   }
 
