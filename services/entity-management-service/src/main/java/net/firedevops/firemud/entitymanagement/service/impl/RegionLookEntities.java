@@ -1,23 +1,37 @@
 package net.firedevops.firemud.entitymanagement.service.impl;
 
-import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.Context;
 import io.grpc.Status;
+import java.sql.SQLException;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesResponse;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
+import org.postgresql.jdbc.PgStatement;
 
 /** One snapshot of the admitted ordinary actor and all possible ground sources. */
 public final class RegionLookEntities {
   private final DSLContext dsl;
 
-  @SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification = "The injected DSLContext is a shared service dependency")
   public RegionLookEntities(DSLContext dsl) {
-    this.dsl = Objects.requireNonNull(dsl);
+    this.dsl =
+        Objects.requireNonNull(dsl)
+            .configuration()
+            .deriveAppending(
+                ExecuteListener.onExecuteStart(ctx -> {
+                  try {
+                    var statement = ctx.statement().unwrap(PgStatement.class);
+                    var deadline = Context.current().getDeadline();
+                    statement.setQueryTimeoutMs(
+                        RegionLookEvidence.statementTimeoutMillis(deadline));
+                  } catch (SQLException failure) {
+                    throw Status.UNAVAILABLE.withCause(failure).asRuntimeException();
+                  }
+                }))
+            .dsl();
   }
 
   public ReadLookEntitiesResponse read(ReadLookEntitiesRequest request) {
@@ -73,7 +87,6 @@ public final class RegionLookEntities {
                 instance,
                 instance,
                 instance)
-            .queryTimeout(1)
             .fetchOptional()
             .orElseThrow(Status.FAILED_PRECONDITION::asRuntimeException);
     String version =
