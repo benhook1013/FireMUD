@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.settings.EffectiveCommandCapabilitiesSettingsResolver;
 import net.firedevops.firemud.common.settings.PlayerCommandCapability;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
@@ -18,6 +19,7 @@ import net.firedevops.firemud.gamesession.service.SessionContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 @SuppressFBWarnings(
@@ -28,6 +30,9 @@ import org.springframework.stereotype.Component;
 @Component
 public class TextCommandInterpreter {
   private static final Logger LOG = LoggerFactory.getLogger(TextCommandInterpreter.class);
+
+  @Value("${" + FirstWalkWorkload.ENABLED + ":false}")
+  private boolean firstWalk;
 
   private final SessionAuthenticationService sessionAuthenticationService;
   private final PromptComposer promptComposer;
@@ -235,6 +240,7 @@ public class TextCommandInterpreter {
 
   public TextCommandInterpretationResult interpret(
       String sessionId, String rawLine, boolean requiresSoloTick) {
+    if (firstWalk) return stageFailure("FEATURE_UNAVAILABLE", "Command unavailable");
     Optional<SessionContext> context =
         sessionAuthenticationService.resolveSessionContext(sessionId);
     TextCommandRegistry activeRegistry = registryFor(context);
@@ -271,6 +277,7 @@ public class TextCommandInterpreter {
       TextCommand command,
       boolean requiresSoloTick,
       Optional<ObservedDirectTextTransport> observedDirectTextTransport) {
+    if (firstWalk) return stageFailure("FEATURE_UNAVAILABLE", "Command unavailable");
     Optional<SessionContext> context =
         sessionAuthenticationService.resolveSessionContext(sessionId);
     TextCommandRegistry activeRegistry = registryFor(context);
