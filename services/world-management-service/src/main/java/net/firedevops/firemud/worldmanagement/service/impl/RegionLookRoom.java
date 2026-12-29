@@ -1,7 +1,9 @@
 package net.firedevops.firemud.worldmanagement.service.impl;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.Context;
 import io.grpc.Status;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -14,7 +16,9 @@ import net.firedevops.firemud.worldmanagement.v1.LookRoomSnapshot;
 import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomResponse;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
 import org.jooq.Record;
+import org.postgresql.jdbc.PgStatement;
 import tools.jackson.databind.ObjectMapper;
 
 /** Read location, region progress, room and exits from one PostgreSQL statement snapshot. */
@@ -69,9 +73,23 @@ public final class RegionLookRoom {
 
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
-      justification = "The injected DSLContext and ObjectMapper are shared service dependencies")
+      justification = "The injected ObjectMapper is a shared service dependency")
   public RegionLookRoom(DSLContext dsl, ObjectMapper mapper) {
-    this.dsl = Objects.requireNonNull(dsl);
+    this.dsl =
+        Objects.requireNonNull(dsl)
+            .configuration()
+            .deriveAppending(
+                ExecuteListener.onExecuteStart(ctx -> {
+                  try {
+                    var statement = ctx.statement().unwrap(PgStatement.class);
+                    var deadline = Context.current().getDeadline();
+                    statement.setQueryTimeoutMs(
+                        RegionLookEvidence.statementTimeoutMillis(deadline));
+                  } catch (SQLException failure) {
+                    throw Status.UNAVAILABLE.withCause(failure).asRuntimeException();
+                  }
+                }))
+            .dsl();
     this.mapper = Objects.requireNonNull(mapper);
   }
 
@@ -98,7 +116,6 @@ public final class RegionLookRoom {
                 UUID.fromString(floor.getRegion().getRegionId()),
                 floor.getRegionEpoch(),
                 read.getWork().getLastWorkTick())
-            .queryTimeout(1)
             .fetch();
     if (rows.isEmpty()) throw Status.FAILED_PRECONDITION.asRuntimeException();
     Record room = rows.getFirst();
