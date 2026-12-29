@@ -984,6 +984,7 @@ class AuthenticatedDirectTextSessionsTest {
     assertThat(sessions.receiveRegional(socket, look, "en-NZ", output, progress)).isTrue();
     var replacement = socket();
     sessions.open(replacement);
+    assertThat(sessions.receiveRegional(socket, look, "en-NZ", output, progress)).isFalse();
     assertThat(sessions.receiveRegional(replacement, look, "en-NZ", output, progress)).isFalse();
     assertThat(pending.get().write(mock(TextCommandInterpretationResult.class))).isFalse();
     verify(regional).end(address, EndReason.DISCONNECTED);
@@ -992,7 +993,7 @@ class AuthenticatedDirectTextSessionsTest {
     sessions.closeAll();
   }
 
-  private static AuthenticatedDirectTextSessions playing(
+  static AuthenticatedDirectTextSessions playing(
       RegionalPlay regional, AdmittedGameplayTeardown teardown) {
     var beans =
         new StaticListableBeanFactory(
@@ -1859,7 +1860,7 @@ class AuthenticatedDirectTextSessionsTest {
     return socket("42");
   }
 
-  private static WebSocketSession socket(String sessionId) throws Exception {
+  static WebSocketSession socket(String sessionId) throws Exception {
     var certificate = mock(X509Certificate.class);
     when(certificate.getSubjectAlternativeNames())
         .thenReturn(List.of(List.of(6, "spiffe://firemud/ns/test/sa/spring-cloud-gateway")));
@@ -1931,7 +1932,7 @@ class AuthenticatedDirectTextSessionsTest {
     return new Fixture(owner, original, result, cleanup);
   }
 
-  private static void await(CountDownLatch latch) {
+  static void await(CountDownLatch latch) {
     try {
       if (!latch.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Timed out");
     } catch (InterruptedException interrupted) {

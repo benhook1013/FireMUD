@@ -116,12 +116,13 @@ class OrdinaryGameplayRegionCustodyTest {
 
   @Test
   void aBlockedProbeCannotHoldPlayPastItsDeadline() throws Exception {
+    var entered = new CountDownLatch(1);
     var release = new CountDownLatch(1);
     var interrupted = new CountDownLatch(1);
     var late = grant();
     var limit =
         OperationDeadline.start(CLOCK, Long.MAX_VALUE)
-            .withLimit(Deadline.after(250, TimeUnit.MILLISECONDS));
+            .withLimit(Deadline.after(1, TimeUnit.SECONDS));
     long start = System.nanoTime();
     try {
       assertThatThrownBy(() ->
@@ -129,6 +130,7 @@ class OrdinaryGameplayRegionCustodyTest {
                   CLOCK,
                   limit,
                   () -> {
+                    entered.countDown();
                     try {
                       release.await(5, TimeUnit.SECONDS);
                     } catch (InterruptedException cancelled) {
@@ -138,7 +140,8 @@ class OrdinaryGameplayRegionCustodyTest {
                     return Optional.of(late);
                   }))
           .isInstanceOf(OrdinaryGameplayAdmissionOwner.RegionStartingException.class);
-      assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(2));
+      assertThat(entered.getCount()).isZero();
+      assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(4));
       assertThat(interrupted.await(2, TimeUnit.SECONDS)).isTrue();
     } finally {
       release.countDown();

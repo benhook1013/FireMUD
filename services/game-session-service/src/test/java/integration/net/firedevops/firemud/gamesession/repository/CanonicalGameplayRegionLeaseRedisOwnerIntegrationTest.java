@@ -363,8 +363,10 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         .orElse(0);
   }
 
-  @Test
-  void interruptedHandoffCanResumeOnlyWithTheSameGrantAndRecipient() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void interruptedHandoffCanResumeOnlyWithTheSameGrantAndRecipient(boolean expired)
+      throws Exception {
     try (var redis = RedisFixture.open()) {
       var play =
           new CanonicalGameplayRegionLeaseRedisOwner(
@@ -394,8 +396,15 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         org.mockito.Mockito.verifyNoInteractions(other);
 
         factory.start();
-        grant.handoffTo(receiver);
-        grant.handoffTo(receiver);
+        if (expired) {
+          redis.admin().pexpire(ascii(grant.key()), 0);
+          assertThatThrownBy(() -> grant.handoffTo(receiver))
+              .isInstanceOf(IllegalStateException.class);
+          assertThat(play.isLost(grant)).isTrue();
+        } else {
+          grant.handoffTo(receiver);
+          grant.handoffTo(receiver);
+        }
         var region =
             CommandRegion.newBuilder()
                 .setTenantId(TENANT_ID.toString())
@@ -403,7 +412,9 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
                 .setRegionId(OPERATIONAL_REGION_ID.toString())
                 .build();
         var retained = receiver.acquire(region, 7, 30000).orElseThrow();
-        assertThat(retained.correlation()).isEqualTo(grant.tokenCorrelation());
+        if (expired) assertThat(retained.correlation()).isNotEqualTo(grant.tokenCorrelation());
+        else assertThat(retained.correlation()).isEqualTo(grant.tokenCorrelation());
+        assertThat(retained.current()).isTrue();
         assertThat(receiver.acquire(region, 7, 30000)).isEmpty();
         retained.retire();
       } finally {

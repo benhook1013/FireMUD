@@ -953,6 +953,9 @@ class OrdinaryGameplayAdmissionOwnerTest {
     final OrdinaryGameplayAdmissionOwner.Attempt attempt;
     CanonicalGameplayRegionLeaseOwner.Installation installation;
 
+    java.util.function.Consumer<CanonicalGameplayRegionLeaseOwner.Installation> afterFinal =
+        ignored -> {};
+
     PreparedFixture() throws Exception {
       owner =
           new OrdinaryGameplayAdmissionOwner(
@@ -967,7 +970,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
               f.reader,
               clock,
               60_000,
-              (installation, target) -> {});
+              (installation, target) -> afterFinal.accept(installation));
       attempt = owner.begin(f.join);
       var character = UUID.randomUUID();
       var placement = preseededPlacement(f, character);
@@ -997,11 +1000,13 @@ class OrdinaryGameplayAdmissionOwnerTest {
                   mock(CanonicalGameplayRegionLeaseOwner.class),
                   attempt.transitionId(),
                   placement,
-                  null,
+                  mock(
+                      net.firedevops.firemud.gamesession.binding
+                          .CanonicalGameplayBindingProvisionalCasEvidence.class),
                   source,
                   null,
                   null,
-                  null,
+                  mock(CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant.class),
                   status,
                   null);
       when(decision.requestId()).thenReturn(attempt.requestId());
@@ -1119,6 +1124,51 @@ class OrdinaryGameplayAdmissionOwnerTest {
                 }));
     assertThat(dispatched).hasValue(0);
     assertThat(owner.inTurn(0L, dispatched::incrementAndGet)).isEqualTo(1);
+  }
+
+  @Test
+  void repeatedPlayAfterGrantExpiryRequestsOnlySchedulerDiscoveryForTheSameFinal()
+      throws Exception {
+    var regionOwner = mock(CanonicalGameplayRegionLeaseOwner.class);
+    var scheduler = mock(RegionalLeaseOwner.class);
+    when(regionOwner.scheduler()).thenReturn(scheduler);
+    try (var p = new PreparedFixture();
+        var custody = new OrdinaryGameplayRegionCustody(regionOwner, null, p.clock)) {
+      var installed = p.installation;
+      var transition = p.attempt.transitionId();
+      long deadline = PreparedFixture.LEASE_EXPIRY;
+      when(regionOwner.installForTransition(
+              null, transition, installed.worldRequest, null, deadline))
+          .thenReturn(installed);
+      custody.install(p.candidate, transition, installed.worldRequest, deadline);
+      p.afterFinal = custody::admitted;
+      p.exactFinal().thenReturn(p.result);
+      var unavailable = new IllegalStateException("Grant not confirmed");
+      org.mockito.Mockito.doThrow(unavailable).when(installed.grant).handoffTo(scheduler);
+      when(regionOwner.isRegionGrantLive(org.mockito.ArgumentMatchers.eq(installed), anyLong()))
+          .thenThrow(new IllegalStateException("Read unavailable"))
+          .thenReturn(false);
+      assertThatThrownBy(() -> p.owner.admit(p.attempt, p.f.join, p.f.login, () -> true))
+          .isSameAs(unavailable);
+      verify(scheduler, org.mockito.Mockito.never()).requestTransfer(any(), anyLong());
+
+      // The original grant is now definitively gone, while this FINAL remains current.
+      when(p.clock.millis()).thenReturn(PreparedFixture.LEASE_EXPIRY + 1);
+      assertThat(
+              p.owner
+                  .requireAdmitted(
+                      p.recover().orElseThrow(),
+                      p.f.scope,
+                      p.f.join.requestId(),
+                      p.f.login,
+                      () -> true)
+                  .originalTransitionId())
+          .isEqualTo(transition);
+      verify(scheduler).requestTransfer(installed.source, 1L);
+      assertThat(custody.serving(OrdinaryGameplayRegionCustody.Region.of(p.candidate))).isEmpty();
+      p.verifyFinalDispatches(1);
+      assertThat(p.preparations).hasValue(1);
+    }
   }
 
   @Test
