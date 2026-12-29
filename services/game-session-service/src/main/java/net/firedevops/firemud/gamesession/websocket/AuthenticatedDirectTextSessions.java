@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.websocket;
 
 import jakarta.annotation.PreDestroy;
+import jakarta.websocket.CloseReason;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -45,6 +46,7 @@ import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyCustody;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
+import org.apache.tomcat.websocket.WsSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -54,6 +56,8 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
+import org.springframework.web.socket.adapter.NativeWebSocketSession;
+import org.springframework.web.socket.handler.WebSocketSessionDecorator;
 
 /**
  * Exact live backend-generation custody. Numeric session IDs and SQL observations cannot mint it.
@@ -152,6 +156,31 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
             && write.getAsBoolean();
       }
     });
+  }
+
+  /**
+   * The authenticated listener runs on Tomcat. Ask it to send the terminal frame without waiting
+   * for the peer's reply. A blocked send or synchronous close callback can still hold that call. A
+   * second immediate close while Tomcat is closing drops the underlying connection directly. Keep
+   * the exact session here: the transport ID may already belong to a new login.
+   */
+  private static void closeRevokedTransport(WebSocketSession socket) throws IOException {
+    if (WebSocketSessionDecorator.unwrap(socket) instanceof NativeWebSocketSession standard
+        && standard.getNativeSession() instanceof WsSession transport) {
+      var reason =
+          new CloseReason(CloseReason.CloseCodes.NORMAL_CLOSURE, ADMISSION_ENDED.getReason());
+      Thread.startVirtualThread(() -> {
+        try {
+          Thread.sleep(Duration.ofMillis(750));
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+        }
+        transport.closeImmediately(reason);
+      });
+      transport.closeImmediately(reason);
+    } else if (socket.isOpen()) {
+      socket.close(ADMISSION_ENDED);
+    }
   }
 
   /** Without a durable teardown owner, a LOGOUT of an ordinary admission stays refused. */
@@ -858,8 +887,12 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
                 () -> drainAndRetire(status == ADMISSION_ENDED, canClose),
                 Thread::startVirtualThread);
         try {
-          canClose.join();
-          if (socket.isOpen()) socket.close(status);
+          if (status == ADMISSION_ENDED) {
+            closeRevokedTransport(socket);
+          } else {
+            canClose.join();
+            if (socket.isOpen()) socket.close(status);
+          }
         } catch (IOException ignored) {
           // Transport close is best effort. The connection is already revoked.
         } finally {

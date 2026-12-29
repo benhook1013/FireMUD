@@ -1257,6 +1257,63 @@ class AuthenticatedDirectTextSessionsTest {
   }
 
   @Test
+  void aNewLoginCanPlayWhileThePreviousSocketIsStuckClosing() throws Exception {
+    var admissions = mock(AdmittedSessions.class);
+    var beans = new StaticListableBeanFactory(Map.of("served", admissions));
+    var playing =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    var old = socket("42");
+    var fresh = socket("43");
+    var first = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var second = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var ended = new AtomicReference<Consumer<AdmittedSessions.EndReason>>();
+    var served = mock(AdmittedSessions.Session.class);
+    var replacement = mock(AdmittedSessions.Session.class);
+    when(admissions.serve(org.mockito.ArgumentMatchers.eq(first), any()))
+        .thenAnswer(call -> {
+          ended.set(call.getArgument(1));
+          return served;
+        });
+    when(admissions.serve(org.mockito.ArgumentMatchers.eq(second), any())).thenReturn(replacement);
+    var closing = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    doAnswer(
+            call -> {
+              closing.countDown();
+              await(release);
+              return null;
+            })
+        .when(old)
+        .close(any());
+    playing.open(old);
+    var previous = playing.require(old);
+    previous.login(fixture().owner(), "player@example.test", "secret".toCharArray());
+    previous.serve(first);
+    var closingThread =
+        Thread.startVirtualThread(
+            () -> ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT));
+    try {
+      assertThat(closing.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(previous.isCurrent()).isFalse();
+      playing.open(fresh);
+      var next = playing.require(fresh);
+      next.login(fixture().owner(), "player@example.test", "secret".toCharArray());
+      next.serve(second);
+      ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT);
+      assertThat(next.isCurrent()).isTrue();
+    } finally {
+      release.countDown();
+    }
+    assertThat(closingThread.join(Duration.ofSeconds(5))).isTrue();
+    assertThat(playing.require(fresh).admittedOrdinary).isSameAs(second);
+    verify(replacement, never()).close();
+    verify(fresh, never()).close(any());
+    playing.close(fresh, CloseStatus.NORMAL);
+  }
+
+  @Test
   void staleEndedCallbackDoesNotCloseReplacementLoginOrAdmission() throws Exception {
     var admissions = mock(AdmittedSessions.class);
     var served = mock(AdmittedSessions.Session.class);
