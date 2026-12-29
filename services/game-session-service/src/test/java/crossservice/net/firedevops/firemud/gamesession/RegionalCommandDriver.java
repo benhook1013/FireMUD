@@ -312,16 +312,21 @@ final class RegionalCommandDriver implements CommandDriver {
         prepare -> {
           replyWriters.get(player).enqueue(
               () -> {
-                var reply = prepare.get().atWrite();
-                boolean success = reply.commandResult().accepted();
-                if (!success) refused.increment();
-                else if (step) {
-                  applied.increment();
-                  if (reply.outputs().getLast().payload() instanceof LookViewOutput)
-                    destinations.increment();
+                try {
+                  var reply = prepare.get().atWrite();
+                  boolean success = reply.commandResult().accepted();
+                  if (!success) refused.increment();
+                  else if (step) {
+                    applied.increment();
+                    if (reply.outputs().getLast().payload() instanceof LookViewOutput)
+                      destinations.increment();
+                  }
+                  answers.increment();
+                  response.complete(success);
+                } catch (Throwable failure) {
+                  response.completeExceptionally(failure);
+                  throw failure;
                 }
-                answers.increment();
-                response.complete(success);
               });
           return true;
         };
