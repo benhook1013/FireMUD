@@ -25,7 +25,7 @@ This file provides a **condensed overview and anchor headings** so other docs ca
 
 ## Implementation Notes
 
-Under the accepted December amendments, the regional direction keeps waiting commands, sealed batches and committed ticks in PostgreSQL. The Redis staging, entity locks, tick metadata and cleanup rules below apply only to the legacy executor that stages in Redis. The regional owner still needs the Redis lease and the durable executor fence. The detailed [regional command path](#proposed-regional-command-contract) remains proposed; this direction does not establish cutover approval.
+Under the accepted December amendments, the regional direction keeps waiting commands, sealed batches and committed ticks in PostgreSQL. The Redis staging, staging-specific entity locks, tick metadata and cleanup rules below apply only to the legacy executor that stages in Redis. Operation-specific actor locks, including the [DROP/PICKUP actor lock and MOVE barrier contract](./system-architecture-transactions.md#droppickup-targeting-and-actor-fence-critical-section), remain required. The regional owner still needs the Redis lease and the durable executor fence. The detailed [regional command path](#proposed-regional-command-contract) remains proposed; this direction does not establish cutover approval.
 
 The target-state tick architecture in this document is intentionally broader than the current live runtime boundary.
 
