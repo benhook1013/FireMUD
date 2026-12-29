@@ -178,10 +178,12 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             .isInstanceOf(IllegalStateException.class);
         redis.admin().pexpire(key, 10000);
         long before = redis.admin().pexpiretime(key);
+        var entered = new java.util.concurrent.CountDownLatch(1);
         var interrupted = new java.util.concurrent.CountDownLatch(1);
         var release = new java.util.concurrent.CountDownLatch(1);
         when(recovery.active(successor, next.correlation(), "successor"))
             .thenAnswer(call -> {
+              entered.countDown();
               try {
                 release.await(5, TimeUnit.SECONDS);
               } catch (InterruptedException expired) {
@@ -193,9 +195,10 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             .thenReturn(true);
         try {
           assertThatThrownBy(() ->
-                  play.forHandoffDeadline(Clock.systemUTC(), System.currentTimeMillis() + 300)
+                  play.forHandoffDeadline(Clock.systemUTC(), System.currentTimeMillis() + 2_000)
                       .renewForTransfer(loan, Duration.ofSeconds(30)))
               .isInstanceOf(IllegalStateException.class);
+          assertThat(entered.getCount()).isZero();
           assertThat(interrupted.await(2, TimeUnit.SECONDS)).isTrue();
           assertThat(redis.admin().pexpiretime(key)).isEqualTo(before);
         } finally {

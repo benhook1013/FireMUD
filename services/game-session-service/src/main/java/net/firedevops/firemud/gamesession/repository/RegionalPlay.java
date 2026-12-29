@@ -150,7 +150,10 @@ public final class RegionalPlay {
   private RegionOwner awaitOwner(
       CommandRegion region, long epoch, BooleanSupplier served, AdmittedSessions.Binding binding) {
     long start = System.nanoTime();
-    while (served.getAsBoolean() && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(3)) {
+    boolean stillServed;
+    boolean waitInterrupted = false;
+    while ((stillServed = served.getAsBoolean())
+        && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(3)) {
       var owner = roster.owner(region, epoch);
       if (owner.isPresent()
           && connections.current(
@@ -162,8 +165,12 @@ public final class RegionalPlay {
         Thread.sleep(100);
       } catch (InterruptedException interrupted) {
         Thread.currentThread().interrupt();
+        waitInterrupted = true;
         break;
       }
+    }
+    if (stillServed && !waitInterrupted) {
+      throw new OrdinaryGameplayAdmissionOwner.RegionStartingException();
     }
     throw new IllegalStateException("Region is still settling");
   }

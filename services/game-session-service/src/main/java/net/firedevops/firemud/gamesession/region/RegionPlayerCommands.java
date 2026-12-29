@@ -166,6 +166,9 @@ public final class RegionPlayerCommands {
     synchronized (inputLock) {
       unsaved.clear();
       unanswered.clear();
+      for (var read : reads) {
+        if (read.running != null) read.running.interrupt();
+      }
       reads.clear();
     }
   }
@@ -607,7 +610,12 @@ public final class RegionPlayerCommands {
         synchronized (inputLock) {
           if (!reads.remove(this)) return;
         }
-        if (served()) reply.write(failure("LOOK_UNAVAILABLE", "You can't look around right now."));
+        if (served()) {
+          reply.write(
+              deadline.isExpired()
+                  ? failure("STEP_UNDER_WAY", "Your step is still under way.")
+                  : failure("LOOK_UNAVAILABLE", "You can't look around right now."));
+        }
         return;
       }
       TextCommandInterpretationResult response;
