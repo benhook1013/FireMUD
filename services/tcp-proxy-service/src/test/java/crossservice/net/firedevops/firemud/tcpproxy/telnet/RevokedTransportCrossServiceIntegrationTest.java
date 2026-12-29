@@ -185,8 +185,8 @@ class RevokedTransportCrossServiceIntegrationTest {
   private static void checkTelnet(RevocableGameSession game, URI uri, BlockedWrite blocked)
       throws Exception {
     var group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
-    try (var metrics = new SimpleMeterRegistry();
-        var client = HttpClient.newHttpClient()) {
+    var metrics = new SimpleMeterRegistry();
+    try (var client = HttpClient.newHttpClient()) {
       var handler =
           new TelnetServerHandler(
               uri.toString(),
@@ -233,6 +233,7 @@ class RevokedTransportCrossServiceIntegrationTest {
         server.close().sync();
       }
     } finally {
+      metrics.close();
       group.shutdownGracefully(0, 2, TimeUnit.SECONDS).sync();
     }
   }
