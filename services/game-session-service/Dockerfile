@@ -17,4 +17,6 @@ RUN set -e; \
 COPY --from=repo_root --chmod=755 dev-tools/wait-for-it.sh /usr/local/bin/wait-for-it.sh
 COPY --from=repo_root --chmod=755 docker/start-service.sh /usr/local/bin/start-service.sh
 USER firemud
+# The tick executor keeps a batch open for both DRAINED and ENTITY_DISPATCHED effects.
+LABEL net.firedevops.firemud.play.tick-effects="entity-dispatched-v1"
 ENTRYPOINT ["/usr/local/bin/start-service.sh"]
