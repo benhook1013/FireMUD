@@ -10,10 +10,12 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -70,52 +72,109 @@ record CommandScenario(int players, int worlds, Mode mode) {
     if (players > 0) {
       long admissionStart = System.nanoTime();
       var initial = driver.counts();
+      var shuttingDown = new AtomicBoolean();
+      TimedOutWorker timedOut = null;
       try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
         for (int player = 0; player < players; player++) {
           int index = player;
           var admission =
-              workers.submit(() -> {
-                driver.queueMove(index);
-                return null;
-              });
+              workers.submit(
+                  shutdownAware(
+                      shuttingDown,
+                      () -> {
+                        driver.queueMove(index);
+                        return null;
+                      }));
           try {
             admission.get(stallLimit.toNanos(), TimeUnit.NANOSECONDS);
           } catch (TimeoutException jam) {
-            admission.cancel(true);
-            return new Result(
-                true,
-                0,
-                1,
-                System.nanoTime() - admissionStart,
-                List.of(),
-                delta(initial, driver.counts()));
+            try {
+              timedOut =
+                  new TimedOutWorker(
+                      admission,
+                      new Result(
+                          true,
+                          0,
+                          1,
+                          System.nanoTime() - admissionStart,
+                          List.of(),
+                          delta(initial, driver.counts())));
+            } finally {
+              shuttingDown.set(true);
+              workers.shutdownNow();
+            }
+            break;
           }
         }
       }
+      if (timedOut != null) return timedOut.afterJoin();
     }
     var before = driver.counts();
     List<Long> samples = new ArrayList<>();
     long start = System.nanoTime();
+    var shuttingDown = new AtomicBoolean();
+    TimedOutWorker timedOut = null;
     try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
       for (int world = 0; world < worlds; world++) {
         int index = world;
         long due = System.nanoTime();
         var tick =
-            workers.submit(() -> {
-              driver.tick(index);
-              return System.nanoTime() - due;
-            });
+            workers.submit(
+                shutdownAware(
+                    shuttingDown,
+                    () -> {
+                      driver.tick(index);
+                      return System.nanoTime() - due;
+                    }));
         try {
           samples.add(tick.get(stallLimit.toNanos(), TimeUnit.NANOSECONDS));
         } catch (TimeoutException jam) {
-          tick.cancel(true);
-          return new Result(
-              true, 0, 1, System.nanoTime() - start, samples, delta(before, driver.counts()));
+          try {
+            timedOut =
+                new TimedOutWorker(
+                    tick,
+                    new Result(
+                        true,
+                        0,
+                        1,
+                        System.nanoTime() - start,
+                        samples,
+                        delta(before, driver.counts())));
+          } finally {
+            shuttingDown.set(true);
+            workers.shutdownNow();
+          }
+          break;
         }
       }
     }
+    if (timedOut != null) return timedOut.afterJoin();
     return new Result(
         false, 0, 0, System.nanoTime() - start, samples, delta(before, driver.counts()));
+  }
+
+  private static <T> Callable<T> shutdownAware(AtomicBoolean shuttingDown, Callable<T> work) {
+    return () -> {
+      try {
+        return work.call();
+      } catch (InterruptedException interrupted) {
+        if (shuttingDown.get()) throw new ShutdownInterrupted(interrupted);
+        throw interrupted;
+      }
+    };
+  }
+
+  /** Inspect the future after joining the worker, without discarding its result on interruption. */
+  private record TimedOutWorker(Future<?> future, Result result) {
+    Result afterJoin() throws Exception {
+      if (!future.isDone()) throw new IllegalStateException("Joined worker has no terminal result");
+      try {
+        future.get();
+      } catch (ExecutionException failure) {
+        if (!(failure.getCause() instanceof ShutdownInterrupted)) throw failure;
+      }
+      return result;
+    }
   }
 
   private Result moves(CommandDriver driver, Duration stallLimit) throws Exception {
