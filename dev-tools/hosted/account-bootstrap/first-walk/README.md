@@ -18,21 +18,14 @@ Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root:
    swap=4GB
    ```
 
-2. **Put the checkout on the commit to run**, with no uncommitted changes. All commands below start in the checkout.
-3. **Build the images first.** This is the same build as the installed PLAY proof, plus the image that writes Account's signing key. The base-image settings are explained at the top of `play-proof.sh`.
+2. **Put the checkout on the commit to run**, with no uncommitted changes or untracked files. All commands below start in the checkout.
+3. **Build the images first.** The [local builder](../../../build-local-smoke-images.sh) builds the base, eleven services and both install tools. It checks the source before building and again before assigning the commit tags. Keep the checkout unchanged until it finishes. On failure it drops its temporary image tags.
 
    ```bash
-   export FIREMUD_PLAY_BASE_IMAGE=ghcr.io/benhook1013/firemud-base@sha256:...
-   export FIREMUD_PLAY_BASE_SOURCE=<commit that built that base image>
-   head=$(git rev-parse HEAD)
-   bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build ~/.local/state/firemud-play-build
-   bash dev-tools/validation/run-locked-gradle.sh --no-daemon :account-jwt-materializer:installDist
-   docker buildx build --load --provenance=false --sbom=false --build-arg "BASE_IMAGE=$FIREMUD_PLAY_BASE_IMAGE" \
-       --label "net.firedevops.firemud.play.source=$head" --file k8s/account-jwt-materializer/Dockerfile \
-       --tag "firemud-account-jwt-materializer:$head" .
+   FIREMUD_BUILD_INSTALL_TOOL_IMAGES=true bash dev-tools/build-local-smoke-images.sh "$(git rev-parse HEAD)"
    ```
 
-4. **Let the builds finish before you start the cluster.** Both builds use `--no-daemon`. Thirteen Pods and a Gradle build don't fit in 10 GB together. On a shared PC use the [heavy-job queue](../../../../design/developer-workflows/validation-and-runtime-proof.md) for the build and the walk.
+4. **Let the build finish before you start the cluster.** Thirteen Pods and a Gradle build don't fit in 10 GB together. On a shared PC use the [heavy-job queue](../../../../design/developer-workflows/validation-and-runtime-proof.md) for the build and the walk.
 
 5. **Write your creator terms.** Creating a world records that you, as its creator, accepted the operator's terms. The tool never supplies wording. Put the exact text to show in one file and the facts about it in another:
 
@@ -62,7 +55,7 @@ Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root:
 
 **Stop and resume.** Ctrl+C is safe at any other time. Run the same command again: finished steps are skipped, and a restart of the services that was cut off is run again first. `--until STEP` stops earlier, for example `--until coordination`.
 
-Once `images` finishes, use a clean checkout of that same commit to resume, walk, play, restart services or register again. The tool checks the commit and tracked files before it resumes any work, including an interrupted restart.
+Once `images` finishes, use a clean checkout of that same commit to resume, walk, play, restart services or register again. The tool checks the commit, tracked files and untracked files before it resumes any work, including an interrupted restart.
 
 **Afterwards**, each with `--folder ~/.local/state/firemud-first-walk`:
 

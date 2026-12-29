@@ -1870,6 +1870,20 @@ class InstallRefusalTest(unittest.TestCase):
         self.assertEqual(calls[-1], [*clusters._KIND_ENVIRONMENT, "/kind", "delete", "cluster", "--name", layout.CLUSTER, "--kubeconfig",
                                      str(folder / "kubeconfig")])
 
+    def test_untracked_source_refuses_import_even_when_git_hides_it(self):
+        checkout = private_temporary(self)
+        git = ["git", "-C", str(checkout)]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "--allow-empty", "--no-gpg-sign", "-qm", "fixture"], check=True)
+        subprocess.run([*git, "config", "status.showUntrackedFiles", "no"], check=True)
+        tool = installer.FirstWalkInstall(private_temporary(self), None)
+        with patch.object(layout, "REPO", checkout):
+            self.assertEqual(tool.clean_checkout(), subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip())
+            (checkout / "Extra.java").write_text("class Extra {}")
+            with self.assertRaisesRegex(RuntimeError, "uncommitted"):
+                tool.clean_checkout()
+
     def test_images_must_come_from_this_clean_checkout(self):
         head, answers = "f" * 40, {}
         tool = installer.FirstWalkInstall(

@@ -36,7 +36,7 @@ from kind_smoke_images import install_smoke_image
 from run_installed_smoke import local_backing_image, pinned_postgres_source, runtime_image_tag
 
 _REPOSITORY = "docker.io/library/firemud-playable-dev"
-_SOURCE_LABEL = "net.firedevops.firemud.play.source"  # Written by play-proof.sh build.
+_SOURCE_LABEL = "net.firedevops.firemud.play.source"  # Checked against the clean checkout before import.
 # Account's sign-in limit script accepts exactly this Redis version. Coordination keeps its own.
 _CACHE_IMAGE = "redis:8.10-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3"
 _AUTHORING = (layout.ACCOUNT, layout.GAME_DESIGN)
@@ -164,7 +164,7 @@ class FirstWalkInstall:
 
     def clean_checkout(self):
         head = self._runner(["git", "-C", str(layout.REPO), "rev-parse", "HEAD"], None).strip()
-        dirty = self._runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=no"], None)
+        dirty = self._runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=normal"], None)
         require(not dirty.strip(), "The checkout has uncommitted changes, so its images have no exact source")
         return head
 
