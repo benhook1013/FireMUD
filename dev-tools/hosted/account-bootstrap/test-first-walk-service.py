@@ -1,6 +1,7 @@
 """The always-on game, its public name and its backups, against fakes. No cluster."""
 
 import copy
+import errno
 import io
 import json
 import os
@@ -10,15 +11,17 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from contextlib import nullcontext, redirect_stderr
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "first-walk"))
 
 import first_walk_backup as backups
+import first_walk_clock as clocks
 import first_walk_cluster as clusters
 import first_walk_coordination as coordination
 import first_walk_install as installer
@@ -151,6 +154,325 @@ class PublicAddressTest(unittest.TestCase):
         self.assertEqual(events, [[layout.GATEWAY, layout.TCP_PROXY]])
 
 
+class PublicClockTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = private_temporary(self)
+        self.boot = self.folder / "boot"
+        self.boot.write_text("12345678-1234-1234-1234-123456789012\n")
+        boot = patch.object(clocks, "_BOOT", self.boot)
+        boot.start()
+        self.addCleanup(boot.stop)
+        self.nodes = [{"metadata": {"name": layout.NODE, "uid": "pinned"},
+                       "status": {"nodeInfo": {"bootID": self.boot.read_text().strip()}}}]
+        self.pods = [{"metadata": {"labels": {"app": name}}, "spec": {"nodeName": layout.NODE}}
+                     for name in (*layout.SERVICES, *layout.BACKING)]
+        self.cluster = SimpleNamespace(folder=self.folder, scope=SimpleNamespace(node_uid="pinned"), sql=Mock(return_value="0"),
+                                       items=lambda kind: {"nodes": self.nodes, "pods": self.pods}[kind])
+        self.libc = Mock()
+        self.fd, self.write = os.pipe()
+        self.addCleanup(os.close, self.write)
+        self.libc.timerfd_create.side_effect = lambda *_: os.dup(self.fd)
+        self.addCleanup(os.close, self.fd)
+        self.libc.timerfd_settime.return_value = 0
+        libc = patch.object(clocks.ctypes, "CDLL", return_value=self.libc)
+        libc.start()
+        self.addCleanup(libc.stop)
+        self.state, self.error = 0, 1000
+
+        def sample(value):
+            value._obj.seconds, value._obj.maxerror = 100, self.error
+            return self.state
+
+        self.libc.ntp_gettimex.side_effect = sample
+
+    def service(self, answering, *, proxy=3):
+        opened.serve(self.cluster, SimpleNamespace(keep_answering=answering), telnet_port=1,
+                     gateway_port=2, proxy_port=proxy, registered=[], processes=list, out=lambda _: None)
+
+    def test_single_kernel_including_all_pods_and_postgres(self):
+        clocks.single_host(self.cluster)
+        for pod in self.pods:
+            with self.subTest(pod=pod["metadata"]["labels"]["app"]), patch.dict(pod["spec"], nodeName="elsewhere"), \
+                    self.assertRaisesRegex(RuntimeError, "one Kind node"):
+                clocks.single_host(self.cluster)
+        with patch.dict(self.pods[0]["spec"], runtimeClassName="vm"), self.assertRaisesRegex(RuntimeError, "one Kind node"):
+            clocks.single_host(self.cluster)
+        with patch.object(self, "pods", self.pods[1:]), self.assertRaisesRegex(RuntimeError, "one Kind node"):
+            clocks.single_host(self.cluster)
+        self.nodes.append(self.nodes[0])
+        with self.assertRaisesRegex(RuntimeError, "one Kind node"):
+            clocks.single_host(self.cluster)
+        self.nodes.pop()
+        self.cluster.scope.node_uid = "replacement"
+        with self.assertRaisesRegex(RuntimeError, "one Kind node"):
+            clocks.single_host(self.cluster)
+        self.cluster.scope.node_uid = "pinned"
+        self.nodes[0]["status"]["nodeInfo"]["bootID"] = "another kernel"
+        with self.assertRaisesRegex(RuntimeError, "one Kind node"):
+            clocks.single_host(self.cluster)
+
+    def test_nothing_opens_without_qualified_time_even_without_telnet_proxy(self):
+        for self.state, self.error in ((5, 0), (-1, 0), (0, -1), (0, 5_000_001)):
+            self.cluster.folder = private_temporary(self)
+            with self.subTest(state=self.state, error=self.error), patch.object(opened.LocalPort, "start") as start:
+                with self.assertRaisesRegex(RuntimeError, "clock"):
+                    self.service(self.fail, proxy=None)
+                start.assert_not_called()
+                self.assertTrue(clocks.PublicClock(self.cluster).held)
+        self.cluster.folder = private_temporary(self)
+        self.state, self.error = 0, 5_000_000
+        with clocks.linux_clock() as (check, _):
+            check()
+        self.libc.timerfd_settime.return_value = -1
+        with patch.object(opened.LocalPort, "start") as start, self.assertRaisesRegex(RuntimeError, "clock"):
+            self.service(self.fail)
+        start.assert_not_called()
+
+    def test_interactive_play_with_the_public_address_is_covered_too(self):
+        PublicAddress(self.folder).keep(f"https://{HOST}")
+        self.libc.ntp_gettimex.side_effect = OSError()
+        with patch.object(opened.LocalPort, "start") as start, self.assertRaises(OSError):
+            opened.keep_open(self.cluster, None, None, page=lambda _: None)
+        start.assert_not_called()
+
+    def test_real_play_service_commands_read_the_clock_again_after_resolving_the_pod(self):
+        # HAProxy can use the first child immediately. Simulate a step during kubectl's last Pod lookup.
+        options = installer.arguments(["play", "--service", "--folder", str(self.folder)])
+        tool = installer.FirstWalkInstall(self.folder, options)
+        tool.cluster = self.cluster
+        tool.journal.finish("cluster", {"containerId": "known"})
+        tool.address.keep(f"https://{HOST}")
+        tool.require_installed_checkout = tool.reregister = tool.ensure_registered = tool._players_may_leave = lambda: None
+        tool.answering = lambda: nullcontext(SimpleNamespace(keep_answering=self.fail))
+        self.cluster.kube = ["kubectl"]
+
+        def pod_of(_name):
+            os.write(self.write, b"step")
+            return {}, {"metadata": {"name": "proxy"}}
+
+        self.cluster.pod_of = pod_of
+        with (
+            patch.object(installer, "start_own_node"),
+            patch.object(installer, "processes", return_value=[]),
+            patch.object(opened.socket, "socket"),
+            patch.object(opened.subprocess, "Popen") as launch,
+            patch.object(opened, "_tell_systemd") as notify,
+            self.assertRaisesRegex(RuntimeError, "clock"),
+        ):
+            tool.play()
+        launch.assert_not_called()
+        notify.assert_not_called()
+
+    def test_new_node_closes_the_already_open_service(self):
+        def answering(stopped):
+            self.nodes.append(self.nodes[0])
+            stopped(0)
+
+        with (
+            patch.object(opened.LocalPort, "start"),
+            patch.object(opened.LocalPort, "stop") as stop,
+            patch.object(opened, "_LOOK_SECONDS", 0),
+            self.assertRaisesRegex(RuntimeError, "one Kind node"),
+        ):
+            self.service(answering)
+        self.assertEqual(stop.call_count, 3)
+
+    def test_small_corrections_and_the_entire_margin_are_allowed_but_no_more(self):
+        clock = clocks.PublicClock(self.cluster)
+        second = clocks._SECOND
+        with (
+            patch.object(clocks.time, "time_ns", side_effect=[100 * second, 99 * second, 60 * second, 60 * second - 1]),
+            patch.object(clocks.time, "clock_gettime_ns", side_effect=[0, 0, 0, 0] + [10 * second] * 4),
+        ):
+            clock.sample(lambda: False)
+            clock.sample(lambda: False)
+            clock.sample(lambda: False)  # Ten elapsed seconds and forty lost.
+            with self.assertRaisesRegex(RuntimeError, "moved back"):
+                clock.sample(lambda: False)
+        self.assertEqual(clock.high, 100 * second)
+
+    def test_small_corrections_in_separate_guard_windows_do_not_accumulate(self):
+        clock = clocks.PublicClock(self.cluster)
+        second = clocks._SECOND
+        with (
+            patch.object(clocks.time, "time_ns", side_effect=[100 * second, 500 * second, 900 * second]),
+            patch.object(clocks.time, "clock_gettime_ns", side_effect=[0, 0, 430 * second, 430 * second,
+                                                                       860 * second, 860 * second]),
+            clocks.linux_clock() as (check, _),
+        ):
+            for self.state in (0, 1, 4):
+                clock.sample(check)
+        self.assertEqual(clock.high, 900 * second)
+
+    def test_step_notification_checks_real_issuance_instead_of_tripping_on_any_adjustment(self):
+        with (
+            clocks.linux_clock() as (check, fd),
+            patch.object(clocks.select, "select", return_value=([fd], [], [])),
+            patch.object(clocks.os, "read", side_effect=OSError(errno.ECANCELED, "clock changed")),
+            patch.object(clocks.time, "time_ns", return_value=1000 * clocks._SECOND),
+        ):
+            clock = clocks.PublicClock(self.cluster)
+            clock.sample(check)  # A small correction, no token ahead.
+            self.cluster.sql.return_value = "3000"  # Issued during an excursion entirely between samples.
+            with self.assertRaisesRegex(RuntimeError, "recorded LOGIN"):
+                clock.sample(check)
+            self.assertEqual(clock.high, 3000 * clocks._SECOND)
+        self.assertEqual(self.libc.timerfd_settime.call_args.args[1], 3)  # ABSTIME | CANCEL_ON_SET
+
+    def test_large_rollback_survives_a_new_service_then_needs_360_seconds_past_the_high(self):
+        now = [1000 * clocks._SECOND]
+
+        def answering(stopped):
+            now[0] += 800 * clocks._SECOND
+            stopped(0)
+            now[0] -= 700 * clocks._SECOND
+            stopped(0)
+
+        with (
+            patch.object(opened.LocalPort, "start") as start,
+            patch.object(opened.LocalPort, "keep", return_value=True),
+            patch.object(clocks.time, "time_ns", lambda: now[0]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "clock"):
+                self.service(answering)
+            self.assertEqual(clocks.PublicClock(self.cluster).high, 1800 * clocks._SECOND)
+            now[0] = 2160 * clocks._SECOND - 1
+            with self.assertRaisesRegex(RuntimeError, "1 more second"):
+                clocks.clear_clock_hold(self.cluster)
+            now[0] += 1
+            start.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "clear-clock-hold"):
+                self.service(self.fail)
+            start.assert_not_called()
+            clocks.clear_clock_hold(self.cluster)
+            self.service(lambda stopped: stopped(0))
+            self.assertFalse(clocks.PublicClock(self.cluster).held)
+
+    def clear(self):
+        with (
+            patch.object(installer.FirstWalkInstall, "bind", return_value=self.cluster),
+            patch.object(opened.LocalPort, "start") as start,
+            redirect_stderr(io.StringIO()) as error,
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            code = installer.main(["clear-clock-hold", "--folder", str(self.folder)])
+        start.assert_not_called()
+        return code, error.getvalue() + out.getvalue()
+
+    def test_command_never_guesses_past_uncertain_evidence_or_a_far_ahead_issuer(self):
+        clocks.PublicClock(self.cluster).save(True)
+        with patch.object(clocks.time, "time_ns", return_value=5000 * clocks._SECOND):
+            for result in ("", "missing", "-1"):
+                self.cluster.sql.return_value = result
+                self.assertIn("cannot establish", self.clear()[1])
+            self.cluster.sql.side_effect = OSError()
+            self.assertIn("cannot establish", self.clear()[1])
+            self.cluster.sql.side_effect = None
+            self.cluster.sql.return_value = "90000000"
+            code, detail = self.clear()
+            self.assertEqual(code, 1)
+            self.assertIn("ahead", detail)
+            self.assertIn("no override", detail)
+            self.assertTrue(clocks.PublicClock(self.cluster).held)
+        self.cluster.sql.return_value = "0"  # A later restore cannot lower the saved high point.
+        with patch.object(clocks.time, "time_ns", return_value=90000360 * clocks._SECOND):
+            self.state = 5
+            self.assertEqual(self.clear()[0], 1)
+            self.state = 0
+            with state.install_lock(self.folder):
+                self.assertEqual(self.clear()[0], 1)
+            self.assertTrue(clocks.PublicClock(self.cluster).held)
+            self.assertEqual(self.clear()[0], 0)
+            self.assertFalse(clocks.PublicClock(self.cluster).held)
+
+    def test_crash_leaves_an_armed_hold_and_private_play_still_works(self):
+        now = [1000 * clocks._SECOND]
+        with patch.object(clocks.time, "time_ns", lambda: now[0]), clocks.watch_clock(self.cluster) as watch:
+            # Snapshot the durable bytes after a new high, before the normal exit records it.
+            now[0] += 180 * clocks._SECOND
+            watch.check()
+            path = self.folder / "public-clock.json"
+            crashed = path.read_bytes()
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertGreaterEqual(clocks.PublicClock(self.cluster).high, now[0])
+        path.write_bytes(crashed)
+        with patch.object(opened.LocalPort, "start") as start, self.assertRaisesRegex(RuntimeError, "clear-clock-hold"):
+            self.service(self.fail)
+        start.assert_not_called()
+        with patch.object(opened.LocalPort, "start") as start, patch.object(opened, "write_sign_ins", return_value=path):
+            opened.keep_open(self.cluster, SimpleNamespace(root=self.folder), SimpleNamespace(keep_answering=lambda _: None),
+                             page=lambda _: None, out=lambda _: None)
+        self.assertEqual(start.call_count, 2)
+        self.assertEqual(path.read_bytes(), crashed)
+        with patch.object(clocks.time, "time_ns", return_value=now[0] + 359 * clocks._SECOND):
+            self.assertEqual(self.clear()[0], 1)
+        self.cluster.sql.return_value = "5000"
+        with patch.object(clocks.time, "time_ns", return_value=5100 * clocks._SECOND):
+            self.assertEqual(self.clear()[0], 1)
+        self.assertEqual(clocks.PublicClock(self.cluster).high, 5000 * clocks._SECOND)
+
+    def test_unreadable_clock_and_interrupted_final_write_cannot_reopen_the_game(self):
+        with patch.object(clocks.time, "time_ns", side_effect=OSError()), self.assertRaises(OSError):
+            self.service(self.fail)
+        self.assertTrue(clocks.PublicClock(self.cluster).held)
+        write = clocks.write_private
+
+        def interrupt_clear(path, contents):
+            write(path, contents)
+            if not json.loads(contents)["held"]:
+                raise OSError("interrupted before replacement")
+
+        with patch.object(clocks, "write_private", interrupt_clear), self.assertRaisesRegex(OSError, "before replacement"):
+            clocks.clear_clock_hold(self.cluster)
+        self.assertTrue(clocks.PublicClock(self.cluster).held)
+        with patch.object(opened.LocalPort, "start") as start, self.assertRaisesRegex(RuntimeError, "clock hold"):
+            self.service(self.fail)
+        start.assert_not_called()
+
+    def test_fault_during_a_slow_attestation_kills_forwards_and_prevents_reopening(self):
+        children, killed, ports = [], Event(), []
+
+        def spawn(*_args, **_kwargs):
+            child = Mock()
+            child.poll.return_value = None
+            children.append(child)
+            if len(children) == 3:
+                child.kill.side_effect = killed.set
+            return child
+
+        def port(*_args):
+            child = SimpleNamespace(name="forward", stop=lambda: None, keep=lambda: True)
+            child.start = lambda: child.launch(["kubectl"])
+            ports.append(child)
+            return child
+
+        def answering(stopped):
+            self.assertFalse(stopped(0))
+            os.write(self.write, b"step")
+            self.assertTrue(killed.wait(3))  # No further call to stopped() to make this happen.
+            for child in children:
+                child.kill.assert_called_once()
+            with self.assertRaisesRegex(RuntimeError, "clock"):
+                ports[0].start()
+            self.assertEqual(len(children), 3)
+            stopped(0)
+
+        with patch.object(opened, "pod_port", port), patch.object(clocks.subprocess, "Popen", spawn), \
+                patch.object(opened, "_tell_systemd") as notify, self.assertRaisesRegex(RuntimeError, "clock"):
+            self.service(answering)
+        notify.assert_called_once_with("READY=1")
+
+    def test_sync_loss_gets_no_kubernetes_retry_or_readiness(self):
+        def answering(stopped):
+            self.state = 5
+            stopped(0)
+
+        with patch.object(opened.LocalPort, "start"), patch.object(opened, "_tell_systemd") as notify, \
+                self.assertRaisesRegex(RuntimeError, "clock"):
+            self.service(answering)
+        notify.assert_not_called()
+
+
 class ServiceTest(unittest.TestCase):
     def setUp(self):
         self.folder, self.ports, self.said, self.now = private_temporary(self), [], [], 0
@@ -161,7 +483,7 @@ class ServiceTest(unittest.TestCase):
             return SimpleNamespace(name=name, start=lambda: self.ports.append((name, port, local)), keep=lambda: name not in self.closed,
                                    stop=lambda: self.ports.append("stop " + name))
 
-        with patch.object(opened, "pod_port", pod_port):
+        with patch.object(opened, "pod_port", pod_port), patch.object(opened, "watch_clock", return_value=nullcontext()):
             opened.serve(SimpleNamespace(folder=self.folder), SimpleNamespace(keep_answering=answering), telnet_port=1,
                          gateway_port=2, registered=["a"], processes=lambda: self.running(), out=self.said.append, clock=lambda: self.now,
                          **options)
@@ -268,7 +590,7 @@ class BackupTest(unittest.TestCase):
             self.copy = None
 
         self.cluster = SimpleNamespace(
-            get=lambda kind, name: {"kind": kind, "metadata": {"name": name}}, data_can_be_copied=lambda _bytes=0: True, data_bytes=lambda: 1,
+            folder=self.folder, get=lambda kind, name: {"kind": kind, "metadata": {"name": name}}, data_can_be_copied=lambda _bytes=0: True, data_bytes=lambda: 1,
             copy_is_whole=lambda slot=None: self.whole and (slot is None or slot in self.staged),
             copy_data=copy_data, forget_copy=forget, forget_restore=lambda slot: self.staged.pop(slot, None),
             copy_back=self.copy_back, admin_sql=lambda *_: events.append("mark restored"),
@@ -311,6 +633,41 @@ class BackupTest(unittest.TestCase):
 
     def copy_back(self, slot):
         self.data = self.staged[slot]
+
+    def test_before_restore_can_resume_it_preserves_an_ahead_issuer_even_after_a_crash(self):
+        target = private_temporary(self)
+        backups.backup(self.tool, target)
+        self.data = b"changed"
+        self.cluster.sql = Mock(return_value="9000")
+        clocks.PublicClock(self.cluster).save(True)
+        with patch.object(backups, "finish_restore", side_effect=OSError("cut off")), self.assertRaises(OSError):
+            backups.restore(self.tool, target)
+        saved = clocks.PublicClock(self.cluster)
+        self.assertTrue(saved.held)
+        self.assertEqual(saved.high, 9000 * clocks._SECOND)
+        self.assertEqual(self.data, b"changed")
+        self.tool.journal = state.Journal(self.folder)
+        self.assertEqual(self.tool.journal.state("restore"), "ATTEMPTED")
+        self.cluster.sql.side_effect = AssertionError("must use the saved high point")
+        backups.finish_restore(self.tool)
+        self.assertEqual(self.data, b"world")
+        self.assertEqual(clocks.PublicClock(self.cluster).high, saved.high)
+        self.assertTrue(clocks.PublicClock(self.cluster).held)
+
+    def test_missing_issuance_evidence_keeps_the_hold_but_allows_the_restore(self):
+        target = private_temporary(self)
+        backups.backup(self.tool, target)
+        self.data = b"changed"
+        self.cluster.sql = Mock(side_effect=RuntimeError("old primary is unavailable"))
+        clocks.PublicClock(self.cluster).save(True)
+        self.tool.out = self.events.append
+        backups.restore(self.tool, target)
+        self.assertEqual(self.data, b"world")
+        self.assertIn(clocks._LOST, self.events)
+        self.cluster.sql = Mock(return_value="0")
+        with self.assertRaisesRegex(RuntimeError, "cannot be cleared"):
+            clocks.clear_clock_hold(self.cluster)
+        self.cluster.sql.assert_not_called()
 
     def test_failed_start_can_be_replaced_by_the_world_saved_before_restore(self):
         broken, saved = private_temporary(self), private_temporary(self)
