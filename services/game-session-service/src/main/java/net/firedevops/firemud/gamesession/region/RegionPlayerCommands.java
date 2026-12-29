@@ -524,6 +524,13 @@ public final class RegionPlayerCommands {
         }
         return;
       }
+      // A newer move must not write between the final room check and the LOOK reply.
+      synchronized (delivery) {
+        finish(result, revision);
+      }
+    }
+
+    private void finish(RegionPlayerLook.Outcome result, long revision) {
       TextCommandInterpretationResult response;
       synchronized (inputLock) {
         if (!reads.contains(this)) return;

@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -76,6 +77,14 @@ final class RegionalCommandDriver implements CommandDriver {
   private interface Restart {
     void run() throws Exception;
   }
+
+  private enum Selection {
+    RUNNING,
+    PAUSE_AFTER_MOVE,
+    PAUSED
+  }
+
+  private volatile Selection selection = Selection.RUNNING;
 
   RegionalCommandDriver(Path scratch) {
     this.scratch = scratch;
@@ -163,6 +172,7 @@ final class RegionalCommandDriver implements CommandDriver {
               new RegionScheduler(
                   timed(commands), resumed, next, events, services.calls(), settings);
           cleanup.push(replacement);
+          selection = Selection.RUNNING;
           replacement.start();
           activeScheduler.set(replacement);
         };
@@ -246,6 +256,8 @@ final class RegionalCommandDriver implements CommandDriver {
       @Override
       public Map<CommandTurn, PlanMovesRequest> pickOrAdvance(
           List<CommandTurn> due, Budget budget) {
+        // An omitted turn means busy. Leave intake, renewal and notice delivery running.
+        if (selection == Selection.PAUSED) return Map.of();
         long start = System.nanoTime();
         var result = commands.pickOrAdvance(due, budget);
         result.forEach((turn, pick) -> {
@@ -262,6 +274,8 @@ final class RegionalCommandDriver implements CommandDriver {
       @Override
       public List<Outcome> finish(
           RegionOwner owner, Sealed batch, Optional<MoveBatchAnswers> answers) {
+        // Arm before commit so the notice cannot wake the test ahead of the barrier.
+        if (selection == Selection.PAUSE_AFTER_MOVE) selection = Selection.PAUSED;
         var result = commands.finish(owner, batch, answers);
         Long start = starts.remove(batch.turn());
         if (start != null) work.add(System.nanoTime() - start);
@@ -339,6 +353,7 @@ final class RegionalCommandDriver implements CommandDriver {
       } else assertTrue(send(0, Command.SOUTH));
       Thread.sleep(1100);
     }
+    selection = Selection.PAUSE_AFTER_MOVE;
     var first = new CompletableFuture<Boolean>();
     var second = new CompletableFuture<Boolean>();
     assertTrue(
@@ -350,8 +365,14 @@ final class RegionalCommandDriver implements CommandDriver {
             new TextCommand(TextCommandType.MOVE, List.of("south"), "south"),
             r -> second.complete(r.commandResult().accepted())));
     assertTrue(first.get(5, TimeUnit.SECONDS));
-    assertEquals(
-        1, db.fetchCount(DSL.table("gs_region_command"), DSL.condition("state='WAITING'")));
+    assertEquals(Selection.PAUSED, selection);
+    // SOUTH may have been submitted separately and still be committing.
+    await()
+        .atMost(Duration.ofSeconds(5))
+        .untilAsserted(() ->
+            assertEquals(
+                1,
+                db.fetchCount(DSL.table("gs_region_command"), DSL.condition("state='WAITING'"))));
     restart.run();
     assertTrue(second.get(10, TimeUnit.SECONDS));
     assertEquals(

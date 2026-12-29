@@ -390,6 +390,38 @@ class RegionPlayerCommandsTest {
   }
 
   @Test
+  void aLaterMoveCannotPassAValidatedLookAtTheWrite() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var view = PlayerOutput.message("Room 101", "message.gameplay.received");
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenReturn(new RegionPlayerLook.View(101, view));
+    var writing = new CountDownLatch(1);
+    var release = new CompletableFuture<Void>();
+    var order = new LinkedBlockingQueue<String>();
+    player.receive(
+        new TextCommand(TextCommandType.LOOK, List.of(), "look"),
+        answer -> {
+          writing.countDown();
+          release.orTimeout(5, TimeUnit.SECONDS).join();
+          return order.add(answer.commandResult().accepted() ? "look" : "refused");
+        });
+    var delivered = new CompletableFuture<Boolean>();
+    try {
+      assertThat(writing.await(2, TimeUnit.SECONDS)).isTrue();
+      player.receive(step("north"), answer -> order.add("move"));
+      var move = applied(take(), 102);
+      var sender = Thread.startVirtualThread(() -> delivered.complete(player.result(move)));
+      org.awaitility.Awaitility.await()
+          .atMost(2, TimeUnit.SECONDS)
+          .until(() -> sender.getState() == Thread.State.BLOCKED || delivered.isDone());
+    } finally {
+      release.complete(null);
+    }
+    assertThat(delivered.get(2, TimeUnit.SECONDS)).isTrue();
+    assertThat(order).containsExactly("look", "move");
+  }
+
+  @Test
   void blockedLooksDoNotConsumeTheIntakeWorkers() throws Exception {
     var started = new java.util.concurrent.CountDownLatch(3);
     var release = new java.util.concurrent.CountDownLatch(1);
