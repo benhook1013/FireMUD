@@ -42,9 +42,11 @@ import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactor
  * command. The check does not pin one process: a restarted server passes it again without help.
  * Commands pay nothing for this.
  *
- * <p>A process that was found separate is not compared with the cache again, so coordination can
- * reconnect to it while the cache is down. The cache may move to that process later, so every
- * connection of the cache client checks that too, and then only the cache is refused.
+ * <p>When no replacement comparison is in flight, a previously verified separate process does not
+ * need another cache comparison, so coordination can reconnect while the cache is down. During an
+ * unresolved replacement comparison, new coordination handshakes are temporarily refused even for a
+ * previously verified process. The cache may move to a coordination process later, so every
+ * connection of the cache client checks for a role conflict and refuses it.
  *
  * <p>A server that answers wrongly stops startup. One that cannot be asked yet, for example because
  * it is still starting, is asked again in the background; until it answers, the client stays
