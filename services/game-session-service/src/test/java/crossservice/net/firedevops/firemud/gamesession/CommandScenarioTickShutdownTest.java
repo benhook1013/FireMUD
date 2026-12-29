@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.net.SocketException;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -12,6 +13,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.PSQLState;
+import org.springframework.dao.DataAccessResourceFailureException;
 
 class CommandScenarioTickShutdownTest {
   @Test
@@ -34,16 +38,48 @@ class CommandScenarioTickShutdownTest {
     expectedInterruption(false);
   }
 
+  @Test
+  void admissionShutdownRetainsConnectionReset() {
+    assertReadFailure(new SocketException("Connection reset"));
+  }
+
+  @Test
+  void admissionShutdownRetainsCleanupFailureAlongsideInterrupt() {
+    var closed = new SocketException("Closed by interrupt");
+    closed.addSuppressed(new IllegalStateException("Cleanup failed"));
+    assertReadFailure(closed);
+  }
+
+  private static void assertReadFailure(SocketException cause) {
+    var sql = new PSQLException("Read failed", PSQLState.CONNECTION_FAILURE, cause);
+    var failure = new DataAccessResourceFailureException("Admission failed", sql);
+    var driver =
+        new TickShutdownDriver(
+            true,
+            () -> {
+              Thread.currentThread().interrupt();
+              throw failure;
+            });
+    var observed = assertThrows(ExecutionException.class, () -> run(driver, true));
+    assertSame(failure, observed.getCause());
+    assertTrue(driver.interrupted.get());
+  }
+
   private static void genuineFailure(boolean admission) {
     var failure = new AssertionError("Synthetic worker cleanup failure");
-    var driver = new TickShutdownDriver(admission, failure);
+    var driver =
+        new TickShutdownDriver(
+            admission,
+            () -> {
+              throw failure;
+            });
     var observed = assertThrows(ExecutionException.class, () -> run(driver, admission));
     assertSame(failure, observed.getCause());
     assertTrue(driver.interrupted.get());
   }
 
   private static void expectedInterruption(boolean admission) throws Exception {
-    var driver = new TickShutdownDriver(admission, null);
+    var driver = new TickShutdownDriver(admission, () -> {});
     var result = run(driver, admission);
     assertTrue(driver.interrupted.get());
     assertTrue(result.jammed());
@@ -61,14 +97,14 @@ class CommandScenarioTickShutdownTest {
 
   private static final class TickShutdownDriver implements CommandDriver {
     private final boolean admission;
-    private final AssertionError failure;
+    private final Runnable onInterrupt;
     private final CountDownLatch entered = new CountDownLatch(1);
     private final AtomicBoolean interrupted = new AtomicBoolean();
     private int snapshots;
 
-    TickShutdownDriver(boolean admission, AssertionError failure) {
+    TickShutdownDriver(boolean admission, Runnable onInterrupt) {
       this.admission = admission;
-      this.failure = failure;
+      this.onInterrupt = onInterrupt;
     }
 
     @Override
@@ -105,7 +141,7 @@ class CommandScenarioTickShutdownTest {
         throw new AssertionError("Unexpected completion");
       } catch (InterruptedException signal) {
         interrupted.set(true);
-        if (failure != null) throw failure;
+        onInterrupt.run();
         throw signal;
       }
     }
