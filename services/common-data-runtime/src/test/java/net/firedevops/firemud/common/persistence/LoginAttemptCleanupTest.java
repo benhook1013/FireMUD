@@ -9,6 +9,8 @@ import ch.qos.logback.core.AppenderBase;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.sql.SQLException;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -155,5 +157,34 @@ class LoginAttemptCleanupTest {
     }
     assertThat(finished.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(calls.get()).isOne();
+  }
+
+  @Test
+  void repeatedSchedulingSettlesOnlyOneDispatchedPage() {
+    var dispatched = new ArrayList<Runnable>();
+    var calls = new AtomicInteger();
+    var cleanup =
+        new LoginAttemptCleanup(
+            new SimpleMeterRegistry(),
+            "test",
+            (after, id) -> {
+              calls.incrementAndGet();
+              return new LoginAttemptCleanup.Page(0, 0, null, null);
+            },
+            dispatched::add);
+
+    cleanup.schedule();
+    cleanup.schedule();
+    assertThat(calls.get()).isZero();
+    List.copyOf(dispatched).forEach(Runnable::run);
+    assertThat(dispatched).hasSize(1);
+    assertThat(calls.get()).isOne();
+
+    // The completed worker releases the guard for the next timer invocation.
+    dispatched.clear();
+    cleanup.schedule();
+    List.copyOf(dispatched).forEach(Runnable::run);
+    assertThat(dispatched).hasSize(1);
+    assertThat(calls.get()).isEqualTo(2);
   }
 }
