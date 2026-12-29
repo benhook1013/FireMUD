@@ -23,8 +23,10 @@ public final class RegionRoster {
 
   private record FrontEnd(RegionOwner owner, long generation) {}
 
+  private record Attempt(Optional<FrontEnd> prior, FrontEnd proposed) {}
+
   private final Map<CommandRegion, FrontEnd> frontEnds = new ConcurrentHashMap<>();
-  private final Map<CommandRegion, FrontEnd> attempts = new ConcurrentHashMap<>();
+  private final Map<CommandRegion, Attempt> attempts = new ConcurrentHashMap<>();
   private final Map<CommandRegion, Target> targets = new ConcurrentHashMap<>();
   private final DSLContext db;
   private final String server;
@@ -72,23 +74,33 @@ public final class RegionRoster {
     attempts.compute(
         owner.getRegion(),
         (scope, attempted) -> {
-          if (attempted != null && attempted.owner().equals(owner)) return attempted;
-          var previous = frontEnds.get(scope);
-          var prior = target.prior();
-          if (attempted != null && prior.filter(attempted.owner()::equals).isPresent())
-            previous = attempted;
-          boolean retained =
-              previous != null
-                  && previous.owner().getRegionEpoch() == owner.getRegionEpoch()
-                  && prior.filter(previous.owner()::equals).isPresent();
-          return new FrontEnd(owner, retained ? previous.generation() : owner.getOwnerCount());
+          if (attempted != null && attempted.proposed().owner().equals(owner)) return attempted;
+          // A later proposal can fail before commit. Keep the exact predecessor alongside it.
+          var previous =
+              target
+                  .prior()
+                  .flatMap(prior -> {
+                    var local = frontEnds.get(scope);
+                    if (local != null && local.owner().equals(prior)) return Optional.of(local);
+                    if (attempted == null) return Optional.empty();
+                    if (attempted.proposed().owner().equals(prior))
+                      return Optional.of(attempted.proposed());
+                    return attempted.prior().filter(front -> front.owner().equals(prior));
+                  });
+          long generation =
+              previous
+                  .filter(front -> front.owner().getRegionEpoch() == owner.getRegionEpoch())
+                  .map(FrontEnd::generation)
+                  .orElse(owner.getOwnerCount());
+          return new Attempt(previous, new FrontEnd(owner, generation));
         });
   }
 
   boolean installed(Target target, RegionOwner owner) {
-    var local = attempts.get(target.region());
-    if (local == null || !local.owner().equals(owner))
+    var attempt = attempts.get(target.region());
+    if (attempt == null || !attempt.proposed().owner().equals(owner))
       throw new IllegalStateException("Unexpected region installation");
+    var local = attempt.proposed();
     var previous = frontEnds.put(target.region(), local);
     return previous != null && previous.generation() != local.generation();
   }

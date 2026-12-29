@@ -111,6 +111,11 @@ class RegionRosterIntegrationTest {
       var resumed =
           one.toBuilder().setOwnerCount(3).setExecutorFence(UUID.randomUUID().toString()).build();
       retry = store.targets().iterator().next();
+      // A third fence is proposed but never commits. The predecessor is still unseen.
+      var abandoned = resumed.toBuilder().setExecutorFence(UUID.randomUUID().toString()).build();
+      old.installing(retry, abandoned);
+      retry = store.targets().iterator().next();
+      assertThat(retry.prior()).contains(unseen);
       old.installing(retry, resumed);
       old.installing(retry, resumed);
       store.install(retry, resumed, reacquired.correlation());
