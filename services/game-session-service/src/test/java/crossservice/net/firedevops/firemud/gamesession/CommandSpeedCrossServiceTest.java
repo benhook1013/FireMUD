@@ -9,6 +9,7 @@ import java.util.Properties;
 import java.util.TreeMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 import net.firedevops.firemud.gamesession.CommandScenario.Mode;
 import net.firedevops.firemud.gamesession.testsupport.GameplayAsyncAssertions;
@@ -78,6 +79,8 @@ class CommandSpeedCrossServiceTest {
               var sql = blocker.createStatement()) {
             blocker.setAutoCommit(false);
             sql.execute("LOCK TABLE gameplay_command IN ACCESS EXCLUSIVE MODE");
+            long budget = TimeUnit.MILLISECONDS.toNanos(CommandWork.NETWORK_MS + 5000L);
+            long limit = System.nanoTime() + budget;
             var result = runner.submit(() -> scenario.ticks(driver, Duration.ofSeconds(2)));
             String waiting =
                 """
@@ -85,24 +88,26 @@ class CommandSpeedCrossServiceTest {
                 WHERE relation = 'gameplay_command'::regclass AND NOT granted
                   AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
                 """;
-            GameplayAsyncAssertions.assertEventually(
-                "admission blocked on gameplay_command",
-                Duration.ofSeconds(4),
+            BooleanSupplier blocked =
                 () -> {
                   try (var rows = sql.executeQuery(waiting)) {
                     return rows.next() && rows.getInt(1) > 0;
                   } catch (java.sql.SQLException failed) {
                     throw new IllegalStateException(failed);
                   }
-                });
-            var stalled = result.get(CommandWork.NETWORK_MS + 5000L, TimeUnit.MILLISECONDS);
+                };
+            GameplayAsyncAssertions.assertEventually(
+                "admission blocked on gameplay_command", Duration.ofSeconds(4), blocked);
+            var stalled = result.get(limit - System.nanoTime(), TimeUnit.NANOSECONDS);
             assertTrue(stalled.jammed());
             assertEquals(1, stalled.unanswered());
             assertTrue(stalled.samples().isEmpty());
-            try (var rows = sql.executeQuery(waiting)) {
-              assertTrue(rows.next());
-              assertEquals(0, rows.getInt(1));
-            }
+            // Interrupt closes the virtual thread's socket. PostgreSQL may notice later.
+            // Keep the lock until the server has stopped waiting, within the same deadline.
+            GameplayAsyncAssertions.assertEventually(
+                "cancelled admission left PostgreSQL",
+                Duration.ofNanos(limit - System.nanoTime()),
+                () -> !blocked.getAsBoolean());
             blocker.rollback();
           }
           return null;
