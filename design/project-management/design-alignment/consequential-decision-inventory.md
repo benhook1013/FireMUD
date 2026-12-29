@@ -397,6 +397,16 @@ Packet 2 historical-alias rule: `MS-AA-TOKEN-REVOCATION` is a superseded service
 - [x] `EDGE-04-CONSUME-UNCERTAINTY` — `accepted` on 2026-12-27; the human product and architecture owner approved the consume-only amendment to `EDGE-04` (refuse the uncertain browser attempt; no shared quarantine solely for that uncertainty while the same Redis process, replay domain, and marker continuity are established; deny and OPEN rules unchanged); [ADR 0189](../../architecture/decisions/adr-0189-same-process-connect-token-consume-uncertainty.md)
 - [x] `SEC-03-EDGE-MTLS` — `accepted` on 2026-12-28; the human product and architecture owner approved amending `SEC-03` only to require mutual TLS between the public Telnet edge and TCP Proxy. This grants no deployment approval or public plaintext exception. [ADR 0190](../../architecture/decisions/adr-0190-mutual-tls-for-internal-telnet-forwarding.md)
 
+### Post-Archive Revisions Of Existing Decisions
+
+On 2026-12-26 the human product and architecture owner chose "Approve all five" on a decision card in the project (`cmsg_01DK8C8kdN5bSS6hoTTbxeHXEHFprqgCSUR9khfw9Fcyb2`). The card named these nine records. The review dates and dispositions of the original decisions stay as recorded above. ADRs 0022, 0030 and 0037 state the change in their sections "Revision of 26 December 2026". The other six recorded revisions are pending application to their ADRs in this slice; the existing records remain canonical until amended.
+
+- Pending application to the ADRs: waiting commands live only in PostgreSQL: [ADR 0009](../../architecture/decisions/adr-0009-coordination-redis-ownership-boundary.md), [ADR 0052](../../architecture/decisions/adr-0052-redis-liveness-lease-with-durable-executor-fence.md), [ADR 0058](../../architecture/decisions/adr-0058-class-specific-redis-loss-outcomes.md), [ADR 0065](../../architecture/decisions/adr-0065-deterministic-fair-entity-tick-scheduling.md) and [ADR 0071](../../architecture/decisions/adr-0071-durable-tick-commit-before-fenced-coordination-cleanup.md).
+- Pending application to the ADR: Game Session sends moves to World and owns the time limit, while Game Logic still decides each move: [ADR 0056](../../architecture/decisions/adr-0056-one-hot-path-fan-out-owner.md).
+- Applied ADR revisions: a ban or logout notice makes Game Session check with Account at once, and the 60-second limit stays: [ADR 0022](../../architecture/decisions/adr-0022-account-authority-and-gameplay-session-ownership.md), [ADR 0030](../../architecture/decisions/adr-0030-risk-based-active-session-revocation.md) and [ADR 0037](../../architecture/decisions/adr-0037-fail-closed-token-authority-outages-with-bounded-active-gameplay.md).
+
+The same answer approved two game choices that change no decision record: four ticks a second to start, and a `LOOK` that does not use the player's turn.
+
 ### Allocation Notes
 
 - `EDGE-06` and `MS-GW-DYNAMIC-ROUTES` describe the same dynamic-route boundary but remain separate authoritative keys and must be reviewed together.

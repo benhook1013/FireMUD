@@ -30,6 +30,8 @@ import org.springframework.transaction.annotation.Transactional;
     value = "EI_EXPOSE_REP2",
     justification = "Injected DSLContext is an internal Spring collaborator.")
 public class AccountAuthorityOutboxRepository {
+  public static final String NOTICE_CHANNEL = "account_authority_changes";
+
   private static final String STREAM_PREFIX = "account:auth-authority:v1:";
   private static final int MAX_STREAM_KEY_LENGTH = 2048;
   private static final int MAX_REQUEST_ID_LENGTH = 512;
@@ -149,6 +151,8 @@ public class AccountAuthorityOutboxRepository {
     if (inserted != 1) {
       throw new IllegalStateException("Account authority outbox event was not appended");
     }
+    // Delivered only at commit. Stream keys cannot contain a newline.
+    dsl.fetch("SELECT pg_notify(?, ?)", NOTICE_CHANNEL, nextSequence + "\n" + outboxStreamKey);
     return new Event(
         outboxStreamKey,
         requestId,

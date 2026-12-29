@@ -8,6 +8,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -25,6 +26,7 @@ import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
+import net.firedevops.firemud.gamesession.repository.AdmittedSessions;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
@@ -52,6 +54,11 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
   private static final String ATTRIBUTE = AuthenticatedDirectTextSessions.class.getName();
   private static final CloseStatus GENERATION_CLOSED =
       new CloseStatus(1012, "backend_generation_closed");
+
+  /** Account ended this player's authority, or could not confirm it for too long. */
+  private static final CloseStatus ADMISSION_ENDED =
+      new CloseStatus(1000, "logout;subreason=admin_termination");
+
   // An orderly stop waits this long for its players' admissions to end.
   private static final Duration TEARDOWN_WAIT = Duration.ofSeconds(15);
   private final Map<String, Connection> current = new ConcurrentHashMap<>();
@@ -62,22 +69,28 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
   private java.util.List<Thread> closingWorkers = java.util.List.of();
   private long shutdownDeadline;
   private final ObjectProvider<AdmittedGameplayTeardown> teardowns;
+  private final ObjectProvider<AdmittedSessions> admissions;
   private boolean shuttingDown;
   private volatile boolean running;
 
   /** Without a durable teardown owner, a LOGOUT of an ordinary admission stays refused. */
   AuthenticatedDirectTextSessions() {
-    this(null);
+    this(null, null, TEARDOWN_WAIT);
   }
 
   @Autowired
-  public AuthenticatedDirectTextSessions(ObjectProvider<AdmittedGameplayTeardown> teardowns) {
-    this(teardowns, TEARDOWN_WAIT);
+  public AuthenticatedDirectTextSessions(
+      ObjectProvider<AdmittedGameplayTeardown> teardowns,
+      ObjectProvider<AdmittedSessions> admissions) {
+    this(teardowns, admissions, TEARDOWN_WAIT);
   }
 
   AuthenticatedDirectTextSessions(
-      ObjectProvider<AdmittedGameplayTeardown> teardowns, Duration teardownWait) {
+      ObjectProvider<AdmittedGameplayTeardown> teardowns,
+      ObjectProvider<AdmittedSessions> admissions,
+      Duration teardownWait) {
     this.teardowns = teardowns;
+    this.admissions = admissions;
     this.teardownWait = teardownWait;
   }
 
@@ -141,7 +154,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       for (var worker : closing) {
         if (!awaitUntil(worker, deadline)) {
           LOG.warn(
-              "Game Session stops before every connection closed; its sweep resumes unresolved admissions");
+              "Game Session stops before every connection closed; its sweep resumes unresolved"
+                  + " admissions");
           return;
         }
       }
@@ -197,12 +211,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     Object value = socket.getAttributes().get(ATTRIBUTE);
     if (value instanceof Connection connection && connection.socket == socket) {
       connection.requireExternalLifecycle();
-      // It stays listed until its admission is ending, so that a concurrent stop waits for it.
-      try {
-        connection.close(status);
-      } finally {
-        current.remove(connection.ingress.transport().transportSessionId(), connection);
-      }
+      connection.close(status);
     }
   }
 
@@ -248,6 +257,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     JoinedOrdinary joinedOrdinary;
     OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
     OrdinaryGameplayAdmissionOwner.Admitted admittedOrdinary;
+    private final Object registration = new Object();
+    private AdmittedSessions.Session served;
     String ordinaryPlaySelector;
 
     private Connection(
@@ -317,6 +328,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
           // This is only local expiry: the fresh login is non-admitting and the fresh
           // gameplay owner must reconcile any older durable operation before admission.
         }
+        stopServing();
         if (outcome != null) {
           outcome.close();
           outcome = null;
@@ -494,6 +506,41 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     }
 
     /**
+     * Plays under this admission from now on. When Account ends it, the connection closes and its
+     * durable admission is torn down, whether or not the player types anything.
+     */
+    void serve(OrdinaryGameplayAdmissionOwner.Admitted admitted) {
+      var owner = admissions == null ? null : admissions.getIfAvailable();
+      synchronized (registration) {
+        if (owner != null) {
+          served = owner.serve(admitted, reason -> closeEndedAdmission(admitted));
+        }
+        admittedOrdinary = admitted;
+      }
+    }
+
+    private void closeEndedAdmission(OrdinaryGameplayAdmissionOwner.Admitted ended) {
+      // Fence a queued callback against LOGOUT and replacement LOGIN without waiting for
+      // a command or its borrowed LOGIN. Neither lock bounds the time spent in a dependency.
+      synchronized (registration) {
+        if (served == null
+            || admittedOrdinary != ended
+            || !isCurrent()
+            || !closing.compareAndSet(false, true)) return;
+      }
+      finishClose(ADMISSION_ENDED);
+    }
+
+    private void stopServing() {
+      AdmittedSessions.Session previous;
+      synchronized (registration) {
+        previous = served;
+        served = null;
+      }
+      if (previous != null) previous.close();
+    }
+
+    /**
      * Transfers logout custody to the durable admission owner before releasing local state. An
      * unknown or absent admission retains local custody; CLOSING is not proof of character release.
      */
@@ -505,6 +552,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         return AdmittedGameplayTeardown.Outcome.NOT_ADMITTED;
       var result = Objects.requireNonNull(owner.end(transition.orElseThrow()));
       if (result == AdmittedGameplayTeardown.Outcome.NOT_ADMITTED) return result;
+      stopServing();
       ordinaryAttempt = null;
       admittedOrdinary = null;
       ordinaryPlaySelector = null;
@@ -597,16 +645,55 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         if (interrupted) Thread.currentThread().interrupt();
         return;
       }
+      finishClose(status);
+    }
+
+    private void finishClose(CloseStatus status) {
       closingThread = Thread.currentThread();
       live.set(false);
       var presentation = credentials;
       if (presentation != null) presentation.close();
+      var canClose = new CompletableFuture<Void>();
+      try {
+        var cleanup =
+            CompletableFuture.runAsync(
+                () -> drainAndRetire(status == ADMISSION_ENDED, canClose),
+                Thread::startVirtualThread);
+        try {
+          canClose.join();
+          if (socket.isOpen()) socket.close(status);
+        } catch (IOException ignored) {
+          // Transport close is best effort. The connection is already revoked.
+        } finally {
+          cleanup.join();
+        }
+      } finally {
+        // A synchronous transport callback must leave this connection visible to stop().
+        current.remove(ingress.transport().transportSessionId(), this);
+        drained.countDown();
+      }
+    }
+
+    private void drainAndRetire(boolean ended, CompletableFuture<Void> canClose) {
       Optional<UUID> admitted = Optional.empty();
+      InitialGameplayLoginOwner.Outcome owned = null;
       try {
         drainPredecessor();
-        lifetime.writeLock().lock();
+        // Revocation already made beginCommand reject new work. Wait for the current
+        // command to finish, then release its lock before draining LOGIN borrowers.
+        if (ended) {
+          if (!command.tryLock()) {
+            canClose.complete(null);
+            command.lock();
+          }
+          command.unlock();
+        }
+        if (!lifetime.writeLock().tryLock()) {
+          if (ended) canClose.complete(null);
+          lifetime.writeLock().lock();
+        }
         try {
-          if (outcome != null) outcome.close();
+          owned = outcome;
           outcome = null;
           menu = null;
           selectedScope = null;
@@ -616,6 +703,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
           // Closing revokes this connection's authority at once. The durable owner then ends the
           // committed admission; an unresolved attempt stays with its own recovery.
           admitted = possiblyAdmittedTransition();
+          stopServing();
           joinedOrdinary = null;
           admittedOrdinary = null;
           ordinaryAttempt = null;
@@ -625,19 +713,13 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         } finally {
           lifetime.writeLock().unlock();
         }
-        // Once the local custody has drained, the durable owner need not (and must not)
-        // wait for the transport to finish closing.
+      } finally {
         try {
           admitted.ifPresent(AuthenticatedDirectTextSessions.this::endClosedAdmission);
         } finally {
-          try {
-            if (socket.isOpen()) socket.close(status);
-          } catch (IOException ignored) {
-            // Custody was already revoked and drained before the best-effort transport close.
-          }
+          canClose.complete(null);
+          if (owned != null) owned.close();
         }
-      } finally {
-        drained.countDown();
       }
     }
 

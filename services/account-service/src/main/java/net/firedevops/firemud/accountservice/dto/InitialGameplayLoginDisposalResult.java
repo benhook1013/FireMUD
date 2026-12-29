@@ -20,6 +20,7 @@ public record InitialGameplayLoginDisposalResult(
       case PENDING -> proofKind != ProofKind.NONE;
       case RETIRED -> proofKind != ProofKind.PHYSICAL_TOKEN_DENIAL;
       case NO_TOKEN -> proofKind != ProofKind.NO_ISSUANCE_BINDING;
+      case EXPIRED -> proofKind != ProofKind.GUARD_WINDOW_ELAPSED;
     }) throw new IllegalArgumentException("Exact initial LOGIN lifecycle proof kind required");
     for (UUID value : new UUID[] {requestId, callerContextId, disposalOperationId}) {
       if (value.version() != 4 || value.variant() != 2) {
@@ -38,20 +39,22 @@ public record InitialGameplayLoginDisposalResult(
         switch (disposition) {
           case PENDING -> ProofKind.NONE;
           case RETIRED -> ProofKind.PHYSICAL_TOKEN_DENIAL;
-          case NO_TOKEN ->
-              throw new IllegalArgumentException("Explicit Account nonissuance proof required");
+          case NO_TOKEN, EXPIRED ->
+              throw new IllegalArgumentException("Explicit Account proof required");
         });
   }
 
   public enum Disposition {
     PENDING,
     RETIRED,
-    NO_TOKEN
+    NO_TOKEN,
+    EXPIRED
   }
 
   public enum ProofKind {
     NONE,
     PHYSICAL_TOKEN_DENIAL,
-    NO_ISSUANCE_BINDING
+    NO_ISSUANCE_BINDING,
+    GUARD_WINDOW_ELAPSED
   }
 }

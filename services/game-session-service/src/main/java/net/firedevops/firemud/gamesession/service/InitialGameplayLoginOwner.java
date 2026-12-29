@@ -36,7 +36,7 @@ public final class InitialGameplayLoginOwner {
     this.account = Objects.requireNonNull(account, "Canonical Account client required");
   }
 
-  /** Repeats cleanup that LOGOUT or a lost connection left unfinished; returns how much is left. */
+  /** Retry due originals within the sweep budget. Return the number of attempts still pending. */
   public int resumeUnfinishedCleanup() {
     return cleanup.resumeUnfinished();
   }
@@ -136,6 +136,7 @@ public final class InitialGameplayLoginOwner {
           case ACCOUNT_PENDING -> Status.CLEANUP_ACCOUNT_PENDING;
           case ACCOUNT_RETIRED -> Status.CLEANUP_ACCOUNT_RETIRED;
           case ACCOUNT_NO_TOKEN -> Status.CLEANUP_ACCOUNT_NO_TOKEN;
+          case ACCOUNT_EXPIRED -> Status.CLEANUP_ACCOUNT_EXPIRED;
         };
     return Outcome.cleanup(
         coordinates, status, failureCode(failure, custodyCurrent), observation.status(), cleanup);
@@ -221,6 +222,7 @@ public final class InitialGameplayLoginOwner {
     CLEANUP_HELD,
     CLEANUP_ACCOUNT_PENDING,
     CLEANUP_ACCOUNT_RETIRED,
+    CLEANUP_ACCOUNT_EXPIRED,
     CLEANUP_ACCOUNT_NO_TOKEN
   }
 

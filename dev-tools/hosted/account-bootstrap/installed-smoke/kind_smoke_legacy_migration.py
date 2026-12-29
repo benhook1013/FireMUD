@@ -19,7 +19,7 @@ DB = "game_session_service"
 STORAGE_USER = "gs_storage_owner"
 _CREDENTIALS = "game-session-legacy-migration"
 # Match the Game Session and shared Saga scripts in the migration driver's exact inventory.
-_EXPECTED_SQL_MIGRATIONS = 140
+_EXPECTED_SQL_MIGRATIONS = 141
 _PG_OBSERVATION = """
 BEGIN READ ONLY;
 SELECT json_build_object(

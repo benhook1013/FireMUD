@@ -3,6 +3,8 @@ package net.firedevops.firemud.gamesession.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -17,15 +19,25 @@ import static org.mockito.Mockito.when;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import io.grpc.Context;
+import io.grpc.Deadline;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import net.firedevops.firemud.account.v1.AuthenticateRequest;
 import net.firedevops.firemud.account.v1.InitialGameplayLoginTokenWitness;
 import net.firedevops.firemud.account.v1.RetireInitialGameplayLoginRequest;
+import net.firedevops.firemud.common.persistence.LoginAttemptCleanup;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayLoginAccountClient;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginDisposalResult;
@@ -33,6 +45,7 @@ import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginDisposalResult
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginDisposalResult.ProofKind;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginJournalSnapshot;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository;
+import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.AbandonmentClaim;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.JournalConflictException;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginAttemptClosure.AcknowledgedClosure;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupOwner.CleanupObservation;
@@ -56,6 +69,8 @@ class InitialGameplayLoginCleanupOwnerTest {
   private static final InitialGameplayLoginAttemptCoordinates ORIGINAL =
       new InitialGameplayLoginAttemptCoordinates(uuid(1), uuid(2), 7);
   private static final UUID OPERATION = uuid(3);
+  private static final AbandonmentClaim CLAIM =
+      new AbandonmentClaim(ORIGINAL, OffsetDateTime.MIN, OffsetDateTime.MAX);
 
   @AfterEach
   void clearTransactions() {
@@ -339,10 +354,45 @@ class InitialGameplayLoginCleanupOwnerTest {
   }
 
   @Test
+  void finishedLoginCleanupCanStartWhileTheRetirementSweepIsBlocked() throws Exception {
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var retentionStarted = new CountDownLatch(1);
+    var finished = new CountDownLatch(1);
+    var owner = mock(InitialGameplayLoginCleanupOwner.class);
+    when(owner.resumeUnfinished())
+        .thenAnswer(invocation -> {
+          entered.countDown();
+          if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("Blocked scheduler");
+          finished.countDown();
+          return 0;
+        });
+    var sweep = new InitialGameplayLoginCleanupSweep(owner::resumeUnfinished);
+    try {
+      var retention =
+          new LoginAttemptCleanup(
+              new SimpleMeterRegistry(),
+              "game.session",
+              (time, id) -> {
+                retentionStarted.countDown();
+                return new LoginAttemptCleanup.Page(0, 0, null, null);
+              });
+      sweep.start();
+      assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+      sweep.start();
+      retention.schedule();
+      assertThat(retentionStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      verify(owner).resumeUnfinished();
+    } finally {
+      release.countDown();
+    }
+    assertThat(finished.await(5, TimeUnit.SECONDS)).isTrue();
+  }
+
+  @Test
   void aHeldRetirementIsResumedFromTheJournalUntilAccountIsTerminal() {
     Fixture fixture = new Fixture();
-    when(fixture.journal.readUnfinishedAbandonments(Optional.empty(), 64))
-        .thenReturn(List.of(ORIGINAL));
+    when(fixture.journal.claimDueAbandonments(64)).thenReturn(List.of(CLAIM));
     doReturn(Optional.empty())
         .doAnswer(invocation -> {
           Function<AcknowledgedClosure, CleanupObservation> continuation =
@@ -401,8 +451,7 @@ class InitialGameplayLoginCleanupOwnerTest {
     fixture.failAbandon = true;
     assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.HELD);
     fixture.failAbandon = false;
-    when(fixture.journal.readUnfinishedAbandonments(Optional.empty(), 64))
-        .thenReturn(List.of(ORIGINAL));
+    when(fixture.journal.claimDueAbandonments(63)).thenReturn(List.of(CLAIM));
     fixture.events.clear();
 
     assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1);
@@ -424,6 +473,159 @@ class InitialGameplayLoginCleanupOwnerTest {
     fixture.events.clear();
     assertThat(fixture.owner.resumeUnfinished()).isZero();
     assertThat(fixture.events).isEmpty();
+  }
+
+  @Test
+  void slowLocalAccountRetryLeavesTimeForUnrelatedDurableRetirement() {
+    Fixture fixture = new Fixture();
+    fixture.failAbandon = true;
+    assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.HELD);
+    fixture.failAbandon = false;
+    var durable = new InitialGameplayLoginAttemptCoordinates(uuid(8), uuid(9), 8);
+    var durableRequest = prepareDurable(fixture, durable);
+    var localRequest = InitialGameplayLoginJournalSnapshot.request(ORIGINAL, null);
+    doAnswer(
+            invocation -> {
+              var deadline = Context.current();
+              var expired = new CountDownLatch(1);
+              Context.CancellationListener listener = ignored -> expired.countDown();
+              deadline.addListener(listener, Runnable::run);
+              try {
+                assertThat(expired.await(8, TimeUnit.SECONDS)).isTrue();
+              } finally {
+                deadline.removeListener(listener);
+              }
+              throw io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException();
+            })
+        .when(fixture.account)
+        .retireInitialGameplayLogin(localRequest);
+
+    assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1);
+    verify(fixture.account).retireInitialGameplayLogin(localRequest);
+    verify(fixture.account).retireInitialGameplayLogin(durableRequest);
+    verify(fixture.journal).recordDisposalReceipt(eq(durable), any());
+  }
+
+  @Test
+  void localRowLockDefersItsOriginalWithoutConsumingDurableQueueTurn() {
+    Fixture fixture = new Fixture();
+    fixture.failAbandon = true;
+    assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.HELD);
+    fixture.failAbandon = false;
+    var durable = new InitialGameplayLoginAttemptCoordinates(uuid(8), uuid(9), 8);
+    var durableRequest = prepareDurable(fixture, durable);
+    var localWriter = mock(InitialGameplayLoginCoordinationJournalRepository.class);
+    doAnswer(
+            invocation -> {
+              LongSupplier lockBudget = invocation.getArgument(0);
+              assertThat(lockBudget.getAsLong()).isBetween(1L, 1000L);
+              return localWriter;
+            })
+        .when(fixture.journal)
+        .withLocalLockBudget(any());
+    when(localWriter.abandon(ORIGINAL))
+        .thenThrow(new IllegalStateException("Controlled SQL row-lock timeout"));
+
+    assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1);
+    verify(localWriter).abandon(ORIGINAL);
+    verify(fixture.account, never())
+        .retireInitialGameplayLogin(InitialGameplayLoginJournalSnapshot.request(ORIGINAL, null));
+    verify(fixture.account).retireInitialGameplayLogin(durableRequest);
+    verify(fixture.journal).recordDisposalReceipt(eq(durable), any());
+
+    // A lock timeout does not forget the local original. It succeeds on its
+    // next bounded sweep once the journal can record abandonment.
+    doReturn(fixture.journal).when(fixture.journal).withLocalLockBudget(any());
+    when(fixture.journal.claimDueAbandonments(63)).thenReturn(List.of());
+    fixture.response = receipt(Disposition.RETIRED);
+    assertThat(fixture.owner.resumeUnfinished()).isZero();
+    verify(fixture.account)
+        .retireInitialGameplayLogin(InitialGameplayLoginJournalSnapshot.request(ORIGINAL, null));
+  }
+
+  @Test
+  void claimedDurableAttemptUsesRemainingSweepLockBudget() {
+    Fixture fixture = new Fixture();
+    var durable = new InitialGameplayLoginAttemptCoordinates(uuid(8), uuid(9), 8);
+    var durableRequest = prepareDurable(fixture, durable);
+    var ticker = mock(Deadline.Ticker.class);
+    var deadline = Deadline.after(5, TimeUnit.SECONDS, ticker);
+    var budget = new AtomicReference<LongSupplier>();
+    doAnswer(
+            invocation -> {
+              budget.set(invocation.getArgument(0));
+              assertThat(budget.get().getAsLong()).isEqualTo(5000);
+              return fixture.journal;
+            })
+        .when(fixture.journal)
+        .withDurableLockBudget(any());
+    var claims = fixture.journal.claimDueAbandonments(63);
+    assertThat(claims).hasSize(1);
+    when(fixture.journal.claimDueAbandonments(64))
+        .thenAnswer(invocation -> {
+          when(ticker.nanoTime()).thenReturn(TimeUnit.MILLISECONDS.toNanos(4750));
+          return claims;
+        });
+    try (var timer = Executors.newSingleThreadScheduledExecutor()) {
+      assertThat(fixture.owner.drain(deadline, timer)).isZero();
+    }
+    assertThat(budget.get()).as("durable sweep lock budget").isNotNull();
+    assertThat(budget.get().getAsLong()).isEqualTo(250);
+    verify(fixture.journal).withDurableLockBudget(any());
+    verify(fixture.account).retireInitialGameplayLogin(durableRequest);
+    verify(fixture.journal).recordDisposalReceipt(eq(durable), any());
+  }
+
+  @Test
+  void genuineAccountUnavailabilityBeforeLocalSliceExpiryStillStopsSweep() {
+    Fixture fixture = new Fixture();
+    fixture.failAbandon = true;
+    assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.HELD);
+    fixture.failAbandon = false;
+    doThrow(io.grpc.Status.UNAVAILABLE.asRuntimeException())
+        .when(fixture.account)
+        .retireInitialGameplayLogin(any());
+
+    assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1);
+    verify(fixture.account).retireInitialGameplayLogin(any());
+    verify(fixture.journal, never()).claimDueAbandonments(anyInt());
+  }
+
+  private static RetireInitialGameplayLoginRequest prepareDurable(
+      Fixture fixture, InitialGameplayLoginAttemptCoordinates coordinates) {
+    var request = InitialGameplayLoginJournalSnapshot.request(coordinates, null);
+    var response =
+        new InitialGameplayLoginDisposalResult(
+            coordinates.requestId(),
+            coordinates.callerContextId(),
+            uuid(10),
+            Disposition.RETIRED,
+            ProofKind.PHYSICAL_TOKEN_DENIAL);
+    var abandoned =
+        snapshot(coordinates, true, Optional.empty(), Optional.empty(), Optional.empty());
+    var frozen =
+        snapshot(coordinates, true, Optional.empty(), Optional.of(request), Optional.empty());
+    var retained =
+        snapshot(coordinates, true, Optional.empty(), Optional.of(request), Optional.of(response));
+    when(fixture.journal.claimDueAbandonments(63))
+        .thenReturn(
+            List.of(new AbandonmentClaim(coordinates, OffsetDateTime.MIN, OffsetDateTime.MAX)));
+    doReturn(abandoned).when(fixture.journal).abandon(coordinates);
+    doReturn(Optional.of(abandoned), Optional.of(frozen), Optional.of(retained))
+        .when(fixture.journal)
+        .readCommitted(coordinates);
+    doReturn(frozen).when(fixture.journal).freezeRetirementRequest(coordinates);
+    doReturn(retained).when(fixture.journal).recordDisposalReceipt(coordinates, response);
+    doAnswer(
+            invocation -> {
+              Function<AcknowledgedClosure, CleanupObservation> continuation =
+                  invocation.getArgument(1);
+              return Optional.of(continuation.apply(new AcknowledgedClosure(coordinates)));
+            })
+        .when(fixture.closure)
+        .withAcknowledgedClosure(eq(coordinates), any());
+    doReturn(response).when(fixture.account).retireInitialGameplayLogin(request);
+    return request;
   }
 
   private static InitialGameplayLoginJournalSnapshot snapshot(
@@ -455,6 +657,7 @@ class InitialGameplayLoginCleanupOwnerTest {
           case PENDING -> ProofKind.NONE;
           case RETIRED -> ProofKind.PHYSICAL_TOKEN_DENIAL;
           case NO_TOKEN -> ProofKind.NO_ISSUANCE_BINDING;
+          case EXPIRED -> ProofKind.GUARD_WINDOW_ELAPSED;
         });
   }
 
@@ -479,6 +682,8 @@ class InitialGameplayLoginCleanupOwnerTest {
     private boolean failAbandon;
 
     private Fixture() {
+      when(journal.withLocalLockBudget(any())).thenReturn(journal);
+      when(journal.withDurableLockBudget(any())).thenReturn(journal);
       when(journal.reserve(ORIGINAL))
           .thenAnswer(invocation -> {
             assertTransaction();

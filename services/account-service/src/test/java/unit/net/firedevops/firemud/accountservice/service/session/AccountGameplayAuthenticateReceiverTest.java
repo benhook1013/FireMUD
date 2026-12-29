@@ -700,6 +700,9 @@ class AccountGameplayAuthenticateReceiverTest {
           case NO_TOKEN ->
               net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult.ProofKind
                   .NO_ISSUANCE_BINDING;
+          case EXPIRED ->
+              net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult.ProofKind
+                  .GUARD_WINDOW_ELAPSED;
         };
     var result =
         new net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult(

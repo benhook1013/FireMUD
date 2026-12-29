@@ -127,11 +127,13 @@ class AccountGameplayAdmissionLeaseWorkloadGuardTest {
 
   private static List<MethodDescriptor<?, ?>> leaseMethods() {
     return List.of(
+        AccountGameplayAdmissionLeaseServiceGrpc.getWatchAuthorityChangesMethod(),
         AccountGameplayAdmissionLeaseServiceGrpc.getAcquireGameplayAdmissionLeaseMethod(),
         AccountGameplayAdmissionLeaseServiceGrpc.getFinalizeGameplayAdmissionLeaseMethod(),
         AccountGameplayAdmissionLeaseServiceGrpc.getReadGameplayAdmissionLeaseMethod(),
         AccountGameplayAdmissionLeaseServiceGrpc.getAbortGameplayAdmissionLeaseMethod(),
-        AccountGameplayAdmissionLeaseServiceGrpc.getSettleExpiredGameplayAdmissionLeaseMethod());
+        AccountGameplayAdmissionLeaseServiceGrpc.getSettleExpiredGameplayAdmissionLeaseMethod(),
+        AccountGameplayAdmissionLeaseServiceGrpc.getCheckOriginalNewGameplayLineagesMethod());
   }
 
   private Invocation invoke(MethodDescriptor<?, ?> method, GrpcPeerIdentity peer) {
