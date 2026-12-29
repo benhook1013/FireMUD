@@ -187,12 +187,19 @@ public final class AdmittedSessions implements AutoCloseable {
     long backoffMillis = 250;
     while (!lifetime.isCancelled()) {
       long connectedAt = System.nanoTime();
+      var ready = new AtomicBoolean();
       try {
-        client.receive(this::notice);
+        client.receive(notice -> {
+          if (isReadyNotice(notice)) ready.set(true);
+          this.notice(notice);
+        });
       } catch (RuntimeException unavailable) {
         if (!lifetime.isCancelled()) LOG.warn("Account authority watch interrupted, reconnecting");
       }
       if (lifetime.isCancelled()) return;
+      // One check for each established stream interruption. An attempt that
+      // did not reach READY does not restart the check for the preceding gap.
+      if (ready.get() && !recheckAfterStreamStop()) return;
       if (System.nanoTime() - connectedAt > Duration.ofSeconds(30).toNanos()) backoffMillis = 250;
       try {
         Thread.sleep(ThreadLocalRandom.current().nextLong(backoffMillis / 2, backoffMillis));
@@ -204,11 +211,23 @@ public final class AdmittedSessions implements AutoCloseable {
     }
   }
 
+  /** A stopped stream starts a fresh check without changing any serving deadlines. */
+  private synchronized boolean recheckAfterStreamStop() {
+    if (lifetime.isCancelled()) return false;
+    for (var session : sessions.values()) doubt(session);
+    wake();
+    return true;
+  }
+
+  private static boolean isReadyNotice(WatchAuthorityChangesResponse notice) {
+    return notice.getKind() == WatchAuthorityChangesResponse.Kind.KIND_READY
+        && notice.getOutboxStreamKey().isEmpty()
+        && notice.getOutboxSequence().isEmpty();
+  }
+
   synchronized void notice(WatchAuthorityChangesResponse notice) {
     if (lifetime.isCancelled()) return;
-    if (notice.getKind() == WatchAuthorityChangesResponse.Kind.KIND_READY
-        && notice.getOutboxStreamKey().isEmpty()
-        && notice.getOutboxSequence().isEmpty()) {
+    if (isReadyNotice(notice)) {
       // Invalidate outstanding questions now, even for the last group checked.
       for (var session : sessions.values()) {
         session.doubt++;
@@ -426,6 +445,8 @@ public final class AdmittedSessions implements AutoCloseable {
     // that terminal observation even if the wall clock later rolls back;
     // the sweep still owns removal and the exactly-once end callback.
     private final AtomicBoolean continuityOver = new AtomicBoolean();
+    // Like continuity expiry, an observed confirmation expiry cannot be reversed.
+    private final AtomicBoolean unconfirmedOver = new AtomicBoolean();
     private long doubt;
     private boolean retry;
     private volatile long confirmedAt;
@@ -455,7 +476,8 @@ public final class AdmittedSessions implements AutoCloseable {
       if (now >= continuityExpiresAtMillis) continuityOver.set(true);
       if (continuityOver.get()) return new Ended(EndReason.CONTINUITY_OVER);
       long left = UNCONFIRMED_LIMIT.toNanos() - unconfirmedFor();
-      if (left <= 0) return new Ended(EndReason.UNCONFIRMED);
+      if (left <= 0) unconfirmedOver.set(true);
+      if (unconfirmedOver.get()) return new Ended(EndReason.UNCONFIRMED);
       var until = Instant.ofEpochMilli(now).plusNanos(left);
       var continuityEnds = Instant.ofEpochMilli(continuityExpiresAtMillis);
       return new Served(binding, until.isBefore(continuityEnds) ? until : continuityEnds);
