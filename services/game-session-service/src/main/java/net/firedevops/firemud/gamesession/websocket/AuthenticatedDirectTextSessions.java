@@ -100,7 +100,12 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       RegionPlayerCommands.Answer output,
       BooleanSupplier reportWait) {
     if (regional == null) return false;
-    var connection = require(socket);
+    Connection connection;
+    try {
+      connection = require(socket);
+    } catch (RuntimeException unavailable) {
+      return false;
+    }
     var player = connection.player;
     if (player == null) return false;
     return player.receive(
@@ -347,13 +352,25 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     private final Runnable disconnect;
     private boolean writing;
     private boolean failed;
+    private boolean finishing;
 
     SocketOutput(Runnable disconnect) {
       this.disconnect = disconnect;
     }
 
+    // LOGOUT owns the terminal reply. A pending regional write is now obsolete.
+    synchronized void finish() {
+      finishing = true;
+      pending.clear();
+    }
+
+    synchronized void resume() {
+      finishing = false;
+    }
+
     // If a writer owns the stream it also owns failure and disconnect. Never bypass a full queue.
     synchronized boolean follow(BooleanSupplier write) {
+      if (finishing) return false;
       if (failed) return true;
       if (!writing) return false;
       offer(write);
@@ -361,7 +378,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     }
 
     synchronized boolean offer(BooleanSupplier write) {
-      if (failed) return false;
+      if (finishing || failed) return false;
       if (pending.size() >= 32) {
         fail();
         return false;
@@ -401,7 +418,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     }
 
     private synchronized void fail() {
-      if (failed) return;
+      writing = false;
+      if (finishing || failed) return;
       failed = true;
       pending.clear();
       Thread.startVirtualThread(disconnect);
@@ -763,7 +781,13 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       if (!command.isHeldByCurrentThread()) throw unavailable();
       AdmittedGameplayTeardown.Outcome result;
       if (player != null) {
-        regional.end(player.address(), EndReason.LOGOUT);
+        output.finish();
+        try {
+          regional.end(player.address(), EndReason.LOGOUT);
+        } catch (RuntimeException failure) {
+          output.resume();
+          throw failure;
+        }
         player = null;
         // The scheduler tears down the admission after the session drains.
         result = AdmittedGameplayTeardown.Outcome.CLOSING;
