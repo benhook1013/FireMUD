@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.junit.jupiter.api.Assumptions.abort;
 
+import java.net.SocketException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -20,6 +21,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.gamesession.CommandDriver.Command;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.PSQLState;
+import org.springframework.dao.DataAccessResourceFailureException;
 
 record CommandScenario(int players, int worlds, Mode mode) {
   enum Mode {
@@ -36,9 +40,9 @@ record CommandScenario(int players, int worlds, Mode mode) {
 
   private record Answer(int player, boolean north, boolean applied, long elapsed) {}
 
-  /** A direct worker interruption observed during this harness's shutdown. */
+  /** A worker interruption observed during this harness's shutdown. */
   private static final class ShutdownInterrupted extends Exception {
-    ShutdownInterrupted(InterruptedException cause) {
+    ShutdownInterrupted(Exception cause) {
       super(cause);
     }
   }
@@ -78,13 +82,7 @@ record CommandScenario(int players, int worlds, Mode mode) {
         for (int player = 0; player < players; player++) {
           int index = player;
           var admission =
-              workers.submit(
-                  shutdownAware(
-                      shuttingDown,
-                      () -> {
-                        driver.queueMove(index);
-                        return null;
-                      }));
+              workers.submit(shutdownAware(shuttingDown, () -> admit(driver, index, shuttingDown)));
           try {
             admission.get(stallLimit.toNanos(), TimeUnit.NANOSECONDS);
           } catch (TimeoutException jam) {
@@ -151,6 +149,35 @@ record CommandScenario(int players, int worlds, Mode mode) {
     if (timedOut != null) return timedOut.afterJoin();
     return new Result(
         false, 0, 0, System.nanoTime() - start, samples, delta(before, driver.counts()));
+  }
+
+  private static Void admit(CommandDriver driver, int player, AtomicBoolean shuttingDown)
+      throws Exception {
+    try {
+      driver.queueMove(player);
+      return null;
+    } catch (DataAccessResourceFailureException failure) {
+      if (shuttingDown.get()
+          && Thread.currentThread().isInterrupted()
+          && interruptedRead(failure)) {
+        throw new ShutdownInterrupted(failure);
+      }
+      throw failure;
+    }
+  }
+
+  // Java 25 closes the socket when a virtual thread is interrupted during a read.
+  // Only accept that single failure. A reset or a separate cleanup error still fails the run.
+  private static boolean interruptedRead(DataAccessResourceFailureException failure) {
+    return failure.getCause() instanceof PSQLException sql
+        && PSQLState.CONNECTION_FAILURE.getState().equals(sql.getSQLState())
+        && sql.getCause() instanceof SocketException socket
+        && "Closed by interrupt".equals(socket.getMessage())
+        && socket.getCause() == null
+        && failure.getSuppressed().length == 0
+        && sql.getNextException() == null
+        && sql.getSuppressed().length == 0
+        && socket.getSuppressed().length == 0;
   }
 
   private static <T> Callable<T> shutdownAware(AtomicBoolean shuttingDown, Callable<T> work) {
