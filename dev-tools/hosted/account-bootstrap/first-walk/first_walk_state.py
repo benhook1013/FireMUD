@@ -99,12 +99,20 @@ class Journal:
         self._write()
         return self.operation(name)
 
-    def sign_in(self, name, now, seconds):
-        """The request and context IDs of one sign-in. For ``seconds`` a repeat is the same sign-in, then a new one."""
+    def current_sign_in(self, name, now, seconds):
+        """Return the sign-in that can still be repeated, without starting another one."""
         held = self._body["signIns"].get(name)
         if held is None or not 0 <= now - held["at"] < seconds:
-            held = self._body["signIns"][name] = {"request": str(uuid4()), "context": str(uuid4()), "at": now}
-            self._write()
+            return None
+        return held["request"], held["context"]
+
+    def sign_in(self, name, now, seconds):
+        """Reuse a current sign-in or record a new one before sending it."""
+        current = self.current_sign_in(name, now, seconds)
+        if current is not None:
+            return current
+        held = self._body["signIns"][name] = {"request": str(uuid4()), "context": str(uuid4()), "at": now}
+        self._write()
         return held["request"], held["context"]
 
     def state(self, step):

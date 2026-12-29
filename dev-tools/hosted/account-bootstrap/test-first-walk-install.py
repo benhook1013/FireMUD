@@ -2108,6 +2108,16 @@ class SignerTest(unittest.TestCase):
         self.assertRaisesRegex(RuntimeError, "expired unused.*discard", self.establish)
         self.assertEqual(len(self.sent), 1)
 
+    def test_an_unreadable_validator_list_can_be_retried_but_a_missing_validator_stops(self):
+        self.assertRaises(state.OutcomeUnknown, self.establish, "refused")
+        with patch.object(self.cluster, "exec", side_effect=RuntimeError("internal command output")), \
+                self.assertRaises(RuntimeError) as failure:
+            self.establish()
+        self.assertEqual(str(failure.exception), "Could not read Account's validator list. Run the same command again.")
+        with patch.object(self.cluster, "exec", return_value='{"validators": []}'):
+            self.assertRaisesRegex(RuntimeError, "lost its validators.*discard", self.establish)
+        self.assertEqual(len(self.sent), 1)
+
     def test_a_restarted_validator_stops_before_delivery(self):
         self.assertRaises(state.OutcomeUnknown, self.establish, "refused")
         self.cluster.pod_uids[layout.GAME_SESSION] = A
@@ -2298,9 +2308,13 @@ class OperatorCallsTest(unittest.TestCase):
 
     def test_a_publication_is_not_repeated_after_its_sign_in_and_later_uses_a_new_one(self):
         publish = self.journal.operation("draft-publish")
+        self.journal.operation("draft-commit")
+        self.journal.sign_in("draft-publish", self.now, owners._SAME_SIGN_IN_SECONDS)
+        before = self.journal._path.read_bytes()
         self.replies = [state.OutcomeUnknown("lost")] * 100
         started = self.now
         self.assertRaises(state.OutcomeUnknown, self.operators.publish, b"receipt")
+        self.assertEqual(self.journal._path.read_bytes(), before)
         self.assertEqual((self.now - started, len(set(self.sign_ins()))), (owners._SAME_SIGN_IN_SECONDS, 1))
         self.replies = [wire.message((1, 1), (2, publish), (3, "PUBLISHED"), (4, "name"))]
         self.operators.publish(b"receipt")
