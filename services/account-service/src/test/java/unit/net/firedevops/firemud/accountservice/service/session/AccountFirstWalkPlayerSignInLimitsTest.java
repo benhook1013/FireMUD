@@ -140,6 +140,37 @@ final class AccountFirstWalkPlayerSignInLimitsTest {
     Mockito.verifyNoMoreInteractions(observer);
   }
 
+  @ParameterizedTest
+  @ValueSource(longs = {1L, 1_501L, 2_000L, 9_007_199_254_740_991L})
+  void browserThrottleRetainsExactOwnerRetryMillis(long millis) {
+    assertBrowserThrottle(AuthenticationException.retryLater(millis), millis);
+  }
+
+  @Test
+  void browserLegacyContentionGetsOneSecondHint() {
+    assertBrowserThrottle(
+        new AuthenticationException(AuthenticationErrorCodes.RETRY_LATER, "Denied"), 1_000L);
+  }
+
+  private void assertBrowserThrottle(AuthenticationException denial, long expectedMillis) {
+    var accounts = Mockito.mock(AccountService.class);
+    Mockito.when(accounts.issuePlayerBootstrap(OWNER, "wrong-password")).thenThrow(denial);
+    var service = new AccountBrowserSignInGrpcService(accounts, limits);
+    @SuppressWarnings("unchecked")
+    StreamObserver<IssuePlayerBootstrapResponse> observer = Mockito.mock(StreamObserver.class);
+
+    asGateway(service, observer);
+
+    Mockito.verify(observer)
+        .onNext(
+            IssuePlayerBootstrapResponse.newBuilder()
+                .setRefusal(BrowserSignInRefusal.BROWSER_SIGN_IN_REFUSAL_RETRY_LATER)
+                .addRetryAfterMillis(expectedMillis)
+                .build());
+    Mockito.verify(observer).onCompleted();
+    Mockito.verifyNoMoreInteractions(observer);
+  }
+
   private static void asGateway(
       AccountBrowserSignInGrpcService service,
       StreamObserver<IssuePlayerBootstrapResponse> observer) {

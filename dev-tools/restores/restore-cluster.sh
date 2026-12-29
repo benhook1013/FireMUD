@@ -32,11 +32,34 @@ mapping=()
 if [[ "$NAMESPACE" != firemud ]]; then
   mapping=(--namespace-mappings "firemud:$NAMESPACE")
 fi
-velero restore create --from-backup "$BACKUP_NAME" --include-namespaces firemud "${mapping[@]}" \
+# Name this exact request before creation; --wait can exit zero on a failed restore.
+restore_name="firemud-config-bootstrap-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+velero restore create "$restore_name" --from-backup "$BACKUP_NAME" --include-namespaces firemud "${mapping[@]}" \
   --include-resources configmaps --include-cluster-resources=false --wait
 
 if ! quarantined; then
   echo "Cannot confirm quarantine after restore in $NAMESPACE. Stop recovery and check the target" >&2
+  exit 1
+fi
+# Velero 1.19.0 wait observes terminal failure as well as completion. Read back
+# the exact newly named restore using the same Velero namespace configuration.
+if ! velero restore get "$restore_name" -o json | python3 -c '
+import json
+import sys
+
+try:
+    restore = json.load(sys.stdin)
+    completed = (
+        restore["metadata"]["name"] == sys.argv[1]
+        and restore["spec"]["backupName"] == sys.argv[2]
+        and not restore["metadata"].get("deletionTimestamp")
+        and restore["status"]["phase"] == "Completed"
+    )
+except (ValueError, KeyError, TypeError, AttributeError):
+    completed = False
+sys.exit(0 if completed else 1)
+' "$restore_name" "$BACKUP_NAME"; then
+  echo "Cannot confirm completed Velero configuration bootstrap. Keep quarantine in place and check the restore" >&2
   exit 1
 fi
 echo "Velero configuration bootstrap finished in $NAMESPACE. Keep workloads stopped for recovery"

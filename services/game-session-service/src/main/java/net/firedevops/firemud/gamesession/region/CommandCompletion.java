@@ -98,7 +98,8 @@ final class CommandCompletion {
               delete from gs_region_command c using decisions d
               where (c.tenant_id,c.game_instance_id,c.command_id)=(d.tenant_id,d.game_instance_id,d.command_id)
                 and c.batch_id is not distinct from d.batch_id
-                and (c.state='WAITING')=(d.outcome in ('NOT_APPLIED','LOST_BEFORE_STAGING'))
+                and ((c.state='WAITING' and d.outcome='NOT_APPLIED')
+                  or (c.state='IN_BATCH' and d.outcome in ('APPLIED','REFUSED','NEVER')))
               returning c.*,d.outcome,d.reason,d.version,d.room,d.broken
             ), saved as (
               insert into gs_command_history(tenant_id,game_instance_id,command_id,subject_id,actor_id,

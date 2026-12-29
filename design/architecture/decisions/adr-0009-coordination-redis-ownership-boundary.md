@@ -12,7 +12,7 @@ The Account-owned `session:connect-token:*` issuance-result projection/cache is 
 
 ## Revision of 26 December 2026
 
-The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies.
+The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies. It describes regional execution. Until the separately approved cutover, the existing Redis-staging executor keeps its queue and pending keys under the rules below.
 
 - Waiting gameplay commands are held only in Game Session's PostgreSQL tables. The saved command is the queue entry. There is no `tick:{tenantRegionTag}:queue:*` copy, and no pending copy of a running tick.
 - Game Session still owns the remaining gameplay families, among them the region lease and wake-up hints. A hint only saves time: the scheduler finds due work in PostgreSQL without it.

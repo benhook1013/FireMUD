@@ -7,6 +7,7 @@ import java.time.Duration;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -73,11 +74,28 @@ class RegionIntakeTest {
               2,
               Duration.ofMillis(100),
               System::nanoTime);
-      var a = intake.submit(List.of(Input.move(FIRST, 1000)));
-      var b = intake.submit(List.of(Input.move(SECOND, 1000)));
-      assertThat(a.get(2, TimeUnit.SECONDS)).hasSize(1);
-      assertThat(b.get(2, TimeUnit.SECONDS)).hasSize(1);
-      assertThat(calls).hasValue(1);
+      // Keep the single executor occupied until both submissions have returned. The timer
+      // may expire in the meantime, but it cannot flush a one-item group prematurely.
+      var ready = new CountDownLatch(1);
+      var release = new CountDownLatch(1);
+      var blocked =
+          executor.submit(() -> {
+            ready.countDown();
+            assertThat(release.await(2, TimeUnit.SECONDS)).isTrue();
+            return null;
+          });
+      try {
+        assertThat(ready.await(2, TimeUnit.SECONDS)).isTrue();
+        var a = intake.submit(List.of(Input.move(FIRST, 1000)));
+        var b = intake.submit(List.of(Input.move(SECOND, 1000)));
+        release.countDown();
+        blocked.get(2, TimeUnit.SECONDS);
+        assertThat(a.get(2, TimeUnit.SECONDS)).hasSize(1);
+        assertThat(b.get(2, TimeUnit.SECONDS)).hasSize(1);
+        assertThat(calls).hasValue(1);
+      } finally {
+        release.countDown();
+      }
     }
   }
 

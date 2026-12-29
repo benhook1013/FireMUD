@@ -372,12 +372,13 @@ final class RegionBatch {
               from jsonb_to_recordset(?::jsonb) as s(namespace_id uuid,actor_id uuid,
                 broken bigint,next_tick bigint)), changed as (
               update gs_command_actor a set broken_path=greatest(a.broken_path,s.broken),
-                last_step_tick=case when s.broken=0 then ? else a.last_step_tick end
+                last_step_tick=case when s.broken=0 then ? else a.last_step_tick end,
+                next_step_tick=case when s.broken=0 then s.next_tick else a.next_step_tick end
               from steps s where (a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id)
                  =(s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id)
-              returning a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id,s.broken,s.next_tick
+              returning a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id,s.broken,a.next_step_tick
             ), paced as (
-              update gs_region_command c set first_tick=greatest(c.due_tick_id,a.next_tick),
+              update gs_region_command c set first_tick=greatest(c.due_tick_id,a.next_step_tick),
                 command_revision=c.command_revision+1
               from changed a where c.state='WAITING' and c.is_step and a.broken=0
                 and (c.tenant_id,c.game_instance_id,c.namespace_id,c.actor_id)

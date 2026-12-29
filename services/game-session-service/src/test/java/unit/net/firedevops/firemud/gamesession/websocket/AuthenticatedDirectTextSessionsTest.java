@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -1138,8 +1137,9 @@ class AuthenticatedDirectTextSessionsTest {
     verifyNoInteractions(teardown);
   }
 
-  @Test
-  void anEndedAdmissionClosesItsConnectionAndIsTornDown() throws Exception {
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void anEndedAdmissionClosesItsConnectionAndIsTornDown(boolean playingRegion) throws Exception {
     var teardown = mock(AdmittedGameplayTeardown.class);
     var admissions = mock(AdmittedSessions.class);
     var served = mock(AdmittedSessions.Session.class);
@@ -1148,6 +1148,14 @@ class AuthenticatedDirectTextSessionsTest {
         new AuthenticatedDirectTextSessions(
             beans.getBeanProvider(AdmittedGameplayTeardown.class),
             beans.getBeanProvider(AdmittedSessions.class));
+    var regional = mock(RegionalPlay.class);
+    var address = mock(Address.class);
+    if (playingRegion) {
+      playing.regionalPlay(regional);
+      var commands = mock(RegionPlayerCommands.class);
+      when(commands.address()).thenReturn(address);
+      when(regional.open(any(), any(), any())).thenReturn(commands);
+    }
     var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
     var ended = new AtomicReference<Consumer<AdmittedSessions.EndReason>>();
     when(admissions.serve(org.mockito.ArgumentMatchers.eq(admitted), any()))
@@ -1161,16 +1169,60 @@ class AuthenticatedDirectTextSessionsTest {
     var transition = UUID.randomUUID();
     var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
     when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.of(transition));
+    var fixture = fixture();
+    connection.login(fixture.owner(), "player@example.test", "secret".toCharArray());
     connection.ordinaryAttempt = attempt;
     connection.serve(admitted);
     assertThat(connection.admittedOrdinary).isSameAs(admitted);
     verify(served, never()).close();
 
-    ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT);
-    assertThat(connection.isCurrent()).isFalse();
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      var command =
+          executor.submit(() -> {
+            assertThat(connection.beginCommand()).isTrue();
+            try {
+              return connection.withLogin((original, result) -> {
+                entered.countDown();
+                await(release);
+                return true;
+              });
+            } finally {
+              connection.endCommand();
+            }
+          });
+      try {
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        var closing =
+            executor.submit(() -> ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT));
+        verify(socket, org.mockito.Mockito.timeout(5_000))
+            .close(new CloseStatus(1000, "logout;subreason=admin_termination"));
+        if (playingRegion) {
+          verify(regional, org.mockito.Mockito.timeout(5_000))
+              .end(address, EndReason.ENDED_BY_ACCOUNT);
+        }
+        assertThat(connection.isCurrent()).isFalse();
+        verify(fixture.cleanup(), never()).abandonAndRetire(any());
+        release.countDown();
+        assertThatThrownBy(() -> command.get(5, TimeUnit.SECONDS))
+            .hasCauseInstanceOf(IllegalStateException.class);
+        closing.get(5, TimeUnit.SECONDS);
+      } finally {
+        release.countDown();
+      }
+    }
+    // A leaked command lock would report busy instead of rejecting the revoked connection.
+    assertThatThrownBy(connection::beginCommand).isInstanceOf(IllegalStateException.class);
+    verify(fixture.cleanup()).abandonAndRetire(fixture.original());
     verify(served).close();
     verify(socket).close(new CloseStatus(1000, "logout;subreason=admin_termination"));
-    verify(teardown, org.mockito.Mockito.timeout(5_000)).end(transition);
+    if (playingRegion) {
+      verify(regional).end(address, EndReason.ENDED_BY_ACCOUNT);
+      verifyNoInteractions(teardown);
+    } else {
+      verify(teardown, org.mockito.Mockito.timeout(5_000)).end(transition);
+    }
   }
 
   @Test
@@ -1281,7 +1333,7 @@ class AuthenticatedDirectTextSessionsTest {
         assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(closer.isDone()).isFalse();
         assertThat(connection.isCurrent()).isFalse();
-        verify(socket).close(CloseStatus.NORMAL);
+        verify(socket, org.mockito.Mockito.timeout(5_000)).close(CloseStatus.NORMAL);
         verify(teardown, org.mockito.Mockito.timeout(5_000)).end(transition);
       } finally {
         release.countDown();
@@ -1304,6 +1356,8 @@ class AuthenticatedDirectTextSessionsTest {
     var transition = UUID.randomUUID();
     var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
     when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.of(transition));
+    var fixture = fixture();
+    ending.require(socket).login(fixture.owner(), "player@example.test", "secret".toCharArray());
     ending.require(socket).ordinaryAttempt = attempt;
     var closing = new CountDownLatch(1);
     var release = new CountDownLatch(1);
@@ -1328,6 +1382,10 @@ class AuthenticatedDirectTextSessionsTest {
     try (var executor = Executors.newFixedThreadPool(2)) {
       var closer = executor.submit(() -> ending.close(socket, CloseStatus.GOING_AWAY));
       assertThat(closing.await(5, TimeUnit.SECONDS)).isTrue();
+      verify(fixture.cleanup(), org.mockito.Mockito.timeout(2_000))
+          .abandonAndRetire(fixture.original());
+      assertThatThrownBy(fixture.result()::compactJwtBytes)
+          .isInstanceOf(IllegalStateException.class);
       var stop = executor.submit(() -> ending.stop());
       // Prove the stop caller actually entered the lifecycle before checking it is blocked.
       for (int i = 0; i < 1000 && ending.isRunning(); i++) Thread.sleep(1);
@@ -1718,7 +1776,7 @@ class AuthenticatedDirectTextSessionsTest {
 
   @ParameterizedTest
   @CsvSource({"1000, logout", "1011, internal_error"})
-  void callerCloseStatusIsRetainedBeforeExactOriginalCleanup(int code, String reason)
+  void callerCloseStatusIsRetainedAlongsideExactOriginalCleanup(int code, String reason)
       throws Exception {
     var socket = socket();
     sessions.open(socket);
@@ -1730,10 +1788,8 @@ class AuthenticatedDirectTextSessionsTest {
     sessions.close(socket, status);
     sessions.close(socket, new CloseStatus(1012, "backend_generation_closed"));
 
-    // The transport closes first, so a slow retirement cannot keep the player connected.
-    var order = inOrder(fixture.cleanup(), socket);
-    order.verify(socket).close(status);
-    order.verify(fixture.cleanup()).abandonAndRetire(fixture.original());
+    verify(socket).close(status);
+    verify(fixture.cleanup()).abandonAndRetire(fixture.original());
     verify(socket, org.mockito.Mockito.times(1)).close(any());
     assertThat(connection.isCurrent()).isFalse();
     assertThatThrownBy(fixture.result()::compactJwtBytes).isInstanceOf(IllegalStateException.class);

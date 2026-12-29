@@ -16,9 +16,13 @@ import net.firedevops.firemud.account.v1.IssuePlayerBootstrapResponse;
 import net.firedevops.firemud.common.ResultStatus;
 import net.firedevops.firemud.shared.v1.ErrorDetail;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.cloud.gateway.filter.AdaptCachedBodyGlobalFilter;
 import org.springframework.cloud.gateway.route.Route;
 import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
@@ -118,6 +122,7 @@ class BrowserSignInFilterTest {
             MockServerHttpRequest.post("/api/account/auth/player-bootstrap").build());
     accepted.write(exchange).block(Duration.ofSeconds(2));
     assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.OK);
+    assertThat(exchange.getResponse().getHeaders().getFirst(HttpHeaders.RETRY_AFTER)).isNull();
     var body =
         JsonMapper.builder()
             .build()
@@ -172,6 +177,71 @@ class BrowserSignInFilterTest {
                 .setRefusal(BrowserSignInRefusal.BROWSER_SIGN_IN_REFUSAL_INVALID_CREDENTIALS)
                 .build());
     assertThat(typed.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"1,1", "1000,1", "1501,2", "2000,2", "9007199254740991,9007199254741"})
+  void browserThrottleReturnsRoundedUpRetryAfter(long millis, String seconds) {
+    assertRetryHeader(throttleReply().addRetryAfterMillis(millis).build(), seconds);
+  }
+
+  @Test
+  void throttleWithoutMetadataFailsClosed() {
+    assertUnavailableWithoutRetryHeader(throttleReply().build());
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {0L, -1L, 9_007_199_254_740_992L, Long.MAX_VALUE})
+  void invalidRetryIntervalsFailClosed(long millis) {
+    assertUnavailableWithoutRetryHeader(throttleReply().addRetryAfterMillis(millis).build());
+  }
+
+  @Test
+  void duplicateOrMisplacedRetryMetadataFailsClosed() {
+    assertUnavailableWithoutRetryHeader(
+        throttleReply().addRetryAfterMillis(1_000L).addRetryAfterMillis(2_000L).build());
+    assertUnavailableWithoutRetryHeader(
+        IssuePlayerBootstrapResponse.newBuilder()
+            .setRefusal(BrowserSignInRefusal.BROWSER_SIGN_IN_REFUSAL_INVALID_CREDENTIALS)
+            .addRetryAfterMillis(2_000L)
+            .build());
+    assertUnavailableWithoutRetryHeader(
+        IssuePlayerBootstrapResponse.newBuilder()
+            .setBootstrap(
+                BrowserBootstrap.newBuilder()
+                    .setAccountId("account")
+                    .setBootstrapToken("token")
+                    .setIssuedAt("issued")
+                    .setExpiresAt("expires"))
+            .addRetryAfterMillis(2_000L)
+            .build());
+  }
+
+  private static IssuePlayerBootstrapResponse.Builder throttleReply() {
+    return IssuePlayerBootstrapResponse.newBuilder()
+        .setRefusal(BrowserSignInRefusal.BROWSER_SIGN_IN_REFUSAL_RETRY_LATER);
+  }
+
+  private static void assertRetryHeader(IssuePlayerBootstrapResponse response, String seconds) {
+    var reply = BrowserSignInFilter.translate(response);
+    assertThat(reply.status()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+    assertThat(reply.body().error().code()).isEqualTo(AuthenticationErrorCodes.RETRY_LATER);
+    assertThat(writeReply(reply).getFirst(HttpHeaders.RETRY_AFTER)).isEqualTo(seconds);
+  }
+
+  private static void assertUnavailableWithoutRetryHeader(IssuePlayerBootstrapResponse response) {
+    var reply = BrowserSignInFilter.translate(response);
+    assertThat(reply.status()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+    assertThat(reply.body().error().code()).isEqualTo(AuthenticationErrorCodes.UNAVAILABLE);
+    assertThat(writeReply(reply).getFirst(HttpHeaders.RETRY_AFTER)).isNull();
+  }
+
+  private static HttpHeaders writeReply(BrowserSignInFilter.Reply reply) {
+    var exchange =
+        MockServerWebExchange.from(
+            MockServerHttpRequest.post("/api/account/auth/player-bootstrap").build());
+    reply.write(exchange).block(Duration.ofSeconds(2));
+    return exchange.getResponse().getHeaders();
   }
 
   private void post(boolean verified, String body, int status) {
