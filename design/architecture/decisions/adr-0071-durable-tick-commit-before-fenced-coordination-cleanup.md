@@ -31,7 +31,7 @@ The durable commit protocol remains a target. Proof of batch and source-claim or
 
 The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies.
 
-- Region execution stages nothing in Redis, so there is no pending state or lock to clear after a commit. `coordination_cleared` and its compare-and-delete no longer apply to it.
+- Region execution stages nothing in Redis, so there is no Redis pending state or staging entity lock to clear after a commit. Operation-specific actor locks keep their own [acquire and release rules](../system-architecture-transactions.md#droppickup-targeting-and-actor-fence-critical-section) and are not part of tick cleanup. `coordination_cleared` and its compare-and-delete no longer apply to it.
 - The only completion gate for tick `N+1` is `durable_committed` for tick `N`. For a tick with work, the batch, its results and the region's watermark commit together in PostgreSQL under the current fence.
 - At a truly empty boundary, [ADR 0077's fenced watermark transaction](./adr-0077-durable-global-effect-fanout-and-lightweight-idle-ticks.md#idle-cadence) establishes `durable_committed` without a batch. Heartbeat publication follows the commit on both paths.
 - Recovery reads the committed watermark and any open batch in PostgreSQL. It does not compare them with Redis.
