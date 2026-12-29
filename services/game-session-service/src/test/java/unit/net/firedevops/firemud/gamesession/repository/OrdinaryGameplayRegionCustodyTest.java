@@ -92,6 +92,29 @@ class OrdinaryGameplayRegionCustodyTest {
   }
 
   @Test
+  void expiredOrCancelledConfirmationCannotStartASchedulerRead() {
+    var scheduler = mock(RegionalLeaseOwner.class);
+    var held = grant();
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionLeaseOwner.schedulerRead(
+                CLOCK,
+                OperationDeadline.start(CLOCK, CLOCK.millis()),
+                () -> scheduler.isActive(held)))
+        .isInstanceOf(IllegalStateException.class);
+    try (var context = io.grpc.Context.current().withCancellation()) {
+      context.cancel(null);
+      assertThatThrownBy(() ->
+              context.call(() ->
+                  CanonicalGameplayRegionLeaseOwner.schedulerRead(
+                      CLOCK,
+                      OperationDeadline.start(CLOCK, deadline),
+                      () -> scheduler.isActive(held))))
+          .isInstanceOf(IllegalStateException.class);
+    }
+    verifyNoInteractions(scheduler);
+  }
+
+  @Test
   void aBlockedProbeCannotHoldPlayPastItsDeadline() throws Exception {
     var release = new CountDownLatch(1);
     var interrupted = new CountDownLatch(1);

@@ -632,7 +632,11 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       renew(grant, leaseTtl);
       return;
     }
-    long ttl = Math.max(ttlMillis(leaseTtl), grant.lender.transferTtl(grant));
+    long ttl =
+        Math.max(
+            ttlMillis(leaseTtl),
+            CanonicalGameplayRegionLeaseOwner.schedulerRead(
+                handoffClock, handoffDeadline, () -> grant.lender.transferTtl(grant)));
     if (execute(
             CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID,
             CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_PATH,
@@ -2073,8 +2077,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     // instead transfer once. All three mutable handoff fields use this grant's monitor.
     private final RegionalLeaseOwner lender;
     private int renewing;
-    private boolean relinquished;
     private RegionalLeaseOwner recipient;
+    private boolean accepted;
 
     static LeaseGrant fromScheduler(
         CanonicalGameplayRegionRuntimeStatusRepository.Source source,
@@ -2096,7 +2100,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     }
 
     private synchronized boolean beginRenewal() {
-      if (lender != null || relinquished) return false;
+      if (lender != null || recipient != null) return false;
       renewing++;
       return true;
     }
@@ -2108,12 +2112,15 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     /** Relinquish before publishing. A crash in between leaves the key to expire. */
     synchronized void handoffTo(RegionalLeaseOwner owner) {
       Objects.requireNonNull(owner);
-      if (lender == owner || recipient == owner) return;
-      if (lender != null || relinquished || renewing != 0) throw unavailable();
-      relinquished = true;
+      if (lender == owner) return;
+      if (lender != null || renewing != 0 || (recipient != null && recipient != owner))
+        throw unavailable();
+      if (accepted) return;
+      // Pin the recipient before its Redis read. On failure only this exact handoff may retry.
+      recipient = owner;
       owner.accept(
           source.tenantId(), source.gameInstanceId(), source.regionId(), regionEpoch, token);
-      recipient = owner;
+      accepted = true;
     }
 
     private LeaseGrant(
