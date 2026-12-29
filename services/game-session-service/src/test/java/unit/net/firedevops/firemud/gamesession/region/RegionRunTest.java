@@ -1148,6 +1148,34 @@ final class RegionRunTest {
   }
 
   @Test
+  void anUnansweredHolderCannotDelayAnEpochChangeAfterSettlement() {
+    start(REGION);
+    var old = installed;
+    var recovering =
+        new RegionRun(new Target(REGION, 1, Optional.of(old), 250), services, time.get());
+    recovering.run();
+    assertThat(recovering.phase).isEqualTo(Phase.HOLDERS);
+    var holder =
+        new Address(
+            REGION,
+            "connection",
+            CommandHolder.newBuilder()
+                .setSessionId(NORTH.getPlayer().getSessionId())
+                .setBindingGeneration("1")
+                .setFrontEndGeneration(3)
+                .build());
+    when(recovery.waiting(installed)).thenReturn(List.of(holder));
+    when(sessions.probe(holder)).thenReturn(HolderEvidence.NO_REPLY);
+    doAnswer(i -> List.of(new Target(REGION, 2, Optional.of(installed), 250)))
+        .when(recovery)
+        .targets();
+    recovering.run();
+    assertThat(recovering.lost()).isTrue();
+    verify(recovery, never()).activate(eq(installed), any());
+    verify(lease, never()).activated(installed);
+  }
+
+  @Test
   void holdForFiftySecondsFromFirstQueryAndNeverTreatLocalMissAsDisconnect() {
     var holder =
         new Address(
