@@ -263,7 +263,9 @@ elif "--single-transaction" in args:
     pathlib.Path(os.environ["PSQL_ARGS_CAPTURE"]).write_text(json.dumps(args), encoding="utf-8")
 else:
     assert pinned and value("-d") == "postgres"
-    if any("RESET listen_addresses" in arg for arg in args):
+    if any("pg_file_settings" in arg for arg in args):
+        print("0")
+    elif any("RESET listen_addresses" in arg for arg in args):
         state["closed"] = False
     elif any("SET listen_addresses" in arg for arg in args):
         state["closed"] = True

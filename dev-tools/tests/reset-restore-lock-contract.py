@@ -150,6 +150,9 @@ elif command == "exec":
             event("verify-closed")
             if state()["closed"]:
                 print("closed")
+        elif any("pg_file_settings" in arg for arg in arguments):
+            assert database == "postgres" and not state()["closed"]
+            print({"listener-override": "1", "listener-unreadable": ""}.get(os.environ.get("FAULT"), "0"))
         elif any("RESET listen_addresses" in arg for arg in arguments):
             event("open")
             change(closed=False)
@@ -371,7 +374,8 @@ class ResetRestoreLockContract(unittest.TestCase):
             self.assertNotIn("first " + event, self.events())
 
     def test_restore_refuses_ambiguous_or_unreadable_identity(self):
-        for fault in ("mismatch", "unreadable", "wrong-port", "remote-context", "ambiguous", "recreated"):
+        for fault in ("mismatch", "unreadable", "wrong-port", "remote-context", "ambiguous", "recreated",
+                      "listener-override", "listener-unreadable"):
             with self.subTest(fault=fault):
                 self.trace.write_text("")
                 self.state.write_text(json.dumps({"closed": False, "run": 1, "recreated": False, "service_running": True}))
@@ -379,7 +383,7 @@ class ResetRestoreLockContract(unittest.TestCase):
 
     def test_reset_refuses_ambiguous_or_recreated_identity(self):
         for service in ("account-service", "gateway"):
-            for fault in ("mismatch", "unreadable", "recreated"):
+            for fault in ("mismatch", "unreadable", "recreated", "listener-override"):
                 with self.subTest(service=service, fault=fault):
                     self.trace.write_text("")
                     self.state.write_text(json.dumps({"closed": False, "run": 1, "recreated": False, "service_running": True}))
