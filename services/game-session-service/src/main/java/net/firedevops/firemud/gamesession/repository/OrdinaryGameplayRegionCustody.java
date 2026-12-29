@@ -177,15 +177,26 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
   void handoff(Region region, Installation installed) {
     var slot = slots.get(region);
     if (closed || slot == null) throw unavailable("closed");
-    lockWithin(slot, clock.millis() + 1000);
+    long deadline = clock.millis() + 1000;
+    lockWithin(slot, deadline);
     try {
-      var serving = slot.serving().orElseThrow(() -> unavailable("lost"));
-      if (closed || slot.released || serving.grant != installed.grant)
+      var serving = slot.installation;
+      if (closed || slot.released || serving == null || serving.grant != installed.grant)
         throw unavailable("replaced");
       var scheduler = Objects.requireNonNull(owner.scheduler());
       if (slot.handedOff == serving.grant) return;
-      if (!scheduler.isActive(serving.grant)) serving.grant.handoffTo(scheduler);
-      slot.handedOff = serving.grant;
+      if (slot.lostGrant != serving.grant) {
+        try {
+          if (!scheduler.isActive(serving.grant)) serving.grant.handoffTo(scheduler);
+          slot.handedOff = serving.grant;
+          return;
+        } catch (RuntimeException refused) {
+          if (!provedLost(slot, serving, refused, deadline)) throw refused;
+        }
+      }
+      // FINAL already belongs to this player. As on restart, only discovery may acquire
+      // a fresh grant. RegionalPlay still requires an active owner in the original epoch.
+      scheduler.requestTransfer(serving.source, serving.status.regionEpoch());
     } finally {
       slot.lock.unlock();
     }
