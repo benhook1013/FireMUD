@@ -1,5 +1,7 @@
 # FireMUD Tick Incident Runbook
 
+Manual resend remains proposed and disabled pending separate human policy approval. Until then, keep the batch stalled.
+
 This runbook describes operator actions for **tick-related incidents**, including stalled regions, replay storms, durable commit/coordination cleanup divergence, and stuck tick effect ledger entries.
 
 For the detailed tick design, see:
