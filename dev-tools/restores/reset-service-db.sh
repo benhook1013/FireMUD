@@ -293,6 +293,8 @@ export FLYWAY_TABLE="$HISTORY_TABLE"
 # workstation's host-side endpoint would change the service's own routing.
 verify_reset_service_container() {
   local running="$1" observed details routing expected database_ip addresses entrypoint mounts
+  # Docker 29 prints an unset IPv6 address as "invalid IP". JSON encodes it as an empty string.
+  local ipv4_only='^([0-9]{1,3}[.]){3}[0-9]{1,3} ""$'
   local effective_database=firemud effective_user=firemud database_entries=0 user_entries=0 line
   local profile_entries=0 enabled_entries=0 schema_entries=0 override_schema_entries=0
   local declared_schema=public effective_schema=""
@@ -354,9 +356,9 @@ verify_reset_service_container() {
     || "$effective_user" != "$FIREMUD_POSTGRES_USER" || "$effective_schema" != "$SERVICE_SCHEMA_NAME_VALUE" ]] \
     || ((database_entries > 1 || user_entries > 1 || profile_entries > 1 || enabled_entries > 1 || schema_entries > 1 || override_schema_entries > 1)) \
     || ! database_ip="$(docker --context "$COMPOSE_TARGET_CONTEXT" inspect --type container \
-      --format '{{range .NetworkSettings.Networks}}{{println .IPAddress .GlobalIPv6Address}}{{end}}' \
+      --format '{{range .NetworkSettings.Networks}}{{println .IPAddress (json .GlobalIPv6Address)}}{{end}}' \
       "$COMPOSE_TARGET_CONTAINER" 2>/dev/null)" \
-    || [[ ! "$database_ip" =~ ^([0-9]{1,3}[.]){3}[0-9]{1,3}[[:blank:]]*$ ]]; then
+    || [[ ! "$database_ip" =~ $ipv4_only ]]; then
     compose_target_refusal "existing service database routing or selected database address ambiguous"
     return 1
   fi

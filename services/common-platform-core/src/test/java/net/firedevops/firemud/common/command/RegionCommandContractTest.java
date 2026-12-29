@@ -385,6 +385,8 @@ class RegionCommandContractTest {
   @Test
   void idleRequiresAFreshNegativeDueWorkCheck() {
     assertTrue(CommandTransitions.canAdvanceIdle(SEVEN, SEVEN, 9, 10, true, true, false, false));
+    assertFalse(CommandTransitions.canAdvanceIdle(SEVEN, SEVEN, 9, 10, false, true, false, false));
+    assertFalse(CommandTransitions.canAdvanceIdle(SEVEN, SEVEN, 9, 10, true, false, false, false));
     assertFalse(CommandTransitions.canAdvanceIdle(SEVEN, SEVEN, 9, 10, true, true, false, true));
     assertFalse(CommandTransitions.canAdvanceIdle(SEVEN, SEVEN, 9, 10, true, true, true, false));
     assertFalse(CommandTransitions.canAdvanceIdle(SEVEN, SEVEN, 9, 11, true, true, false, false));

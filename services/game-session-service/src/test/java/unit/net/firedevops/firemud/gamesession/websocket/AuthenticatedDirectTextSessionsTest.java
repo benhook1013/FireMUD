@@ -953,7 +953,7 @@ class AuthenticatedDirectTextSessionsTest {
     when(fixture.cleanup().abandonAndRetire(fixture.original()))
         .thenAnswer(call -> {
           entered.countDown();
-          await(release);
+          assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
           return null;
         });
     try (var executor = Executors.newSingleThreadExecutor()) {
