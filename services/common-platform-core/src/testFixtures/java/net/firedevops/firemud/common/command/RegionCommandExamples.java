@@ -296,7 +296,8 @@ public final class RegionCommandExamples {
   public static final List<Loss> LOST_OWNER =
       List.of(
           new Loss(HolderEvidence.SERVED, Disposition.KEEP, State.WAITING),
-          new Loss(HolderEvidence.CRASHED, Disposition.LOST, State.LOST_BEFORE_STAGING));
+          new Loss(HolderEvidence.GONE, Disposition.DROP, State.NOT_APPLIED),
+          new Loss(HolderEvidence.CRASHED, Disposition.CANCEL_GENERATION, State.NOT_APPLIED));
 
   // 9. This is a real batch and a finished tick even with zero World members.
   public record LocalBatch(List<MovePlan> sealed, int worldCalls, List<State> results) {

@@ -458,18 +458,18 @@ final class GameSessionAuthorityNoticesPostgresIntegrationTest {
   }
 
   private static long commit(TransactionTemplate transaction, Runnable mutation) {
-    var committed = new AtomicLong();
+    var commitStarted = new AtomicLong();
     transaction.executeWithoutResult(status -> {
       mutation.run();
       TransactionSynchronizationManager.registerSynchronization(
           new TransactionSynchronization() {
             @Override
-            public void afterCommit() {
-              committed.set(System.nanoTime());
+            public void beforeCommit(boolean readOnly) {
+              commitStarted.set(System.nanoTime());
             }
           });
     });
-    return committed.get();
+    return commitStarted.get();
   }
 
   private static void measure(
@@ -506,9 +506,8 @@ final class GameSessionAuthorityNoticesPostgresIntegrationTest {
       assertThat(all.getCount()).isEqualTo(PLAYERS);
       long banCommit = ban.getAsLong();
       assertThat(banned.await(5, TimeUnit.SECONDS)).isTrue();
-      // NOTIFY follows the database commit, not this caller's afterCommit callback.
-      // A receiver can therefore finish before the acknowledgement is timestamped.
-      var elapsed = Duration.ofNanos(Math.max(0L, banClosed.get() - banCommit));
+      // The timestamp precedes commit; this interval conservatively includes commit time.
+      var elapsed = Duration.ofNanos(banClosed.get() - banCommit);
       assertThat(asked.get()).isEqualTo(PLAYERS + 1);
       assertThat(all.getCount()).isEqualTo(PLAYERS);
       // Replace the one ended session so the issuer measurement also starts at exactly 5,000.
@@ -516,7 +515,7 @@ final class GameSessionAuthorityNoticesPostgresIntegrationTest {
       Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> confirmed.get() == PLAYERS + 1);
       long issuerCommit = issuer.getAsLong();
       assertThat(all.await(30, TimeUnit.SECONDS)).isTrue();
-      var wide = Duration.ofNanos(Math.max(0L, last.get() - issuerCommit));
+      var wide = Duration.ofNanos(last.get() - issuerCommit);
       System.out.println(
           "Commit to close for " + PLAYERS + " sessions, ban " + elapsed + ", issuer " + wide);
       assertThat(elapsed).isGreaterThanOrEqualTo(Duration.ZERO).isLessThan(Duration.ofSeconds(1));

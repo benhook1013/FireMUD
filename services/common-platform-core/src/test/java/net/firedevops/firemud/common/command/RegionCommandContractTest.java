@@ -33,7 +33,7 @@ class RegionCommandContractTest {
   void everyEdgeIsExplicitAndTerminalOutcomesAreFinal() {
     var edges =
         Map.of(
-            State.WAITING, List.of(State.IN_BATCH, State.LOST_BEFORE_STAGING, State.NOT_APPLIED),
+            State.WAITING, List.of(State.IN_BATCH, State.NOT_APPLIED),
             State.IN_BATCH, List.of(State.APPLIED, State.REFUSED, State.NEVER));
     for (var from : State.values()) {
       for (var to : State.values()) {
@@ -245,6 +245,33 @@ class RegionCommandContractTest {
   }
 
   @Test
+  void theSecondWorldAnswerMustMatchItsOwnSealedMove() {
+    var second = SUBSET.getMembers(0);
+    var pair = BATCH.toBuilder().addMembers(second).build();
+    var batch = pair.toBuilder().setDigest(MoveBatchContract.digest(pair)).build();
+    var first = LATE_SEND.getFirst().lasting();
+    var answer =
+        first.getAnswers(0).toBuilder()
+            .setOrdinal(second.getOrdinal())
+            .setEffectId(second.getEffectId())
+            .setCommandId(second.getMove().getCommandId())
+            .setAppliedVersion(second.getRoute().getFromLocationVersion() + 1)
+            .build();
+    var answers = first.toBuilder().setDigest(batch.getDigest()).addAnswers(answer).build();
+    assertTrue(MoveBatchContract.answersMatch(batch, answers));
+    for (var changed :
+        List.of(
+            answer.toBuilder().setOrdinal(0),
+            answer.toBuilder().setEffectId(first.getAnswers(0).getEffectId()),
+            answer.toBuilder().setCommandId(first.getAnswers(0).getCommandId()),
+            answer.toBuilder().setAppliedVersion(answer.getAppliedVersion() + 1))) {
+      assertFalse(
+          MoveBatchContract.answersMatch(
+              batch, answers.toBuilder().setAnswers(1, changed).build()));
+    }
+  }
+
+  @Test
   void emptyQueuesPreservePaceButDoNotHoldLook() {
     var c = EMPTY_QUEUE;
     assertEquals(
@@ -317,7 +344,8 @@ class RegionCommandContractTest {
           c.expected(),
           CommandTransitions.waitingAfterHandoff(
               HOLDER_A, Optional.of(HOLDER_A), c.holder(), Duration.ZERO));
-      assertEquals(c.command() == State.LOST_BEFORE_STAGING, c.expected() == Disposition.LOST);
+      assertEquals(
+          c.expected() == Disposition.KEEP ? State.WAITING : State.NOT_APPLIED, c.command());
     }
     assertEquals(
         Disposition.KEEP,
@@ -467,10 +495,10 @@ class RegionCommandContractTest {
             Optional.empty(),
             new Locked(SEVEN, Optional.empty(), 1, 0, true, 1, 0)));
     assertFalse(Admission.STALE_BINDING.breaksPath(true));
-    assertFalse(CommandTransitions.lostWithServer(State.WAITING, 1, 1, true));
-    assertFalse(CommandTransitions.lostWithServer(State.WAITING, 2, 1, false));
-    assertFalse(CommandTransitions.lostWithServer(State.IN_BATCH, 1, 1, false));
-    assertTrue(CommandTransitions.lostWithServer(State.WAITING, 1, 1, false));
+    assertFalse(CommandTransitions.cancelledByRestart(State.WAITING, 1, 1, true));
+    assertFalse(CommandTransitions.cancelledByRestart(State.WAITING, 2, 1, false));
+    assertFalse(CommandTransitions.cancelledByRestart(State.IN_BATCH, 1, 1, false));
+    assertTrue(CommandTransitions.cancelledByRestart(State.WAITING, 1, 1, false));
   }
 
   @Test
@@ -689,10 +717,12 @@ class RegionCommandContractTest {
     assertEquals(-1, pace.forEpoch(1, 2).lastServedTick());
     assertEquals(
         0, CommandTransitions.firstStepTick(0, pace.forEpoch(1, 2).lastStepTick(), 1000, 250));
-    assertEquals(State.LOST_BEFORE_STAGING, CommandTransitions.onEpochChange(State.WAITING));
-    assertEquals(State.APPLIED, CommandTransitions.onEpochChange(State.APPLIED));
+    assertEquals(State.NOT_APPLIED, CommandTransitions.onEpochChange(State.WAITING, true));
     assertThrows(
-        IllegalStateException.class, () -> CommandTransitions.onEpochChange(State.IN_BATCH));
+        IllegalStateException.class, () -> CommandTransitions.onEpochChange(State.WAITING, false));
+    assertEquals(State.APPLIED, CommandTransitions.onEpochChange(State.APPLIED, false));
+    assertThrows(
+        IllegalStateException.class, () -> CommandTransitions.onEpochChange(State.IN_BATCH, true));
   }
 
   @Test
@@ -760,6 +790,41 @@ class RegionCommandContractTest {
           IllegalArgumentException.class,
           () -> CommandIntake.repeatedAnswer(WINDOW, east, Optional.empty(), row));
     }
+  }
+
+  @Test
+  void repeatedSequenceReturnsExactRetainedResultAfterDatabaseClockRollback() {
+    var rolledBack =
+        new CommandIntake.IdWindow(
+            CREATED.minusSeconds(2), WINDOW.refuseBefore(), WINDOW.futureAllowance());
+    var settled = new Locked(SEVEN, Optional.of("1"), 1, 1, true, 0, 0);
+    var saved = Optional.of(Binding.of(FIRST));
+    assertFalse(rolledBack.accepts(FIRST.getCommandId()));
+    assertEquals(
+        Admission.REPEATED, CommandIntake.admission(rolledBack, FIRST, true, saved, settled));
+    assertEquals(
+        CommandIntake.RepeatAnswer.RETURN_EXISTING,
+        CommandIntake.repeatedAnswer(rolledBack, FIRST, saved, settled));
+    assertEquals(
+        CommandIntake.RepeatAnswer.REFUSED_ID,
+        CommandIntake.repeatedAnswer(rolledBack, FIRST, Optional.empty(), settled));
+    assertEquals(
+        CommandIntake.RepeatAnswer.REFUSED_ID,
+        CommandIntake.repeatedAnswer(rolledBack, FIRST, Optional.of(Binding.of(SECOND)), settled));
+    var malformed = FIRST.toBuilder().setCommandId("not-a-canonical-v7").build();
+    assertEquals(
+        CommandIntake.RepeatAnswer.REFUSED_ID,
+        CommandIntake.repeatedAnswer(rolledBack, malformed, saved, settled));
+    var changed = FIRST.toBuilder().setNormalizedRequest(SECOND.getNormalizedRequest()).build();
+    assertEquals(
+        CommandIntake.RepeatAnswer.REFUSED_ID,
+        CommandIntake.repeatedAnswer(rolledBack, changed, saved, settled));
+    assertEquals(
+        Admission.REFUSED_ID,
+        CommandIntake.admission(rolledBack, FIRST, true, Optional.empty(), OPEN));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> CommandIntake.repeatedAnswer(rolledBack, FIRST, saved, TRANSFERRED));
   }
 
   @Test

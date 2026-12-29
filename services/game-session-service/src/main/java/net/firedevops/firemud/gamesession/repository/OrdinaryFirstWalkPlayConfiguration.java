@@ -53,6 +53,7 @@ import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayOriginal
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcService;
 import net.firedevops.firemud.gamesession.v1.OriginalNewCapacityExecutionReadServiceGrpc;
 import org.jooq.DSLContext;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
 import org.springframework.context.annotation.Bean;
@@ -113,7 +114,10 @@ class OrdinaryFirstWalkPlayConfiguration {
 
   /** Asks Account again about every served admission, in the background and many at a time. */
   @Bean(destroyMethod = "close")
-  AdmittedSessions firstWalkAdmittedSessions(AccountGameplayAdmissionLeaseClient leases) {
+  AdmittedSessions firstWalkAdmittedSessions(
+      AccountGameplayAdmissionLeaseClient leases,
+      @Value(AdmittedSessions.RECHECK_INTERVAL) String interval) {
+    AdmittedSessions.requireRecheckInterval(interval);
     var sessions = new AdmittedSessions(leases::checkOriginalNewLineages, Clock.systemUTC());
     sessions.watch(leases::watchAuthorityChanges);
     return sessions;

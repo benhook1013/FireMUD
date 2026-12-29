@@ -3289,7 +3289,45 @@ class AccountGameplayDelegationRedisIntegrationTest {
               net.firedevops.firemud.accountservice.repository
                   .AccountInitialGameplayLoginDisposalRepository.DisposalConflictException.class);
       assertThat(admin.get(ascii(tokenKey))).containsExactly(activeBytes);
+      // At 360 seconds of elapsed time the verifier can still see a live token. Model an
+      // issuer 120 seconds ahead of the verifier, then a verifier that steps back 90 seconds.
+      // Use the real issuance and registry, changing only the clock on the currentness read.
+      long issued = discarded.issuedAtEpochSecond();
+      long issuerAhead = issued - 120 + 360;
+      long beforeRollback = issued + 360;
+      long afterRollback = beforeRollback - 90;
+      var verificationClock = org.mockito.Mockito.mock(Clock.class);
+      var reads =
+          transactionalIssuanceOwner(
+              new AccountGameplayDelegationIssuanceRepository(
+                  dsl, sources, bundles, verificationClock),
+              database.manager());
+      var currentness =
+          new AccountGameplayDelegationCommittedIssuanceOwner(
+              reads, signerFixture.signer(), tokenRegistry, database.manager(), verificationClock);
+      var jti = discarded.tokenJti();
+      org.mockito.Mockito.when(verificationClock.millis()).thenReturn(beforeRollback * 1000L);
+      assertThatThrownBy(() -> currentness.requireCurrentActiveCommittedCandidateByJti(jti))
+          .isInstanceOf(
+              AccountGameplayDelegationCommittedIssuanceOwner.OwnerUnavailableException.class);
+      for (long now : List.of(afterRollback, issuerAhead)) {
+        org.mockito.Mockito.when(verificationClock.millis()).thenReturn(now * 1000L);
+        assertThat(now).isBetween(issued, discarded.expiresAtEpochSecond() - 1);
+        assertThat(currentness.requireCurrentActiveCommittedCandidateByJti(jti).tokenSha256())
+            .isEqualTo(committed.tokenSha256());
+      }
       var intent = inTransaction(database, () -> disposals.begin(disposalRequest, CALLER_WORKLOAD));
+      for (long now : List.of(issuerAhead, afterRollback)) {
+        org.mockito.Mockito.when(verificationClock.millis()).thenReturn(now * 1000L);
+        assertThatThrownBy(
+                () -> inTransaction(database, () -> reads.readCurrentCommittedCandidateByJti(jti)))
+            .isInstanceOf(
+                AccountGameplayDelegationIssuanceRepository.IdempotencyConflictException.class);
+        assertThatThrownBy(() -> currentness.requireCurrentActiveCommittedCandidateByJti(jti))
+            .isInstanceOf(
+                AccountGameplayDelegationCommittedIssuanceOwner.OwnerUnavailableException.class);
+      }
+      assertThat(admin.get(ascii(tokenKey))).containsExactly(activeBytes);
       // Crash after durable SQL intent: every owner path denies while Redis is still active.
       assertThatThrownBy(() -> login.authenticate(request, CALLER_WORKLOAD, verifier))
           .isInstanceOf(
@@ -3332,6 +3370,16 @@ class AccountGameplayDelegationRedisIntegrationTest {
           .isEqualTo(
               net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult
                   .Disposition.RETIRED);
+      // Even a pre-disposal SQL read cannot authorize against the denied physical record.
+      assertThatThrownBy(() -> tokenRegistry.requireExactActiveRecord(committed))
+          .isInstanceOf(
+              AccountGameplayDelegationRedisClient.AccountCoordinationRedisException.class);
+      for (long now : List.of(issuerAhead, afterRollback)) {
+        org.mockito.Mockito.when(verificationClock.millis()).thenReturn(now * 1000L);
+        assertThatThrownBy(() -> currentness.requireCurrentActiveCommittedCandidateByJti(jti))
+            .isInstanceOf(
+                AccountGameplayDelegationCommittedIssuanceOwner.OwnerUnavailableException.class);
+      }
       var retiredEnvelope = dsl.fetchSingle(readEnvelope, requestId);
       var finishedAt = retiredEnvelope.get("finished_at", OffsetDateTime.class);
       assertThat(finishedAt).isNotNull();
