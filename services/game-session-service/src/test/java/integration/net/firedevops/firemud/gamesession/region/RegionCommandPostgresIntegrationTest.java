@@ -1867,6 +1867,13 @@ class RegionCommandPostgresIntegrationTest {
         for (var c : players) keep.put(address(c), Disposition.KEEP);
         assertThat(store.activate(NEXT, keep)).isTrue();
         assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(1));
+        // The change can finish before any writer tries again. Let one meet the new owner.
+        deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (refused.get() == 0) {
+          for (var writer : writers) if (writer.isDone()) writer.get();
+          assertThat(System.nanoTime()).as("No save was refused").isLessThan(deadline);
+          Thread.sleep(5);
+        }
       } finally {
         typing.set(false);
       }
