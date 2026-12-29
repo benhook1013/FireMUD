@@ -839,10 +839,11 @@ class AuthenticatedDirectTextSessionsTest {
           .isTrue();
       assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
       var answered = new CountDownLatch(100);
+      var unexpectedClose = new AtomicReference<AssertionError>();
       for (int i = 0; i < 100; i++) {
         var healthy =
             new AuthenticatedDirectTextSessions.SocketOutput(() -> {
-              throw new AssertionError("Healthy socket was closed");
+              unexpectedClose.compareAndSet(null, new AssertionError("Healthy socket was closed"));
             });
         assertThat(
                 healthy.offer(() -> {
@@ -854,6 +855,8 @@ class AuthenticatedDirectTextSessionsTest {
       assertThat(answered.await(1, TimeUnit.SECONDS)).isTrue();
       assertThat(closed.await(4, TimeUnit.SECONDS)).isTrue();
       assertThat(slow.offer(() -> true)).isFalse();
+      var failure = unexpectedClose.get();
+      if (failure != null) throw failure;
     } finally {
       blocked.countDown();
     }
