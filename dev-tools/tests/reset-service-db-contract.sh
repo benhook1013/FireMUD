@@ -34,7 +34,10 @@ shift 2
 case "$1" in
   inspect)
     if [[ "${@: -1}" == "$container" ]]; then
-      if [[ "$*" == *NetworkSettings.Networks* ]]; then echo "172.20.0.2 "; else
+      if [[ "$*" == *NetworkSettings.Networks* ]]; then
+        [[ "$*" == *'(json .GlobalIPv6Address)'* ]] || exit 2
+        echo '172.20.0.2 ""'
+      else
         echo "$container|true|$COMPOSE_PROJECT_NAME|postgres"; fi
     else
       [[ "${@: -1}" == "$service_container" ]] || exit 2
@@ -170,6 +173,11 @@ if [[ -n "${FAKE_LOAD_STARTED:-}" ]]; then
 fi
 [[ "$FAKE_FAULT" != "restore" ]]
 SH
+cat >"$TMP_DIR/bin/grep" <<'SH'
+#!/usr/bin/env bash
+if [[ "${FAKE_FAULT:-}" == scan && "$*" == *account_service* ]]; then exit 2; fi
+exec "$FAKE_REAL_GREP" "$@"
+SH
 cat >"$TMP_DIR/bin/flock" <<'SH'
 #!/usr/bin/env bash
 [[ "$FAKE_FAULT" != "lock" ]] || exit 1
@@ -241,7 +249,8 @@ fi
 SH
 chmod +x "$TMP_DIR"/bin/*
 FAKE_REAL_FLOCK="$(command -v flock)"
-export FAKE_REAL_FLOCK
+FAKE_REAL_GREP="$(command -v grep)"
+export FAKE_REAL_FLOCK FAKE_REAL_GREP
 export FAKE_CHANGES="$TMP_DIR/changes" FAKE_DUMP="$TMP_DIR/dump" FAKE_RUN="$TMP_DIR/run" PG_DUMP_BUCKET=firemud-test
 export FAKE_SERVICE_RUNNING="$TMP_DIR/service-running" FAKE_SERVICE_NAME="$TMP_DIR/service-name"
 export FAKE_RESTORE_NAME="$TMP_DIR/restore-name"
@@ -296,12 +305,18 @@ for command in restore-db.sh restore-latest-db.sh; do
   expect refuse "" FIREMUD_POSTGRES_DB=host=other.example -- "${restore[@]}"
   # No reset of listen_addresses or second restart on any failed load.
   expect refuse "close restart restore" FAKE_FAULT=restore -- "${restore[@]}"
+  grep -Fq "PostgreSQL remains closed" "$TMP_DIR/output"
+  grep -Fq "dev-tools/restores/README.md" "$TMP_DIR/output"
   expect refuse "close restart" FAKE_FAULT=still-open -- "${restore[@]}"
   expect refuse "close" FAKE_FAULT=close -- "${restore[@]}"
   expect refuse "" FAKE_FAULT=lock -- "${restore[@]}"
   # Nothing can close another server, so it never gets Account's data.
   expect refuse "" FIREMUD_POSTGRES_HOST=db.example -- "${restore[@]}"
   echo "CREATE SCHEMA world;" >"$FAKE_DUMP"
+  : >"$TMP_DIR/scan-trace"
+  expect refuse "" FAKE_FAULT=scan "FAKE_REMOTE_TRACE=$TMP_DIR/scan-trace" FIREMUD_POSTGRES_HOST=db.example -- "${restore[@]}"
+  [[ ! -s "$TMP_DIR/scan-trace" ]]
+  grep -q "ownership is ambiguous" "$TMP_DIR/output"
   expect pass restore FIREMUD_POSTGRES_HOST=db.example -- "${restore[@]}"
   expect pass restore FIREMUD_POSTGRES_HOST=db.example FIREMUD_POSTGRES_DB=remote_target -- "${restore[@]}"
   echo "CREATE SCHEMA account_service;" >"$FAKE_DUMP"
@@ -368,6 +383,8 @@ grep -q 'cannot establish association for stopped or missing service' "$TMP_DIR/
 : >"$RESET_TRACE"
 expect refuse "close restart restore" "FAKE_RESET_TRACE=$RESET_TRACE" FAKE_FAULT=restore -- "$RESET_SCRIPT" account-service
 grep -q " stop $service_container$" "$RESET_TRACE"
+grep -Fq "PostgreSQL remains closed" "$TMP_DIR/output"
+grep -Fq "dev-tools/restores/README.md" "$TMP_DIR/output"
 [[ "$(cat "$FAKE_SERVICE_RUNNING")" == false ]]
 if grep -q " start $service_container$" "$RESET_TRACE"; then
   echo "Failed reset restarted the existing service container" >&2

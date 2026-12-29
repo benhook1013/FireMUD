@@ -18,9 +18,10 @@ restores_compose_postgres() {
 
 # Usage: refuse_account_data <file with the names or statements of the dump>
 refuse_account_data() {
-  if ! grep -q "account_service" "$1"; then
-    return 0
-  fi
+  local scan=0
+  grep -q -- "account_service" "$1" 2>/dev/null || scan=$?
+  # Only a completed scan with no match permits the remote restore.
+  if (( scan == 1 )); then return 0; fi
   echo "This dump may hold Account's data, or its ownership is ambiguous. Account data requires the closed local Compose PostgreSQL restore procedure. Confirm trusted backup ownership with the recovery owner; nothing was changed." >&2
   return 1
 }
@@ -253,7 +254,11 @@ _with_qualified_closed_compose_postgres() {
 _with_closed_compose_postgres_locked() {
   close_compose_postgres </dev/null || return
   verify_closed_compose_postgres same || return
-  "$@" || return
+  "$@" || {
+    local status=$?
+    echo "Load failed. PostgreSQL remains closed to the network. Keep clients stopped and see dev-tools/restores/README.md for interrupted recovery." >&2
+    return "$status"
+  }
   open_compose_postgres </dev/null
 }
 
