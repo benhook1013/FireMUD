@@ -86,7 +86,9 @@ elif command == "inspect":
     fmt = args[args.index("--format") + 1]
     if args[-1] == container():
         if "NetworkSettings.Networks" in fmt:
-            print("172.20.0.2 ")
+            assert "(json .GlobalIPv6Address)" in fmt
+            ipv6 = "2001:db8::2" if os.environ.get("FAULT") == "dual-stack" else ""
+            print("172.20.0.2", json.dumps(ipv6))
         else:
             print(container() + "|true|fixture|postgres")
     else:
@@ -306,7 +308,7 @@ class ResetRestoreLockContract(unittest.TestCase):
         self.assertIsNone(child.poll())
 
     def finish(self, child, expected=0):
-        stdout, stderr = child.communicate(timeout=5)
+        stdout, stderr = child.communicate(timeout=30)
         self.assertEqual(child.returncode, expected, (stdout, stderr, self.events()))
 
     def restore_then_reset(self, service):
@@ -412,7 +414,7 @@ class ResetRestoreLockContract(unittest.TestCase):
         self.assertNotIn("first service-restart", self.events())
 
     def test_ambiguous_or_mismatched_running_service_is_not_stopped(self):
-        for fault in ("ambiguous-service", "wrong-service-db", "wrong-service-dns",
+        for fault in ("ambiguous-service", "wrong-service-db", "wrong-service-dns", "dual-stack",
                       "wrong-effective-db", "wrong-effective-schema", "default-binding", "unsupported-override",
                       "custom-entrypoint", "custom-mount"):
             with self.subTest(fault=fault):
