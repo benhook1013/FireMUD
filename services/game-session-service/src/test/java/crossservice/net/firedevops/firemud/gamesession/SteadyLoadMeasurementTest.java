@@ -92,6 +92,7 @@ class SteadyLoadMeasurementTest {
               yield time(1001);
             }
             case 8 -> time(1001);
+            case 9 -> time(1005);
             default -> throw new AssertionError("Unexpected clock read");
           };
         };
@@ -117,6 +118,10 @@ class SteadyLoadMeasurementTest {
     assertEquals(unanswered, result.stats().unanswered());
     assertEquals(List.of(unanswered), result.waiting());
     assertEquals(TimeUnit.SECONDS.toNanos(1), result.stats().elapsed());
+    assertTrue(
+        result
+            .report()
+            .contains("reply-window=1000.00ms counter-snapshot=1001.00..1005.00ms-from-start"));
     assertFalse(result.stats().jammed());
   }
 
@@ -134,6 +139,7 @@ class SteadyLoadMeasurementTest {
                 yield time(1000);
               }
               case 6, 7 -> time(1001);
+              case 8 -> time(1005);
               default -> throw new AssertionError("Unexpected clock read");
             };
     var driver =
@@ -185,6 +191,7 @@ class SteadyLoadMeasurementTest {
             case 1, 2, 3, 4 -> time(0);
             case 5 -> time(500);
             case 6, 7 -> time(10000);
+            case 8 -> time(10005);
             default -> throw new AssertionError("Unexpected clock read");
           };
         };
@@ -282,6 +289,7 @@ class SteadyLoadMeasurementTest {
                 yield time(1001);
               }
               case 8 -> time(1001);
+              case 9 -> time(1005);
               default -> throw new AssertionError("Unexpected clock read");
             };
     var driver =
@@ -318,6 +326,7 @@ class SteadyLoadMeasurementTest {
                 yield time(1000);
               }
               case 6, 7 -> time(1001);
+              case 8 -> time(1005);
               default -> throw new AssertionError("Unexpected clock read");
             };
     var driver =
