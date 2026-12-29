@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-No complete producer/consumer, monotonic issuer/membership versions, authority-generation workflow, bounded active-session index, or hard-cutoff proof exists. Current code principally rechecks membership and a limited entitlement response at `PLAY`; outside the first walk, no authority event reaches Game Session. The default-off first-walk composition finds a changed authority through its [recheck](../microservices/game-session-service/runtime-and-data.md#served-admissions-and-their-recheck), which a notice from Account starts at once, and then ends the connected session.
+No complete producer/consumer, monotonic issuer/membership versions, authority-generation workflow, bounded active-session index, or hard-cutoff proof exists. Current code principally rechecks membership and a limited entitlement response at `PLAY`; outside the first walk, no authority event reaches Game Session. The default-off first-walk composition starts a [recheck](../microservices/game-session-service/runtime-and-data.md#served-admissions-and-their-recheck) of affected connected sessions at once when a notice from Account arrives. For this recheck, an authoritative `ENDED` answer or a lapsed confirmation ends local serving; the notice itself is not an authority decision.
 
 ## Decision Record
 
