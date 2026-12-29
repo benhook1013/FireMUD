@@ -205,15 +205,25 @@ class FirstWalkCluster:
         session = self._open_session(database)
         try:
             require(re.fullmatch(r"[A-Za-z0-9:/_-]+", lock) is not None, "Invalid lock name")
-            session.stdin.write(f"{self.administrator()}\nSET lock_timeout='{seconds}s';\n"
-                                f"SELECT pg_advisory_lock(hashtextextended('{lock}', 0));\nSELECT 'held';\n")
-            session.stdin.flush()
+            try:
+                session.stdin.write(f"{self.administrator()}\nSET lock_timeout='{seconds}s';\n"
+                                    f"SELECT pg_advisory_lock(hashtextextended('{lock}', 0));\nSELECT 'held';\n")
+                session.stdin.flush()
+            except OSError:
+                raise RuntimeError(
+                    "The database session ended before the change was finished; run the same command again"
+                ) from None
             require(_answers(session, "held", seconds + _SESSION_SECONDS),
                     "Account is still using Coordination Redis for a tenant, or the database does not answer; "
                     "run the same command again")
             yield
-            session.stdin.write("SELECT 'still held';\n")
-            session.stdin.flush()
+            try:
+                session.stdin.write("SELECT 'still held';\n")
+                session.stdin.flush()
+            except OSError:
+                raise RuntimeError(
+                    "The database session ended before the change was finished; run the same command again"
+                ) from None
             require(_answers(session, "still held", _SESSION_SECONDS),
                     "The database session ended before the change was finished; run the same command again")
         finally:
