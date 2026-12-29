@@ -48,6 +48,8 @@ final class SteadyLoad {
     var window = new MeasurementWindow(start, seconds);
     var measured = new ReplyMeasurements(window, start);
     long elapsed;
+    long countSnapshotStarted;
+    long countSnapshotFinished;
     Map<String, Long> counts;
     var workers = Executors.newVirtualThreadPerTaskExecutor();
     var replies = new ExecutorCompletionService<Reply>(workers);
@@ -99,8 +101,11 @@ final class SteadyLoad {
           sent++;
         }
         // Freeze the measurement and the driver's counts before cancelling outstanding work.
-        elapsed = window.elapsed(clock.getAsLong());
+        long snapshotStart = clock.getAsLong();
+        elapsed = window.elapsed(snapshotStart);
+        countSnapshotStarted = snapshotStart - start;
         counts = CommandScenario.delta(before, driver.counts());
+        countSnapshotFinished = clock.getAsLong() - start;
       } finally {
         shuttingDown.set(true);
         workers.shutdownNow();
@@ -125,6 +130,8 @@ final class SteadyLoad {
         looks,
         measured.views,
         window.waiting(elapsed),
+        countSnapshotStarted,
+        countSnapshotFinished,
         new CommandScenario.Result(
             jammed,
             measured.refused,
@@ -223,7 +230,13 @@ final class SteadyLoad {
   }
 
   record Result(
-      int sent, int looks, int views, List<Integer> waiting, CommandScenario.Result stats) {
+      int sent,
+      int looks,
+      int views,
+      List<Integer> waiting,
+      long countSnapshotStarted,
+      long countSnapshotFinished,
+      CommandScenario.Result stats) {
     String growth() {
       if (waiting.size() < 2) {
         return "unknown";
@@ -236,7 +249,8 @@ final class SteadyLoad {
       return String.format(
           Locale.ROOT,
           "%s sent=%d (LOOK=%d MOVE=%d) answered=%d (LOOK=%d MOVE=%d) refused=%d waiting=%d "
-              + "due-to-answer p50=%s p95=%s p99=%s moves/s=%.2f waiting-by-second=%s growing=%s%s",
+              + "due-to-answer p50=%s p95=%s p99=%s moves/s=%.2f waiting-by-second=%s growing=%s%s "
+              + "reply-window=%.2fms counter-snapshot=%.2f..%.2fms-from-start",
           stats.jammed() ? "JAMMED" : "finished",
           sent,
           looks,
@@ -252,7 +266,10 @@ final class SteadyLoad {
           (answered - views) * 1e9 / stats.elapsed(),
           waiting,
           growth(),
-          stats.workReport(false));
+          stats.workReport(false),
+          stats.elapsed() / 1e6,
+          countSnapshotStarted / 1e6,
+          countSnapshotFinished / 1e6);
     }
   }
 }
