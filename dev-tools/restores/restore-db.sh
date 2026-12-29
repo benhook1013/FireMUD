@@ -12,9 +12,7 @@ FILE=${1:?"Usage: restore-db.sh <backup-file>"}
 }
 
 if restores_compose_postgres; then
-  close_compose_postgres
-  compose_postgres pg_restore --single-transaction --clean --if-exists <"$FILE"
-  open_compose_postgres
+  restore_closed_compose_postgres pg_restore --single-transaction --clean --if-exists <"$FILE"
 else
   CONTENTS=$(mktemp)
   trap 'rm -f "$CONTENTS"' EXIT

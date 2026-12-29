@@ -25,7 +25,7 @@ public final class CommandTransitions {
 
     public boolean permits(State next) {
       return switch (this) {
-        case WAITING -> next == IN_BATCH || next == NOT_APPLIED || next == LOST_BEFORE_STAGING;
+        case WAITING -> next == IN_BATCH || next == NOT_APPLIED;
         case IN_BATCH -> next == APPLIED || next == REFUSED || next == NEVER;
         default -> false;
       };
@@ -55,7 +55,7 @@ public final class CommandTransitions {
     ASK_HOLDER,
     WAIT,
     DROP,
-    LOST
+    CANCEL_GENERATION
   }
 
   private static final Duration HOLDER_TIMEOUT = Duration.ofSeconds(50);
@@ -77,11 +77,12 @@ public final class CommandTransitions {
       case NO_REPLY -> elapsed.compareTo(HOLDER_TIMEOUT) >= 0 ? Disposition.DROP : Disposition.WAIT;
       case GONE -> Disposition.DROP;
       case SERVED, REPLACED -> Disposition.KEEP;
-      case CRASHED -> Disposition.LOST;
+      case CRASHED -> Disposition.CANCEL_GENERATION;
     };
   }
 
-  public static boolean lostWithServer(
+  /** Scope a proven restart to the original holder. Callers still verify the locked command. */
+  public static boolean cancelledByRestart(
       State state, long savedGeneration, long lostGeneration, boolean transferred) {
     return state == State.WAITING && savedGeneration == lostGeneration && !transferred;
   }
@@ -156,11 +157,16 @@ public final class CommandTransitions {
     }
   }
 
-  public static State onEpochChange(State current) {
+  /** The caller must reconcile the old epoch and prove this player command was never claimed. */
+  public static State onEpochChange(State current, boolean provenUnclaimedPlayer) {
     return switch (current) {
       case IN_BATCH ->
           throw new IllegalStateException("Finish the open batch before changing epoch");
-      case WAITING -> State.LOST_BEFORE_STAGING;
+      case WAITING -> {
+        if (!provenUnclaimedPlayer)
+          throw new IllegalStateException("Unresolved command blocks epoch change");
+        yield State.NOT_APPLIED;
+      }
       default -> current;
     };
   }

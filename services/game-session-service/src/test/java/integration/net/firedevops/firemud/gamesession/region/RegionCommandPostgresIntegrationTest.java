@@ -307,6 +307,104 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
+  void statusKeepsTheBoundResultWhenTheDatabaseClockMovesBack() {
+    // Admit with a wider allowance, then read with the normal one to simulate clock rollback.
+    var earlier =
+        new PostgresRegionCommands(
+            db, "commands", () -> List.of(target(OWNER)), Duration.ofMinutes(10));
+    long future = System.currentTimeMillis() + Duration.ofMinutes(5).toMillis();
+    var c = player(OWNER, 1).toBuilder().setCommandId(id(future)).build();
+    var input = step(c);
+    var refused = new RegionIntake.Status(Optional.empty(), "REFUSED_ID");
+    assertThat(store.status(input)).isEqualTo(refused);
+    var saved = earlier.save(List.of(input)).getFirst().orElseThrow();
+    assertThat(saved.decision()).isEqualTo(Admission.ACCEPT);
+    assertThat(store.status(input).stored().orElseThrow().state()).isEqualTo(State.WAITING);
+    var batch = seal(pick(OWNER, 0), false);
+    assertThat(store.status(input).stored().orElseThrow().state()).isEqualTo(State.IN_BATCH);
+    var result = store.finish(OWNER, batch, answers(batch)).getFirst();
+    assertThat(result.state()).isEqualTo(State.APPLIED);
+    var expected = earlier.status(input).stored().orElseThrow();
+    assertThat(expected.state()).isEqualTo(State.APPLIED);
+    assertThat(expected.version()).isEqualTo(result.appliedVersion());
+    assertThat(store.status(input).stored()).contains(expected);
+    assertThat(save(c).stored()).contains(expected);
+
+    var east = RegionIntake.normalize("EAST");
+    var other = REGION.toBuilder().setGameInstanceId(uuid()).build();
+    for (var invalid :
+        List.of(
+            c.toBuilder()
+                .setExpectedOwner(OWNER.toBuilder().setRegion(other))
+                .setPlayer(c.getPlayer().toBuilder().setGameInstanceId(other.getGameInstanceId()))
+                .build(),
+            c.toBuilder().setPlayer(c.getPlayer().toBuilder().setAccountId(uuid())).build(),
+            c.toBuilder().setPlayer(c.getPlayer().toBuilder().setCharacterId(uuid())).build(),
+            c.toBuilder().setNormalizedRequest(east).build(),
+            c.toBuilder()
+                .setNormalizedRequest(east)
+                .setContentFingerprint(CommandIntake.fingerprint(east))
+                .build(),
+            c.toBuilder().setCommandId(id(future)).build(),
+            c.toBuilder().setCommandId(uuid()).build())) {
+      assertThat(store.status(step(invalid))).isEqualTo(refused);
+    }
+    assertThat(store.status(input).stored()).contains(expected);
+    assertThat(scalar("select count(*) from gs_command_history")).isOne();
+  }
+
+  @ParameterizedTest
+  @CsvSource({"1000,2000,0,4", "2000,1000,0,8", "1001,0,0,5", "0,1000,0,1", "1000,2000,9,9"})
+  void successfulPlanPacesStepsOnBothSidesOfFinish(
+      long plannedDelay, long incomingDelay, long due, int expected) {
+    var before = player(OWNER, 2);
+    var after = player(OWNER, 2);
+    save(before);
+    save(after);
+    var picked = pick(OWNER, 0);
+    var planned = plan(picked, false).toBuilder();
+    for (var move : planned.getPlansBuilderList()) move.setStepDelayMs(plannedDelay);
+    var batch = store.seal(picked, planned.build()).orElseThrow();
+    var queued = new Input(next(before, 2), Kind.STEP, null, 0, 1, due, incomingDelay);
+    var later = new Input(next(after, 2), Kind.STEP, null, 0, 1, due, incomingDelay);
+    assertThat(store.save(List.of(queued)).getFirst().orElseThrow().decision())
+        .isEqualTo(Admission.ACCEPT);
+    store.finish(OWNER, batch, answers(batch));
+    store = connect();
+    assertThat(store.save(List.of(later)).getFirst().orElseThrow().decision())
+        .isEqualTo(Admission.ACCEPT);
+    for (var command : List.of(queued, later))
+      assertThat(store.status(command).stored().orElseThrow().firstTick()).isEqualTo(expected);
+    for (int tick = 1; tick < expected; tick++)
+      assertThat(pick(OWNER, tick).getMovesList()).isEmpty();
+    assertThat(pick(OWNER, expected).getMovesCount()).isEqualTo(2);
+  }
+
+  @Test
+  void actorPaceSurvivesAnEmptyQueueTransferAndFailedStep() {
+    var c = player(OWNER, 1);
+    save(c);
+    var batch = seal(pick(OWNER, 0), false);
+    store.finish(OWNER, batch, answers(batch));
+    store.closeForTransfer(OWNER, address(c));
+    var successor =
+        next(c, 1).toBuilder()
+            .setBindingGeneration("2")
+            .setFrontEndGeneration(2)
+            .setPlayer(c.getPlayer().toBuilder().setSessionId(uuid()))
+            .build();
+    open(successor, 1);
+    var step = Input.move(successor, 0);
+    store.save(List.of(step));
+    assertThat(store.status(step).stored().orElseThrow().firstTick()).isEqualTo(4);
+    for (int tick = 1; tick < 4; tick++) assertThat(pick(OWNER, tick).getMovesList()).isEmpty();
+    var refused = seal(pick(OWNER, 4), true);
+    store.finish(OWNER, refused, Optional.empty());
+    assertThat(scalar("select last_step_tick from gs_command_actor")).isZero();
+    assertThat(scalar("select next_step_tick from gs_command_actor")).isEqualTo(4);
+  }
+
+  @Test
   void slotRacesAndLostRepliesCannotOverbookOrLeakResults() throws Exception {
     var c = player(OWNER, 1);
     var second = next(c, 2);
@@ -848,11 +946,7 @@ class RegionCommandPostgresIntegrationTest {
     }
   }
 
-  @Test
-  void eligibleServiceWorkIsNeitherAMoveNorIdleAndNeverConsumesPlayerCapacity() {
-    var c = player(OWNER, 1);
-    var other = OWNER.toBuilder().setRegion(REGION.toBuilder().setRegionId(uuid())).build();
-    activate(other);
+  private static void saveServiceCommand() {
     db.execute(
         """
         insert into gs_region_command(tenant_id,game_instance_id,region_id,region_epoch,namespace_id,actor_id,
@@ -863,6 +957,25 @@ class RegionCommandPostgresIntegrationTest {
              uuidv7(),1,1,0,0,now(),0,1,false,false,'SHARED',sha256('timer'),'timer',
              'automation-scripting-service','EFFECT','WAITING' from gs_command_actor
         """);
+  }
+
+  @Test
+  void serviceWorkKeepsTheWholeResetFencedIncludingPlayerRows() {
+    var c = player(OWNER, 1);
+    save(c);
+    saveServiceCommand();
+    assertResetBlocked();
+    assertThat(scalar("select count(*) from gs_region_command where state='WAITING'")).isEqualTo(2);
+    assertThat(scalar("select places_used from gs_command_session")).isOne();
+    assertThat(scalar("select broken_path from gs_command_actor")).isZero();
+  }
+
+  @Test
+  void eligibleServiceWorkIsNeitherAMoveNorIdleAndNeverConsumesPlayerCapacity() {
+    var c = player(OWNER, 1);
+    var other = OWNER.toBuilder().setRegion(REGION.toBuilder().setRegionId(uuid())).build();
+    activate(other);
+    saveServiceCommand();
     assertThat(store.pickOrAdvance(List.of(turn(OWNER, 0), turn(other, 0)), BUDGET))
         .containsOnlyKeys(turn(other, 0));
     assertThat(
@@ -1147,19 +1260,242 @@ class RegionCommandPostgresIntegrationTest {
     assertThatThrownBy(() -> store.install(target, next, "b".repeat(64)))
         .isInstanceOf(IllegalStateException.class);
     store.finish(OWNER, batch, answers(batch));
-    save(next(c, 2));
+    var waiting = next(c, 2);
+    assertThat(save(waiting).decision()).isEqualTo(Admission.ACCEPT);
     var installed = store.install(target, next, "b".repeat(64));
+    assertThat(connect().install(target, next, "b".repeat(64))).isEqualTo(installed);
     assertThat(installed.lastTick()).isEqualTo(-1);
     assertThat(store.active(next, "b".repeat(64), "commands")).isFalse();
     assertThat(store.activate(next, Map.of())).isTrue();
     assertThat(store.status(step(next(c, 3))).stored()).isEmpty();
     assertThat(scalar("select count(*) from gs_command_history where state='LOST_BEFORE_STAGING'"))
-        .isOne();
+        .isZero();
+    assertCancelled(waiting, "EPOCH_CHANGED", 1);
+    assertThat(scalar("select count(*) from gs_command_history where region_epoch=1")).isEqualTo(2);
+    assertThat(scalar("select count(*) from gs_command_history where state='APPLIED'")).isOne();
+    assertThat(scalar("select count(*) from gs_region_command")).isZero();
     assertThat(scalar("select last_actor_order from gs_command_actor where last_step_tick is null"))
         .isEqualTo(2);
-    assertThat(save(next(c, 3).toBuilder().setExpectedOwner(next).build()).decision())
-        .isEqualTo(Admission.ACCEPT);
-    assertThat(pick(next, 0).getMovesCount()).isOne();
+    assertThat(save(waiting.toBuilder().setExpectedOwner(next).build()).stored())
+        .isEqualTo(store.status(step(waiting)).stored());
+    var stale = next(c, 3).toBuilder().setExpectedOwner(next).build();
+    assertThat(save(stale).decision()).isEqualTo(Admission.EARLIER_STEP_FAILED);
+    var fresh = next(stale, 4).toBuilder().setPathNumber(2).build();
+    assertThat(save(fresh).decision()).isEqualTo(Admission.ACCEPT);
+    assertThat(pick(next, 0).getMovesList())
+        .extracting(PickedMove::getCommandId)
+        .containsExactly(fresh.getCommandId());
+  }
+
+  private void assertCancelled(ForwardedCommand c, String reason, long path) {
+    var outcome = store.status(step(c)).stored().orElseThrow();
+    assertThat(outcome.state()).isEqualTo(State.NOT_APPLIED);
+    assertThat(outcome.reason()).isEqualTo(reason);
+    assertThat(outcome.version()).isEmpty();
+    assertThat(scalar("select places_used from gs_command_session")).isZero();
+    assertThat(scalar("select broken_path from gs_command_actor")).isEqualTo((int) path);
+    var results =
+        store.pending(20).stream()
+            .flatMap(n -> n.results().stream())
+            .filter(result -> result.commandId().equals(c.getCommandId()))
+            .toList();
+    assertThat(results).hasSize(1);
+    var notice = results.getFirst();
+    assertThat(notice.address()).contains(address(c));
+    assertThat(notice.state()).isEqualTo(State.NOT_APPLIED);
+    assertThat(notice.reason()).isEqualTo(reason);
+    assertThat(notice.brokenPath()).contains(path);
+  }
+
+  @Test
+  void sealWinningAgainstResetMustFinishInTheOriginalEpoch() throws Exception {
+    var c = player(OWNER, 1);
+    save(c);
+    var picked = pick(OWNER, 0);
+    var next = NEXT.toBuilder().setRegionEpoch(2).build();
+    var target = new Target(REGION, 2, Optional.of(OWNER), 250);
+    try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+      var held =
+          hold(workers, tx -> RegionBatch.seal(tx, picked, plan(picked, false)).orElseThrow());
+      var reset = awaitLockWait(workers.submit(() -> store.install(target, next, NEXT_TOKEN)));
+      var batch = held.commit();
+      assertThatThrownBy(() -> reset.get(10, TimeUnit.SECONDS))
+          .hasCauseInstanceOf(IllegalStateException.class);
+      assertThat(store.active(OWNER, TOKEN, "commands")).isTrue();
+      assertThat(store.status(step(c)).stored().orElseThrow().state()).isEqualTo(State.IN_BATCH);
+      assertThat(store.pending(1)).isEmpty();
+      store.finish(OWNER, batch, answers(batch));
+      assertThat(store.install(target, next, NEXT_TOKEN).lastTick()).isEqualTo(-1);
+      assertThat(store.activate(next, Map.of())).isTrue();
+      assertThat(store.status(step(c)).stored().orElseThrow().state()).isEqualTo(State.APPLIED);
+      assertThat(scalar("select count(*) from gs_command_history")).isOne();
+      assertThat(scalar("select broken_path from gs_command_actor")).isZero();
+    }
+  }
+
+  @Test
+  void resetClosingIntakeBeforeSealWinsOnce() throws Exception {
+    var c = player(OWNER, 1);
+    save(c);
+    var picked = pick(OWNER, 0);
+    var next = NEXT.toBuilder().setRegionEpoch(2).build();
+    var target = new Target(REGION, 2, Optional.of(OWNER), 250);
+    try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+      // Existing intake keeps the installation waiting after the CLOSING commit.
+      var intake = hold(workers, tx -> admit(tx, step(c)));
+      var reset = awaitLockWait(workers.submit(() -> store.install(target, next, NEXT_TOKEN)));
+      assertThat(regionState()).isEqualTo("CLOSING");
+      var seal = workers.submit(() -> store.seal(picked, plan(picked, false)));
+      intake.commit();
+      assertThat(reset.get(10, TimeUnit.SECONDS).lastTick()).isEqualTo(-1);
+      assertThatThrownBy(() -> seal.get(10, TimeUnit.SECONDS))
+          .hasCauseInstanceOf(IllegalStateException.class);
+      assertThat(scalar("select count(*) from gs_command_batch")).isZero();
+      assertCancelled(c, "EPOCH_CHANGED", 1);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "update gs_region_command set region_epoch=3",
+        "update gs_command_session set front_end_generation=2",
+        "update gs_command_actor set open_binding_generation=null",
+        "delete from gs_command_session",
+        "update gs_command_cutoff set restore_pending=true"
+      })
+  void inconclusiveWaitingWorkKeepsThePriorEpochFenced(String change) {
+    var c = player(OWNER, 1);
+    save(c);
+    db.execute(change);
+    assertResetBlocked();
+    assertThat(store.status(step(c)).stored().orElseThrow().state()).isEqualTo(State.WAITING);
+    assertThat(scalar("select broken_path from gs_command_actor")).isZero();
+  }
+
+  @Test
+  void anAbsentBatchPointerDoesNotProveSettlement() {
+    var c = player(OWNER, 2);
+    save(c);
+    seal(pick(OWNER, 0), false);
+    save(next(c, 2));
+    db.execute("update gs_command_region set open_batch_id=null");
+    assertResetBlocked();
+    assertThat(scalar("select count(*) from gs_region_command")).isEqualTo(2);
+    assertThat(scalar("select places_used from gs_command_session")).isEqualTo(2);
+  }
+
+  private void assertResetBlocked() {
+    var next = NEXT.toBuilder().setRegionEpoch(2).build();
+    var target = new Target(REGION, 2, Optional.of(OWNER), 250);
+    assertThatThrownBy(() -> store.install(target, next, NEXT_TOKEN))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(regionState()).isEqualTo("CLOSING");
+    assertThat(scalar("select region_epoch from gs_command_region")).isOne();
+    assertThat(scalar("select count(*) from gs_command_history")).isZero();
+    assertThat(store.pending(1)).isEmpty();
+  }
+
+  @Test
+  void servedHolderKeepsItsOriginalCommandAndFinishesOnce() {
+    var c = player(OWNER, 1);
+    save(c);
+    store.install(TAKEOVER, NEXT, NEXT_TOKEN);
+    var holder = store.waiting(NEXT).getFirst();
+    var keep =
+        CommandTransitions.waitingAfterHandoff(
+            holder.holder(),
+            Optional.of(holder.holder()),
+            HolderEvidence.SERVED,
+            Duration.ofSeconds(51));
+    assertThat(store.activate(NEXT, Map.of(holder, keep))).isTrue();
+    assertThat(store.status(step(c)).stored().orElseThrow().state()).isEqualTo(State.WAITING);
+    assertThat(scalar("select places_used from gs_command_session")).isOne();
+    assertThat(store.pending(1)).isEmpty();
+    var batch = seal(pick(NEXT, 0), false);
+    assertThat(batch.plans().getFirst().getMove().getCommandId()).isEqualTo(c.getCommandId());
+    var outcome = store.finish(NEXT, batch, answers(batch));
+    assertThat(connect().finish(NEXT, batch, answers(batch))).isEqualTo(outcome);
+    assertThat(store.status(step(c)).stored().orElseThrow().state()).isEqualTo(State.APPLIED);
+    assertThat(scalar("select count(*) from gs_command_history")).isOne();
+    assertThat(scalar("select places_used from gs_command_session")).isZero();
+    assertThat(store.pending(2)).hasSize(1);
+    assertThat(pick(NEXT, 1).getMovesList()).isEmpty();
+  }
+
+  @ParameterizedTest
+  @CsvSource({"GONE,HOLDER_GONE", "CRASHED,FRONT_END_LOST"})
+  void holderCancellationBreaksEachStepOnceBeforeOpening(HolderEvidence evidence, String reason) {
+    var c = player(OWNER, 2);
+    var second = next(c, 2).toBuilder().setPathNumber(3).build();
+    save(c);
+    save(second);
+    store.install(TAKEOVER, NEXT, NEXT_TOKEN);
+    var holder = store.waiting(NEXT).getFirst();
+    var choices =
+        Map.of(
+            holder,
+            CommandTransitions.waitingAfterHandoff(
+                holder.holder(), Optional.of(holder.holder()), evidence, Duration.ZERO));
+    assertThatThrownBy(() -> store.activate(OWNER, choices))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(store.activate(NEXT, choices)).isTrue();
+    assertThat(connect().activate(NEXT, choices)).isTrue();
+    assertThat(scalar("select count(*) from gs_command_history where state='NOT_APPLIED'"))
+        .isEqualTo(2);
+    assertCancelled(second, reason, 3);
+    assertThat(store.status(step(c)).stored().orElseThrow().reason()).isEqualTo(reason);
+    assertThat(open(c.toBuilder().setExpectedOwner(NEXT).build(), 2).path()).isEqualTo(4);
+    assertThat(save(next(second, 3).toBuilder().setExpectedOwner(NEXT).build()).decision())
+        .isEqualTo(Admission.EARLIER_STEP_FAILED);
+  }
+
+  @Test
+  void crashEvidenceCannotCancelWorkCarriedByATransfer() {
+    var c = player(OWNER, 1);
+    save(c);
+    store.closeForTransfer(OWNER, address(c));
+    var moved =
+        c.toBuilder()
+            .setBindingGeneration("2")
+            .setPlayer(c.getPlayer().toBuilder().setSessionId(uuid()))
+            .build();
+    open(moved, 1);
+    store.install(TAKEOVER, NEXT, NEXT_TOKEN);
+    assertThat(store.activate(NEXT, Map.of(address(c), Disposition.CANCEL_GENERATION))).isFalse();
+    assertThat(regionState()).isEqualTo("SETTLING");
+    assertThat(store.activate(NEXT, Map.of(address(moved), Disposition.CANCEL_GENERATION)))
+        .isTrue();
+    assertThat(store.pending(1)).isEmpty();
+    assertThat(scalar("select broken_path from gs_command_actor")).isZero();
+    assertThat(scalar("select places_used from gs_command_session")).isOne();
+    var pick = pick(NEXT, 0);
+    assertThat(pick.getMoves(0).getCommandId()).isEqualTo(c.getCommandId());
+    assertThat(pick.getMoves(0).getBindingGeneration()).isEqualTo(c.getBindingGeneration());
+  }
+
+  @Test
+  void failedNoticeRollsBackCancellationPathAndActivationTogether() {
+    var c = player(OWNER, 1);
+    save(c);
+    store.install(TAKEOVER, NEXT, NEXT_TOKEN);
+    var choices = Map.of(address(c), Disposition.CANCEL_GENERATION);
+    db.execute("alter table gs_tick_notice add constraint reject_notice check (false)");
+    try {
+      assertThatThrownBy(() -> store.activate(NEXT, choices))
+          .isInstanceOfSatisfying(
+              DataAccessException.class, e -> assertThat(e.sqlState()).isEqualTo("23514"));
+    } finally {
+      db.execute("alter table gs_tick_notice drop constraint reject_notice");
+    }
+    assertThat(regionState()).isEqualTo("SETTLING");
+    assertThat(scalar("select count(*) from gs_command_history")).isZero();
+    assertThat(scalar("select count(*) from gs_tick_notice")).isZero();
+    assertThat(scalar("select broken_path from gs_command_actor")).isZero();
+    assertThat(scalar("select places_used from gs_command_session")).isOne();
+    assertThat(store.status(step(c)).stored().orElseThrow().state()).isEqualTo(State.WAITING);
+    assertThat(connect().activate(NEXT, choices)).isTrue();
+    assertCancelled(c, "FRONT_END_LOST", 1);
   }
 
   /** Work that has run but not committed, so it still holds its locks. */
@@ -1204,6 +1540,11 @@ class RegionCommandPostgresIntegrationTest {
                   tx.execute("set local statement_timeout='10s'");
                   return work.apply(tx);
                 }));
+    return awaitLockWait(result);
+  }
+
+  /** Observes an already-started worker's lock wait before the holding transaction commits. */
+  private static <T> Future<T> awaitLockWait(Future<T> result) throws Exception {
     for (int attempt = 0; attempt < 500; attempt++) {
       if (db.fetchSingle("select count(*) from pg_stat_activity where wait_event_type='Lock'")
               .get(0, Integer.class)
@@ -1531,7 +1872,7 @@ class RegionCommandPostgresIntegrationTest {
                 OWNER, player.getPlayableStateNamespaceId(), player.getCharacterId(), 2);
             return true;
           });
-      Thread.sleep(100);
+      awaitLockWait(broken);
       assertThat(broken.isDone()).isFalse();
       later.commit();
       assertThat(broken.get(10, TimeUnit.SECONDS)).isTrue();
