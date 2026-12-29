@@ -196,7 +196,7 @@ Game Session configures two windows, initially two hours each. Admission uses th
 
 ### LOOK and contract checks
 
-Only the original holder receives a successful move's notice. While an inherited step blocks LOOK, the successor rechecks within the original two seconds even if the player types nothing else. Save and finish notifications and timed checks share a limit of six Game Session snapshots, leaving four reads for World and Entity including a room correction.
+Only the original holder receives a successful move's notice. While an inherited step blocks LOOK, the successor rechecks within the original two seconds even if the player types nothing else. Save and finish notifications and timed checks share a limit of six Game Session snapshots, leaving four reads for World and Entity including a room correction. The last inherited check still runs when the successor has an unanswered, paced step. Each SQL statement uses at most the remaining LOOK time. Expiry settles the request once, even during a blocked read. A late correction cannot overwrite a newer move, even one back to the original room.
 
 The connection holder tracks preceding unanswered steps, including unsaved input. LOOK rechecks after each save and finish. Wait only for unsaved, sealed or next-tick-due steps. At timeout report a step under way without showing an old room. In one read obtain the common scope, epoch, room and finished tick, each service's last work tick and coverage of the intervening idle span. Game Logic reads World and Entity in parallel. Each proves its own work through that span and the common floor with an independent component version. A room correction permits one retry of both reads without lowering the floor.
 

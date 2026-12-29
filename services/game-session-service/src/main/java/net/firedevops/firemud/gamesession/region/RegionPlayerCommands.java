@@ -93,6 +93,7 @@ public final class RegionPlayerCommands {
   private long path;
   private long room;
   private long roomVersion;
+  private long roomRevision;
   private boolean saving;
 
   @SuppressFBWarnings(
@@ -400,6 +401,7 @@ public final class RegionPlayerCommands {
           if (version > roomVersion) {
             roomVersion = version;
             room = destination;
+            roomRevision++;
           }
         } else if (result.state() == State.WAITING || result.state() == State.IN_BATCH)
           return false;
@@ -427,7 +429,7 @@ public final class RegionPlayerCommands {
     private final RegionPlayerLook.Target target;
     // Reserve two reads apiece for World and Entity in case World corrects the room.
     private int remainingChecks = 6;
-    private boolean running;
+    private Thread running;
     private boolean dirty;
 
     Read(Answer reply, String locale, long epoch, long lastStep) {
@@ -445,8 +447,14 @@ public final class RegionPlayerCommands {
 
     void expire() {
       synchronized (inputLock) {
-        if (reads.contains(this)) wake();
+        if (!reads.remove(this)) return;
+        if (running != null) running.interrupt();
       }
+      Thread.startVirtualThread(() -> {
+        if (served()) {
+          reply.write(failure("STEP_UNDER_WAY", "Your step is still under way."));
+        }
+      });
     }
 
     // An inherited step's success is sent only to its original holder. Spread the remaining
@@ -459,7 +467,7 @@ public final class RegionPlayerCommands {
           () -> {
             synchronized (inputLock) {
               // A save or notice may already have woken this read.
-              if (!running && remainingChecks == budget && reads.contains(this)) wake();
+              if (running == null && remainingChecks == budget && reads.contains(this)) wake(true);
             }
           },
           delay,
@@ -467,60 +475,70 @@ public final class RegionPlayerCommands {
     }
 
     void wake() {
-      if (running) {
+      wake(false);
+    }
+
+    private void wake(boolean inherited) {
+      if (running != null) {
         dirty = true;
         return;
       }
       // A long run of steps can finish on consecutive ticks. Keep the last snapshot for
       // the end of that run. A step typed after LOOK never counts towards this wait.
-      if (!deadline.isExpired() && remainingChecks <= 1) {
+      // An inherited finish can leave our own step unanswered but paced beyond the next tick.
+      if (deadline.isExpired() || remainingChecks == 0) return;
+      if (!inherited && remainingChecks == 1) {
         var first = unanswered.firstEntry();
-        if (remainingChecks == 0
-            || (first != null
-                && first.getValue().command().getSessionSequence() <= target.lastStepSequence()))
-          return;
+        if (first != null
+            && first.getValue().command().getSessionSequence() <= target.lastStepSequence()) return;
       }
-      running = true;
-      Thread.startVirtualThread(this);
+      running = Thread.ofVirtual().unstarted(this);
+      running.start();
     }
 
     @Override
     public void run() {
       long hint;
+      long revision;
       synchronized (inputLock) {
-        if (stopped) return;
+        if (!reads.contains(this)) return;
+        revision = roomRevision;
         dirty = false;
         hint = room;
       }
-      TextCommandInterpretationResult response;
+      RegionPlayerLook.Outcome result;
       try {
-        var result =
-            remainingChecks == 0
-                ? RegionPlayerLook.Pending.STEP_UNDER_WAY
-                : look.attempt(target, hint, locale, deadline, RegionPlayerCommands.this::served);
-        synchronized (inputLock) {
-          if (result == RegionPlayerLook.Pending.WAIT
-              || result == RegionPlayerLook.Pending.WAIT_INHERITED) {
-            remainingChecks--;
-            running = false;
-            if (dirty) wake();
-            else if (result == RegionPlayerLook.Pending.WAIT_INHERITED) recheckInherited();
-            return;
-          }
-          if (result == RegionPlayerLook.Pending.STOPPED) {
-            reads.remove(this);
-            return;
-          }
-          if (result instanceof RegionPlayerLook.View view) {
-            if (hint == room) room = view.room();
-            response = success(view.output());
-          } else response = failure("STEP_UNDER_WAY", "Your step is still under way.");
-        }
+        result = look.attempt(target, hint, locale, deadline, RegionPlayerCommands.this::served);
       } catch (RuntimeException failure) {
-        response = failure("LOOK_UNAVAILABLE", "You can't look around right now.");
+        synchronized (inputLock) {
+          if (!reads.remove(this)) return;
+        }
+        if (served()) reply.write(failure("LOOK_UNAVAILABLE", "You can't look around right now."));
+        return;
       }
+      TextCommandInterpretationResult response;
       synchronized (inputLock) {
+        if (!reads.contains(this)) return;
+        if (result == RegionPlayerLook.Pending.WAIT
+            || result == RegionPlayerLook.Pending.WAIT_INHERITED) {
+          remainingChecks--;
+          running = null;
+          boolean inherited = result == RegionPlayerLook.Pending.WAIT_INHERITED;
+          if (dirty) wake(inherited);
+          else if (inherited) recheckInherited();
+          return;
+        }
         reads.remove(this);
+        if (result == RegionPlayerLook.Pending.STOPPED) return;
+        if (!deadline.isExpired()
+            && result instanceof RegionPlayerLook.View view
+            && (revision == roomRevision || room == view.room())) {
+          if (room != view.room()) {
+            room = view.room();
+            roomRevision++;
+          }
+          response = success(view.output());
+        } else response = failure("STEP_UNDER_WAY", "Your step is still under way.");
       }
       if (served()) reply.write(response);
     }
