@@ -114,12 +114,13 @@ if [[ -n "${FAKE_REMOTE_TRACE:-}" && -z "${FAKE_INSIDE_COMPOSE:-}" && " $* " == 
   echo psql >>"$FAKE_REMOTE_TRACE"
 fi
 case "$*" in
-  *"SELECT 1"*|*" SET listen_addresses"*|*"RESET listen_addresses"*|*current_setting*)
+  *"SELECT 1"*|*pg_file_settings*|*" SET listen_addresses"*|*"RESET listen_addresses"*|*current_setting*)
     # Control queries must not use the explicit restore target.
     [[ " $* " == *" -d postgres "* ]] || exit 2 ;;
 esac
 case "$*" in
   *"SELECT 1"*) ;;
+  *pg_file_settings*) echo 0 ;;
   *" SET listen_addresses"*)
     echo close >>"$FAKE_CHANGES"
     [[ "$FAKE_FAULT" != "close" ]] || exit 1 ;;
