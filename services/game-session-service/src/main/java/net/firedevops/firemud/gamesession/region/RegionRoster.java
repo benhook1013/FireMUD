@@ -119,15 +119,18 @@ public final class RegionRoster {
   /** PLAY and a definite wrong-owner response are the only times a connection reads its route. */
   public Optional<RegionOwner> owner(CommandRegion region, long epoch) {
     var row =
-        db.fetchOne(
-            "select * from gs_command_region where "
-                + CommandSql.REGION
-                + " and region_epoch=? and owner_server=? and state='ACTIVE'",
-            region.getTenantId(),
-            region.getGameInstanceId(),
-            region.getRegionId(),
-            epoch,
-            server);
+        CommandSql.transaction(
+            db,
+            tx ->
+                tx.fetchOne(
+                    "select * from gs_command_region where "
+                        + CommandSql.REGION
+                        + " and region_epoch=? and owner_server=? and state='ACTIVE'",
+                    region.getTenantId(),
+                    region.getGameInstanceId(),
+                    region.getRegionId(),
+                    epoch,
+                    server));
     return Optional.ofNullable(row).map(CommandSql::owner);
   }
 

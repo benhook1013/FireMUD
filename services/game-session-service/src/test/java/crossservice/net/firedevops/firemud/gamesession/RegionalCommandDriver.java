@@ -62,6 +62,7 @@ final class RegionalCommandDriver implements CommandDriver {
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
   private final ArrayDeque<AutoCloseable> cleanup = new ArrayDeque<>();
   private final List<RegionPlayerCommands> players = new ArrayList<>();
+  private final List<ReplyWriter> replyWriters = new ArrayList<>();
   private final LongAdder submitted = new LongAdder();
   private final LongAdder answers = new LongAdder();
   private final LongAdder applied = new LongAdder();
@@ -72,6 +73,30 @@ final class RegionalCommandDriver implements CommandDriver {
   private DSLContext db;
   private DSLContext world;
   private Restart restart;
+
+  private static final class ReplyWriter {
+    private final ArrayDeque<Runnable> pending = new ArrayDeque<>();
+
+    synchronized void enqueue(Runnable reply) {
+      pending.addLast(reply);
+      if (pending.size() == 1) startNext();
+    }
+
+    private void startNext() {
+      Runnable reply = pending.getFirst();
+      Thread.startVirtualThread(
+          () -> {
+            try {
+              reply.run();
+            } finally {
+              synchronized (this) {
+                pending.removeFirst();
+                if (!pending.isEmpty()) startNext();
+              }
+            }
+          });
+    }
+  }
 
   @FunctionalInterface
   private interface Restart {
@@ -231,6 +256,7 @@ final class RegionalCommandDriver implements CommandDriver {
               () -> scope.owner(region, 1).orElseThrow());
       events.open(player);
       players.add(player);
+      replyWriters.add(new ReplyWriter());
     }
     // Establish channels outside the measured interval and finish one round trip.
     assertTrue(send(0, Command.LOOK));
@@ -284,18 +310,19 @@ final class RegionalCommandDriver implements CommandDriver {
     // The writer must drain even after the load generator stops waiting at cutoff.
     RegionPlayerCommands.QueuedAnswer writer =
         prepare -> {
-          Thread.startVirtualThread(() -> {
-            var reply = prepare.get().atWrite();
-            boolean success = reply.commandResult().accepted();
-            if (!success) refused.increment();
-            else if (step) {
-              applied.increment();
-              if (reply.outputs().getLast().payload() instanceof LookViewOutput)
-                destinations.increment();
-            }
-            answers.increment();
-            response.complete(success);
-          });
+          replyWriters.get(player).enqueue(
+              () -> {
+                var reply = prepare.get().atWrite();
+                boolean success = reply.commandResult().accepted();
+                if (!success) refused.increment();
+                else if (step) {
+                  applied.increment();
+                  if (reply.outputs().getLast().payload() instanceof LookViewOutput)
+                    destinations.increment();
+                }
+                answers.increment();
+                response.complete(success);
+              });
           return true;
         };
     if (!players.get(player).receive(input, writer))
