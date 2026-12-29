@@ -301,7 +301,7 @@ public final class PostgresRegionCommands
       require(batch.get("finished_at") != null && batch.get("world_manifest") == null);
       if (number(batch, "region_epoch") == number(row, "region_epoch")) {
         require(
-            batch.get("batch_id").equals(row.get("last_finished_batch_id"))
+            text(batch, "batch_id").equals(text(row, "last_finished_batch_id"))
                 && number(batch, "tick_id") == number(row, "last_batch_tick"));
         return;
       }
@@ -326,7 +326,7 @@ public final class PostgresRegionCommands
         && number(h, "region_epoch") == epoch
         && h.get("end_reason") == null
         && text(h, "binding_generation").equals(text(h, "open_binding_generation"))
-        && h.get("subject_id").equals(c.get("subject_id"))
+        && text(h, "subject_id").equals(text(c, "subject_id"))
         && number(c, "actor_order") <= number(h, "last_actor_order")
         && number(c, "path_number") <= number(h, "last_path")
         && (address(c).equals(address(h))
