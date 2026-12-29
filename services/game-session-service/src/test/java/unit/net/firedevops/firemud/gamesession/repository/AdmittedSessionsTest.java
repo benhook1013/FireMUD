@@ -184,6 +184,46 @@ final class AdmittedSessionsTest {
   }
 
   @Test
+  void establishedStreamCompletionGroupsChecksWithoutRestartingOnFailedReconnects() {
+    var players = new ArrayList<Player>();
+    for (int i = 0; i < 20; i++) players.add(new Player());
+    sessions.recheck();
+    asked.clear();
+    var original = until(players.getFirst());
+    assertThat(sessions.recheckAfterStreamStop(false)).isTrue();
+    sessions.recheck();
+    assertThat(asked).isEmpty();
+    assertThat(sessions.recheckAfterStreamStop(true)).isTrue();
+    assertThat(until(players.getFirst())).isEqualTo(original);
+    pass(Duration.ofSeconds(1));
+    sessions.recheck();
+    assertThat(asked).hasSize(1);
+    assertThat(asked.getFirst()).hasSize(2);
+    for (int group = 1; group < 10; group++) {
+      assertThat(sessions.recheckAfterStreamStop(false)).isTrue();
+      pass(Duration.ofMillis(250));
+      sessions.recheck();
+    }
+    assertThat(asked).hasSize(10).allSatisfy(batch -> assertThat(batch).hasSize(2));
+    assertThat(asked.stream().flatMap(List::stream)).hasSize(20).doesNotHaveDuplicates();
+  }
+
+  @Test
+  void observedConfirmationExpiryRemainsTerminalThroughOrdinarySweep() throws Exception {
+    var player = new Player();
+    sessions.recheck();
+    pass(AdmittedSessions.UNCONFIRMED_LIMIT);
+    assertThat(sessions.current(player.session)).isEqualTo(new Ended(EndReason.UNCONFIRMED));
+    assertThat(sessions.current(player.session)).isEqualTo(new Ended(EndReason.UNCONFIRMED));
+    sessions.recheck();
+    assertThat(player.ended.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(player.reason).isEqualTo(EndReason.UNCONFIRMED);
+    sessions.recheck();
+    assertThat(sessions.current(player.session)).isEqualTo(new Ended(EndReason.NOT_SERVED));
+    assertThat(player.calls).hasValue(1);
+  }
+
+  @Test
   void anUnansweredNoticePreservesTheOriginalLimit() {
     var player = new Player();
     sessions.recheck();
