@@ -108,6 +108,8 @@ The region lock no longer keeps intake away from a tick, so the session and acto
 
 The same server can keep a PLAY connection across a verified local regrant in the same region epoch. After it verifies installation and the fence in a higher epoch, it retires the old PLAY connection and its unsent input. The player stays signed in and must use PLAY again. Settle old commands and complete admission teardown under the existing recovery rules, including when the first installation reply was lost.
 
+Keep the front-end generation across same-epoch installations only when the exact prior owner matches. Retain that predecessor alongside the proposed fence so an uncommitted retry cannot hide a lost installation reply.
+
 When output stops for a transfer, release the exact socket registration so an abort can reopen it. Its absence alone cannot confirm a notice. Check the committed binding for replacement or teardown.
 
 Create the session row when the binding opens and refuse intake if it is missing. Keep the actor row across empty queues, owner crashes and connection changes. Transfer closes its old binding generation before the final transfer step, then opens the new generation on success or restores the old one on abort. The sequence belongs to the binding. The actor order, pace, saved commands, original output addresses and path survive. Suppress output to superseded bindings. A successor sees the character's movement and resumes at the greater of the last path and broken path plus one.
