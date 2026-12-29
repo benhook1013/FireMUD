@@ -199,7 +199,7 @@ public final class AdmittedSessions implements AutoCloseable {
       if (lifetime.isCancelled()) return;
       // One check for each established stream interruption. An attempt that
       // did not reach READY does not restart the check for the preceding gap.
-      if (ready.get() && !recheckAfterStreamStop()) return;
+      if (!recheckAfterStreamStop(ready.get())) return;
       if (System.nanoTime() - connectedAt > Duration.ofSeconds(30).toNanos()) backoffMillis = 250;
       try {
         Thread.sleep(ThreadLocalRandom.current().nextLong(backoffMillis / 2, backoffMillis));
@@ -212,10 +212,9 @@ public final class AdmittedSessions implements AutoCloseable {
   }
 
   /** A stopped stream starts a fresh check without changing any serving deadlines. */
-  private synchronized boolean recheckAfterStreamStop() {
+  synchronized boolean recheckAfterStreamStop(boolean ready) {
     if (lifetime.isCancelled()) return false;
-    for (var session : sessions.values()) doubt(session);
-    wake();
+    if (ready) queueCatchUp();
     return true;
   }
 
@@ -228,17 +227,21 @@ public final class AdmittedSessions implements AutoCloseable {
   synchronized void notice(WatchAuthorityChangesResponse notice) {
     if (lifetime.isCancelled()) return;
     if (isReadyNotice(notice)) {
-      // Invalidate outstanding questions now, even for the last group checked.
-      for (var session : sessions.values()) {
-        session.doubt++;
-        if (!urgent.contains(session) && !retries.contains(session)) catchUp.add(session);
-      }
-      groupSize = Math.ceilDiv(catchUp.size(), CATCH_UP_GROUPS);
-      scheduleGroup(ThreadLocalRandom.current().nextLong(1, 1001));
+      queueCatchUp();
       return;
     }
     for (var session : streams.affected(notice, sessions.values())) doubt(session);
     wake();
+  }
+
+  private void queueCatchUp() {
+    // Invalidate outstanding questions now, even for the last group checked.
+    for (var session : sessions.values()) {
+      session.doubt++;
+      if (!urgent.contains(session) && !retries.contains(session)) catchUp.add(session);
+    }
+    groupSize = Math.ceilDiv(catchUp.size(), CATCH_UP_GROUPS);
+    scheduleGroup(ThreadLocalRandom.current().nextLong(1, 1001));
   }
 
   private void doubt(Session session) {
