@@ -164,7 +164,7 @@ jobs:
           set -euo pipefail
           {
             echo "### Backup verification scope"
-            echo "- Backup existence/reachability checks passed."
+            echo "- Backup listing verification passed; this summary does not establish that optional storage reachability checks ran."
             if [[ "$RESTORE_REQUESTED" == "true" ]]; then
               echo "- Quarantined ConfigMap-only bootstrap and external credential-binding evidence checks passed."
               echo "- Bootstrap left workloads stopped and quarantine in place; this workflow does not release it."
