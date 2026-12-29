@@ -289,7 +289,7 @@ If a crash occurs after `durable_committed` but before `coordination_cleared`, r
 
 ### In-Flight Clearance Boundary (Scheduler Behavior)
 
-The proposed regional execution contract (pending ADR 0191, not active) has no `coordination_cleared` transition. Recovery reads the PostgreSQL watermark and settles any open batch in its original epoch. The owner rechecks the Redis lease after installing its durable fence and before every domain dispatch. Loss of the lease stops work immediately.
+The proposed regional execution contract (pending ADR 0191, not active) has no `coordination_cleared` transition. Recovery reads the PostgreSQL watermark and settles any open batch in its original epoch. The owner rechecks the Redis lease after installing its durable fence and before every domain dispatch. When a check finds the lease lost, the owner stops at once and dispatches nothing more. The check cannot recall a request already sent or stop a paused owner from resuming, so the durable fence comparison rejects stale writes, as [ADR 0052](./decisions/adr-0052-redis-liveness-lease-with-durable-executor-fence.md) requires.
 
 Only the Redis staging executor waits for `coordination_cleared` before advancing.
 

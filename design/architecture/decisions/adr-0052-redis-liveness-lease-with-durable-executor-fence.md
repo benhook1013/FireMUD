@@ -35,7 +35,7 @@ The human product and architecture owner approved this change on 2026-12-26. It 
 - The two-part ownership protocol stays: acquire the lease, install the durable fence, check the lease again, and only then work. The lease is checked again before every dispatch to a domain owner, and its loss still stops the region at once.
 - Steps 5 and 7 compare the region epoch with the durable region row, because no Redis tick metadata exists to compare it with. Lease renewal still compares the exact Redis token.
 - A new owner settles and finishes the one open batch before it starts new work. There is no Redis pending state to reconcile or clear.
-- A reset advances the epoch and sets the tick baseline in PostgreSQL. The Redis staging baseline and its `-1` to `0` compare-and-set no longer exist. A lost lease key is simply acquired again.
+- For proposed regional execution, a reset advances the epoch and sets the tick baseline in PostgreSQL. The Redis staging baseline and its `-1` to `0` compare-and-set no longer exist. A lost lease key is simply acquired again.
 
 The [regional command contract](../system-architecture-ticks.md#proposed-regional-command-contract) holds the exact transitions.
 
