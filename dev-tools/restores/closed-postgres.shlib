@@ -184,7 +184,19 @@ qualify_compose_postgres_target() {
     compose_target_refusal "existing local Compose container, role or published endpoint not verified"
     return 1
   fi
-  verify_open_compose_postgres initial
+  verify_open_compose_postgres initial || return
+  refuse_listener_override
+}
+
+# Closing overwrites a listen_addresses override in postgresql.auto.conf, and
+# reopening removes it. Its earlier value would be lost, so refuse one up front.
+refuse_listener_override() {
+  local overrides
+  overrides="$(compose_postgres psql -XAtq -v ON_ERROR_STOP=1 -c "SELECT pg_catalog.count(*) FROM pg_catalog.pg_file_settings WHERE name = 'listen_addresses' AND sourcefile LIKE '%/postgresql.auto.conf'" </dev/null 2>/dev/null)" || overrides=""
+  if [[ "$overrides" != 0 ]]; then
+    compose_target_refusal "listen_addresses is set through ALTER SYSTEM or could not be checked"
+    return 1
+  fi
 }
 
 # Server-wide readiness and listen_addresses changes must not target a restore
