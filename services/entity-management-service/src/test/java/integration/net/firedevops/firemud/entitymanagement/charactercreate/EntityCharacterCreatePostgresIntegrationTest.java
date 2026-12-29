@@ -143,7 +143,7 @@ class EntityCharacterCreatePostgresIntegrationTest {
 
       assertThat(migrationHistory(retainedDsl).subList(0, historyBefore.size()))
           .containsExactlyElementsOf(historyBefore);
-      assertThat(migrationVersions(retainedDsl)).last().isEqualTo("1028");
+      assertThat(migrationVersions(retainedDsl)).last().isEqualTo("1029");
       assertThat(retainedDsl.fetch(retainedRowsSql).getValues(0, String.class))
           .containsExactlyElementsOf(before);
       assertThat(retainedRepository.settle(retainedProof, null)).isEqualTo(terminal);

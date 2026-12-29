@@ -5,6 +5,7 @@ import static org.mockito.Mockito.when;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.List;
+import java.util.function.Supplier;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
 import net.firedevops.firemud.gamesession.service.ScriptEventPublisher;
 import net.firedevops.firemud.gamesession.service.SessionContext;
@@ -34,10 +35,11 @@ class ItemCommandHandlerTest {
   @Test
   void recordsInvocationForSuccessfulItemCommand() {
     TextCommand command = new TextCommand(TextCommandType.GET, List.of("Torch"), "GET Torch");
-    when(inventoryHandler.handle(context, command, "effect-1"))
+    Supplier<String> dispatch = () -> "effect-1";
+    when(inventoryHandler.handle(context, command, dispatch))
         .thenReturn(new InventoryCommandHandlingResult(CommandEnqueueResult.success(), List.of()));
 
-    TextCommandInterpretationResult result = handler.handle(context, command, "effect-1");
+    TextCommandInterpretationResult result = handler.handle(context, command, dispatch);
 
     assertThat(result.commandResult().accepted()).isTrue();
     assertThat(
@@ -73,14 +75,15 @@ class ItemCommandHandlerTest {
   void recordsTaggedFailureForRejectedItemCommand() {
     TextCommand command =
         new TextCommand(TextCommandType.WEAR, List.of("Iron Boots"), "WEAR Iron Boots");
-    when(equipmentHandler.handle(context, command, "effect-2"))
+    Supplier<String> dispatch = () -> "effect-2";
+    when(equipmentHandler.handle(context, command, dispatch))
         .thenReturn(
             new TextCommandInterpretationResult(
                 CommandEnqueueResult.failure(
                     "SLOT_INCOMPATIBLE", "Iron Boots cannot be worn by this body layout"),
                 List.of()));
 
-    TextCommandInterpretationResult result = handler.handle(context, command, "effect-2");
+    TextCommandInterpretationResult result = handler.handle(context, command, dispatch);
 
     assertThat(result.commandResult().accepted()).isFalse();
     assertThat(

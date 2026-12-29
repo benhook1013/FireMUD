@@ -6,9 +6,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-import java.time.Clock;
 import java.time.Instant;
-import java.time.ZoneOffset;
 import net.firedevops.firemud.entitymanagement.v1.ActorConditionState;
 import net.firedevops.firemud.entitymanagement.v1.ApplyActorConditionResponse;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
@@ -20,8 +18,7 @@ import org.mockito.Mockito;
 class ActionStateCommandHandlerTest {
   private static final Instant NOW = Instant.parse("2026-04-24T00:00:00Z");
   private final GameLogicClient gameLogicClient = Mockito.mock(GameLogicClient.class);
-  private final ActionStateCommandHandler handler =
-      new ActionStateCommandHandler(gameLogicClient, Clock.fixed(NOW, ZoneOffset.UTC));
+  private final ActionStateCommandHandler handler = new ActionStateCommandHandler(gameLogicClient);
   private final SessionContext context = GameplayCommandTestFixtures.durableDemo();
 
   @Test
@@ -43,7 +40,8 @@ class ActionStateCommandHandlerTest {
         handler.handle(
             context,
             new TextCommand(TextCommandType.BLOCK, java.util.List.of(), "BLOCK"),
-            "effect-1");
+            "effect-1",
+            () -> NOW);
 
     assertThat(result.commandResult().accepted()).isTrue();
     assertThat(result.outputs())
@@ -65,7 +63,8 @@ class ActionStateCommandHandlerTest {
         handler.handle(
             context,
             new TextCommand(TextCommandType.BLOCK, java.util.List.of("now"), "BLOCK now"),
-            "effect-1");
+            "effect-1",
+            () -> NOW);
 
     assertThat(result.commandResult().accepted()).isFalse();
     assertThat(result.commandResult().errorCode()).isEqualTo("INVALID_ARGUMENT");
@@ -90,6 +89,7 @@ class ActionStateCommandHandlerTest {
             java.time.Duration.ofSeconds(30),
             effectPayload,
             "effect-wave",
+            NOW,
             "You salute.");
 
     assertThat(result.commandResult().accepted()).isTrue();
@@ -112,7 +112,8 @@ class ActionStateCommandHandlerTest {
         handler.handle(
             partialContext,
             new TextCommand(TextCommandType.BLOCK, java.util.List.of(), "BLOCK"),
-            "effect-1");
+            "effect-1",
+            () -> NOW);
 
     assertThat(result.commandResult().accepted()).isFalse();
     assertThat(result.commandResult().errorCode()).isEqualTo("NOT_PLAYING");
