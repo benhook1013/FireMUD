@@ -309,10 +309,14 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
       var group = due.stream().filter(slot -> !slot.run.isolated).limit(GROUP_SIZE).toList();
       // Partition before submitting. A fast group can mark its slots isolated while this
       // pulse is still running. The scheduler must never read a busy slot's tick state.
-      var retries = due.stream().filter(slot -> slot.run.isolated).toList();
+      var retries =
+          IsolatedRetryOrder.oldestFirst(
+              due.stream().filter(slot -> slot.run.isolated).toList(),
+              slot -> slot.run.retryAt,
+              now);
       // Alternate first admission under contention: neither class may always
       // take the last free worker while the other is due. Still fill both slots
-      // when possible, and retain the due order within each class.
+      // when possible. Keep grouped due order and admit the longest-waiting isolated retries first.
       boolean groupPending = !group.isEmpty();
       int firstRetry = 0;
       if (groupPending && !retries.isEmpty() && selection.available()) {
