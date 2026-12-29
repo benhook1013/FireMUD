@@ -7,12 +7,13 @@ import socket
 import subprocess
 import sys
 import time
-from contextlib import contextmanager, redirect_stdout, suppress
+from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
 from threading import Event
 
 import first_walk_layout as layout
+from first_walk_clock import single_host, watch_clock
 from first_walk_proof import TELNET_PORT, WEBSOCKET_PORT
-from first_walk_public import PROXY_PORT
+from first_walk_public import PROXY_PORT, PublicAddress
 from kind_native_backing import require, write_private
 
 PAGE_PORT = 5173  # One of the overlay's allowed browser origins.
@@ -32,6 +33,7 @@ class LocalPort:
     def __init__(self, name, port, command, log, *, cwd=None):
         self.name, self.port, self._command, self._log, self._cwd = name, port, command, log, cwd
         self._process = self._ended = None
+        self.launch = subprocess.Popen
 
     def _answers(self):
         try:
@@ -48,7 +50,7 @@ class LocalPort:
             except OSError:
                 raise RuntimeError(f"Port {self.port} is in use; stop that program first ({self.name})") from None
         with open(os.open(self._log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as log:
-            self._process = subprocess.Popen(
+            self._process = self.launch(
                 self._command(), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                 cwd=self._cwd, start_new_session=True)
         deadline = time.monotonic() + 30
@@ -169,6 +171,32 @@ def _tell_systemd(state):
             sender.sendto(state.encode("ascii"), "\0" + address[1:] if address[0] == "@" else address)
 
 
+@contextmanager
+def _open_ports(cluster, ports, *, public):
+    # HAProxy can use a forward as soon as kubectl binds it, even before READY=1.
+    with watch_clock(cluster) if public else nullcontext() as watch:
+        checked = time.monotonic()
+
+        def check():
+            nonlocal checked
+            if watch:
+                if time.monotonic() - checked >= _LOOK_SECONDS:
+                    single_host(cluster)
+                    checked = time.monotonic()
+                watch.check()
+
+        try:
+            for port in ports:
+                if watch:
+                    port.launch = watch.launch
+                port.start()
+            check()
+            yield check
+        finally:
+            for port in reversed(ports):
+                port.stop()
+
+
 def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, registered, processes, out=print,
           signals=stop_signals, clock=time.monotonic):
     """The same as ``keep_open`` for a service manager: no page, no passwords and nothing to read.
@@ -184,15 +212,23 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
 
     visible = sys.stdout  # The answers' own lines are hidden below, this function's are not.
 
-    with signals() as stop:
+    with signals() as stop, _open_ports(cluster, ports, public=True) as check:
         def stopped(seconds):
             nonlocal looked, missed, ready
+            check()
             closed = [port.name for port in ports if not port.keep()]
             if clock() - looked >= _LOOK_SECONDS:
                 looked = clock()
                 try:
                     require(processes() == registered, _RESTARTED)
+                except (RuntimeError, subprocess.SubprocessError) as failure:
+                    # A busy Kubernetes may miss an answer or two. Another process is no such thing.
+                    missed += 1
+                    if str(failure) == _RESTARTED or missed == _LOOKS:
+                        raise
+                else:
                     missed = 0
+                    check()
                     if not closed and not ready:
                         # Only now every port is open, PLAY is answered and the registered processes still run.
                         ready = True
@@ -200,22 +236,11 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
                             out(f"play: open on 127.0.0.1, Telnet on port {telnet_port} and the Gateway on port"
                                 f" {gateway_port}")
                         _tell_systemd("READY=1")
-                except (RuntimeError, subprocess.SubprocessError) as failure:
-                    # A busy Kubernetes may miss an answer or two. Another process is no such thing.
-                    missed += 1
-                    if str(failure) == _RESTARTED or missed == _LOOKS:
-                        raise
             return stop.wait(seconds)
 
-        try:
-            for port in ports:
-                port.start()
-            with open(os.devnull, "w", encoding="utf-8") as nowhere, redirect_stdout(nowhere):
-                attestor.keep_answering(stopped)
-            _tell_systemd("STOPPING=1")
-        finally:
-            for port in reversed(ports):
-                port.stop()
+        with open(os.devnull, "w", encoding="utf-8") as nowhere, redirect_stdout(nowhere):
+            attestor.keep_answering(stopped)
+        _tell_systemd("STOPPING=1")
     out("play: closed")
 
 
@@ -226,23 +251,21 @@ def keep_open(cluster, keys, attestor, *, out=print, signals=stop_signals, page=
     ports += [web] if web else []
     sign_ins = cluster.folder / _SIGN_INS
 
-    with signals() as stop:
+    public = PublicAddress(cluster.folder).origin is not None
+    with signals() as stop, _open_ports(cluster, ports, public=public) as check:
         def stopped(seconds):
+            check()
             for port in ports:
                 port.keep()
             return stop.wait(seconds)
 
         try:
-            for port in ports:
-                port.start()
             out(instructions(keys, write_sign_ins(cluster.folder, keys), web))
             # Every answer writes a line, which would soon push the instructions off the screen. Refusals still show.
             log = os.open(cluster.folder / "play.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with open(log, "w", encoding="utf-8") as answers, redirect_stdout(answers):
                 attestor.keep_answering(stopped)
         finally:
-            for port in reversed(ports):
-                port.stop()
             with suppress(FileNotFoundError):
                 sign_ins.unlink()
     out("Closed. The world, the characters and their positions are kept.")

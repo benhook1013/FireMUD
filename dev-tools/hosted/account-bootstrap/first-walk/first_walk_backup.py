@@ -11,6 +11,7 @@ from pathlib import PurePosixPath
 
 import first_walk_layout as layout
 import first_walk_update as updates
+from first_walk_clock import preserve_clock_hold
 from first_walk_keys import lifecycle_objects
 from first_walk_release import applied_migrations, conflicts, image_migrations
 from kind_native_backing import require, write_private
@@ -104,6 +105,7 @@ def restore(tool, source, *, keep=None):
     if not tool.cluster.copy_is_whole(slot):
         tool.cluster.forget_restore(slot)
         raise RuntimeError("The backup misses a part of the data. Nothing was changed")
+    preserve_clock_hold(tool.cluster, tool.out)
     tool.journal.attempt_restore(slot)
     finish_restore(tool)
     tool.reregister()

@@ -174,6 +174,26 @@ All services restart once, and later versions keep the name. From then on Gatewa
 
 **Certificates between the services** are valid for one year, and nothing renews them. `status` shows until when. An installation that should live longer needs that work first.
 
+### Clock for public play
+
+Use a synchronized 64-bit Linux host with glibc. Before opening any forward, `play --service` checks that the one Kind node has the recorded identity and this host's boot ID. All the services and stores, including Account, Game Session and PostgreSQL, must run on that node. The tool rechecks placement while serving. Several machines would need a separate bound on their clock differences throughout each credential's lifetime.
+
+A proxy can reach a forward before the service manager hears that the game is ready. The tool checks time before each launch and listens for clock steps while sampling synchronization every half second. It reads the kernel's time and error estimates without setting the clock. The host needs a reliable time source. The kernel report cannot independently verify that source.
+
+The [LOGIN guard](../../../../design/architecture/system-architecture-jwt-and-token-contracts.md#initial-gameplay-login-disposal) leaves 50 seconds after the token lifetime and clock allowances. Small corrections are fine. Public play stops if the clock falls behind by more than that margin within a guard, loses synchronization, reports an error bound above five seconds or cannot be read. The tool stops its forwarding processes even if PLAY is busy. Interactive `play` with a public name uses the same checks. A private installation's interactive play and the `walk` command stay available.
+
+**Clearing a clock hold.** Automatic restarts cannot clear it. Stop the service, correct the host's time synchronization and run this from the installed checkout as the installation owner, with the cluster running:
+
+```bash
+python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py clear-clock-hold --folder ~/.local/state/firemud-first-walk
+```
+
+The command opens no ports. It requires synchronization and at least 360 seconds past both the highest observed wall time and the latest [retained LOGIN issuance](../../../../design/architecture/microservices/account-service/runtime-and-data.md#login-and-play-attempt-retention) on the Account primary. That includes a token issued during a jump ahead and back between samples. An abrupt exit leaves the hold armed with up to 30 seconds of extra time. If more time is needed, the command reports the remaining seconds. Try the same command later. Start the service only after success. There is no override for a clock that was far ahead.
+
+The local hold in `public-clock.json` stays outside world backups. Before replacing data during a hold, the tool preserves the latest issuance time from the outgoing world. If it cannot establish that time, the data restore can finish but the hold cannot be cleared. Never delete or edit the record.
+
+This check protects access through the tool. Closing a forward gives no proof that an existing connection has ended or that a token has been revoked. Game Session can still retry LOGIN cleanup in the background. An `EXPIRED` receipt only records elapsed time.
+
 ## Backup
 
 `backup --to DIR` writes the world, the accounts, the characters and the positions to a new or empty folder with mode 0700. The game stops for a few minutes, because PostgreSQL and Redis must be copied at the same moment. A folder without `backup.json` is not a complete backup. It also holds everything secret about the installation, in `installation.tar.gz`, all keys and passwords, the public proxy's certificate and Account's signing key, and in `cluster.tar.gz`, Kubernetes' own store and keys. Whoever has a backup can act as the server, so encrypt it before it leaves the machine.
