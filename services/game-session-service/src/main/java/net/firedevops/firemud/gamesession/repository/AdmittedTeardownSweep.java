@@ -89,7 +89,7 @@ final class AdmittedTeardownSweep {
     for (int i = 0; i < duty.limit && deadline - System.nanoTime() > 0; i++) {
       UUID id = claim.apply(duty);
       if (id == null) break;
-      if (deadline - System.nanoTime() <= 0) return deferred + 1;
+      // Finish the claimed item; the loop gate prevents another claim after the deadline.
       try {
         if (!attempt.test(duty, id)) deferred++;
       } catch (RuntimeException unresolved) {
