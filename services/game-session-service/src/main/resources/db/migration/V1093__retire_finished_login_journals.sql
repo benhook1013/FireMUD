@@ -182,14 +182,16 @@ CREATE INDEX gs_admitted_intent_transition ON game_session_original_new_admitted
 CREATE INDEX gs_admitted_final_candidates ON game_session_original_new_capacity_execution(transition_id)
     WHERE status NOT IN ('COMMITTED', 'CLOSED');
 
-CREATE FUNCTION gs_finish_admitted_retry() RETURNS TRIGGER LANGUAGE plpgsql
-SET search_path = "${serviceSchema}", pg_catalog, pg_temp AS $$
+-- A completing writer needs no direct access to the retry table.
+CREATE FUNCTION gs_finish_admitted_retry() RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, "${serviceSchema}", pg_temp AS $$
 BEGIN
     DELETE FROM game_session_admitted_teardown_retry
         WHERE transition_id = NEW.transition_id AND duty = TG_ARGV[0];
     RETURN NEW;
 END;
 $$;
+REVOKE ALL ON FUNCTION gs_finish_admitted_retry() FROM PUBLIC;
 CREATE TRIGGER gs_finish_admitted_final AFTER UPDATE OF status ON game_session_original_new_capacity_execution
     FOR EACH ROW WHEN (NEW.status IN ('COMMITTED', 'CLOSED') AND OLD.status <> NEW.status)
     EXECUTE FUNCTION gs_finish_admitted_retry('FINAL');
