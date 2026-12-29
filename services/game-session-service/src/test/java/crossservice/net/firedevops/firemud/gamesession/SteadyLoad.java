@@ -3,9 +3,13 @@ package net.firedevops.firemud.gamesession;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import net.firedevops.firemud.gamesession.CommandDriver.Command;
 
 /** Each player has a fixed slot every second, independent of the completion of earlier commands. */
@@ -17,6 +21,11 @@ final class SteadyLoad {
   private record Reply(Command command, boolean accepted, long due, long offered, long completed) {}
 
   static Result run(CommandDriver driver, CommandScenario scenario, int seconds) throws Exception {
+    return run(driver, scenario, seconds, System::nanoTime);
+  }
+
+  static Result run(CommandDriver driver, CommandScenario scenario, int seconds, LongSupplier clock)
+      throws Exception {
     int players = scenario.players();
     if (players < 1 || scenario.worlds() < 1 || seconds < 1) {
       throw new IllegalArgumentException("Steady load needs positive players, worlds and seconds");
@@ -24,44 +33,32 @@ final class SteadyLoad {
     int target = Math.multiplyExact(seconds, players);
     scenario.enter(driver);
     var before = driver.counts();
-    List<Long> delays = new ArrayList<>();
     int sent = 0;
     int looks = 0;
-    int views = 0;
-    int refused = 0;
     boolean jammed = false;
-    long start = System.nanoTime();
-    long lastAnswer = start;
+    long start = clock.getAsLong();
     var window = new MeasurementWindow(start, seconds);
-    try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-      var replies = new ExecutorCompletionService<Reply>(workers);
+    var measured = new ReplyMeasurements(window, start);
+    long elapsed;
+    Map<String, Long> counts;
+    var workers = Executors.newVirtualThreadPerTaskExecutor();
+    var replies = new ExecutorCompletionService<Reply>(workers);
+    try (workers) {
       try {
         while (true) {
           int second = sent / players;
           int player = sent % players;
           long due = start + second * SECOND + player * SECOND / players;
-          long stall = lastAnswer + CommandScenario.NO_PROGRESS.toNanos();
-          long now = System.nanoTime();
+          long stall = measured.lastAnswer + CommandScenario.NO_PROGRESS.toNanos();
+          long now = clock.getAsLong();
           long remaining = Math.min(due - now, stall - now);
           // Drain ready replies even when the scheduler is late for a slot.
           var future = replies.poll(Math.max(0, remaining), TimeUnit.NANOSECONDS);
           if (future != null) {
-            Reply reply = future.get();
-            if (!window.reply(reply.offered(), reply.completed())) {
-              continue; // A reply after cutoff was still outstanding during the measurement.
-            }
-            if (reply.accepted()) {
-              delays.add(reply.completed() - reply.due());
-              lastAnswer = Math.max(lastAnswer, reply.completed());
-              if (reply.command() == Command.LOOK) {
-                views++;
-              }
-            } else {
-              refused++;
-            }
+            measured.record(future.get());
             continue;
           }
-          now = System.nanoTime();
+          now = clock.getAsLong();
           if (now - stall >= 0 && stall - start <= seconds * SECOND) {
             jammed = true;
             break;
@@ -74,32 +71,71 @@ final class SteadyLoad {
           }
           Command command = command(player, second);
           // A delayed scheduler may have crossed the cutoff since the last poll.
-          long offered = System.nanoTime();
+          long offered = clock.getAsLong();
           if (!window.offer(offered)) {
             break;
           }
           replies.submit(() ->
-              new Reply(command, driver.send(player, command), due, offered, System.nanoTime()));
+              new Reply(command, driver.send(player, command), due, offered, clock.getAsLong()));
           if (command == Command.LOOK) {
             looks++;
           }
           sent++;
         }
-        long elapsed = window.elapsed(System.nanoTime());
-        return new Result(
-            sent,
-            looks,
-            views,
-            window.waiting(elapsed),
-            new CommandScenario.Result(
-                jammed,
-                refused,
-                sent - refused - delays.size(),
-                elapsed,
-                delays,
-                CommandScenario.delta(before, driver.counts())));
+        // Freeze the measurement and the driver's counts before cancelling outstanding work.
+        elapsed = window.elapsed(clock.getAsLong());
+        counts = CommandScenario.delta(before, driver.counts());
       } finally {
         workers.shutdownNow();
+      }
+    }
+    // Closing the executor joins its workers, including any successful reply whose
+    // completion-queue publication followed the final poll. Do not extend the measurement.
+    for (var future = replies.poll(); future != null; future = replies.poll()) {
+      try {
+        Reply reply = future.get();
+        if (reply.completed() - start <= elapsed) measured.record(reply);
+      } catch (CancellationException | ExecutionException unfinished) {
+        // No reply to sample. The normal in-window poll still propagates worker failures;
+        // the final drain observes only successful replies, not shutdown interruptions.
+      }
+    }
+    return new Result(
+        sent,
+        looks,
+        measured.views,
+        window.waiting(elapsed),
+        new CommandScenario.Result(
+            jammed,
+            measured.refused,
+            sent - measured.refused - measured.delays.size(),
+            elapsed,
+            measured.delays,
+            counts));
+  }
+
+  private static final class ReplyMeasurements {
+    private final MeasurementWindow window;
+    private final List<Long> delays = new ArrayList<>();
+    private long lastAnswer;
+    private int views;
+    private int refused;
+
+    ReplyMeasurements(MeasurementWindow window, long start) {
+      this.window = window;
+      lastAnswer = start;
+    }
+
+    void record(Reply reply) {
+      if (!window.reply(reply.offered(), reply.completed())) {
+        return; // A reply after cutoff was still outstanding during the measurement.
+      }
+      if (reply.accepted()) {
+        delays.add(reply.completed() - reply.due());
+        lastAnswer = Math.max(lastAnswer, reply.completed());
+        if (reply.command() == Command.LOOK) views++;
+      } else {
+        refused++;
       }
     }
   }
