@@ -4,22 +4,12 @@ import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
- * The database configuration reads the top-level settings. The clients for the two roles in ADR
- * 0171 each read only their own group of settings.
+ * Where each Redis role of ADR 0171 lives. A service imports the roles it uses in code; the
+ * environment supplies only their endpoints and credentials.
  */
 @Data
 @ConfigurationProperties(prefix = "firemud.redis")
 public class RedisProperties {
-  private String host = "redis";
-  private int port = 6379;
-  private int database = 0;
-  private String username;
-  private String password;
-  private boolean useSsl;
-  private boolean startTls;
-  private boolean verifyPeer = true;
-  private boolean enabled = true;
-
   /** Coordination Redis: ticks, locks, sessions and other state that must not be evicted. */
   private final Role coord = new Role();
 

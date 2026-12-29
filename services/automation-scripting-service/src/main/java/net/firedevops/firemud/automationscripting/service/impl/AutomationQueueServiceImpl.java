@@ -18,6 +18,7 @@ import net.firedevops.firemud.automationscripting.repository.ScriptWorkItemRepos
 import net.firedevops.firemud.automationscripting.service.AutomationQueueService;
 import net.firedevops.firemud.automationscripting.service.AutomationQueueWorkItemPointer;
 import net.firedevops.firemud.automationscripting.service.redis.AutomationRedisKeys;
+import net.firedevops.firemud.common.redis.CacheRedis;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -49,7 +50,7 @@ public class AutomationQueueServiceImpl implements AutomationQueueService {
    * index, so a drain must leave any suffix available for the next execution sweep.
    */
   AutomationQueueServiceImpl(
-      RedisTemplate<String, Object> redisTemplate,
+      @CacheRedis RedisTemplate<String, Object> redisTemplate,
       MeterRegistry meterRegistry,
       ObjectMapper objectMapper,
       ScriptWorkItemRepository workItemRepository) {
@@ -58,7 +59,7 @@ public class AutomationQueueServiceImpl implements AutomationQueueService {
 
   @Autowired
   public AutomationQueueServiceImpl(
-      RedisTemplate<String, Object> redisTemplate,
+      @CacheRedis RedisTemplate<String, Object> redisTemplate,
       MeterRegistry meterRegistry,
       ObjectMapper objectMapper,
       ScriptWorkItemRepository workItemRepository,

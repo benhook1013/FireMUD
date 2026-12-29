@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.health;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.health.DependencyReadinessSupport;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.service.SessionContext;
 import net.firedevops.firemud.gamesession.service.SessionContextService;
 import org.springframework.data.redis.core.RedisTemplate;
@@ -30,7 +31,8 @@ public final class GameplayLocalPathReadinessProbe {
   private final RedisTemplate<String, Object> redisTemplate;
 
   public GameplayLocalPathReadinessProbe(
-      SessionContextService sessionContextService, RedisTemplate<String, Object> redisTemplate) {
+      SessionContextService sessionContextService,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate) {
     this.sessionContextService =
         Objects.requireNonNull(sessionContextService, "sessionContextService must not be null");
     this.redisTemplate = Objects.requireNonNull(redisTemplate, "redisTemplate must not be null");

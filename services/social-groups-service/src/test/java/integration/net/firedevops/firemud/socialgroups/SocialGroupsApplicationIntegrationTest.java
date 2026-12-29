@@ -10,6 +10,7 @@ import java.net.http.HttpResponse;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import net.firedevops.firemud.common.redis.CacheRedis;
 import net.firedevops.firemud.common.security.JwtUtil;
 import net.firedevops.firemud.gamesession.v1.AccountPresenceActivityState;
 import net.firedevops.firemud.gamesession.v1.AccountPresenceEntry;
@@ -105,7 +106,7 @@ class SocialGroupsApplicationIntegrationTest {
   @Autowired private ChatMessageRepository chatMessageRepository;
   @Autowired private AccountFriendLinkRepository accountFriendLinkRepository;
 
-  @Autowired private RedisTemplate<String, Object> redisTemplate;
+  @Autowired @CacheRedis private RedisTemplate<String, Object> redisTemplate;
 
   @BeforeEach
   void setUpClients() {

@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.service.impl;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Duration;
 import java.util.List;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.service.DisconnectDeduplicationService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,7 +27,7 @@ public final class RedisDisconnectDeduplicationService implements DisconnectDedu
       value = "EI_EXPOSE_REP2",
       justification = "StringRedisTemplate is injected and used internally only")
   public RedisDisconnectDeduplicationService(
-      StringRedisTemplate redisTemplate,
+      @CoordinationRedis StringRedisTemplate redisTemplate,
       @Value("${GAME_SESSION_NOTIFY_DISCONNECT_DEDUP_TTL_MS:3600000}") long ttlMs) {
     this.redisTemplate = redisTemplate;
     this.ttl = Duration.ofMillis(Math.max(ttlMs, 1L));
@@ -37,21 +38,28 @@ public final class RedisDisconnectDeduplicationService implements DisconnectDedu
     if (!StringUtils.hasText(proxyConnectionId) || disconnectSequence <= 0L) {
       return true;
     }
+    Long accepted;
     try {
-      Long accepted =
+      accepted =
           redisTemplate.execute(
               DEDUP_SCRIPT,
               List.of(key(proxyConnectionId)),
               String.valueOf(disconnectSequence),
               String.valueOf(ttl.toMillis()));
-      return Long.valueOf(1L).equals(accepted);
     } catch (RuntimeException ex) {
       logger.warn(
           "Failed to apply Redis disconnect deduplication for proxyConnectionId={}",
           proxyConnectionId,
           ex);
+      throw new DisconnectDeduplicationService.Unavailable(ex);
+    }
+    if (Long.valueOf(1L).equals(accepted)) {
       return true;
     }
+    if (Long.valueOf(0L).equals(accepted)) {
+      return false;
+    }
+    throw new DisconnectDeduplicationService.Unavailable(null);
   }
 
   private static DefaultRedisScript<Long> buildScript() {

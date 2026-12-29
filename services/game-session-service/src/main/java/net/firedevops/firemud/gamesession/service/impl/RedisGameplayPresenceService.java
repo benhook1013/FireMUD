@@ -12,6 +12,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.LongSupplier;
 import net.firedevops.firemud.common.LoggingUtil;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.service.GameplayPresence;
 import net.firedevops.firemud.gamesession.service.GameplayPresenceRole;
 import net.firedevops.firemud.gamesession.service.GameplayPresenceService;
@@ -50,13 +51,13 @@ public final class RedisGameplayPresenceService implements GameplayPresenceServi
 
   @Autowired
   public RedisGameplayPresenceService(
-      RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
       @Value("${FIREMUD_AUTH_SESSION_EXPIRATION_MS:3600000}") long sessionExpirationMs) {
     this(redisTemplate, sessionExpirationMs, System::currentTimeMillis);
   }
 
   RedisGameplayPresenceService(
-      RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
       long sessionExpirationMs,
       LongSupplier currentTimeMillisSupplier) {
     this.redisTemplate = redisTemplate;

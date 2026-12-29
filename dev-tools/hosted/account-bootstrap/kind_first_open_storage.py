@@ -87,8 +87,10 @@ _FIRST_OPEN_ENVIRONMENT = {
     "SERVICE_SCHEMA": "game_session_service",
     "SPRING_FLYWAY_ENABLED": "false",
     "FIREMUD_RECONNECTION_BUFFER_EXPIRYSWEEP_ENABLED": "false",
-    "FIREMUD_REDIS_HOST": "127.0.0.1",
-    "FIREMUD_REDIS_PORT": "1",
+    # Closed ports: PLAY uses its own connection. URLs, because the image's start script waits for
+    # the servers that the HOST settings name.
+    "FIREMUD_REDIS_COORD_URL": "redis://127.0.0.1:1",
+    "FIREMUD_REDIS_CACHE_URL": "redis://127.0.0.1:2",
     "MANAGEMENT_ENDPOINT_HEALTH_GROUP_FIRSTOPEN_INCLUDE": "readinessState,db",
 }
 

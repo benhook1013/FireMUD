@@ -6,6 +6,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.LongSupplier;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.config.PresenceProperties;
 import net.firedevops.firemud.gamesession.service.AccountRecentPresenceDisposition;
 import net.firedevops.firemud.gamesession.service.AccountRecentPresenceService;
@@ -40,7 +41,7 @@ public final class RedisAccountRecentPresenceService implements AccountRecentPre
 
   @Autowired
   public RedisAccountRecentPresenceService(
-      RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
       SessionRoutingNormalizationService sessionRoutingNormalizationService,
       GameplayPresenceService gameplayPresenceService,
       PresenceProperties presenceProperties) {
@@ -53,7 +54,7 @@ public final class RedisAccountRecentPresenceService implements AccountRecentPre
   }
 
   RedisAccountRecentPresenceService(
-      RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
       SessionRoutingNormalizationService sessionRoutingNormalizationService,
       GameplayPresenceService gameplayPresenceService,
       PresenceProperties presenceProperties,

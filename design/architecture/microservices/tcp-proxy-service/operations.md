@@ -73,9 +73,10 @@ Per-value meanings:
 
 `NotifyDisconnect` interpretation remains canonical for triage:
 
-- transport failures are retried within `TCP_PROXY_NOTIFY_DISCONNECT_MAX_RETRY_MS`
-- application errors are generally permanent outcomes
-- `RESOURCE_EXHAUSTED` is the only application-error exception that may still be retried within the configured retry window
+- the caller makes one bounded RPC attempt (fixed 2,000 ms deadline); transport and application failures are not retried
+- `UNAVAILABLE` in the Game Session application response (`NotifyDisconnectResponse.error.code`) indicates the deduplication outcome could not be established; investigate its Redis dependency, not the independent close path
+- gRPC transport status `UNAVAILABLE` does not establish that the receiver returned an application response; investigate connectivity or caller-channel readiness first. The caller may normalize an upstream transport failure to a local application code of `UPSTREAM_FAILURE`
+- `RESOURCE_EXHAUSTED` indicates consumer overload, not a current retry path
 
 ## Operational Runbook Hooks
 
@@ -93,8 +94,8 @@ When wiring alerts and runbooks for the TCP Proxy Service, focus on a small set 
 - **NotifyDisconnect health**
   - Monitor `tcpproxy_disconnect_notify_transport_failure_total{status="<grpc_status>"}` for transport statuses such as `UNAVAILABLE` and `DEADLINE_EXCEEDED`.
   - Monitor canonical response/application errors in `grpc_app_error_total{service="game-session-service",code="<code>"}`. The caller-side `grpc_app_error_total{service="tcp-proxy-service",code="<code>"}` and `tcpproxy_disconnect_notify_app_error_total{code="<code>"}` series are supplementary local normalization/breakdown signals, not the canonical producer application-error meter.
-  - Treat sustained increases in permanent response/application error codes as configuration or contract issues rather than transient incidents.
-  - Treat `RESOURCE_EXHAUSTED` spikes as consumer-side overload and check Game Session saturation before changing retry settings.
+  - Treat sustained increases in permanent contract errors as configuration or contract issues. Investigate Game Session application code `UNAVAILABLE` as a deduplication dependency failure; investigate transport status `UNAVAILABLE` or locally normalized `UPSTREAM_FAILURE` at the caller/receiver connectivity boundary first.
+  - Treat `RESOURCE_EXHAUSTED` spikes as consumer-side overload and check Game Session saturation; the current caller does not retry.
 
 ## Metrics and Tracing
 

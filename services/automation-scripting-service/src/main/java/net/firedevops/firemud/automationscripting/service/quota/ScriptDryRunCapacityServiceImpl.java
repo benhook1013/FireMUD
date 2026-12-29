@@ -10,6 +10,7 @@ import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import net.firedevops.firemud.automationscripting.config.ScriptDryRunQuotaProperties;
 import net.firedevops.firemud.automationscripting.service.redis.AutomationRedisKeys;
+import net.firedevops.firemud.common.redis.CacheRedis;
 import net.firedevops.firemud.common.redis.RedisAtomicOperations;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -27,7 +28,7 @@ public class ScriptDryRunCapacityServiceImpl implements ScriptDryRunCapacityServ
   private static final Duration RESERVATION_TTL = Duration.ofMinutes(10);
   private static final RedisScript<Long> RELEASE_SCRIPT = releaseScript();
 
-  private final RedisTemplate<String, Object> redisTemplate;
+  @CacheRedis private final RedisTemplate<String, Object> redisTemplate;
   private final MeterRegistry meterRegistry;
   private final ScriptDryRunQuotaProperties properties;
 

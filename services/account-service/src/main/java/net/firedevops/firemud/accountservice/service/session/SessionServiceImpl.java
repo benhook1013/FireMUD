@@ -9,19 +9,21 @@ import java.time.Duration;
 import java.util.HexFormat;
 import java.util.Optional;
 import net.firedevops.firemud.accountservice.config.AccountTokenProperties;
-import org.springframework.data.redis.core.RedisTemplate;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
 @Service
 public class SessionServiceImpl implements SessionService {
-  private final RedisTemplate<String, Object> redisTemplate;
+  private final StringRedisTemplate redisTemplate;
   private final AccountTokenProperties tokenProperties;
 
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification = "Dependencies are injected and managed by Spring")
   public SessionServiceImpl(
-      RedisTemplate<String, Object> redisTemplate, AccountTokenProperties tokenProperties) {
+      @CoordinationRedis StringRedisTemplate redisTemplate,
+      AccountTokenProperties tokenProperties) {
     this.redisTemplate = redisTemplate;
     this.tokenProperties = tokenProperties;
   }
@@ -36,8 +38,8 @@ public class SessionServiceImpl implements SessionService {
   @Timed(value = "session.store_ttl")
   public void storeSession(Long tenantId, Long accountId, String token, long expirationMs) {
     Duration ttl = Duration.ofMillis(expirationMs);
-    redisTemplate.opsForValue().set(accountKey(accountId, token), accountId, ttl);
-    redisTemplate.opsForValue().set(tenantKey(tenantId, token), accountId, ttl);
+    redisTemplate.opsForValue().set(accountKey(accountId, token), accountId.toString(), ttl);
+    redisTemplate.opsForValue().set(tenantKey(tenantId, token), accountId.toString(), ttl);
   }
 
   @Override
@@ -45,7 +47,7 @@ public class SessionServiceImpl implements SessionService {
   public void storeAccountSession(Long accountId, String token, long expirationMs) {
     redisTemplate
         .opsForValue()
-        .set(accountKey(accountId, token), accountId, Duration.ofMillis(expirationMs));
+        .set(accountKey(accountId, token), accountId.toString(), Duration.ofMillis(expirationMs));
   }
 
   @Override
@@ -60,7 +62,7 @@ public class SessionServiceImpl implements SessionService {
   @Override
   @Timed(value = "session.get")
   public Long getAccountId(Long tenantId, String token) {
-    Object value = redisTemplate.opsForValue().get(tenantKey(tenantId, token));
+    String value = redisTemplate.opsForValue().get(tenantKey(tenantId, token));
     return parseRequiredLong(value).orElse(null);
   }
 
@@ -93,12 +95,12 @@ public class SessionServiceImpl implements SessionService {
     }
   }
 
-  private static Optional<Long> parseRequiredLong(Object value) {
+  private static Optional<Long> parseRequiredLong(String value) {
     if (value == null) {
       return Optional.empty();
     }
     try {
-      long parsed = Long.parseLong(value.toString());
+      long parsed = Long.parseLong(value);
       return parsed <= 0 ? Optional.empty() : Optional.of(parsed);
     } catch (NumberFormatException ex) {
       return Optional.empty();

@@ -9,6 +9,7 @@ import java.time.Duration;
 import lombok.RequiredArgsConstructor;
 import net.firedevops.firemud.automationscripting.config.ScriptDryRunQuotaProperties;
 import net.firedevops.firemud.automationscripting.service.redis.AutomationRedisKeys;
+import net.firedevops.firemud.common.redis.CacheRedis;
 import net.firedevops.firemud.common.redis.RedisAtomicOperations;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Service;
@@ -21,7 +22,7 @@ import org.springframework.stereotype.Service;
 public class ScriptDryRunQuotaServiceImpl implements ScriptDryRunQuotaService {
   private static final Duration WINDOW = Duration.ofMinutes(1);
 
-  private final RedisTemplate<String, Object> redisTemplate;
+  @CacheRedis private final RedisTemplate<String, Object> redisTemplate;
   private final MeterRegistry meterRegistry;
   private final ScriptDryRunQuotaProperties properties;
 

@@ -5,6 +5,7 @@ import java.util.Optional;
 import net.firedevops.firemud.cache.RedisScreenBufferService;
 import net.firedevops.firemud.cache.ScreenBufferService;
 import net.firedevops.firemud.common.config.ReconnectionSettingsResolver;
+import net.firedevops.firemud.common.redis.CacheRedis;
 import net.firedevops.firemud.gamesession.repository.ResumeTranscriptEntryRepository;
 import net.firedevops.firemud.gamesession.service.DurableScreenBufferService;
 import org.springframework.beans.factory.ObjectProvider;
@@ -22,7 +23,7 @@ public class DurableResumeTranscriptConfiguration {
   public ScreenBufferService durableScreenBufferService(
       ResumeTranscriptEntryRepository repository,
       ReconnectionSettingsResolver settingsResolver,
-      ObjectProvider<StringRedisTemplate> redisTemplateProvider,
+      @CacheRedis ObjectProvider<StringRedisTemplate> redisTemplateProvider,
       ObjectMapper objectMapper,
       MeterRegistry meterRegistry) {
     ScreenBufferService hotCache =

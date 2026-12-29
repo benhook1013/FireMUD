@@ -110,33 +110,28 @@ class RedisRoleAutoConfigurationTest {
   }
 
   @Test
-  void discoveredDisabledLegacyClientHasNoBootFallback() {
-    discoveredService
-        .withPropertyValues("firemud.redis.enabled=false")
-        .run(context ->
-            assertThat(context).hasNotFailed().doesNotHaveBean(RedisConnectionFactory.class));
+  void discoveryWithoutAnImportedRoleCreatesNoRedisClient() {
+    discoveredService.run(context ->
+        assertThat(context).hasNotFailed().doesNotHaveBean(RedisConnectionFactory.class));
   }
 
   @Test
-  void discoveredLegacyDefaultsKeepFiremudClientAndReactiveTemplates() {
+  void anUnscopedHostCannotCreateAnAmbientClientOrGauge() {
     discoveredService
         .withPropertyValues("firemud.redis.host=legacy.invalid")
-        .run(context -> {
-          assertThat(context).hasNotFailed().hasSingleBean(RedisConnectionFactory.class);
-          var factory = context.getBean(LettuceConnectionFactory.class);
-          assertThat(factory.getHostName()).isEqualTo("legacy.invalid");
-          assertThat(context.getBean(StringRedisTemplate.class).getConnectionFactory())
-              .isSameAs(factory);
-          assertThat(context.getBean(ReactiveStringRedisTemplate.class).getConnectionFactory())
-              .isSameAs(factory);
-          assertThat(context).hasBean("redisUpGauge");
-        });
+        .run(context ->
+            assertThat(context)
+                .hasNotFailed()
+                .doesNotHaveBean(RedisConnectionFactory.class)
+                .doesNotHaveBean(RedisTemplate.class)
+                .doesNotHaveBean(ReactiveStringRedisTemplate.class)
+                .doesNotHaveBean("redisUpGauge"));
   }
 
   @Test
-  void discoveredExplicitBootLegacyClientStillWorksWithoutRoles() {
+  void discoveredExplicitBootClientStillWorksWithoutRoles() {
     discoveredService
-        .withPropertyValues("firemud.redis.enabled=false", "spring.data.redis.host=gateway.invalid")
+        .withPropertyValues("spring.data.redis.host=gateway.invalid")
         .run(context -> {
           assertThat(context).hasNotFailed().hasSingleBean(RedisConnectionFactory.class);
           assertThat(context.getBean(LettuceConnectionFactory.class).getHostName())

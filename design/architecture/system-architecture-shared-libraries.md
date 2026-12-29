@@ -32,8 +32,10 @@ DTO records for common tasks (paging, IDs, basic metadata) live here so services
   correlation-friendly context using MDC so logs from different services can be
   correlated.
 - **Security Utilities** – The checked-in shared `JwtUtil` is the current HMAC issuer/verifier: it accepts a configured secret, signs with an HMAC key, and parses with that same key. It is not a JWKS verifier. Target shared JWT middleware will verify Account-published asymmetric JWKS, while Account remains authoritative for JWT issuance, JWKS publication, signing generations, and custody; target non-exportable signer custody keeps private signing material out of application workloads and shared utilities. Asymmetric `kid` validation, JWKS convergence, and the custody-backed issuer remain unimplemented; `AuthTokenInterceptor`, `SessionContext`, `ReloadableJwtUtil`, and `RequireAdminRole` are current shared helpers around the legacy path. See the [Authentication Design](./system-architecture-authentication.md).
-- **Database Connectors** – `DatabaseAutoConfiguration` still provides PostgreSQL and the generic Redis connection used by services.
-- **Redis Role Clients** – The shared library supplies separate [Coordination and Cache clients](./system-architecture-redis-usage-and-profiles.md#redis-role-clients). The role configurations select their own endpoints and check process separation when imported.
+- **Database Connectors** – `DatabaseAutoConfiguration` with `PostgresProperties` sets up PostgreSQL.
+- **Redis Role Clients** – `CoordinationRedisConfiguration` and `CacheRedisConfiguration` each provide one role's client; a service imports the roles it uses. See [Redis role clients](./system-architecture-redis-usage-and-profiles.md#redis-role-clients) and the [Environment & Secrets Catalog](./infrastructure/environment-and-secrets-catalog.md):
+  - Coordination clients (ticks, locks, timers, sessions) bind to `FIREMUD_REDIS_COORD_*`.
+  - Cache/rate-limit clients bind to `FIREMUD_REDIS_CACHE_*`.
 - **gRPC Interceptors** – `LoggingInterceptor`, `MetricsInterceptor`, and `TracingInterceptor` provide consistent instrumentation and OpenTelemetry spans for every service. `LoggingInterceptor` automatically records the current `traceId` and `correlationId`, generating a new correlation ID when one is not present. They observe both typed domain outcomes and canonical non-OK failures; the [gRPC architecture](./system-architecture-grpc.md#outcome-and-transport-classification) owns the response-channel classification.
 - **Tracing Configuration** – `TracingConfig` exports spans to the collector using the `otel.endpoint` property and sets the `service.name` from `spring.application.name`.
 - **Temporal Workflow Foundation** – `common-temporal` owns the shared Temporal runtime substrate for durable control-plane workflows. It provides `TemporalProperties`, `WorkflowServiceStubs`, `WorkflowClient`, `WorkerFactory`, `TemporalTaskQueueResolver`, `TemporalWorkerHost`, and the shared identity helpers in `FiremudWorkflowIds`. Services opt in through the `net.firedevops.firemud.temporal-conventions` Gradle plugin and contribute `TemporalWorkerRegistrar` beans instead of inventing service-local worker startup loops.
@@ -41,7 +43,7 @@ DTO records for common tasks (paging, IDs, basic metadata) live here so services
 - **Service Discovery & Config** – Central location for discovering other services and handling environment properties.
 - `ServiceEndpointsProperties` loads the base URLs for each microservice and is enabled by `CommonAutoConfiguration`. It reads variables prefixed with `FIREMUD_SERVICES_` (see [Environment & Secrets](./infrastructure/environment-and-secrets.md#service-discovery)) to build endpoint URLs. The Spring Cloud Gateway uses these variables for dynamic routing.
 - **Spring Boot Starter** – Provides `DatabaseAutoConfiguration` for
-  PostgreSQL/Redis and `CommonAutoConfiguration` for shared service properties.
+  PostgreSQL, the Redis role clients, and `CommonAutoConfiguration` for shared service properties.
   Logging and JWT helpers are available but are configured manually.
 - **Conflict Tracking** – `ConflictTracker` and `RedisConflictTracker` record
   tick conflicts in Redis for hotspot detection.

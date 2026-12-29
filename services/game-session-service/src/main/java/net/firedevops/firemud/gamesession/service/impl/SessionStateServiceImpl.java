@@ -4,6 +4,7 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.micrometer.core.annotation.Timed;
 import lombok.RequiredArgsConstructor;
 import net.firedevops.firemud.common.LoggingUtil;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.dto.GameInstanceDto;
 import net.firedevops.firemud.gamesession.service.SessionStateService;
 import org.slf4j.Logger;
@@ -19,6 +20,7 @@ public final class SessionStateServiceImpl implements SessionStateService {
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification = "RedisTemplate is injected and not exposed")
+  @CoordinationRedis
   private final RedisTemplate<String, Object> redisTemplate;
 
   @Override

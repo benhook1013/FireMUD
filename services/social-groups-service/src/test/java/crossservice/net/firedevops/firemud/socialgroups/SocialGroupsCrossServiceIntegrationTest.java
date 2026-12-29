@@ -136,10 +136,10 @@ class SocialGroupsCrossServiceIntegrationTest {
             .withEnv("FIREMUD_POSTGRES_USERNAME", postgres.getUsername())
             .withEnv("FIREMUD_POSTGRES_PASSWORD", postgres.getPassword())
             .withEnv("SERVICE_SCHEMA", "logging_admin_service")
-            .withEnv("FIREMUD_REDIS_HOST", "redis")
             // The real image entrypoint waits for both Redis roles before launching Java.
             .withEnv("FIREMUD_REDIS_COORD_HOST", "redis")
             .withEnv("FIREMUD_REDIS_CACHE_HOST", "redis")
+            .withEnv("FIREMUD_REDIS_EPHEMERAL_TEST_SHARED_ENDPOINT", "true")
             .withEnv("FIREMUD_GRPC_CERT_CHAIN_PATH", "/app/fixture-client.crt")
             .withEnv("FIREMUD_GRPC_PRIVATE_KEY_PATH", "/app/fixture-client.key")
             .withEnv("FIREMUD_GRPC_CA_CERT_PATH", "/app/fixture-ca.crt")
