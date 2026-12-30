@@ -1,0 +1,27 @@
+{
+  "scriptId": "game-session.command-lease.v2",
+  "resourcePath": "redis/lua/game-session-command-lease.lua",
+  "sha256": "cd6b0af71a33daffcb34f7fca66dc540ec0fa77242b42b08481da39021d38745",
+  "owner": "game-session-service",
+  "principal": "gamesession_coord_app",
+  "role": "COORDINATION",
+  "keys": [
+    {"name": "regionLease", "ownedPrefix": "tick-executor-lease:", "hashTagDeclaration": "REQUIRED"}
+  ],
+  "arguments": [{"name": "schema"}, {"name": "action"}, {"name": "token"}, {"name": "leaseTtlMs"}],
+  "category": "TICK_LOCK",
+  "outcomes": [
+    {"code": "LEASE_ACQUIRED", "category": "SUCCESS", "effect": "MUTATING"},
+    {"code": "LEASE_CURRENT_TTL", "category": "SUCCESS", "effect": "NON_MUTATING"},
+    {"code": "LEASE_RENEWED", "category": "SUCCESS", "effect": "MUTATING"},
+    {"code": "LEASE_RELEASED", "category": "SUCCESS", "effect": "MUTATING"},
+    {"code": "LEASE_BUSY_OR_STALE", "category": "CONTENTION", "effect": "NON_MUTATING"},
+    {"code": "INVALID_ARGS", "category": "VALIDATION_FAILURE", "effect": "NON_MUTATING"}
+  ],
+  "resetSensitivity": "REGION",
+  "lossClass": "STAGED_EFFECT_OR_RETRY",
+  "tailLossBehavior": "An absent or changed token ends this owner attempt. A fresh acquisition must install a new durable owner and settle World before activation. Expiry never changes the command epoch or authorizes replay.",
+  "compatibilityLevel": "COMPATIBLE",
+  "supportedCoexistence": [{"callerVersion": "v2", "payloadVersion": "none"}],
+  "legacyPayloadShape": null
+}

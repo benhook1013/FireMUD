@@ -1,5 +1,8 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
 import io.grpc.Server;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
@@ -21,6 +24,8 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -33,6 +38,10 @@ import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
+import net.firedevops.firemud.common.command.CommandIntake.Admission;
+import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
+import net.firedevops.firemud.common.command.CommandTransitions.State;
+import net.firedevops.firemud.common.command.RegionCommandExamples;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Candidate;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target;
@@ -42,12 +51,17 @@ import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
+import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
+import net.firedevops.firemud.gamesession.region.CommandHistory;
+import net.firedevops.firemud.gamesession.region.PostgresRegionCommands;
+import net.firedevops.firemud.gamesession.region.RegionCommands;
+import net.firedevops.firemud.gamesession.region.RegionIntake;
 import net.firedevops.firemud.gamesession.security.CanonicalGameplayAdmissionDecisionReadWorkloadGuard;
 import net.firedevops.firemud.gamesession.security.CanonicalGameplayOriginalNewFinalAdmissionReadWorkloadGuard;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayAccountInitialBarrierRedisScriptContribution;
@@ -59,10 +73,16 @@ import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionBinding
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayAdmissionDecisionReadGrpcService;
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcService;
+import net.firedevops.firemud.gamesession.v1.CommandHolder;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import net.firedevops.firemud.gamesession.v1.CommandTurn;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
+import net.firedevops.firemud.worldmanagement.v1.MoveAnswer;
+import net.firedevops.firemud.worldmanagement.v1.MoveBatchAnswers;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.jooq.impl.DefaultExecuteListener;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -822,7 +842,121 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     }
   }
 
-  /** A separately composed owner stands for a restarted process: it shares no memory. */
+  /** Seal a real step and leave the next one waiting. The caller controls World's reply. */
+  public Runnable sealBeforeExpiry(boolean disconnect) {
+    var player = candidate();
+    var region =
+        CommandRegion.newBuilder()
+            .setTenantId(player.tenantId().toString())
+            .setGameInstanceId(player.gameInstanceId().toString())
+            .setRegionId(player.regionId().toString())
+            .build();
+    long epoch = player.regionEpoch().longValueExact();
+    var owner =
+        RegionCommandExamples.SEVEN.toBuilder()
+            .setRegion(region)
+            .setRegionEpoch(epoch)
+            .setOwnerCount(1)
+            .build();
+    var holder =
+        CommandHolder.newBuilder()
+            .setSessionId(player.sessionId().toString())
+            .setBindingGeneration(generation().toString())
+            .setFrontEndGeneration(1)
+            .build();
+    var address = new RegionCommands.Address(region, "holder", holder);
+    var target = new RegionCommands.Target(region, epoch, Optional.empty(), 250);
+    var allowance = Duration.ofSeconds(5);
+    new CommandHistory(dsl(), allowance).prepare();
+    var store = new PostgresRegionCommands(dsl(), "server", () -> List.of(target), allowance);
+    store.install(target, owner, "a".repeat(64));
+    assertThat(store.activate(owner, Map.of())).isTrue();
+    Runnable open =
+        () ->
+            store.open(
+                owner,
+                address,
+                player.playableStateNamespaceId().toString(),
+                player.characterId().toString(),
+                player.accountId().toString(),
+                2);
+    open.run();
+    var command =
+        RegionCommandExamples.FIRST.toBuilder()
+            .setPlayer(
+                RegionCommandExamples.FIRST.getPlayer().toBuilder()
+                    .setTenantId(region.getTenantId())
+                    .setGameInstanceId(region.getGameInstanceId())
+                    .setPlayableStateNamespaceId(player.playableStateNamespaceId().toString())
+                    .setPlayableStateScope(player.playableStateScope())
+                    .setSessionId(holder.getSessionId())
+                    .setCharacterId(player.characterId().toString())
+                    .setAccountId(player.accountId().toString())
+                    .clearRealmId())
+            .setBindingGeneration(holder.getBindingGeneration())
+            .setExpectedOwner(owner);
+    for (int sequence = 1; sequence <= 2; sequence++) {
+      command
+          .setSessionSequence(sequence)
+          .setCommandId(dsl().fetchSingle("select uuidv7()").get(0, String.class));
+      var reply = store.save(List.of(RegionIntake.Input.move(command.build(), 1000)));
+      assertThat(reply.getFirst().orElseThrow().decision()).isEqualTo(Admission.ACCEPT);
+    }
+    var turn = CommandTurn.newBuilder().setOwner(owner).setTickId(0).build();
+    var picked =
+        store.pickOrAdvance(List.of(turn), new RegionCommands.Budget(2, 2, 1, 1, 1)).get(turn);
+    var plan =
+        PlanMovesResponse.newBuilder()
+            .setTurn(turn)
+            .addPlans(RegionCommandExamples.ROUTE.toBuilder().setMove(picked.getMoves(0)))
+            .build();
+    var batch = store.seal(picked, plan).orElseThrow();
+    if (disconnect) store.end(address, EndReason.DISCONNECTED);
+    return () -> {
+      var session = dsl().fetchSingle("select end_reason,places_used from gs_command_session");
+      assertThat(session.get("end_reason", String.class))
+          .isEqualTo(disconnect ? "DISCONNECTED" : "CONTINUITY_OVER");
+      assertThat(session.get("places_used", Integer.class)).isOne();
+      // Even a caller that skips the sweep's preflight cannot start settlement yet.
+      assertThatThrownBy(() ->
+              dsl()
+                  .execute(
+                      """
+                      insert into game_session_original_new_admitted_teardown(logout_id,transition_id,state)
+                      select logout_id,transition_id,'SETTLING' from game_session_original_new_admitted_logout_intent
+                      where transition_id=?
+                      """,
+                      decisionId()))
+          .isInstanceOfSatisfying(
+              DataAccessException.class,
+              failure -> assertThat(failure.sqlState()).isEqualTo("55006"));
+      var world = batch.world().orElseThrow();
+      var member = world.getMembers(0);
+      var answer =
+          MoveBatchAnswers.newBuilder()
+              .setBatchId(world.getBatchId())
+              .setDigest(world.getDigest())
+              .addAnswers(
+                  MoveAnswer.newBuilder()
+                      .setCommandId(member.getMove().getCommandId())
+                      .setOrdinal(member.getOrdinal())
+                      .setEffectId(member.getEffectId())
+                      .setAppliedVersion(member.getRoute().getFromLocationVersion() + 1))
+              .build();
+      assertThat(store.finish(owner, batch, Optional.of(answer)).getFirst().state())
+          .isEqualTo(State.APPLIED);
+      assertThat(store.drained()).containsExactly(address);
+      assertThat(
+              dsl()
+                  .fetchSingle("select gs_admitted_effects_unsettled(?)", decisionId())
+                  .get(0, Boolean.class))
+          .isFalse();
+      store.acknowledgeTeardown(address);
+      assertThatThrownBy(open::run).isInstanceOf(IllegalStateException.class);
+    };
+  }
+
+  /** A separately composed owner stands for a restarted process. It shares no memory. */
   public CanonicalGameplayAdmittedTeardownOwner teardown(
       CanonicalGameplayAdmittedTeardownOwner.ReceiptDelivery account,
       Clock clock,

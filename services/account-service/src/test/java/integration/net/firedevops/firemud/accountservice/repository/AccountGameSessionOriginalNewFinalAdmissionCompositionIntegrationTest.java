@@ -1430,6 +1430,43 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void expiryWaitsForTheSealedRegionalMoveBeforeReleasingCapacity(boolean disconnect)
+      throws Exception {
+    try (Session session = new Session(CLOCK, 2, 4, true)) {
+      var admission = session.complete();
+      var id = admission.transitionId();
+      var finish = session.gs.sealBeforeExpiry(disconnect);
+      session.restartCapacityServerWithRetirement();
+      var later = Clock.offset(CLOCK, Duration.ofHours(1));
+      var expiry = session.gs.teardown(session.accountRetirement(), later, true);
+      assertThat(expiry.resumeUnfinished()).isOne();
+      assertThat(expiry.resumeReceiptDelivery()).isZero();
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchOne(
+                      "SELECT state FROM game_session_original_new_admitted_teardown WHERE"
+                          + " transition_id=?",
+                      id))
+          .isNull();
+      assertThat(session.capacityUnits()).containsExactly(1L, 0L);
+      assertThatThrownBy(() -> session.gs.prepareReturningAdmission("before-drain"))
+          .isInstanceOf(RuntimeException.class);
+
+      finish.run();
+      dueAgain(session, id, "RELEASE");
+      assertThat(expiry.resumeUnfinished()).isZero();
+      assertThat(session.teardownState(id)).isEqualTo("TERMINAL");
+      assertThat(expiry.resumeReceiptDelivery()).isZero();
+      assertThat(session.teardownState(id)).isEqualTo("RETIRED");
+      assertThat(session.capacityUnits()).containsExactly(0L, 0L);
+      assertNoRetry(session, id);
+    }
+  }
+
   @Test
   void endedAdmissionLetsTheSameCharacterPlayAgainAndRetiresItsCapacityOnce() throws Exception {
     try (Session session = new Session(CLOCK, 2, 4, true)) {

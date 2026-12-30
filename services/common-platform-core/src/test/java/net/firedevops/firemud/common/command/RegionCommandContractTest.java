@@ -33,7 +33,7 @@ class RegionCommandContractTest {
   void everyEdgeIsExplicitAndTerminalOutcomesAreFinal() {
     var edges =
         Map.of(
-            State.WAITING, List.of(State.IN_BATCH, State.LOST_BEFORE_STAGING, State.NOT_APPLIED),
+            State.WAITING, List.of(State.IN_BATCH, State.NOT_APPLIED),
             State.IN_BATCH, List.of(State.APPLIED, State.REFUSED, State.NEVER));
     for (var from : State.values()) {
       for (var to : State.values()) {
@@ -344,7 +344,8 @@ class RegionCommandContractTest {
           c.expected(),
           CommandTransitions.waitingAfterHandoff(
               HOLDER_A, Optional.of(HOLDER_A), c.holder(), Duration.ZERO));
-      assertEquals(c.command() == State.LOST_BEFORE_STAGING, c.expected() == Disposition.LOST);
+      assertEquals(
+          c.expected() == Disposition.KEEP ? State.WAITING : State.NOT_APPLIED, c.command());
     }
     assertEquals(
         Disposition.KEEP,
@@ -496,10 +497,10 @@ class RegionCommandContractTest {
             Optional.empty(),
             new Locked(SEVEN, Optional.empty(), 1, 0, true, 1, 0)));
     assertFalse(Admission.STALE_BINDING.breaksPath(true));
-    assertFalse(CommandTransitions.lostWithServer(State.WAITING, 1, 1, true));
-    assertFalse(CommandTransitions.lostWithServer(State.WAITING, 2, 1, false));
-    assertFalse(CommandTransitions.lostWithServer(State.IN_BATCH, 1, 1, false));
-    assertTrue(CommandTransitions.lostWithServer(State.WAITING, 1, 1, false));
+    assertFalse(CommandTransitions.cancelledByRestart(State.WAITING, 1, 1, true));
+    assertFalse(CommandTransitions.cancelledByRestart(State.WAITING, 2, 1, false));
+    assertFalse(CommandTransitions.cancelledByRestart(State.IN_BATCH, 1, 1, false));
+    assertTrue(CommandTransitions.cancelledByRestart(State.WAITING, 1, 1, false));
   }
 
   @Test
@@ -718,10 +719,12 @@ class RegionCommandContractTest {
     assertEquals(-1, pace.forEpoch(1, 2).lastServedTick());
     assertEquals(
         0, CommandTransitions.firstStepTick(0, pace.forEpoch(1, 2).lastStepTick(), 1000, 250));
-    assertEquals(State.LOST_BEFORE_STAGING, CommandTransitions.onEpochChange(State.WAITING));
-    assertEquals(State.APPLIED, CommandTransitions.onEpochChange(State.APPLIED));
+    assertEquals(State.NOT_APPLIED, CommandTransitions.onEpochChange(State.WAITING, true));
     assertThrows(
-        IllegalStateException.class, () -> CommandTransitions.onEpochChange(State.IN_BATCH));
+        IllegalStateException.class, () -> CommandTransitions.onEpochChange(State.WAITING, false));
+    assertEquals(State.APPLIED, CommandTransitions.onEpochChange(State.APPLIED, false));
+    assertThrows(
+        IllegalStateException.class, () -> CommandTransitions.onEpochChange(State.IN_BATCH, true));
   }
 
   @Test

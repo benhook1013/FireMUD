@@ -178,7 +178,7 @@ public final class CommandIntake {
       throw new IllegalArgumentException(
           "Only the governing binding can replay a settled sequence");
     }
-    if (!isV7(command.getCommandId()) || !validContent(command)) {
+    if (!validLookup(command)) {
       return RepeatAnswer.REFUSED_ID;
     }
     // A matching settled record is read-only replay, even if the database
@@ -217,6 +217,11 @@ public final class CommandIntake {
           .map(finish -> !finish.isAfter(committed.databaseNow().minus(keepResults)))
           .orElse(true);
     }
+  }
+
+  /** A retained result still requires a matching binding, even for a well-formed lookup. */
+  public static boolean validLookup(ForwardedCommand command) {
+    return isV7(command.getCommandId()) && validContent(command);
   }
 
   private static boolean validRequest(IdWindow window, ForwardedCommand command) {

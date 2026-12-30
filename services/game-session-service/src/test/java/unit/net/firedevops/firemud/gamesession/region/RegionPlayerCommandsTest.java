@@ -1,0 +1,600 @@
+package net.firedevops.firemud.gamesession.region;
+
+import static net.firedevops.firemud.common.command.RegionCommandExamples.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
+import net.firedevops.firemud.common.command.CommandIntake;
+import net.firedevops.firemud.common.command.CommandIntake.Admission;
+import net.firedevops.firemud.common.command.CommandTransitions;
+import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
+import net.firedevops.firemud.common.command.CommandTransitions.State;
+import net.firedevops.firemud.gamesession.command.text.TextCommand;
+import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
+import net.firedevops.firemud.gamesession.command.text.TextCommandType;
+import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
+import net.firedevops.firemud.gamesession.region.RegionCommands.RecipientKind;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Result;
+import net.firedevops.firemud.gamesession.region.RegionIntake.Input;
+import net.firedevops.firemud.gamesession.region.RegionIntake.Reply;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+class RegionPlayerCommandsTest {
+  private static final Address FIRST_SOCKET = new Address(REGION, "front", HOLDER_A);
+  private static final Address SECOND_SOCKET = new Address(REGION, "front", HOLDER_B);
+  private final AtomicReference<HolderEvidence> missing =
+      new AtomicReference<>(HolderEvidence.NOT_SERVED);
+  private final RegionConnections connections =
+      new RegionConnections("front", ignored -> missing.get(), ignored -> {});
+  private final ScheduledExecutorService workers = Executors.newScheduledThreadPool(3);
+  private final AtomicBoolean waiting = new AtomicBoolean();
+  private final AtomicBoolean served = new AtomicBoolean(true);
+  private final RegionPlayerLook look = mock(RegionPlayerLook.class);
+  private final BlockingQueue<Input> saved = new LinkedBlockingQueue<>();
+  private final BlockingQueue<TextCommandInterpretationResult> replies =
+      new LinkedBlockingQueue<>();
+
+  @AfterEach
+  void close() throws Exception {
+    workers.shutdownNow();
+    assertThat(workers.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+  }
+
+  private RegionPlayerCommands open(Address address, RegionIntake.Store store) {
+    return open(address, store, () -> EIGHT);
+  }
+
+  private RegionPlayerCommands open(
+      Address address, RegionIntake.Store store, Supplier<RegionOwner> refresh) {
+    var player =
+        FIRST.getPlayer().toBuilder().setSessionId(address.holder().getSessionId()).build();
+    var commands =
+        new RegionPlayerCommands(
+            new RegionPlayerCommands.Binding(address, player, 101, 0, 1, 1000),
+            SEVEN,
+            served::get,
+            waiting::get,
+            new RegionIntake(connections::serves, store, workers, 100),
+            look,
+            workers,
+            refresh);
+    connections.open(commands);
+    return commands;
+  }
+
+  private List<Optional<Reply>> save(List<Input> inputs) {
+    saved.addAll(inputs);
+    return inputs.stream()
+        .map(i ->
+            Optional.of(
+                new Reply(
+                    Admission.ACCEPT,
+                    Optional.of(new RegionIntake.Outcome(State.WAITING, "", Optional.empty(), 10)),
+                    "",
+                    0)))
+        .toList();
+  }
+
+  private Input take() throws Exception {
+    var input = saved.poll(4, TimeUnit.SECONDS);
+    assertThat(input).isNotNull();
+    return input;
+  }
+
+  private static TextCommand step(String direction) {
+    return new TextCommand(TextCommandType.MOVE, List.of(direction), direction);
+  }
+
+  private static Notice notice(Result... results) {
+    return new Notice(
+        UUID.randomUUID().toString(), RecipientKind.CONNECTION, "front", List.of(results));
+  }
+
+  private static Result applied(Input input, long room) {
+    return new Result(
+        Optional.of(FIRST_SOCKET),
+        input.command().getCommandId(),
+        State.APPLIED,
+        Optional.empty(),
+        "",
+        Optional.of(input.command().getSessionSequence()),
+        Optional.of(room));
+  }
+
+  @Test
+  void aSkippedLockLostReplyAndNewOwnerKeepTheSameIdAndTypedOrder() throws Exception {
+    var attempts = new java.util.concurrent.atomic.AtomicInteger();
+    var commands =
+        open(
+            FIRST_SOCKET,
+            inputs -> {
+              saved.addAll(inputs);
+              return switch (attempts.incrementAndGet()) {
+                case 1 -> List.of(Optional.empty());
+                case 2 -> throw new IllegalStateException("Lost reply");
+                case 3 ->
+                    List.of(Optional.of(new Reply(Admission.NOT_OWNER, Optional.empty(), "", 0)));
+                default ->
+                    inputs.stream()
+                        .map(i ->
+                            Optional.of(
+                                new Reply(
+                                    Admission.REPEATED,
+                                    Optional.of(
+                                        new RegionIntake.Outcome(
+                                            State.APPLIED, "", Optional.of(2L), 10)),
+                                    "RETURN_EXISTING",
+                                    0)))
+                        .toList();
+              };
+            });
+    commands.receive(step("north"), replies::add);
+    var original = take();
+    commands.receive(step("east"), replies::add);
+    assertThat(original.command().getSessionSequence()).isOne();
+    assertThat(UUID.fromString(original.command().getCommandId()).version()).isEqualTo(7);
+    assertThat(original.command().getContentFingerprint())
+        .isEqualTo(CommandIntake.fingerprint(RegionIntake.normalize("north")));
+    assertThat(take()).isEqualTo(original);
+    assertThat(take()).isEqualTo(original);
+    assertThat(take().command())
+        .isEqualTo(original.command().toBuilder().setExpectedOwner(EIGHT).build());
+    var east = take().command();
+    assertThat(east.getSessionSequence()).isEqualTo(2);
+    assertThat(east.getCommandId()).isNotEqualTo(original.command().getCommandId());
+    assertThat(east.getExpectedOwner()).isEqualTo(EIGHT);
+    assertThat(replies).isEmpty();
+    var done = notice(applied(original, 102));
+    assertThat(connections.deliver(done)).isTrue();
+    assertThat(connections.deliver(done)).isTrue();
+    assertThat(replies).hasSize(1);
+  }
+
+  @Test
+  void aPathBreakDuringOwnerLookupChangesOnlySubsequentSteps() throws Exception {
+    var lookup = new CountDownLatch(1);
+    var nextOwner = new CompletableFuture<RegionOwner>();
+    var commands =
+        open(
+            FIRST_SOCKET,
+            inputs -> {
+              if (inputs.getFirst().command().getExpectedOwner().equals(SEVEN)) {
+                saved.addAll(inputs);
+                return List.of(
+                    Optional.of(new Reply(Admission.NOT_OWNER, Optional.empty(), "", 0)));
+              }
+              return save(inputs);
+            },
+            () -> {
+              lookup.countDown();
+              return nextOwner.orTimeout(4, TimeUnit.SECONDS).join();
+            });
+
+    assertThat(commands.receive(step("north"), replies::add)).isTrue();
+    var first = take().command();
+    try {
+      assertThat(lookup.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(first.getPathNumber()).isOne();
+      assertThat(first.getExpectedOwner()).isEqualTo(SEVEN);
+      var broken =
+          new Result(
+              Optional.of(FIRST_SOCKET),
+              "",
+              State.NOT_APPLIED,
+              Optional.of(1L),
+              "PATH_BROKEN",
+              Optional.empty(),
+              Optional.empty());
+      assertThat(connections.deliver(notice(broken))).isTrue();
+      assertThat(commands.receive(step("east"), replies::add)).isTrue();
+    } finally {
+      nextOwner.complete(EIGHT);
+    }
+    assertThat(take().command()).isEqualTo(first.toBuilder().setExpectedOwner(EIGHT).build());
+    var second = take().command();
+    assertThat(second.getPathNumber()).isEqualTo(2);
+    assertThat(second.getSessionSequence()).isEqualTo(2);
+    assertThat(second.getExpectedOwner()).isEqualTo(EIGHT);
+    assertThat(replies).isEmpty();
+  }
+
+  @Test
+  void anAcceptedStepSurvivesTemporaryLossAndNewMovesGetBusyDuringBackoff() throws Exception {
+    var firstAttempt = new AtomicBoolean(true);
+    var player =
+        open(
+            FIRST_SOCKET,
+            inputs -> {
+              if (firstAttempt.getAndSet(false)) {
+                served.set(false);
+                saved.addAll(inputs);
+                return List.of(Optional.empty());
+              }
+              return save(inputs);
+            });
+    player.receive(step("north"), replies::add);
+    var accepted = take();
+    assertThat(saved.poll(120, TimeUnit.MILLISECONDS)).isNull();
+    waiting.set(true);
+    served.set(true);
+    assertThat(player.receive(step("south"), replies::add)).isTrue();
+    assertThat(replies.poll(2, TimeUnit.SECONDS).commandResult().accepted()).isFalse();
+    assertThat(take()).isEqualTo(accepted);
+  }
+
+  @Test
+  void anAbortedTransferCanReopenItsOriginalAddress() throws Exception {
+    var original = open(FIRST_SOCKET, this::save);
+    original.receive(step("north"), replies::add);
+    var pending = notice(applied(take(), 102));
+    connections.stopOutput(FIRST_SOCKET);
+    assertThat(connections.deliver(pending)).isFalse();
+    assertThat(original.served()).isFalse();
+
+    var reopened = open(FIRST_SOCKET, this::save);
+    assertThat(connections.probe(FIRST_SOCKET)).isEqualTo(HolderEvidence.SERVED);
+    reopened.receive(step("east"), replies::add);
+    assertThat(connections.deliver(notice(applied(take(), 103)))).isTrue();
+    assertThat(replies).hasSize(1);
+  }
+
+  @Test
+  void aCompletedTransferReleasesTheOldCallbackWithoutATeardown() {
+    var old = mock(RegionPlayerCommands.class);
+    when(old.address()).thenReturn(FIRST_SOCKET);
+    when(old.served()).thenReturn(true);
+    connections.open(old);
+    connections.stopOutput(FIRST_SOCKET);
+    var successor = open(SECOND_SOCKET, this::save);
+    missing.set(HolderEvidence.REPLACED);
+    connections.stopOutput(FIRST_SOCKET);
+    assertThat(connections.probe(FIRST_SOCKET)).isEqualTo(HolderEvidence.REPLACED);
+    verify(old).stop();
+    assertThat(successor.served()).isTrue();
+  }
+
+  @Test
+  void transferMovesOnlyTheBrokenPathToTheSuccessor() throws Exception {
+    var one = open(FIRST_SOCKET, this::save);
+    one.receive(step("north"), replies::add);
+    var pending = take();
+    connections.stopOutput(FIRST_SOCKET);
+    var next = open(SECOND_SOCKET, this::save);
+    var failed =
+        new Result(
+            Optional.of(FIRST_SOCKET),
+            pending.command().getCommandId(),
+            State.REFUSED,
+            Optional.of(1L),
+            "blocked",
+            Optional.empty(),
+            Optional.empty());
+    var path =
+        new Result(
+            Optional.of(SECOND_SOCKET),
+            "",
+            State.NOT_APPLIED,
+            Optional.of(1L),
+            "PATH_BROKEN",
+            Optional.empty(),
+            Optional.empty());
+    var change = notice(failed, path);
+    assertThat(connections.probe(FIRST_SOCKET)).isEqualTo(HolderEvidence.NOT_SERVED);
+    assertThat(one.result(failed)).isFalse();
+    assertThat(connections.deliver(change)).isFalse();
+    assertThat(replies).isEmpty();
+    next.receive(step("east"), replies::add);
+    var second = take().command();
+    assertThat(second.getPathNumber()).isEqualTo(2);
+    assertThat(second.getBindingGeneration()).isEqualTo(HOLDER_B.getBindingGeneration());
+    assertThat(second.getSessionSequence()).isOne();
+    missing.set(HolderEvidence.REPLACED);
+    assertThat(connections.deliver(change)).isTrue();
+    assertThat(replies).isEmpty();
+    next.receive(step("south"), replies::add);
+    assertThat(take().command().getPathNumber()).isEqualTo(2);
+  }
+
+  @Test
+  void aSlowMoveGivesOneProgressNoticeAndOnlyTheTickAnswersIt() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var progress = new LinkedBlockingQueue<String>();
+    player.receive(step("north"), "en", replies::add, () -> progress.add("fast"));
+    assertThat(connections.deliver(notice(applied(take(), 102)))).isTrue();
+    assertThat(replies.remove().commandResult().accepted()).isTrue();
+
+    player.receive(step("north"), "en", replies::add, () -> progress.add("north"));
+    player.receive(step("east"), "en", replies::add, () -> progress.add("east"));
+    var north = take();
+    var east = take();
+    var other = open(SECOND_SOCKET, this::save);
+    other.receive(step("south"), "en", replies::add, () -> progress.add("gone"));
+    take();
+    connections.stopOutput(SECOND_SOCKET);
+
+    assertThat(progress.poll(6, TimeUnit.SECONDS)).isEqualTo("north");
+    assertThat(replies).isEmpty();
+    assertThat(progress.poll(200, TimeUnit.MILLISECONDS)).isNull();
+    assertThat(saved).isEmpty();
+    var late = notice(applied(north, 103), applied(east, 104));
+    assertThat(connections.deliver(late)).isTrue();
+    assertThat(connections.deliver(late)).isTrue();
+    assertThat(replies).hasSize(2).allMatch(r -> r.commandResult().accepted());
+    assertThat(progress).isEmpty();
+  }
+
+  @Test
+  void aStoppedSocketNeedsProofThatTheSessionEnded() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    player.receive(step("north"), replies::add);
+    var result = notice(applied(take(), 102));
+    connections.stopOutput(FIRST_SOCKET);
+    assertThat(connections.deliver(result)).isFalse();
+    missing.set(HolderEvidence.NO_REPLY);
+    assertThat(connections.deliver(result)).isFalse();
+    missing.set(HolderEvidence.GONE);
+    assertThat(connections.deliver(result)).isTrue();
+    assertThat(replies).isEmpty();
+  }
+
+  @Test
+  void aFailedWriteRetriesOnlyTheUnansweredResult() throws Exception {
+    var commands = open(FIRST_SOCKET, this::save);
+    var available = new AtomicBoolean(false);
+    commands.receive(step("north"), replies::add);
+    commands.receive(step("east"), answer -> available.get() && replies.add(answer));
+    var both = notice(applied(take(), 102), applied(take(), 103));
+    assertThat(connections.deliver(both)).isFalse();
+    assertThat(replies).hasSize(1);
+    available.set(true);
+    assertThat(connections.deliver(both)).isTrue();
+    assertThat(replies).hasSize(2);
+    var service =
+        new Result(
+            Optional.empty(),
+            "id",
+            State.APPLIED,
+            Optional.empty(),
+            "",
+            Optional.empty(),
+            Optional.empty());
+    assertThat(
+            connections.deliver(
+                new Notice(
+                    "notice",
+                    RecipientKind.SERVICE,
+                    "entity-management-service",
+                    List.of(service))))
+        .isFalse();
+  }
+
+  @Test
+  void aLaterMoveCannotPassAValidatedLookAtTheWrite() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var view = PlayerOutput.message("Room 101", "message.gameplay.received");
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenReturn(new RegionPlayerLook.View(101, view));
+    var writing = new CountDownLatch(1);
+    var release = new CompletableFuture<Void>();
+    var order = new LinkedBlockingQueue<String>();
+    player.receive(
+        new TextCommand(TextCommandType.LOOK, List.of(), "look"),
+        answer -> {
+          writing.countDown();
+          release.orTimeout(5, TimeUnit.SECONDS).join();
+          return order.add(answer.commandResult().accepted() ? "look" : "refused");
+        });
+    var delivered = new CompletableFuture<Boolean>();
+    try {
+      assertThat(writing.await(2, TimeUnit.SECONDS)).isTrue();
+      player.receive(step("north"), answer -> order.add("move"));
+      var move = applied(take(), 102);
+      var sender = Thread.startVirtualThread(() -> delivered.complete(player.result(move)));
+      org.awaitility.Awaitility.await()
+          .atMost(2, TimeUnit.SECONDS)
+          .until(() -> sender.getState() == Thread.State.BLOCKED || delivered.isDone());
+    } finally {
+      release.complete(null);
+    }
+    assertThat(delivered.get(2, TimeUnit.SECONDS)).isTrue();
+    assertThat(order).containsExactly("look", "move");
+  }
+
+  @Test
+  void blockedLooksDoNotConsumeTheIntakeWorkers() throws Exception {
+    var started = new java.util.concurrent.CountDownLatch(3);
+    var release = new java.util.concurrent.CountDownLatch(1);
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          started.countDown();
+          assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+          return RegionPlayerLook.Pending.STOPPED;
+        });
+    var player = open(FIRST_SOCKET, this::save);
+    try {
+      for (int i = 0; i < 3; i++)
+        player.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), replies::add);
+      assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+      player.receive(step("north"), replies::add);
+      assertThat(saved.poll(1, TimeUnit.SECONDS)).isNotNull();
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
+  void laterSavesDoNotSpendTheQueryBudgetOfAnEarlierLook() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var checks = new LinkedBlockingQueue<Long>();
+    var answer = new CompletableFuture<TextCommandInterpretationResult>();
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          long hint = call.getArgument(1);
+          checks.add(hint);
+          return hint == 101
+              ? RegionPlayerLook.Pending.WAIT
+              : new RegionPlayerLook.View(
+                  102, PlayerOutput.message("Room 102", "message.gameplay.received"));
+        });
+    player.receive(step("north"), replies::add);
+    var north = take();
+    player.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), answer::complete);
+    assertThat(checks.poll(1, TimeUnit.SECONDS)).isEqualTo(101L);
+    // Wait for each group to reach the store so these really are separate saves.
+    for (int i = 0; i < 12; i++) {
+      player.receive(step("east"), replies::add);
+      assertThat(take().command().getSessionSequence()).isEqualTo(2L + i);
+    }
+    assertThat(connections.deliver(notice(applied(north, 102)))).isTrue();
+    assertThat(answer.get(1, TimeUnit.SECONDS).commandResult().accepted()).isTrue();
+    // After the first check, only the original save (if it was in flight) and finish matter.
+    assertThat(checks).hasSizeLessThanOrEqualTo(2).endsWith(102L);
+  }
+
+  @Test
+  void inheritedFinishCanLeaveOurOwnStepPacedOnTheLastSnapshot() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var checks = new java.util.concurrent.atomic.AtomicInteger();
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call ->
+            checks.incrementAndGet() < 6
+                ? RegionPlayerLook.Pending.WAIT_INHERITED
+                : new RegionPlayerLook.View(
+                    102, PlayerOutput.message("Room 102", "message.gameplay.received")));
+    player.receive(step("north"), replies::add);
+    take();
+    player.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), replies::add);
+    assertThat(replies.poll(3, TimeUnit.SECONDS).commandResult().accepted()).isTrue();
+    assertThat(checks).hasValue(6);
+  }
+
+  @Test
+  void newerMoveBackToTheHintSupersedesADelayedRoomCorrection() throws Exception {
+    checkDelayedCorrection(true);
+  }
+
+  @Test
+  void expirySettlesABlockedLookOnceAndDiscardsItsLateCorrection() throws Exception {
+    checkDelayedCorrection(false);
+  }
+
+  private void checkDelayedCorrection(boolean move) throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var started = new CompletableFuture<Thread>();
+    var release = new CompletableFuture<Void>();
+    var hints = new LinkedBlockingQueue<Long>();
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          hints.add(call.getArgument(1));
+          started.complete(Thread.currentThread());
+          release.join();
+          return new RegionPlayerLook.View(
+              102, PlayerOutput.message("Room 102", "message.gameplay.received"));
+        });
+    var command = new TextCommand(TextCommandType.LOOK, List.of(), "look");
+    player.receive(command, replies::add);
+    try {
+      var reader = started.get(1, TimeUnit.SECONDS);
+      if (move) {
+        player.receive(step("north"), ignored -> true);
+        assertThat(connections.deliver(notice(applied(take(), 101)))).isTrue();
+        release.complete(null);
+      }
+      assertThat(replies.poll(3, TimeUnit.SECONDS).commandResult().accepted()).isFalse();
+      release.complete(null);
+      reader.join(1000);
+      assertThat(reader.isAlive()).isFalse();
+      assertThat(replies).isEmpty();
+      player.receive(command, replies::add);
+      assertThat(replies.poll(1, TimeUnit.SECONDS).commandResult().accepted()).isTrue();
+      assertThat(hints).containsExactly(101L, 101L);
+    } finally {
+      release.complete(null);
+    }
+  }
+
+  @Test
+  void manyEarlierFinishesLeaveRoomForBothRemoteReadsAndOneCorrection() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var steps = new java.util.ArrayList<Input>();
+    for (int i = 0; i < 8; i++) {
+      player.receive(step("north"), replies::add);
+      steps.add(take());
+    }
+    var checks = new LinkedBlockingQueue<Long>();
+    var answer = new CompletableFuture<TextCommandInterpretationResult>();
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          long hint = call.getArgument(1);
+          checks.add(hint);
+          return hint < 109
+              ? RegionPlayerLook.Pending.WAIT
+              : new RegionPlayerLook.View(
+                  109, PlayerOutput.message("Room 109", "message.gameplay.received"));
+        });
+    player.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), answer::complete);
+    for (int i = 0; i < steps.size(); i++) {
+      if (i < 5) assertThat(checks.poll(1, TimeUnit.SECONDS)).isNotNull();
+      assertThat(connections.deliver(notice(applied(steps.get(i), 102 + i)))).isTrue();
+    }
+    assertThat(answer.get(1, TimeUnit.SECONDS).commandResult().accepted()).isTrue();
+    assertThat(checks).containsExactly(109L);
+  }
+
+  @Test
+  void savedStepsCarryTheGamePaceAndNeverBlockTypingOrReads() throws Exception {
+    var commands = open(FIRST_SOCKET, this::save);
+    var observed = new LinkedBlockingQueue<Long>();
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          var target = (RegionPlayerLook.Target) call.getArgument(0);
+          observed.add(target.lastStepSequence());
+          return ((long) call.getArgument(1)) == 101L
+              ? RegionPlayerLook.Pending.WAIT
+              : new RegionPlayerLook.View(
+                  102, PlayerOutput.message("Room 102", "message.gameplay.received"));
+        });
+    commands.receive(step("north"), replies::add);
+    commands.receive(step("east"), replies::add);
+    commands.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), replies::add);
+    commands.receive(step("south"), replies::add);
+    var north = take();
+    var east = take();
+    assertThat(take().command().getSessionSequence()).isEqualTo(3);
+    assertThat(east.stepDelayMs()).isEqualTo(1000);
+    assertThat(commands.pace()).contains("1 second");
+    assertThat(CommandTransitions.firstStepTick(11, Optional.of(10L), east.stepDelayMs(), 250))
+        .isEqualTo(14);
+    assertThat(observed.poll(3, TimeUnit.SECONDS)).isEqualTo(2L);
+    assertThat(connections.deliver(notice(applied(north, 102)))).isTrue();
+    assertThat(replies.poll(3, TimeUnit.SECONDS)).isNotNull();
+    assertThat(replies.poll(3, TimeUnit.SECONDS)).isNotNull();
+    assertThat(observed).isNotEmpty().containsOnly(2L);
+    for (var kind :
+        List.of(TextCommandType.HELP, TextCommandType.STATUS, TextCommandType.INVENTORY)) {
+      assertThat(commands.receive(new TextCommand(kind, List.of(), kind.name()), replies::add))
+          .isFalse();
+    }
+  }
+}
