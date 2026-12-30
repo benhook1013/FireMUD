@@ -540,6 +540,26 @@ class ClusterCommandTest(unittest.TestCase):
                 deployment["status"] = changed
                 self.assertRaisesRegex(RuntimeError, "not the ready one", self.cluster.pod_of, "tcp-proxy-service")
 
+    def test_an_interrupted_stop_cannot_start_or_confirm_a_second_game_session(self):
+        live = {"spec": {"replicas": 0}}
+        old = {"metadata": {}}
+        pods = [old]
+        with (
+            patch.object(self.cluster, "get", return_value=live),
+            patch.object(self.cluster, "items", return_value=pods),
+        ):
+            self.assertRaisesRegex(RuntimeError, "previous Game Session", self.cluster.start, layout.GAME_SESSION)
+            live["spec"]["replicas"] = 1
+            old["metadata"]["deletionTimestamp"] = "now"
+            self.assertRaisesRegex(RuntimeError, "previous Game Session", self.cluster.start, layout.GAME_SESSION)
+            pods.append({"metadata": {}})
+            self.assertRaisesRegex(RuntimeError, "still stopping", self.cluster.pod_of, layout.GAME_SESSION)
+            self.assertEqual(self.calls, [])
+            pods.clear()
+            with patch.object(self.cluster, "pod_of"):
+                self.cluster.start(layout.GAME_SESSION)
+            self.assertEqual(self.calls[0][0][7:10], ["scale", "deployment/game-session-service", "--replicas=1"])
+
     def test_secrets_travel_only_through_standard_input(self):
         keys = shared_keys()
         self.cluster.apply(keys.secrets(base_config()))
