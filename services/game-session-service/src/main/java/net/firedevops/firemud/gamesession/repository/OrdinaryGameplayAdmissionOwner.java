@@ -63,7 +63,9 @@ public final class OrdinaryGameplayAdmissionOwner {
 
   /**
    * @param admittedRegion told after every verified admission which committed installation and
-   *     target it belongs to, so region execution can begin; it must not throw
+   *     target it belongs to, so region execution can begin. If it throws, PLAY fails but keeps its
+   *     FINAL result, and an exact retry rechecks the admission and calls this again. It must
+   *     therefore accept repeated calls for the same installation
    */
   OrdinaryGameplayAdmissionOwner(
       PreparationOwner preparation,

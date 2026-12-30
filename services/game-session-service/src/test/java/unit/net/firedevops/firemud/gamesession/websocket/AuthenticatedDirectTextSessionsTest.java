@@ -1419,6 +1419,189 @@ class AuthenticatedDirectTextSessionsTest {
     verify(socket).close(any());
   }
 
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void anAccountEndAfterADisconnectWinsStillReachesOnlyTheOriginalSession(boolean retired)
+      throws Exception {
+    var admissions = mock(AdmittedSessions.class);
+    var beans = new StaticListableBeanFactory(Map.of("served", admissions));
+    var playing =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    var regional = mock(RegionalPlay.class);
+    playing.regionalPlay(regional);
+    var first = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var second = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var original = mock(Address.class);
+    var replacementAddress = mock(Address.class);
+    var ended = new AtomicReference<Consumer<AdmittedSessions.EndReason>>();
+    when(admissions.serve(org.mockito.ArgumentMatchers.eq(first), any()))
+        .thenAnswer(call -> {
+          ended.set(call.getArgument(1));
+          return mock(AdmittedSessions.Session.class);
+        });
+    when(admissions.serve(org.mockito.ArgumentMatchers.eq(second), any()))
+        .thenReturn(mock(AdmittedSessions.Session.class));
+    when(regional.open(any(), any(), any()))
+        .thenAnswer(call -> {
+          var address = call.getArgument(0) == first ? original : replacementAddress;
+          call.<Consumer<Address>>getArgument(2).accept(address);
+          var player = mock(RegionPlayerCommands.class);
+          when(player.address()).thenReturn(address);
+          return player;
+        });
+    var closing = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    doAnswer(
+            call -> {
+              closing.countDown();
+              await(release);
+              return null;
+            })
+        .when(regional)
+        .end(original, EndReason.DISCONNECTED);
+    var old = socket();
+    playing.open(old);
+    playing.require(old).serve(first);
+    var disconnect = Thread.startVirtualThread(() -> playing.close(old, CloseStatus.GOING_AWAY));
+    try {
+      // The disconnect has already chosen its weaker reason.
+      assertThat(closing.await(5, TimeUnit.SECONDS)).isTrue();
+      verify(regional, never()).end(original, EndReason.ENDED_BY_ACCOUNT);
+      if (retired) {
+        release.countDown();
+        assertThat(disconnect.join(Duration.ofSeconds(5))).isTrue();
+        var fresh = socket();
+        playing.open(fresh);
+        var next = playing.require(fresh);
+        next.serve(second);
+        ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT);
+        assertThat(next.isCurrent()).isTrue();
+        verify(fresh, never()).close(any());
+      } else {
+        ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT);
+      }
+      verify(regional).end(original, EndReason.ENDED_BY_ACCOUNT);
+      verify(regional, never()).end(org.mockito.ArgumentMatchers.eq(replacementAddress), any());
+    } finally {
+      release.countDown();
+    }
+    assertThat(disconnect.join(Duration.ofSeconds(5))).isTrue();
+    verify(regional).end(original, EndReason.DISCONNECTED);
+    verify(old, org.mockito.Mockito.times(1)).close(any());
+    playing.closeAll();
+  }
+
+  @Test
+  void anAccountEndDuringAnUnfinishedPlayReplacesTheReasonOfAnEarlierDisconnect() throws Exception {
+    var admissions = mock(AdmittedSessions.class);
+    var beans = new StaticListableBeanFactory(Map.of("served", admissions));
+    var playing =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    var regional = mock(RegionalPlay.class);
+    playing.regionalPlay(regional);
+    var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var address = mock(Address.class);
+    var ended = new AtomicReference<Consumer<AdmittedSessions.EndReason>>();
+    when(admissions.serve(any(), any()))
+        .thenAnswer(call -> {
+          ended.set(call.getArgument(1));
+          return mock(AdmittedSessions.Session.class);
+        });
+    var opening = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    when(regional.open(any(), any(), any()))
+        .thenAnswer(call -> {
+          opening.countDown();
+          await(release);
+          call.<Consumer<Address>>getArgument(2).accept(address);
+          throw new IllegalStateException("lost reply");
+        });
+    var socket = socket();
+    playing.open(socket);
+    var connection = playing.require(socket);
+    connection.login(fixture().owner(), "player@example.test", "secret".toCharArray());
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      var play =
+          executor.submit(() ->
+              connection.withLogin((original, login) -> {
+                connection.serve(admitted);
+                return true;
+              }));
+      try {
+        assertThat(opening.await(5, TimeUnit.SECONDS)).isTrue();
+        var disconnect = executor.submit(() -> playing.close(socket, CloseStatus.GOING_AWAY));
+        org.awaitility.Awaitility.await()
+            .atMost(5, TimeUnit.SECONDS)
+            .until(() -> !connection.isCurrent());
+        ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT);
+        verify(regional, never()).end(any(), any());
+        release.countDown();
+        assertThatThrownBy(() -> play.get(5, TimeUnit.SECONDS))
+            .hasCauseInstanceOf(IllegalStateException.class);
+        disconnect.get(5, TimeUnit.SECONDS);
+      } finally {
+        release.countDown();
+      }
+    }
+    verify(regional).end(address, EndReason.ENDED_BY_ACCOUNT);
+    verify(regional, never()).end(address, EndReason.DISCONNECTED);
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void stopWaitsForRegionalTeardownInsideTheExistingLimit(boolean stuck) throws Exception {
+    var beans = new StaticListableBeanFactory(Map.of("admissions", mock(AdmittedSessions.class)));
+    var playing =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class),
+            stuck ? Duration.ofMillis(300) : Duration.ofSeconds(15));
+    var regional = mock(RegionalPlay.class);
+    playing.regionalPlay(regional);
+    var address = mock(Address.class);
+    var player = mock(RegionPlayerCommands.class);
+    when(player.address()).thenReturn(address);
+    when(regional.open(any(), any(), any())).thenReturn(player);
+    var waiting = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var interrupted = new CountDownLatch(1);
+    doAnswer(
+            call -> {
+              // The connection's end is recorded before the wait looks for finished sessions.
+              verify(regional).end(address, EndReason.DISCONNECTED);
+              waiting.countDown();
+              try {
+                release.await();
+              } catch (InterruptedException expired) {
+                interrupted.countDown();
+                throw expired;
+              }
+              return null;
+            })
+        .when(regional)
+        .awaitTeardowns();
+    var socket = socket();
+    playing.start();
+    playing.open(socket);
+    playing.require(socket).serve(mock(OrdinaryGameplayAdmissionOwner.Admitted.class));
+    var stop = Thread.startVirtualThread(playing::stop);
+    try {
+      assertThat(waiting.await(5, TimeUnit.SECONDS)).isTrue();
+      if (!stuck) {
+        assertThat(stop.join(Duration.ofMillis(200))).isFalse();
+        release.countDown();
+      }
+      assertThat(stop.join(Duration.ofSeconds(5))).isTrue();
+      if (stuck) assertThat(interrupted.await(5, TimeUnit.SECONDS)).isTrue();
+    } finally {
+      release.countDown();
+    }
+  }
+
   @Test
   void aNewLoginCanPlayWhileThePreviousSocketIsStuckClosing() throws Exception {
     var admissions = mock(AdmittedSessions.class);
