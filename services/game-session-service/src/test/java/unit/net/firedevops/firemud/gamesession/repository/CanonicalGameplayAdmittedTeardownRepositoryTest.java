@@ -61,7 +61,9 @@ class CanonicalGameplayAdmittedTeardownRepositoryTest {
       var pg = mock(PgStatement.class);
       when(pool.getConnection()).thenReturn(connection);
       when(connection.getAutoCommit()).thenReturn(true);
-      when(connection.prepareStatement(anyString())).thenReturn(statement);
+      try (var unstubbed = connection.prepareStatement(anyString())) {
+        when(unstubbed).thenReturn(statement);
+      }
       when(statement.unwrap(PgStatement.class)).thenReturn(pg);
       when(pg.getQueryTimeoutMs()).thenReturn(driverMillis);
       when(statement.execute()).thenThrow(new SQLTimeoutException("Cancelled", "57014"));
