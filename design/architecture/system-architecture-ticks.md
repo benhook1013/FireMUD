@@ -108,6 +108,12 @@ The region lock no longer keeps intake away from a tick, so the session and acto
 
 ### Sessions and path numbers
 
+The same server can keep a PLAY connection across a verified local regrant in the same region epoch. After it verifies installation and the fence in a higher epoch, it retires the old PLAY connection and its unsent input. The player stays signed in and must use PLAY again. Settle old commands and complete admission teardown under the existing recovery rules, including when the first installation reply was lost.
+
+Keep the front-end generation across same-epoch installations only when the exact prior owner matches. Retain that predecessor alongside the proposed fence so an uncommitted retry cannot hide a lost installation reply.
+
+When output stops for a transfer, release the exact socket registration so an abort can reopen it. Its absence alone cannot confirm a notice. Check the committed binding for replacement or teardown.
+
 Create the session row when the binding opens and refuse intake if it is missing. Keep the actor row across empty queues, owner crashes and connection changes. Transfer closes its old binding generation before the final transfer step, then opens the new generation on success or restores the old one on abort. The sequence belongs to the binding. The actor order, pace, saved commands, original output addresses and path survive. Suppress output to superseded bindings. A successor sees the character's movement and resumes at the greater of the last path and broken path plus one.
 
 Transport or holder loss alone is not a cancellation permission under accepted [ADR 0133](./decisions/adr-0133-fresh-edge-reconnect-without-client-input-replay.md). To the extent that the draft cancellation rules below would end already durably admitted waiting work solely on that basis, they describe a proposed-only regional exception requiring explicit human review under pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md) before cutover. The accepted contract remains unchanged: that work retains its existing identity, execution fences and reconciliation contract unless an applicable lifecycle independently permits cancellation. The draft exception changes no current identity, lifecycle, authority or acknowledgement rule and grants no activation authority.
@@ -195,6 +201,8 @@ Game Session configures two windows, initially two hours each. Admission uses th
 4. Drop the whole eligible piece using a short lock timeout. Retry busy pieces later.
 
 ### LOOK and contract checks
+
+Only the original holder receives a successful move's notice. While an inherited step blocks LOOK, the successor rechecks within the original two seconds even if the player types nothing else. Save and finish notifications and timed checks share a limit of six Game Session snapshots, leaving four reads for World and Entity including a room correction. The last inherited check still runs when the successor has an unanswered, paced step. Each SQL statement uses at most the remaining LOOK time. Expiry settles the request once, even during a blocked read. A late correction cannot overwrite a newer move, even one back to the original room.
 
 The connection holder tracks preceding unanswered steps, including unsaved input. LOOK rechecks after each save and finish. Wait only for unsaved, sealed or next-tick-due steps. At timeout report a step under way without showing an old room. In one read obtain the common scope, epoch, room and finished tick, each service's last work tick and coverage of the intervening idle span. Game Logic reads World and Entity in parallel. Each proves its own work through that span and the common floor with an independent component version. A room correction permits one retry of both reads without lowering the floor.
 

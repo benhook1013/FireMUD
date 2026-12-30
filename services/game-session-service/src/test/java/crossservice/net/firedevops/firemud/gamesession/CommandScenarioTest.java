@@ -161,6 +161,33 @@ class CommandScenarioTest {
   }
 
   @Test
+  void simultaneousOffersShareOneStartAndSeparateAnswerTimes() throws Exception {
+    assertEquals(0L, SteadyLoad.Arrival.TOGETHER.offset(999, 1000));
+    assertEquals(999_000_000L, SteadyLoad.Arrival.SPREAD.offset(999, 1000));
+    assertEquals(
+        "99.00ms",
+        SteadyLoad.p99(
+            java.util.stream.LongStream.rangeClosed(1, 100)
+                .map(i -> i * 1_000_000L)
+                .boxed()
+                .toList()));
+    var result =
+        SteadyLoad.run(
+            new StubDriver() {
+              @Override
+              public boolean send(int player, Command command) {
+                return true;
+              }
+            },
+            new CommandScenario(4, 1, Mode.STEADY),
+            1,
+            SteadyLoad.Arrival.TOGETHER);
+    assertEquals(4, result.sent());
+    assertEquals(2, result.views());
+    assertEquals(4, result.stats().samples().size());
+  }
+
+  @Test
   void steadyOffersTheNextCommandEvenIfTheLastIsUnanswered() throws Exception {
     var driver =
         new StubDriver() {
