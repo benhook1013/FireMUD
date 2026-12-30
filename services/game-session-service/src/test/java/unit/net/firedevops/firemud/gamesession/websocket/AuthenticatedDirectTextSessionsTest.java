@@ -885,6 +885,68 @@ class AuthenticatedDirectTextSessionsTest {
     }
   }
 
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+  void queuedOutputDistinguishesAnEndingRegistrationFromALostWriter(boolean ending)
+      throws Exception {
+    var admissions = mock(AdmittedSessions.class);
+    var served = mock(AdmittedSessions.Session.class);
+    var ended = new AtomicReference<Consumer<AdmittedSessions.EndReason>>();
+    when(admissions.serve(any(), any()))
+        .thenAnswer(call -> {
+          ended.set(call.getArgument(1));
+          return served;
+        });
+    var beans = new StaticListableBeanFactory(Map.of("admissions", admissions));
+    var sessions =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    var regional = mock(RegionalPlay.class);
+    sessions.regionalPlay(regional);
+    var commands = mock(RegionPlayerCommands.class);
+    var address = mock(Address.class);
+    when(commands.address()).thenReturn(address);
+    when(regional.open(any(), any(), any())).thenReturn(commands);
+    var socket = socket();
+    sessions.open(socket);
+    var connection = sessions.require(socket);
+    connection.ordinaryAttempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    connection.serve(mock(OrdinaryGameplayAdmissionOwner.Admitted.class));
+    // Enqueued while served. The writer observes the removal before the callback runs.
+    when(commands.served()).thenReturn(true, false);
+    when(served.endingByCallback()).thenReturn(ending);
+    when(commands.receive(any(), any(), any(), any()))
+        .thenAnswer(call -> {
+          RegionPlayerCommands.Answer answer = call.getArgument(2);
+          return answer.write(mock(TextCommandInterpretationResult.class));
+        });
+    var write = mock(RegionPlayerCommands.Answer.class);
+    try {
+      assertThat(
+              sessions.receiveRegional(
+                  socket,
+                  new TextCommand(TextCommandType.MOVE, List.of("north"), "north"),
+                  "en",
+                  write,
+                  () -> true))
+          .isTrue();
+      if (ending) {
+        verify(served, org.mockito.Mockito.timeout(3000)).endingByCallback();
+        ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT);
+        verify(socket).close(new CloseStatus(1000, "logout;subreason=admin_termination"));
+        verify(regional).end(address, EndReason.ENDED_BY_ACCOUNT);
+      } else {
+        verify(socket, org.mockito.Mockito.timeout(3000))
+            .close(new CloseStatus(1013, "output_unavailable"));
+        verify(regional, org.mockito.Mockito.timeout(3000)).end(address, EndReason.DISCONNECTED);
+      }
+      verifyNoInteractions(write);
+    } finally {
+      sessions.closeAll();
+    }
+  }
+
   @Test
   void directReplyCannotPassAMoveWaitingForItsDestination() throws Exception {
     var regional = mock(RegionalPlay.class);

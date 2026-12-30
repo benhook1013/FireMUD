@@ -317,6 +317,8 @@ final class AdmittedSessionsTest {
     other.assertServed();
     assertThat(banned.ended.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(banned.reason).isEqualTo(EndReason.ENDED_BY_ACCOUNT);
+    assertThat(banned.served.endingByCallback()).isTrue();
+    assertThat(other.served.endingByCallback()).isFalse();
     banned.served.close();
     sessions.recheck();
     assertThat(banned.calls).hasValue(1);
@@ -645,6 +647,7 @@ final class AdmittedSessionsTest {
   void aClosedSessionIsNeitherServedNorEndedAgain() {
     var player = new Player();
     player.served.close();
+    assertThat(player.served.endingByCallback()).isFalse();
     assertThat(sessions.current(player.session)).isEqualTo(new Ended(EndReason.NOT_SERVED));
     pass(AdmittedSessions.UNCONFIRMED_LIMIT);
     sessions.recheck();
