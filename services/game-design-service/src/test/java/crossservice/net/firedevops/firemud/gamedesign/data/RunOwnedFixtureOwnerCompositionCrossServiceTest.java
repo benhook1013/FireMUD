@@ -18,6 +18,7 @@ import java.nio.file.Path;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -45,6 +46,7 @@ import net.firedevops.firemud.common.security.JwtUtil;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.gamedesign.GameDesignServiceApplication;
+import net.firedevops.firemud.gamedesign.data.ChunkedText;
 import net.firedevops.firemud.gamedesign.data.RunOwnedFixtureOwnerReadAuthorization;
 import net.firedevops.firemud.gamedesign.data.TestDataSeederIntegrationSupport;
 import net.firedevops.firemud.gamedesign.service.impl.RunOwnedFixtureAuthoredWorldSourceReadGrpcService;
@@ -1216,8 +1218,8 @@ class RunOwnedFixtureOwnerCompositionCrossServiceTest extends TestDataSeederInte
         .orElseThrow();
   }
 
-  private Map<String, String> allComposedOwnerRows(DSLContext owner) {
-    Map<String, String> rows = new LinkedHashMap<>();
+  private Map<String, List<String>> allComposedOwnerRows(DSLContext owner) {
+    Map<String, List<String>> rows = new LinkedHashMap<>();
     for (String table :
         owner
             .fetch(
@@ -1225,14 +1227,12 @@ class RunOwnedFixtureOwnerCompositionCrossServiceTest extends TestDataSeederInte
                     + "AND table_type='BASE TABLE' ORDER BY table_name")
             .getValues("table_name", String.class)) {
       String qualified = DSL.name(table).toString();
-      rows.put(
-          table,
-          owner
-              .fetch(
-                  "SELECT row_to_json(t)::text AS bytes, xmin::text AS row_version FROM "
-                      + qualified
-                      + " t ORDER BY row_to_json(t)::text")
-              .formatJSON());
+      var result =
+          owner.fetch(
+              "SELECT row_to_json(t)::text AS bytes, xmin::text AS row_version FROM "
+                  + qualified
+                  + " t ORDER BY row_to_json(t)::text");
+      rows.put(table, ChunkedText.capture(result::formatJSON));
     }
     return rows;
   }
