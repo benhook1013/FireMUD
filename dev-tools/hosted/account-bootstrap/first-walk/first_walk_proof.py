@@ -215,7 +215,7 @@ def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_p
             other.leave()
         with browser(cluster, keys) as other:
             sessions.append(round_trip(other, second, keys.password(second), expected=layout.FAR_ROOM,
-                                       playing=playing))
+                                       playing=playing, arrived=stayed))
             other.leave()
         stayed()
         player.leave()

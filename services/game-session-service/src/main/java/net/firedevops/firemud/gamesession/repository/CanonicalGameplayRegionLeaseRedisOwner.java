@@ -624,7 +624,13 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     try {
       executeRenewal(grant, leaseTtl);
     } finally {
-      grant.endRenewal();
+      if (installationBudget == null) {
+        grant.endRenewal();
+      } else {
+        // FINAL may still be using the connection, or its close may outlive this call.
+        // Each renewal owns one count until the enclosing operation drains.
+        installationBudget.afterResourcesDrained(grant::endRenewal);
+      }
     }
   }
 

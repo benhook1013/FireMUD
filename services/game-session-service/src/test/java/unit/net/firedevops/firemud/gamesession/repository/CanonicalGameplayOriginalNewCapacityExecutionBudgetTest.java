@@ -1510,14 +1510,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(evaluated.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(1L);
     boolean closePending = outcome.equals("close") || outcome.equals("callback-close");
     CompletableFuture<Void> close =
-        closePending
-            ? new CompletableFuture<>() {
-              @Override
-              public Void get(long timeout, TimeUnit unit) throws TimeoutException {
-                throw new TimeoutException("close still pending");
-              }
-            }
-            : CompletableFuture.completedFuture(null);
+        closePending ? pendingClose() : CompletableFuture.completedFuture(null);
     when(connection.closeAsync()).thenReturn(close);
     var primary = new IllegalArgumentException("controlled callback failure");
     var elapsedMillis = new AtomicLong();
@@ -1635,6 +1628,133 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       }
     } finally {
       close.complete(null);
+    }
+  }
+
+  private static CompletableFuture<Void> pendingClose() {
+    return new CompletableFuture<>() {
+      @Override
+      public Void get(long timeout, TimeUnit unit) throws TimeoutException {
+        throw new TimeoutException("close still pending");
+      }
+    };
+  }
+
+  @Test
+  void borrowedRenewalsExcludeHandoffUntilBothConnectionsAreReleased() throws Exception {
+    RedisClient redis = mock();
+    StatefulRedisConnection<byte[], byte[]> shared = mock();
+    StatefulRedisConnection<byte[], byte[]> separate = mock();
+    RedisAsyncCommands<byte[], byte[]> commands = mock();
+    RedisFuture<String> principal = mock();
+    RedisFuture<String> loaded = mock();
+    RedisFuture<Long> evaluated = mock();
+    var catalog =
+        RedisScriptCatalog.fromContributions(
+            List.of(new CanonicalGameplayRegionLeaseRedisScriptContribution()));
+    var owner =
+        new CanonicalGameplayRegionLeaseRedisOwner(
+            redis, RedisURI.create("redis://localhost:6379"), catalog);
+    var source = mock(CanonicalGameplayRegionRuntimeStatusRepository.Source.class);
+    var tenant = UUID.randomUUID();
+    var instance = UUID.randomUUID();
+    var region = UUID.randomUUID();
+    when(source.tenantId()).thenReturn(tenant);
+    when(source.gameInstanceId()).thenReturn(instance);
+    when(source.regionId()).thenReturn(region);
+    var identity =
+        new RuntimeIdentity(
+            "game-session-service",
+            "controlled-instance",
+            "localhost",
+            CLOCK.instant(),
+            "controlled-test",
+            "controlled-sha",
+            "controlled-image");
+    var address = InetSocketAddress.createUnresolved("localhost", 6379);
+    when(redis.connectAsync(eq(ByteArrayCodec.INSTANCE), any(RedisURI.class)))
+        .thenReturn(ConnectionFuture.from(address, CompletableFuture.completedFuture(shared)))
+        .thenReturn(ConnectionFuture.from(address, CompletableFuture.completedFuture(separate)));
+    for (var connection : List.of(shared, separate)) {
+      when(connection.getOptions())
+          .thenReturn(ClientOptions.builder().autoReconnect(false).build());
+      when(connection.async()).thenReturn(commands);
+    }
+    when(commands.aclWhoami()).thenReturn(principal);
+    when(principal.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn("gamesession_coord_app");
+    when(commands.scriptLoad(any(byte[].class))).thenReturn(loaded);
+    var digest = MessageDigest.getInstance("SHA-1");
+    when(loaded.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
+        .thenReturn(
+            HexFormat.of()
+                .formatHex(
+                    digest.digest(
+                        regionScript(
+                            catalog,
+                            CanonicalGameplayRegionLeaseRedisScriptContribution
+                                .BOUNDED_ACQUIRE_ID))),
+            HexFormat.of()
+                .formatHex(
+                    digest.digest(
+                        regionScript(
+                            catalog,
+                            CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID))));
+    stubRedisTime(commands);
+    when(commands.<Long>evalsha(any(), any(), any(byte[][].class), any(byte[][].class)))
+        .thenReturn(evaluated);
+    // Every command gets a definitive synthetic reply. Only physical disposal is outstanding.
+    when(evaluated.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(1L);
+    var sharedClose = pendingClose();
+    var separateClose = pendingClose();
+    when(shared.closeAsync()).thenReturn(sharedClose);
+    when(separate.closeAsync()).thenReturn(separateClose);
+    var receiver = mock(RegionalLeaseOwner.class);
+    var retained = new AtomicReference<CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant>();
+    var ttl = Duration.ofSeconds(30);
+    try {
+      assertThatThrownBy(() ->
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                  CLOCK,
+                  testDeadline(() -> 0),
+                  budget ->
+                      owner.onOneConnection(
+                          CLOCK,
+                          budget,
+                          scoped -> {
+                            var grant = scoped.acquire(source, 1L, ttl, identity);
+                            retained.set(grant);
+                            scoped.renew(grant, ttl);
+                            verify(shared, never()).closeAsync();
+                            assertThatThrownBy(() -> grant.handoffTo(receiver))
+                                .isInstanceOf(IllegalStateException.class);
+                            return null;
+                          })))
+          .isInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      var grant = retained.get();
+      assertThatThrownBy(() -> grant.handoffTo(receiver)).isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() ->
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                  CLOCK,
+                  testDeadline(() -> 0),
+                  budget -> {
+                    owner.forInstallation(CLOCK, budget).renew(grant, ttl);
+                    return null;
+                  }))
+          .isInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      verify(shared).closeAsync();
+      verify(separate).closeAsync();
+      sharedClose.complete(null);
+      assertThatThrownBy(() -> grant.handoffTo(receiver)).isInstanceOf(IllegalStateException.class);
+      verifyNoInteractions(receiver);
+      separateClose.complete(null);
+      grant.handoffTo(receiver);
+      grant.handoffTo(receiver);
+      verify(receiver).accept(eq(tenant), eq(instance), eq(region), eq(1L), any());
+    } finally {
+      sharedClose.complete(null);
+      separateClose.complete(null);
     }
   }
 

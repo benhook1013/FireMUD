@@ -2256,6 +2256,17 @@ class CreatorTermsTest(unittest.TestCase):
             creator_terms.validate(json.dumps(TERMS).encode(), b" ")
 
 
+    def test_terms_effective_at_preserves_account_microsecond_precision(self):
+        for fraction in ("", ".1", ".123456", ".1234560", ".12345600", ".123456000", ".000000000"):
+            with self.subTest(fraction=fraction):
+                effective_at = f"2020-01-31T00:00:00{fraction}Z"
+                validated = creator_terms.validate(json.dumps({**TERMS, "effectiveAt": effective_at}).encode(), b"x")
+                self.assertEqual(validated["effectiveAt"], effective_at)
+        for fraction in (".1234567", ".12345601", ".123456001", ".000000001", ".1234560000"):
+            with self.subTest(fraction=fraction), self.assertRaisesRegex(RuntimeError, "past UTC"):
+                creator_terms.validate(json.dumps({**TERMS, "effectiveAt": f"2020-01-31T00:00:00{fraction}Z"}).encode(), b"x")
+
+
 class OperatorCallsTest(unittest.TestCase):
     def setUp(self):
         self.journal, self.replies, self.calls = state.Journal(private_temporary(self)), [], []
@@ -2305,6 +2316,22 @@ class OperatorCallsTest(unittest.TestCase):
         self.replies = [wire.message((1, 1), (2, publish), (3, "PUBLISHED"), (4, name))]
         self.assertEqual(self.operators.publish(b"receipt"), name)
         self.assertEqual((len(self.calls), len(set(self.sign_ins()))), (4, 1))
+
+    def test_clock_rollback_stops_publication_without_replacing_the_saved_sign_in(self):
+        publish = self.journal.operation("draft-publish")
+        original = self.journal.sign_in("draft-publish", self.now, owners._SAME_SIGN_IN_SECONDS)
+        before = self.journal._path.read_bytes()
+        self.replies = [wire.message((1, 1), (2, publish), (3, "PUBLISHED"), (4, "name"))]
+        self.now -= 1
+        with self.assertRaisesRegex(RuntimeError, "clock"):
+            self.operators.publish(b"receipt")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.journal._path.read_bytes(), before)
+
+        self.now += 1
+        self.operators.journal = state.Journal(self.journal._path.parent)
+        self.assertEqual(self.operators.publish(b"receipt"), "name")
+        self.assertEqual(self.sign_ins(), [original])
 
     def test_a_publication_is_not_repeated_after_its_sign_in_and_later_uses_a_new_one(self):
         publish = self.journal.operation("draft-publish")
@@ -2636,8 +2663,12 @@ class WalkingProofTest(unittest.TestCase):
         self.assertEqual(sessions[2]["rooms"], [layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
         self.assertEqual((world.together, world.playing, world.brackets), (2, set(), 5))
         self.assertEqual(sum(line.endswith("LOGIN") for line in world.lines), 5)
-        # Where the first player stands: four times itself, after each of the other's three moves, and twice at the end.
-        self.assertEqual(world.lines.count("player: LOOK"), 9)
+        # Each MOVE by the second player, including both browser moves, must be observed before the next one.
+        moves = [i for i, line in enumerate(world.lines) if line.startswith("second-player: MOVE ")]
+        self.assertEqual(len(moves), 5)
+        for index in moves:
+            self.assertEqual(world.lines[index + 1:index + 3], ["second-player: LOOK", "player: LOOK"])
+        self.assertEqual(world.lines.count("player: LOOK"), 11)
         self.assertEqual(world.lines[restarts[0]:][:1], ["player: LOGIN"])
         self.assertEqual(world.lines[:9], [f"player: {line}" for line in (
             "LOGIN", "WORLDS", "REALMS first-walk/school-and-forest", "JOIN first-walk/school-and-forest", "PLAY first-walk/school-and-forest", "LOOK",
