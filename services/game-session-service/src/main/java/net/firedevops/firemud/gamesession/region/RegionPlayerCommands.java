@@ -123,6 +123,8 @@ public final class RegionPlayerCommands {
   private long room;
   private long roomVersion;
   private long roomRevision;
+  private long lastCorrectionRevision;
+  private long latestAppliedSequence;
   private boolean saving;
 
   @SuppressFBWarnings(
@@ -465,6 +467,8 @@ public final class RegionPlayerCommands {
             roomVersion = version;
             room = destination;
             roomRevision++;
+            latestAppliedSequence =
+                Math.max(latestAppliedSequence, step.command().getSessionSequence());
           }
         } else if (result.state() == State.WAITING || result.state() == State.IN_BATCH)
           return false;
@@ -652,6 +656,15 @@ public final class RegionPlayerCommands {
       }
     }
 
+    private boolean current(RegionPlayerLook.View view) {
+      // A snapshot can cover delayed predecessor notices, but never a correction
+      // by another LOOK or a later step that happens to end in the same room.
+      return observedRevision == roomRevision
+          || (room == view.room()
+              && observedRevision >= lastCorrectionRevision
+              && latestAppliedSequence <= view.finishedThrough());
+    }
+
     private void finish(RegionPlayerLook.Outcome result) {
       TextCommandInterpretationResult response;
       synchronized (inputLock) {
@@ -680,10 +693,11 @@ public final class RegionPlayerCommands {
         if (result == RegionPlayerLook.Pending.STOPPED) return;
         if (!deadline.isExpired()
             && result instanceof RegionPlayerLook.View view
-            && (observedRevision == roomRevision || room == view.room())) {
+            && current(view)) {
           if (room != view.room()) {
             room = view.room();
             roomRevision++;
+            lastCorrectionRevision = roomRevision;
           }
           response = success(view.output());
         } else response = failure("STEP_UNDER_WAY", "Your step is still under way.");
