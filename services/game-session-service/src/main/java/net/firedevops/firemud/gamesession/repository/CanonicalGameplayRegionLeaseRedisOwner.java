@@ -608,19 +608,36 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       }
       return;
     }
+    if (handoffClock != null && installationBudget == null) {
+      // The caller may leave before its worker. Release the count with the resources,
+      // including refusal before the worker starts. This does not prove a server reply.
+      CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+          handoffClock,
+          handoffDeadline,
+          budget -> {
+            forInstallation(handoffClock, budget).executeRenewal(grant, leaseTtl);
+            return null;
+          },
+          grant::endRenewal);
+      return;
+    }
     try {
-      long outcome =
-          execute(
-              CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID,
-              CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_PATH,
-              LEASE_ARGUMENTS,
-              Objects.requireNonNull(grant, "grant"),
-              ttlMillis(leaseTtl),
-              true);
-      if (outcome != 1L) throw unavailable();
+      executeRenewal(grant, leaseTtl);
     } finally {
       grant.endRenewal();
     }
+  }
+
+  private void executeRenewal(LeaseGrant grant, Duration leaseTtl) {
+    long outcome =
+        execute(
+            CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID,
+            CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_PATH,
+            LEASE_ARGUMENTS,
+            Objects.requireNonNull(grant, "grant"),
+            ttlMillis(leaseTtl),
+            true);
+    if (outcome != 1L) throw unavailable();
   }
 
   /** Only the bounded frozen transfer needs a real extension for its SQL deadline. */

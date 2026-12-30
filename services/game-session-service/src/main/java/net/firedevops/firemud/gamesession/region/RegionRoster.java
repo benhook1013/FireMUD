@@ -174,18 +174,21 @@ public final class RegionRoster {
           var region = address.region();
           var holder = address.holder();
           UUID transition =
-              db.fetchSingle(
-                      """
-                      select transition_id from game_session_canonical_gameplay_binding_inventory
-                       where (tenant_id,game_instance_id,region_id,session_id,binding_generation)
-                             =(?::uuid,?::uuid,?::uuid,?,?::numeric)
-                      """,
-                      region.getTenantId(),
-                      region.getGameInstanceId(),
-                      region.getRegionId(),
-                      holder.getSessionId(),
-                      holder.getBindingGeneration())
-                  .get("transition_id", UUID.class);
+              CommandSql.transaction(
+                  db,
+                  tx ->
+                      tx.fetchSingle(
+                              """
+                              select transition_id from game_session_canonical_gameplay_binding_inventory
+                               where (tenant_id,game_instance_id,region_id,session_id,binding_generation)
+                                     =(?::uuid,?::uuid,?::uuid,?,?::numeric)
+                              """,
+                              region.getTenantId(),
+                              region.getGameInstanceId(),
+                              region.getRegionId(),
+                              holder.getSessionId(),
+                              holder.getBindingGeneration())
+                          .get("transition_id", UUID.class));
           if (teardown.end(transition) != AdmittedGameplayTeardown.Outcome.ENDED)
             throw new IllegalStateException("Admission teardown has not finished");
         });
