@@ -93,7 +93,8 @@ class BrowserPlayer(Player):
 
     def _line(self, line, expected, label, timeout):
         return send_websocket_command_and_expect(
-            self.socket, self._responses, line, expected, label, timeout, retry_upstream_failure=False)
+            self.socket, self._responses, line, expected, label, timeout, retry_upstream_failure=False,
+            monotonic_deadline=time.monotonic() + timeout)
 
     def _account(self, label, path, body=None):
         """One Account call through Gateway's public port. Its answer is never printed: it can hold a token."""

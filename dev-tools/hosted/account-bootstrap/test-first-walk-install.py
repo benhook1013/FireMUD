@@ -199,8 +199,15 @@ class KeysTest(unittest.TestCase):
     def test_private_authority_never_enters_the_cluster(self):
         keys = shared_keys()
         rows = [*keys.secrets(base_config()), *keys.public_config()]
-        values = {base64.b64decode(value) for row in rows for value in {**row.get("data", {}), **row.get("binaryData", {})}
-                  .values() if row["kind"] == "Secret"}
+        values = set()
+        for row in rows:
+            data = row.get("data", {}).values()
+            if row["kind"] == "Secret":
+                values.update(base64.b64decode(value, validate=True) for value in data)
+            else:
+                self.assertEqual(row["kind"], "ConfigMap")
+                values.update(value.encode() for value in data)
+                values.update(base64.b64decode(value, validate=True) for value in row.get("binaryData", {}).values())
         for name in ("workload-ca/ca.key", "operator-ca/ca.key", "operator/tls.key", "harness/tls.key",
                      "attestor/private.pem"):
             self.assertNotIn(keys.read(name), values)
@@ -2769,6 +2776,16 @@ class WalkingProofTest(unittest.TestCase):
             self.assertEqual(world.lines.count(f"{person}: MOVE EAST"), 1)
         with self.assertRaisesRegex(RuntimeError, "started in Forest"):
             prove()
+
+    def test_a_browser_command_sets_one_deadline_across_control_frames(self):
+        player = proof.BrowserPlayer(0)
+        with (
+            patch.object(proof, "time", SimpleNamespace(monotonic=lambda: 100)),
+            patch.object(proof, "send_websocket_command_and_expect") as send,
+        ):
+            player.say("LOOK", "OK LOOK", "LOOK", 20)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.kwargs["monotonic_deadline"], 120)
 
     def test_a_browser_signs_in_through_gateway_and_never_shows_its_token(self):
         seen = []
