@@ -9,6 +9,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -183,10 +184,15 @@ class RegionPlayerCommandsTest {
         new RegionPlayerLook.View(
             999, PlayerOutput.message("Elsewhere", "message.gameplay.received"), 1);
     var late = new CompletableFuture<RegionPlayerLook.View>();
+    var lateReader = new CompletableFuture<Thread>();
     when(look.attempt(any(), anyLong(), any(), any(), any()))
         .thenThrow(new IllegalStateException("offline"))
         .thenReturn(stale)
-        .thenAnswer(call -> late.orTimeout(4, TimeUnit.SECONDS).get());
+        .thenAnswer(call -> {
+          lateReader.complete(Thread.currentThread());
+          // Keep the lookup pending through the move timeout's cancellation interrupt.
+          return late.orTimeout(4, TimeUnit.SECONDS).join();
+        });
     try {
       for (long room : List.of(102L, 103L, 104L)) {
         player.receive(step("north"), replies::add);
@@ -201,6 +207,15 @@ class RegionPlayerCommandsTest {
       assertThat(replies).isEmpty();
       assertThat(saved).isEmpty();
       assertThat(late).isNotDone();
+      var reader = lateReader.get(2, TimeUnit.SECONDS);
+      assertThat(reader.isAlive()).isTrue();
+      var arrival =
+          new RegionPlayerLook.View(
+              104, PlayerOutput.message("Arrival", "message.gameplay.received"), 3);
+      assertThat(late.complete(arrival)).isTrue();
+      assertThat(reader.join(Duration.ofSeconds(2))).isTrue();
+      assertThat(replies).isEmpty();
+      assertThat(saved).isEmpty();
     } finally {
       late.complete(stale);
     }
