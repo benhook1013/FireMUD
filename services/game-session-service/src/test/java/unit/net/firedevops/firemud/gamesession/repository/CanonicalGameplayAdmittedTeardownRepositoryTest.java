@@ -61,7 +61,9 @@ class CanonicalGameplayAdmittedTeardownRepositoryTest {
       var pg = mock(PgStatement.class);
       when(pool.getConnection()).thenReturn(connection);
       when(connection.getAutoCommit()).thenReturn(true);
-      when(connection.prepareStatement(anyString())).thenReturn(statement);
+      try (var unstubbed = connection.prepareStatement(anyString())) {
+        when(unstubbed).thenReturn(statement);
+      }
       when(statement.unwrap(PgStatement.class)).thenReturn(pg);
       when(pg.getQueryTimeoutMs()).thenReturn(driverMillis);
       when(statement.execute()).thenThrow(new SQLTimeoutException("Cancelled", "57014"));
@@ -71,11 +73,12 @@ class CanonicalGameplayAdmittedTeardownRepositoryTest {
               DataAccessException.class, e -> assertThat(e.sqlState()).isEqualTo("57014"));
       // One owner statement only. Server-side statement_timeout remains independent.
       var query = ArgumentCaptor.forClass(String.class);
-      verify(connection).prepareStatement(query.capture());
-      assertThat(query.getValue())
-          .contains("FROM game_session_")
-          .doesNotContainIgnoringCase("statement_timeout");
-      verify(connection, never()).createStatement();
+      try (var _ = verify(connection).prepareStatement(query.capture());
+          var _ = verify(connection, never()).createStatement()) {
+        assertThat(query.getValue())
+            .contains("FROM game_session_")
+            .doesNotContainIgnoringCase("statement_timeout");
+      }
       verify(statement, never()).setQueryTimeout(anyInt());
       if (expectedMillis == driverMillis) {
         verify(pg).getQueryTimeoutMs();
@@ -100,7 +103,8 @@ class CanonicalGameplayAdmittedTeardownRepositoryTest {
         new CanonicalGameplayAdmittedTeardownRepository(DSL.using(connection, SQLDialect.POSTGRES));
     assertThatThrownBy(() -> repository.claimReceipt(UUID.randomUUID()))
         .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
-    verify(connection, never()).prepareStatement(anyString());
-    verify(connection, never()).setAutoCommit(anyBoolean());
+    try (var _ = verify(connection, never()).prepareStatement(anyString())) {
+      verify(connection, never()).setAutoCommit(anyBoolean());
+    }
   }
 }

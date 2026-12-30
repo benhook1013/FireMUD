@@ -57,7 +57,8 @@ final class CanonicalGameplayAdmittedTeardownRepository {
         .deriveAppending(
             ExecuteListener.onExecuteStart(context -> {
               try {
-                var statement = context.statement().unwrap(PgStatement.class);
+                var statement =
+                    Objects.requireNonNull(context.statement()).unwrap(PgStatement.class);
                 long existing = statement.getQueryTimeoutMs();
                 if (existing == 0 || existing > limit) statement.setQueryTimeoutMs(limit);
               } catch (SQLException failure) {
