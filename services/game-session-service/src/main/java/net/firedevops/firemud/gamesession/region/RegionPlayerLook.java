@@ -128,9 +128,9 @@ public final class RegionPlayerLook {
                   long remaining = deadline.timeRemaining(TimeUnit.MILLISECONDS);
                   if (remaining <= 0) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
                   try {
-                    ctx.statement()
-                        .unwrap(PgStatement.class)
-                        .setQueryTimeoutMs(Math.min(1000, remaining));
+                    var jdbc = ctx.statement();
+                    if (jdbc == null) throw Status.UNAVAILABLE.asRuntimeException();
+                    jdbc.unwrap(PgStatement.class).setQueryTimeoutMs(Math.min(1000, remaining));
                   } catch (SQLException failure) {
                     throw Status.UNAVAILABLE.withCause(failure).asRuntimeException();
                   }

@@ -124,7 +124,9 @@ class RegionPlayerLookIntegrationTest {
                 .deriveAppending(
                     ExecuteListener.onExecuteEnd(ctx -> {
                       try {
-                        budget.set(ctx.statement().unwrap(PgStatement.class).getQueryTimeoutMs());
+                        var statement = ctx.statement();
+                        if (statement == null) throw new AssertionError("Missing LOOK statement");
+                        budget.set(statement.unwrap(PgStatement.class).getQueryTimeoutMs());
                       } catch (java.sql.SQLException failure) {
                         throw new AssertionError(failure);
                       }
