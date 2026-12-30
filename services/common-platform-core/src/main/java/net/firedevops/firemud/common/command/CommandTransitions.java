@@ -53,9 +53,7 @@ public final class CommandTransitions {
   public enum Disposition {
     KEEP,
     ASK_HOLDER,
-    WAIT,
-    DROP,
-    CANCEL_GENERATION
+    WAIT
   }
 
   private static final Duration HOLDER_TIMEOUT = Duration.ofSeconds(50);
@@ -74,17 +72,10 @@ public final class CommandTransitions {
     }
     return switch (evidence) {
       case NOT_SERVED -> Disposition.ASK_HOLDER;
-      case NO_REPLY -> elapsed.compareTo(HOLDER_TIMEOUT) >= 0 ? Disposition.DROP : Disposition.WAIT;
-      case GONE -> Disposition.DROP;
-      case SERVED, REPLACED -> Disposition.KEEP;
-      case CRASHED -> Disposition.CANCEL_GENERATION;
+      // A missing front end ends delivery, not the saved action (ADR 0133).
+      case NO_REPLY -> elapsed.compareTo(HOLDER_TIMEOUT) >= 0 ? Disposition.KEEP : Disposition.WAIT;
+      case GONE, CRASHED, SERVED, REPLACED -> Disposition.KEEP;
     };
-  }
-
-  /** Scope a proven restart to the original holder. Callers still verify the locked command. */
-  public static boolean cancelledByRestart(
-      State state, long savedGeneration, long lostGeneration, boolean transferred) {
-    return state == State.WAITING && savedGeneration == lostGeneration && !transferred;
   }
 
   public enum NoticeRecipient {

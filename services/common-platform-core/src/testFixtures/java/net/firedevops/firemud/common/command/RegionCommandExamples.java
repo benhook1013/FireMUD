@@ -296,8 +296,8 @@ public final class RegionCommandExamples {
   public static final List<Loss> LOST_OWNER =
       List.of(
           new Loss(HolderEvidence.SERVED, Disposition.KEEP, State.WAITING),
-          new Loss(HolderEvidence.GONE, Disposition.DROP, State.NOT_APPLIED),
-          new Loss(HolderEvidence.CRASHED, Disposition.CANCEL_GENERATION, State.NOT_APPLIED));
+          new Loss(HolderEvidence.GONE, Disposition.KEEP, State.WAITING),
+          new Loss(HolderEvidence.CRASHED, Disposition.KEEP, State.WAITING));
 
   // 9. This is a real batch and a finished tick even with zero World members.
   public record LocalBatch(List<MovePlan> sealed, int worldCalls, List<State> results) {
@@ -459,7 +459,7 @@ public final class RegionCommandExamples {
       List.of(
           new HolderReply(HOLDER_A, Optional.empty(), Disposition.WAIT),
           new HolderReply(HOLDER_A, Optional.of(HOLDER_B), Disposition.ASK_HOLDER),
-          new HolderReply(HOLDER_B, Optional.of(HOLDER_B), Disposition.DROP));
+          new HolderReply(HOLDER_B, Optional.of(HOLDER_B), Disposition.KEEP));
 
   // 21. The clock has gone back since cleanup committed its new cutoff.
   public static final CommandIntake.IdWindow RESUMED_SAVE =

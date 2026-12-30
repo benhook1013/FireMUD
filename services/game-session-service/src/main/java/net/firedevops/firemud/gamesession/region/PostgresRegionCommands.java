@@ -211,7 +211,7 @@ public final class PostgresRegionCommands
   private static void resetEpoch(DSLContext tx, Record row, long epoch) {
     var r = region(row);
     var holders = tx.fetch(WAITING, r.getTenantId(), r.getGameInstanceId(), r.getRegionId());
-    reconcile(tx, row, holders, Map.of(), true);
+    reconcile(tx, row, holders, true);
     tx.execute(
         "update gs_command_actor set"
             + " region_epoch=?,last_served_tick=-1,deficit=0,last_step_tick=null,"
@@ -267,13 +267,9 @@ public final class PostgresRegionCommands
           var holders = tx.fetch(WAITING, r.getTenantId(), r.getGameInstanceId(), r.getRegionId());
           if (holders.size() != decisions.size()) return false;
           for (var h : holders) {
-            var decision = decisions.get(address(h));
-            if (h.get("open_binding_generation") == null
-                || decision == null
-                || decision == Disposition.ASK_HOLDER
-                || decision == Disposition.WAIT) return false;
+            if (!settledBinding(h) || decisions.get(address(h)) != Disposition.KEEP) return false;
           }
-          reconcile(tx, row, holders, decisions, false);
+          reconcile(tx, row, holders, false);
           return tx.execute(
                   "update gs_command_region set state='ACTIVE' where " + REGION,
                   r.getTenantId(),
@@ -315,6 +311,15 @@ public final class PostgresRegionCommands
     return new ActorKey(text(row, "namespace_id"), text(row, "actor_id"));
   }
 
+  // A transfer also closes intake, but has no end reason. Wait for its governing binding.
+  private static boolean settledBinding(Record holder) {
+    if (holder.get("open_binding_generation") == null) {
+      return EndReason.DISCONNECTED.name().equals(holder.get("end_reason"));
+    }
+    return holder.get("end_reason") == null
+        && text(holder, "binding_generation").equals(text(holder, "open_binding_generation"));
+  }
+
   // Admission writes PLAYER/ACTION and charges a place with the actor order and sequence. Only
   // seal can bind this row to a batch or effect, and dispatch requires the committed seal. No
   // transition puts a sealed command back in WAITING. Other intake contracts need their own proof.
@@ -324,8 +329,7 @@ public final class PostgresRegionCommands
         && "ACTION".equals(text(c, "lane"))
         && number(c, "region_epoch") == epoch
         && number(h, "region_epoch") == epoch
-        && h.get("end_reason") == null
-        && text(h, "binding_generation").equals(text(h, "open_binding_generation"))
+        && settledBinding(h)
         && text(h, "subject_id").equals(text(c, "subject_id"))
         && number(c, "actor_order") <= number(h, "last_actor_order")
         && number(c, "path_number") <= number(h, "last_path")
@@ -341,11 +345,7 @@ public final class PostgresRegionCommands
   }
 
   private static void reconcile(
-      DSLContext tx,
-      Record row,
-      List<? extends Record> holders,
-      Map<Address, Disposition> decisions,
-      boolean reset) {
+      DSLContext tx, Record row, List<? extends Record> holders, boolean reset) {
     requireSettled(tx, row);
     var r = region(row);
     var sessions = new HashMap<ActorKey, Record>();
@@ -371,33 +371,15 @@ public final class PostgresRegionCommands
       var h = sessions.get(actor);
       var state = State.valueOf(text(c, "state"));
       boolean eligible = unclaimedPlayer(c, h, number(row, "region_epoch"));
-      String reason;
-      if (reset) {
-        require(CommandTransitions.onEpochChange(state, eligible) == State.NOT_APPLIED);
-        reason = "EPOCH_CHANGED";
-      } else {
-        require(state == State.WAITING && eligible);
-        var decision = decisions.get(address(h));
-        if (decision == Disposition.KEEP) reason = null;
-        else if (decision == Disposition.CANCEL_GENERATION) {
-          reason =
-              CommandTransitions.cancelledByRestart(
-                      state,
-                      number(c, "front_end_generation"),
-                      number(h, "front_end_generation"),
-                      !address(c).equals(address(h)))
-                  ? "FRONT_END_LOST"
-                  : null;
-        } else {
-          require(decision == Disposition.DROP);
-          reason = "HOLDER_GONE";
-        }
-      }
       charges.merge(actor, 1, Integer::sum);
-      if (reason == null) continue;
+      if (!reset) {
+        require(state == State.WAITING && eligible);
+        continue;
+      }
+      require(CommandTransitions.onEpochChange(state, eligible) == State.NOT_APPLIED);
       long path = c.get("is_step", Boolean.class) ? number(c, "path_number") : 0;
       if (path > 0) broken.merge(actor, path, Math::max);
-      ends.add(End.drop(c, State.NOT_APPLIED, reason, path));
+      ends.add(End.drop(c, State.NOT_APPLIED, "EPOCH_CHANGED", path));
     }
     for (var h : holders) require(number(h, "places_used") == charges.getOrDefault(actorKey(h), 0));
     if (!broken.isEmpty()) breakDroppedPaths(tx, r, broken);
@@ -406,7 +388,7 @@ public final class PostgresRegionCommands
 
   private record DroppedPath(String namespace_id, String actor_id, long path) {}
 
-  // WAITING locked these actors. A timed-out holder can send more steps before it sees the notice.
+  // WAITING locked these actors. A new epoch must publish the broken path before reopening.
   private static void breakDroppedPaths(
       DSLContext tx, CommandRegion region, Map<ActorKey, Long> broken) {
     var paths = new ArrayList<DroppedPath>();
@@ -847,7 +829,7 @@ public final class PostgresRegionCommands
             """
             select s.*,a.region_id from gs_admitted_command_session(?) s
             join gs_command_actor a using(tenant_id,game_instance_id,namespace_id,actor_id)
-            where s.end_reason is null
+            where s.end_reason is null or s.end_reason='DISCONNECTED'
             """,
             transitionId);
     if (current != null) end(tx, address(current), EndReason.CONTINUITY_OVER);
@@ -856,7 +838,11 @@ public final class PostgresRegionCommands
   private static boolean end(DSLContext tx, Address address, EndReason reason) {
     lockForWork(tx, address.region());
     var s = binding(tx, address);
-    if (s == null || s.get("end_reason") != null) return false;
+    if (s == null) return false;
+    // A later independent end can still cancel waiting work. Never downgrade a terminal reason.
+    if (s.get("end_reason") != null
+        && (reason == EndReason.DISCONNECTED
+            || !EndReason.DISCONNECTED.name().equals(s.get("end_reason")))) return false;
     close(tx, s);
     tx.execute(
         """
@@ -866,6 +852,8 @@ public final class PostgresRegionCommands
         s.get("tenant_id"),
         s.get("game_instance_id"),
         s.get("session_id"));
+    // The saved commands keep their places until finish. Draining cannot race past them.
+    if (reason == EndReason.DISCONNECTED) return true;
     var rows =
         tx.fetch(
             """
