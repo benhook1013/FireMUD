@@ -741,6 +741,76 @@ class RegionSchedulerTest {
   }
 
   @Test
+  void aDueRetryGetsABoundedShareOfASteadyStreamOfNewTeardowns() throws Exception {
+    var slowRetry = generation(1);
+    var otherRetry = generation(2);
+    var next = new java.util.concurrent.atomic.AtomicLong(3);
+    var fresh = new java.util.concurrent.LinkedBlockingQueue<Address>();
+    var retryEntered = new CountDownLatch(1);
+    var releaseRetry = new CountDownLatch(1);
+    var bothRetried = new CountDownLatch(2);
+    var backlog = java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<Address>());
+    backlog.addAll(List.of(slowRetry, otherRetry));
+    when(recovery.drained())
+        .thenAnswer(call -> {
+          synchronized (backlog) {
+            return List.copyOf(backlog);
+          }
+        });
+    var steady = new java.util.concurrent.Semaphore(0);
+    doAnswer(
+            call -> {
+              Address address = call.getArgument(0);
+              boolean retry = address.equals(slowRetry) || address.equals(otherRetry);
+              if (retry && time.get() == 0) throw new IllegalStateException("first attempt");
+              if (address.equals(slowRetry)) {
+                retryEntered.countDown();
+                assertThat(releaseRetry.await(5, TimeUnit.SECONDS)).isTrue();
+              }
+              if (retry) bothRetried.countDown();
+              else {
+                // Never finish before the next arrivals are queued, so new work is always waiting.
+                assertThat(steady.tryAcquire(5, TimeUnit.SECONDS)).isTrue();
+                fresh.add(address);
+              }
+              return null;
+            })
+        .when(sessions)
+        .teardown(any());
+    doAnswer(call -> backlog.remove(call.<Address>getArgument(0)))
+        .when(recovery)
+        .acknowledgeTeardown(any());
+    try (var scheduler = clock(250)) {
+      drainAndWait(scheduler);
+      time.set(TimeUnit.SECONDS.toNanos(1));
+      Runnable arrive =
+          () -> {
+            for (int i = 0; i < 8; i++) backlog.add(generation(next.getAndIncrement()));
+            scheduler.drain();
+          };
+      arrive.run();
+      // One slow retry holds one worker. The other three keep serving new sessions.
+      for (int round = 0; round < 6; round++) {
+        arrive.run();
+        steady.release(4);
+        for (int i = 0; i < 4; i++) assertThat(fresh.poll(5, TimeUnit.SECONDS)).isNotNull();
+      }
+      assertThat(retryEntered.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(bothRetried.getCount()).isEqualTo(2);
+      releaseRetry.countDown();
+      for (int round = 0; round < 6; round++) {
+        arrive.run();
+        steady.release(4);
+        for (int i = 0; i < 4; i++) assertThat(fresh.poll(5, TimeUnit.SECONDS)).isNotNull();
+      }
+      assertThat(bothRetried.await(5, TimeUnit.SECONDS)).isTrue();
+      // New work was still waiting throughout.
+      assertThat(backlog).hasSizeGreaterThan(20);
+      steady.release(1000);
+    }
+  }
+
+  @Test
   void independentTeardownsRunTogether() throws Exception {
     var first = generation(3);
     var second = generation(4);

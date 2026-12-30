@@ -31,6 +31,7 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(RegionScheduler.class);
   private static final int GROUP_SIZE = 128;
   private static final int TEARDOWN_WORKERS = 4;
+  private static final int FRESH_TEARDOWNS_BEFORE_RETRY = 3;
   private final Services services;
   private final Map<CommandRegion, Slot> regions = new LinkedHashMap<>();
   private final ScheduledExecutorService clock =
@@ -171,6 +172,13 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
 
   private record TeardownRetry(int seconds, long due) {}
 
+  /** Scan now instead of waiting for the next period. False once this scheduler stops. */
+  public synchronized boolean requestTeardowns() {
+    if (!isRunning()) return false;
+    teardown.execute(this::drain);
+    return true;
+  }
+
   void drain() {
     teardowns.beginScan();
     try {
@@ -195,6 +203,8 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
     // until return, but do not resurrect its retry delay on a late local failure.
     private final Map<Address, Boolean> running = new HashMap<>();
     private final HashSet<Address> returned = new HashSet<>();
+    private int runningRetries;
+    private int freshSinceRetry;
     private boolean scanned;
     private long failures;
     private long lastWarning;
@@ -223,17 +233,25 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
     }
 
     // Keep both queues here. New work can overtake queued retries even across scans.
+    // While it keeps arriving, due retries still get every fourth start and one worker.
     private void dispatch() {
       if (endings.isShutdown()) return;
       while (running.size() < TEARDOWN_WORKERS && (!fresh.isEmpty() || !due.isEmpty())) {
-        var address = (fresh.isEmpty() ? due : fresh).removeFirst();
+        boolean retry =
+            fresh.isEmpty()
+                || (!due.isEmpty()
+                    && runningRetries == 0
+                    && freshSinceRetry >= FRESH_TEARDOWNS_BEFORE_RETRY);
+        var address = (retry ? due : fresh).removeFirst();
+        if (retry) runningRetries++;
+        freshSinceRetry = retry || due.isEmpty() ? 0 : freshSinceRetry + 1;
         running.put(address, true);
-        endings.execute(() -> end(address));
+        endings.execute(() -> end(address, retry));
       }
       if (scanned && running.isEmpty() && retries.isEmpty()) recovered();
     }
 
-    private void end(Address address) {
+    private void end(Address address, boolean retry) {
       boolean confirmed = false;
       try {
         services.sessions().teardown(address);
@@ -242,12 +260,13 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
       } catch (RuntimeException unavailable) {
         // Both operations are retried for this exact generation.
       } finally {
-        complete(address, confirmed);
+        complete(address, retry, confirmed);
       }
     }
 
     // Release only after both callbacks (including their cleanup) have unwound.
-    private synchronized void complete(Address address, boolean confirmed) {
+    private synchronized void complete(Address address, boolean retried, boolean confirmed) {
+      if (retried) runningRetries--;
       boolean outstanding = Boolean.TRUE.equals(running.remove(address));
       if (!scanned) returned.add(address);
       if (confirmed) {
