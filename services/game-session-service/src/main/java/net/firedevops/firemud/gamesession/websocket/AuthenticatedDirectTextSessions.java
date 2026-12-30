@@ -46,6 +46,7 @@ import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyCustody;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
+import org.apache.tomcat.websocket.Constants;
 import org.apache.tomcat.websocket.WsSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -72,6 +73,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
   /** Account ended this player's authority, or could not confirm it for too long. */
   private static final CloseStatus ADMISSION_ENDED =
       new CloseStatus(1000, "logout;subreason=admin_termination");
+
+  private static final Duration OUTPUT_LIMIT = Duration.ofSeconds(2);
 
   // An orderly stop waits this long for its players' admissions to end.
   private static final Duration TEARDOWN_WAIT = Duration.ofSeconds(15);
@@ -313,8 +316,23 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     return worker.join(Duration.ofNanos(Math.max(0, deadline - System.nanoTime())));
   }
 
+  /**
+   * Tomcat waits 20 seconds by default for a client that has stopped reading. Any reply behind that
+   * write, such as the answer to LOGOUT, waits with it. Let a send take no longer than the output
+   * queue allows. Tomcat then closes the connection.
+   */
+  private static void limitSends(WebSocketSession socket) {
+    if (WebSocketSessionDecorator.unwrap(socket) instanceof NativeWebSocketSession standard
+        && standard.getNativeSession() instanceof WsSession transport) {
+      transport
+          .getUserProperties()
+          .put(Constants.BLOCKING_SEND_TIMEOUT_PROPERTY, OUTPUT_LIMIT.toMillis());
+    }
+  }
+
   public void open(WebSocketSession socket) {
     var ingress = ingress(socket);
+    limitSends(socket);
     Connection replacement;
     synchronized (lifecycleMonitor) {
       if (shuttingDown) throw unavailable();
@@ -436,7 +454,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         var send = new FutureTask<Boolean>(write::getAsBoolean);
         Thread.startVirtualThread(send);
         try {
-          if (send.get(2, TimeUnit.SECONDS)) continue;
+          if (send.get(OUTPUT_LIMIT.toMillis(), TimeUnit.MILLISECONDS)) continue;
         } catch (InterruptedException interrupted) {
           Thread.currentThread().interrupt();
         } catch (java.util.concurrent.ExecutionException
