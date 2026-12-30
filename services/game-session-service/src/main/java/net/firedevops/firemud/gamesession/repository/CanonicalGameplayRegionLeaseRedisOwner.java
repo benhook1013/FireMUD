@@ -26,6 +26,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -1075,7 +1076,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           ascii(NO_TIMELINE_DEADLINE)
         };
     // VERIFY keeps the local operation cutoff and stable connection, but needs no Redis TIME.
-    return executeInteger(script, keys, arguments, deadlineBound, 0L, !"VERIFY".equals(action));
+    return executeInteger(
+        script, keys, arguments, deadlineBound, 0L, !"VERIFY".equals(action), null);
   }
 
   private RedisScriptDescriptor timelineDescriptor() {
@@ -1542,7 +1544,22 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     byte[][] arguments = grant.arguments(includeTtl ? ttlMillis : null);
     if (readSchema != null) arguments[0] = ascii(readSchema);
     if (arguments.length != expectedArguments.size()) throw unavailable();
-    return executeInteger(source, leaseKeys(grant), arguments, includeTtl);
+    if (grant.lender != null
+        || !CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID.equals(scriptId)) {
+      return executeInteger(source, leaseKeys(grant), arguments, includeTtl);
+    }
+    // Only this invocation's reply can settle its dispatch. A concurrent renewal, a
+    // positive read or local connection disposal cannot settle an earlier command.
+    var unanswered = new AtomicBoolean();
+    try {
+      return executeInteger(source, leaseKeys(grant), arguments, includeTtl, 0L, true, unanswered);
+    } finally {
+      if (unanswered.get()) {
+        synchronized (grant) {
+          grant.renewalUnconfirmed = true;
+        }
+      }
+    }
   }
 
   private long executeBoundedAcquire(LeaseGrant grant, long ttlMillis) {
@@ -1582,7 +1599,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       boolean hasDeadlineArgument,
       long boundedAcquireTtlMillis) {
     return executeInteger(
-        script, keys, arguments, hasDeadlineArgument, boundedAcquireTtlMillis, true);
+        script, keys, arguments, hasDeadlineArgument, boundedAcquireTtlMillis, true, null);
   }
 
   private long executeInteger(
@@ -1591,7 +1608,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       byte[][] arguments,
       boolean hasDeadlineArgument,
       long boundedAcquireTtlMillis,
-      boolean sampleRedisTime) {
+      boolean sampleRedisTime,
+      AtomicBoolean unansweredRenewal) {
     requireNoAmbientTransaction();
     if (installationBudget != null) {
       return executeInteger(
@@ -1601,7 +1619,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           hasDeadlineArgument,
           installationBudget,
           boundedAcquireTtlMillis,
-          sampleRedisTime);
+          sampleRedisTime,
+          unansweredRenewal);
     }
     if (handoffClock != null) {
       return withinHandoff(budget ->
@@ -1612,10 +1631,12 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
               hasDeadlineArgument,
               budget,
               boundedAcquireTtlMillis,
-              sampleRedisTime));
+              sampleRedisTime,
+              unansweredRenewal));
     }
     if (boundedAcquireTtlMillis != 0L) throw unavailable();
-    return executeInteger(script, keys, arguments, false, null, 0L, sampleRedisTime);
+    return executeInteger(
+        script, keys, arguments, false, null, 0L, sampleRedisTime, unansweredRenewal);
   }
 
   private long executeInteger(
@@ -1625,7 +1646,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       boolean hasDeadlineArgument,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
       long boundedAcquireTtlMillis,
-      boolean sampleRedisTime) {
+      boolean sampleRedisTime,
+      AtomicBoolean unansweredRenewal) {
     if (budget != null) budget.check();
     OwnedConnection connection =
         heldConnection == null || heldConnection.connection == null
@@ -1677,10 +1699,16 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
                     && dispatchCutoff.isExpiredIncludingWallCutoff(handoffClock)) {
                   throw unavailable();
                 }
+                if (unansweredRenewal != null) unansweredRenewal.set(true);
                 return commands.evalsha(loadedSha, ScriptOutputType.INTEGER, keys, arguments);
               },
               budget);
       if (result == null) throw unavailable();
+      // The renewal script has three definite replies. Only 1 is success. Settle
+      // before closeAfter, which can fail independently of the command.
+      if (unansweredRenewal != null && (result == 1L || result == 0L || result == -1L)) {
+        unansweredRenewal.set(false);
+      }
       return result;
     } catch (RuntimeException failure) {
       primary = unavailable(failure);
@@ -2097,9 +2125,12 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     private final String key;
 
     // A scheduler loan has fixed custody for its entire lifetime. A PLAY grant may
-    // instead transfer once. All three mutable handoff fields use this grant's monitor.
+    // instead transfer once. All mutable handoff fields use this grant's monitor.
     private final RegionalLeaseOwner lender;
     private int renewing;
+    // A missing reply retires this grant from renewal and handoff. Custody still
+    // needs a confirmed negative read before it can request a replacement.
+    private boolean renewalUnconfirmed;
     private RegionalLeaseOwner recipient;
     private boolean accepted;
 
@@ -2123,6 +2154,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     }
 
     private synchronized boolean beginRenewal() {
+      if (renewalUnconfirmed) throw unavailable();
       if (lender != null || recipient != null) return false;
       renewing++;
       return true;
@@ -2136,8 +2168,10 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     synchronized void handoffTo(RegionalLeaseOwner owner) {
       Objects.requireNonNull(owner);
       if (lender == owner) return;
-      if (lender != null || renewing != 0 || (recipient != null && recipient != owner))
-        throw unavailable();
+      if (lender != null
+          || renewing != 0
+          || renewalUnconfirmed
+          || (recipient != null && recipient != owner)) throw unavailable();
       if (accepted) return;
       // Pin the recipient before its Redis read. On failure only this exact handoff may retry.
       recipient = owner;

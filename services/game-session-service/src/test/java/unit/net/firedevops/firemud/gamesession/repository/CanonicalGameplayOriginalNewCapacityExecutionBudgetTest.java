@@ -1641,6 +1641,87 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     };
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"load", "refused", "invalid", "timeout", "missing", "unexpected"})
+  void onlyAnUnansweredRenewalExcludesHandoffAfterDrain(String outcome) throws Exception {
+    RedisClient redis = mock();
+    StatefulRedisConnection<byte[], byte[]> initial = mock();
+    StatefulRedisConnection<byte[], byte[]> renewal = mock();
+    StatefulRedisConnection<byte[], byte[]> probe = mock();
+    when(redis.connect(ByteArrayCodec.INSTANCE))
+        .thenReturn(initial)
+        .thenReturn(renewal)
+        .thenReturn(probe);
+    var catalog =
+        RedisScriptCatalog.fromContributions(
+            List.of(new CanonicalGameplayRegionLeaseRedisScriptContribution()));
+    var owner = new CanonicalGameplayRegionLeaseRedisOwner(redis, catalog);
+    var source = mock(CanonicalGameplayRegionRuntimeStatusRepository.Source.class);
+    var tenant = UUID.randomUUID();
+    var instance = UUID.randomUUID();
+    var region = UUID.randomUUID();
+    when(source.tenantId()).thenReturn(tenant);
+    when(source.gameInstanceId()).thenReturn(instance);
+    when(source.regionId()).thenReturn(region);
+    var identity = mock(RuntimeIdentity.class);
+    when(identity.service()).thenReturn("game-session-service");
+    when(identity.serviceInstanceId()).thenReturn("controlled-instance");
+    var acquire =
+        regionScript(catalog, CanonicalGameplayRegionLeaseRedisScriptContribution.ACQUIRE_ID);
+    var renew = regionScript(catalog, CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID);
+    var read = regionScript(catalog, CanonicalGameplayRegionLeaseRedisScriptContribution.READ_ID);
+    stubLeaseCommands(initial, acquire);
+    var commands = stubLeaseCommands(renewal, renew);
+    stubLeaseCommands(probe, read);
+    RedisFuture<Long> reply = mock();
+    when(commands.<Long>evalsha(any(), any(), any(byte[][].class), any(byte[][].class)))
+        .thenReturn(reply);
+    switch (outcome) {
+      case "load" -> when(commands.scriptLoad(renew)).thenThrow(new IllegalStateException());
+      case "refused" -> when(reply.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(0L);
+      case "invalid" -> when(reply.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(-1L);
+      case "timeout" ->
+          when(reply.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenThrow(new TimeoutException());
+      case "missing" ->
+          when(reply.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn((Long) null);
+      case "unexpected" -> when(reply.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(2L);
+      default -> throw new AssertionError(outcome);
+    }
+
+    var ttl = Duration.ofSeconds(30);
+    var grant = owner.acquire(source, 1L, ttl, identity);
+    var receiver = mock(RegionalLeaseOwner.class);
+    assertThatThrownBy(() -> owner.renew(grant, ttl)).isInstanceOf(IllegalStateException.class);
+    verify(renewal).close();
+    if (outcome.equals("load")) verifyNoInteractions(reply);
+    else verify(reply).get(anyLong(), eq(TimeUnit.MILLISECONDS));
+
+    // A positive read proves liveness only. A command with no definite reply
+    // must still prevent both handoff and further renewal of this grant.
+    assertThat(owner.isCurrent(grant)).isTrue();
+    if (List.of("load", "refused", "invalid").contains(outcome)) {
+      grant.handoffTo(receiver);
+      verify(receiver).accept(eq(tenant), eq(instance), eq(region), eq(1L), any());
+    } else {
+      assertThatThrownBy(() -> grant.handoffTo(receiver)).isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() -> owner.renew(grant, ttl)).isInstanceOf(IllegalStateException.class);
+      verify(redis, times(3)).connect(ByteArrayCodec.INSTANCE);
+
+      // Custody can still prove loss. That calls for replacement, never a
+      // handoff of the original grant.
+      StatefulRedisConnection<byte[], byte[]> lost = mock();
+      when(redis.connect(ByteArrayCodec.INSTANCE)).thenReturn(lost);
+      var negative = stubLeaseCommands(lost, read);
+      RedisFuture<Long> absent = mock();
+      when(negative.<Long>evalsha(any(), any(), any(byte[][].class), any(byte[][].class)))
+          .thenReturn(absent);
+      when(absent.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(0L);
+      assertThat(owner.isCurrent(grant)).isFalse();
+      assertThatThrownBy(() -> grant.handoffTo(receiver)).isInstanceOf(IllegalStateException.class);
+      verifyNoInteractions(receiver);
+    }
+  }
+
   @Test
   void borrowedRenewalsExcludeHandoffUntilBothConnectionsAreReleased() throws Exception {
     RedisClient redis = mock();
