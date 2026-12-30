@@ -6,10 +6,9 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -31,6 +30,7 @@ import org.springframework.context.SmartLifecycle;
 public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(RegionScheduler.class);
   private static final int GROUP_SIZE = 128;
+  private static final int TEARDOWN_WORKERS = 4;
   private final Services services;
   private final Map<CommandRegion, Slot> regions = new LinkedHashMap<>();
   private final ScheduledExecutorService clock =
@@ -39,10 +39,10 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
   private final ScheduledExecutorService discovery =
       Executors.newSingleThreadScheduledExecutor(
           Thread.ofPlatform().daemon().name("region-discovery").factory());
-  private final Map<Address, TeardownRetry> teardownRetries = new ConcurrentHashMap<>();
-  private final TeardownLog teardownLog = new TeardownLog();
+  private final Teardowns teardowns = new Teardowns();
   private final ExecutorService endings =
-      Executors.newFixedThreadPool(4, Thread.ofVirtual().name("region-end-", 0).factory());
+      Executors.newFixedThreadPool(
+          TEARDOWN_WORKERS, Thread.ofVirtual().name("region-end-", 0).factory());
   private final ScheduledExecutorService teardown =
       Executors.newSingleThreadScheduledExecutor(
           Thread.ofPlatform().daemon().name("region-teardown").factory());
@@ -57,6 +57,7 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
   private boolean started;
   private boolean deliveryQueued;
   private boolean discoveryQueued;
+  private boolean preferIsolatedSelection;
 
   public RegionScheduler(
       RegionCommands commands,
@@ -171,46 +172,95 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
   private record TeardownRetry(int seconds, long due) {}
 
   void drain() {
+    teardowns.beginScan();
     try {
-      var drained = services.recovery().drained();
-      // A complete scan also retires retry state for work confirmed by another server.
-      if (!teardownRetries.isEmpty()) teardownRetries.keySet().retainAll(new HashSet<>(drained));
-      var tasks = new ArrayList<Callable<Void>>();
-      var retries = new ArrayList<Callable<Void>>();
-      long now = services.time().getAsLong();
-      for (var address : drained) {
-        var retry = teardownRetries.get(address);
-        if (retry != null && now - retry.due() < 0) continue;
-        var queue = retry == null ? tasks : retries;
-        queue.add(() -> {
-          try {
-            services.sessions().teardown(address);
-            services.recovery().acknowledgeTeardown(address);
-            teardownRetries.remove(address);
-          } catch (RuntimeException unavailable) {
-            int seconds = retry == null ? 1 : Math.min(5, retry.seconds() * 2);
-            long due = services.time().getAsLong() + TimeUnit.SECONDS.toNanos(seconds);
-            teardownRetries.put(address, new TeardownRetry(seconds, due));
-            teardownLog.failed("session teardown");
-          }
-          return null;
-        });
-      }
-      // First attempts get the four workers before any retry. No worker sleeps between scans.
-      tasks.addAll(retries);
-      endings.invokeAll(tasks);
-      if (teardownRetries.isEmpty()) teardownLog.recovered();
-    } catch (InterruptedException interrupted) {
-      Thread.currentThread().interrupt();
+      teardowns.accept(services.recovery().drained());
     } catch (RuntimeException unavailable) {
-      teardownLog.failed("drained-session lookup");
+      teardowns.failed("drained-session lookup");
     }
   }
 
-  /** One report across all four workers, independent of the region scheduler monitor. */
-  private final class TeardownLog {
+  boolean draining() {
+    synchronized (teardowns) {
+      return !teardowns.running.isEmpty();
+    }
+  }
+
+  /** Only the scan thread reads the backlog. A slow callback cannot delay the next scan. */
+  private final class Teardowns {
+    private final LinkedHashSet<Address> fresh = new LinkedHashSet<>();
+    private final LinkedHashSet<Address> due = new LinkedHashSet<>();
+    private final Map<Address, TeardownRetry> retries = new HashMap<>();
+    // A false value means another server finished this address. Keep its worker charged
+    // until return, but do not resurrect its retry delay on a late local failure.
+    private final Map<Address, Boolean> running = new HashMap<>();
+    private final HashSet<Address> returned = new HashSet<>();
+    private boolean scanned;
     private long failures;
     private long lastWarning;
+
+    synchronized void beginScan() {
+      scanned = false;
+      returned.clear();
+    }
+
+    synchronized void accept(List<Address> drained) {
+      var outstanding = new HashSet<>(drained);
+      running.replaceAll((address, present) -> present && outstanding.contains(address));
+      fresh.retainAll(outstanding);
+      due.retainAll(outstanding);
+      retries.keySet().retainAll(outstanding);
+      long now = services.time().getAsLong();
+      for (var address : drained) {
+        // An acknowledgement can finish after the query snapshot but before we get the rows.
+        if (running.containsKey(address) || returned.contains(address)) continue;
+        var retry = retries.get(address);
+        if (retry == null) fresh.add(address);
+        else if (now - retry.due() >= 0) due.add(address);
+      }
+      scanned = true;
+      dispatch();
+    }
+
+    // Keep both queues here. New work can overtake queued retries even across scans.
+    private void dispatch() {
+      if (endings.isShutdown()) return;
+      while (running.size() < TEARDOWN_WORKERS && (!fresh.isEmpty() || !due.isEmpty())) {
+        var address = (fresh.isEmpty() ? due : fresh).removeFirst();
+        running.put(address, true);
+        endings.execute(() -> end(address));
+      }
+      if (scanned && running.isEmpty() && retries.isEmpty()) recovered();
+    }
+
+    private void end(Address address) {
+      boolean confirmed = false;
+      try {
+        services.sessions().teardown(address);
+        services.recovery().acknowledgeTeardown(address);
+        confirmed = true;
+      } catch (RuntimeException unavailable) {
+        // Both operations are retried for this exact generation.
+      } finally {
+        complete(address, confirmed);
+      }
+    }
+
+    // Release only after both callbacks (including their cleanup) have unwound.
+    private synchronized void complete(Address address, boolean confirmed) {
+      boolean outstanding = Boolean.TRUE.equals(running.remove(address));
+      if (!scanned) returned.add(address);
+      if (confirmed) {
+        retries.remove(address);
+      } else if (outstanding) {
+        var retry = retries.get(address);
+        int seconds = retry == null ? 1 : Math.min(5, retry.seconds() * 2);
+        long next = services.time().getAsLong() + TimeUnit.SECONDS.toNanos(seconds);
+        retries.put(address, new TeardownRetry(seconds, next));
+        failed("session teardown");
+      }
+      dispatch();
+    }
 
     synchronized void failed(String operation) {
       long now = services.time().getAsLong();
@@ -308,11 +358,29 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
       var group = due.stream().filter(slot -> !slot.run.isolated).limit(GROUP_SIZE).toList();
       // Partition before submitting. A fast group can mark its slots isolated while this
       // pulse is still running. The scheduler must never read a busy slot's tick state.
-      var retries = due.stream().filter(slot -> slot.run.isolated).toList();
-      if (!group.isEmpty() && selection.available()) submit(selection, group, false, true);
-      for (var slot : retries) {
-        if (!selection.available()) break;
-        submit(selection, List.of(slot), false, true);
+      var retries =
+          IsolatedRetryOrder.oldestFirst(
+              due.stream().filter(slot -> slot.run.isolated).toList(),
+              slot -> slot.run.retryAt,
+              now);
+      // Alternate first admission under contention: neither class may always
+      // take the last free worker while the other is due. Still fill both slots
+      // when possible. Keep grouped due order and admit the longest-waiting isolated retries first.
+      boolean groupPending = !group.isEmpty();
+      int firstRetry = 0;
+      if (groupPending && !retries.isEmpty() && selection.available()) {
+        if (preferIsolatedSelection) {
+          submit(selection, List.of(retries.getFirst()), false, true);
+          firstRetry = 1;
+        } else {
+          submit(selection, group, false, true);
+          groupPending = false;
+        }
+        preferIsolatedSelection = !preferIsolatedSelection;
+      }
+      if (groupPending && selection.available()) submit(selection, group, false, true);
+      for (int i = firstRetry; i < retries.size() && selection.available(); i++) {
+        submit(selection, List.of(retries.get(i)), false, true);
       }
     } catch (RuntimeException failure) {
       LOG.error("Failed to schedule region work", failure);
@@ -342,7 +410,10 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
       if (closed) return;
       closed = true;
       drain = started;
-      workers.forEach(ExecutorService::shutdown);
+      // Serialize shutdown with the last submission from a returning teardown worker.
+      synchronized (teardowns) {
+        workers.forEach(ExecutorService::shutdown);
+      }
     }
     // The completion callback needs our monitor. Give already admitted work one shared
     // deadline, then leave any sealed, unfinished batch for its successor to settle.

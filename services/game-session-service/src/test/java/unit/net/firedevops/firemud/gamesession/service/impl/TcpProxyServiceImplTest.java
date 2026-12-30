@@ -22,6 +22,7 @@ import org.mockito.Mockito;
 import org.slf4j.MDC;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.data.redis.core.StringRedisTemplate;
 
 @ExtendWith(OutputCaptureExtension.class)
 class TcpProxyServiceImplTest {
@@ -211,6 +212,31 @@ class TcpProxyServiceImplTest {
     Mockito.verify(deduplication, Mockito.times(2)).shouldProcess("proxy-1", 2L);
     Mockito.verify(repository).findById(12L);
     Mockito.verifyNoMoreInteractions(repository);
+  }
+
+  @Test
+  void unavailableDisconnectDeduplicationIsNotAcknowledgedOrApplied() {
+    GameInstanceRepository repository = Mockito.mock(GameInstanceRepository.class);
+    Mockito.when(repository.findById(12L)).thenReturn(Optional.of(buildEntity(12L, 7L)));
+    StringRedisTemplate redis = Mockito.mock(StringRedisTemplate.class);
+    Mockito.when(redis.execute(Mockito.any(), Mockito.anyList(), Mockito.any(), Mockito.any()))
+        .thenThrow(new RuntimeException("synthetic Redis unavailable"))
+        .thenReturn(null, 2L);
+    MeterRegistry meterRegistry = new SimpleMeterRegistry();
+    TcpProxyServiceImpl service =
+        service(repository, meterRegistry, new RedisDisconnectDeduplicationService(redis, 1500L));
+
+    for (long sequence = 1; sequence <= 3; sequence++) {
+      NotifyDisconnectResponse response = notifyDisconnect(service, sequencedHint(sequence));
+      assertEquals("UNAVAILABLE", response.getError().getCode());
+      assertEquals("Disconnect deduplication unavailable", response.getError().getMessage());
+    }
+    assertEquals(
+        3.0, meterRegistry.get("grpc.app_error").tag("code", "UNAVAILABLE").counter().count());
+    assertEquals(0, meterRegistry.find("gamesession.notifydisconnect.duplicate").counters().size());
+    Mockito.verifyNoInteractions(repository);
+    Mockito.verify(redis, Mockito.times(3))
+        .execute(Mockito.any(), Mockito.anyList(), Mockito.any(), Mockito.any());
   }
 
   @Test

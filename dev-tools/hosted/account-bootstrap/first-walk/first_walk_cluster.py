@@ -132,7 +132,13 @@ class FirstWalkCluster:
     def pod_of(self, deployment):
         """The one running, ready Pod of a Deployment's present template, proven through its ReplicaSet."""
         live = self.get("deployment", deployment)
-        pods = [pod for pod in self.items("pods", f"app={deployment}") if not pod["metadata"].get("deletionTimestamp")]
+        pods = self.items("pods", f"app={deployment}")
+        if deployment == layout.GAME_SESSION:
+            # A terminating process can still be finishing its work.
+            require(not any(pod["metadata"].get("deletionTimestamp") for pod in pods),
+                    "Game Session is still stopping")
+        else:
+            pods = [pod for pod in pods if not pod["metadata"].get("deletionTimestamp")]
         require(len(pods) == 1, f"Expected exactly one {deployment} Pod")
         (pod,) = pods
         (replica_set,) = pod["metadata"]["ownerReferences"]
@@ -210,15 +216,25 @@ class FirstWalkCluster:
         session = self._open_session(database)
         try:
             require(re.fullmatch(r"[A-Za-z0-9:/_-]+", lock) is not None, "Invalid lock name")
-            session.stdin.write(f"{self.administrator()}\nSET lock_timeout='{seconds}s';\n"
-                                f"SELECT pg_advisory_lock(hashtextextended('{lock}', 0));\nSELECT 'held';\n")
-            session.stdin.flush()
+            try:
+                session.stdin.write(f"{self.administrator()}\nSET lock_timeout='{seconds}s';\n"
+                                    f"SELECT pg_advisory_lock(hashtextextended('{lock}', 0));\nSELECT 'held';\n")
+                session.stdin.flush()
+            except OSError:
+                raise RuntimeError(
+                    "The database session ended before the change was finished; run the same command again"
+                ) from None
             require(_answers(session, "held", seconds + _SESSION_SECONDS),
                     "Account is still using Coordination Redis for a tenant, or the database does not answer; "
                     "run the same command again")
             yield
-            session.stdin.write("SELECT 'still held';\n")
-            session.stdin.flush()
+            try:
+                session.stdin.write("SELECT 'still held';\n")
+                session.stdin.flush()
+            except OSError:
+                raise RuntimeError(
+                    "The database session ended before the change was finished; run the same command again"
+                ) from None
             require(_answers(session, "still held", _SESSION_SECONDS),
                     "The database session ended before the change was finished; run the same command again")
         finally:
@@ -271,6 +287,13 @@ class FirstWalkCluster:
              body="".join("---\n" + json.dumps(row, sort_keys=True) + "\n" for row in objects), timeout=120)
 
     def start(self, *deployments, timeout=360):
+        if layout.GAME_SESSION in deployments:
+            live = self.get("deployment", layout.GAME_SESSION)
+            pods = self.items("pods", f"app={layout.GAME_SESSION}")
+            # Allow a repeat of an interrupted start, never restart across an unfinished stop.
+            require(live["spec"]["replicas"] in (0, 1) and len(pods) <= live["spec"]["replicas"]
+                    and not any(pod["metadata"].get("deletionTimestamp") for pod in pods),
+                    "Wait for the previous Game Session Pod to stop before starting it again")
         for name in deployments:
             self.change("scale", f"deployment/{name}", "--replicas=1")
         for name in deployments:

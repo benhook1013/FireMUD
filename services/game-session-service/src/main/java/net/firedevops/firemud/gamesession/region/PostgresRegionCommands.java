@@ -145,7 +145,7 @@ public final class PostgresRegionCommands
                 server.equals(text(row, "owner_server"))
                     && correlation.equals(text(row, "lease_token_correlation")));
           } else {
-            if (newEpoch) resetEpoch(tx, scope, target.epoch());
+            if (newEpoch) resetEpoch(tx, row, target.epoch());
             require(
                 tx.execute(
                         """
@@ -208,21 +208,14 @@ public final class PostgresRegionCommands
                 && CommandTransitions.installsSuccessor(current, installing, open)));
   }
 
-  private static void resetEpoch(DSLContext tx, CommandRegion r, long epoch) {
-    var waiting =
-        tx.fetch(
-            "select * from gs_region_command where " + REGION + " and state='WAITING'",
-            r.getTenantId(),
-            r.getGameInstanceId(),
-            r.getRegionId());
-    CommandCompletion.archive(
-        tx,
-        waiting.map(row -> End.drop(row, State.LOST_BEFORE_STAGING, "EPOCH_CHANGED", 0)),
-        null,
-        true);
+  private static void resetEpoch(DSLContext tx, Record row, long epoch) {
+    var r = region(row);
+    var holders = tx.fetch(WAITING, r.getTenantId(), r.getGameInstanceId(), r.getRegionId());
+    reconcile(tx, row, holders, true);
     tx.execute(
         "update gs_command_actor set"
-            + " region_epoch=?,last_served_tick=-1,deficit=0,last_step_tick=null where "
+            + " region_epoch=?,last_served_tick=-1,deficit=0,last_step_tick=null,"
+            + "next_step_tick=null where "
             + REGION,
         epoch,
         r.getTenantId(),
@@ -240,7 +233,8 @@ public final class PostgresRegionCommands
 
   private static final String WAITING =
       """
-      select s.*,a.region_id,a.open_binding_generation from gs_command_session s join gs_command_actor a
+      select s.*,a.region_id,a.region_epoch,a.open_binding_generation,a.last_settled_sequence,
+        a.last_actor_order,a.last_path from gs_command_session s join gs_command_actor a
         using(tenant_id,game_instance_id,namespace_id,actor_id)
       where (a.tenant_id,a.game_instance_id,a.region_id)=(?::uuid,?::uuid,?::uuid)
         and exists (select from gs_region_command c where c.state='WAITING' and c.session_id is not null and
@@ -272,49 +266,10 @@ public final class PostgresRegionCommands
           var r = owner.getRegion();
           var holders = tx.fetch(WAITING, r.getTenantId(), r.getGameInstanceId(), r.getRegionId());
           if (holders.size() != decisions.size()) return false;
-          var lost = new HashMap<String, Disposition>();
           for (var h : holders) {
-            var decision = decisions.get(address(h));
-            if (h.get("open_binding_generation") == null
-                || decision == null
-                || decision == Disposition.ASK_HOLDER
-                || decision == Disposition.WAIT) return false;
-            if (decision != Disposition.KEEP) lost.put(text(h, "session_id"), decision);
+            if (!settledBinding(h) || decisions.get(address(h)) != Disposition.KEEP) return false;
           }
-          if (!lost.isEmpty()) {
-            var ends = new ArrayList<End>();
-            var broken = new HashMap<ActorKey, Long>();
-            for (var c :
-                tx.fetch(
-                    """
-                    select c.*,s.session_id as governing,s.front_end_generation as current_front,
-                      s.binding_generation as current_binding from gs_region_command c join gs_command_session s
-                      using(tenant_id,game_instance_id,namespace_id,actor_id)
-                    where c.state='WAITING' and c.session_id is not null and (c.tenant_id,c.game_instance_id,c.region_id)=(?::uuid,?::uuid,?::uuid)
-                    """,
-                    r.getTenantId(),
-                    r.getGameInstanceId(),
-                    r.getRegionId())) {
-              var decision = lost.get(text(c, "governing"));
-              if (decision == Disposition.DROP) {
-                long path = c.get("is_step", Boolean.class) ? number(c, "path_number") : 0;
-                if (path > 0) {
-                  var actor = new ActorKey(text(c, "namespace_id"), text(c, "actor_id"));
-                  broken.merge(actor, path, Math::max);
-                }
-                ends.add(End.drop(c, State.NOT_APPLIED, "HOLDER_GONE", path));
-              } else if (decision == Disposition.LOST
-                  && CommandTransitions.lostWithServer(
-                      State.WAITING,
-                      number(c, "front_end_generation"),
-                      number(c, "current_front"),
-                      !text(c, "governing").equals(text(c, "session_id"))
-                          || !text(c, "current_binding").equals(text(c, "binding_generation"))))
-                ends.add(End.drop(c, State.LOST_BEFORE_STAGING, "FRONT_END_LOST", 0));
-            }
-            if (!broken.isEmpty()) breakDroppedPaths(tx, r, broken);
-            CommandCompletion.archive(tx, ends, null, true);
-          }
+          reconcile(tx, row, holders, false);
           return tx.execute(
                   "update gs_command_region set state='ACTIVE' where " + REGION,
                   r.getTenantId(),
@@ -324,9 +279,116 @@ public final class PostgresRegionCommands
         });
   }
 
+  // The locked region excludes intake, seal, finish and transfers. Verify the actual header too:
+  // an absent open pointer cannot settle a batch, including one containing only local refusals.
+  private static void requireSettled(DSLContext tx, Record row) {
+    require(row.get("open_batch_id") == null);
+    require(
+        !tx.fetchSingle("select restore_pending from gs_command_cutoff where singleton for share")
+            .get(0, Boolean.class));
+    var r = region(row);
+    var batch =
+        tx.fetchOne(
+            "select * from gs_command_batch where " + REGION + " for update",
+            r.getTenantId(),
+            r.getGameInstanceId(),
+            r.getRegionId());
+    if (batch != null) {
+      require(batch.get("finished_at") != null && batch.get("world_manifest") == null);
+      if (number(batch, "region_epoch") == number(row, "region_epoch")) {
+        require(
+            text(batch, "batch_id").equals(text(row, "last_finished_batch_id"))
+                && number(batch, "tick_id") == number(row, "last_batch_tick"));
+        return;
+      }
+      // A reset keeps the completed header until the next seal replaces it.
+      require(number(batch, "region_epoch") < number(row, "region_epoch"));
+    }
+    require(row.get("last_finished_batch_id") == null && number(row, "last_batch_tick") == -1);
+  }
+
+  private static ActorKey actorKey(Record row) {
+    return new ActorKey(text(row, "namespace_id"), text(row, "actor_id"));
+  }
+
+  // A transfer also closes intake, but has no end reason. Wait for its governing binding.
+  private static boolean settledBinding(Record holder) {
+    if (holder.get("open_binding_generation") == null) {
+      return EndReason.DISCONNECTED.name().equals(holder.get("end_reason"));
+    }
+    return holder.get("end_reason") == null
+        && text(holder, "binding_generation").equals(text(holder, "open_binding_generation"));
+  }
+
+  // Admission writes PLAYER/ACTION and charges a place with the actor order and sequence. Only
+  // seal can bind this row to a batch or effect, and dispatch requires the committed seal. No
+  // transition puts a sealed command back in WAITING. Other intake contracts need their own proof.
+  private static boolean unclaimedPlayer(Record c, Record h, long epoch) {
+    return h != null
+        && "PLAYER".equals(text(c, "source_kind"))
+        && "ACTION".equals(text(c, "lane"))
+        && number(c, "region_epoch") == epoch
+        && number(h, "region_epoch") == epoch
+        && settledBinding(h)
+        && text(h, "subject_id").equals(text(c, "subject_id"))
+        && number(c, "actor_order") <= number(h, "last_actor_order")
+        && number(c, "path_number") <= number(h, "last_path")
+        && (address(c).equals(address(h))
+            ? number(c, "session_sequence") <= number(h, "last_settled_sequence")
+            : c.get("binding_generation", java.math.BigInteger.class)
+                    .compareTo(h.get("binding_generation", java.math.BigInteger.class))
+                < 0)
+        && c.get("batch_id") == null
+        && c.get("ordinal") == null
+        && c.get("effect_id") == null
+        && !c.get("terminal", Boolean.class);
+  }
+
+  private static void reconcile(
+      DSLContext tx, Record row, List<? extends Record> holders, boolean reset) {
+    requireSettled(tx, row);
+    var r = region(row);
+    var sessions = new HashMap<ActorKey, Record>();
+    for (var h : holders) sessions.put(actorKey(h), h);
+    var charges = new HashMap<ActorKey, Integer>();
+    var ends = new ArrayList<End>();
+    var broken = new HashMap<ActorKey, Long>();
+    // Start with every working row so a missing holder, service command or orphaned member
+    // fences the whole operation even when it is missing from the session join.
+    for (var c :
+        tx.fetch(
+            """
+            select c.*,exists(select from gs_command_history h
+              where (h.tenant_id,h.game_instance_id,h.command_id) =
+                    (c.tenant_id,c.game_instance_id,c.command_id)) as terminal
+            from gs_region_command c where (c.tenant_id,c.game_instance_id,c.region_id)=(?::uuid,?::uuid,?::uuid)
+            for update of c
+            """,
+            r.getTenantId(),
+            r.getGameInstanceId(),
+            r.getRegionId())) {
+      var actor = actorKey(c);
+      var h = sessions.get(actor);
+      var state = State.valueOf(text(c, "state"));
+      boolean eligible = unclaimedPlayer(c, h, number(row, "region_epoch"));
+      charges.merge(actor, 1, Integer::sum);
+      if (!reset) {
+        require(state == State.WAITING && eligible);
+        continue;
+      }
+      require(CommandTransitions.onEpochChange(state, eligible) == State.NOT_APPLIED);
+      long path = c.get("is_step", Boolean.class) ? number(c, "path_number") : 0;
+      if (path > 0) broken.merge(actor, path, Math::max);
+      ends.add(End.drop(c, State.NOT_APPLIED, "EPOCH_CHANGED", path));
+    }
+    for (var h : holders) require(number(h, "places_used") == charges.getOrDefault(actorKey(h), 0));
+    if (!broken.isEmpty()) breakDroppedPaths(tx, r, broken);
+    CommandCompletion.archive(tx, ends, null, true);
+  }
+
   private record DroppedPath(String namespace_id, String actor_id, long path) {}
 
-  // WAITING locked these actors. A timed-out holder can send more steps before it sees the notice.
+  // WAITING locked these actors. A new epoch must publish the broken path before reopening.
   private static void breakDroppedPaths(
       DSLContext tx, CommandRegion region, Map<ActorKey, Long> broken) {
     var paths = new ArrayList<DroppedPath>();
@@ -757,7 +819,34 @@ public final class PostgresRegionCommands
 
   @Override
   public void end(Address address, EndReason reason) {
-    transaction(db, tx -> end(tx, address, reason));
+    // The acceptance survives even if archiving waiting commands later rolls back.
+    if (recordEnd(address, reason)) settleEnd(address);
+  }
+
+  boolean recordEnd(Address address, EndReason reason) {
+    return transaction(db, tx -> recordEnd(tx, address, reason));
+  }
+
+  /** A sealed command settles normally. Only unsealed work needs end recovery. */
+  public List<Address> unfinishedEnds() {
+    return transaction(
+        db,
+        tx ->
+            tx.fetch(
+                    """
+                    select s.*,a.region_id from gs_command_session s join gs_command_actor a
+                      using(tenant_id,game_instance_id,namespace_id,actor_id)
+                    where s.end_reason is not null and s.end_reason <> 'DISCONNECTED'
+                      and s.places_used>0 and exists (
+                        select from gs_region_command c where c.state='WAITING' and c.session_id is not null
+                          and (c.tenant_id,c.game_instance_id,c.namespace_id,c.actor_id)
+                           =(s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id))
+                    """)
+                .map(CommandSql::address));
+  }
+
+  public void settleEnd(Address address) {
+    transaction(db, tx -> settleEnd(tx, address));
   }
 
   /** Run in the transaction recording the logout intent, after locking the admitted binding. */
@@ -767,16 +856,24 @@ public final class PostgresRegionCommands
             """
             select s.*,a.region_id from gs_admitted_command_session(?) s
             join gs_command_actor a using(tenant_id,game_instance_id,namespace_id,actor_id)
-            where s.end_reason is null
+            where s.end_reason is null or s.end_reason='DISCONNECTED'
             """,
             transitionId);
-    if (current != null) end(tx, address(current), EndReason.CONTINUITY_OVER);
+    if (current != null && recordEnd(tx, address(current), EndReason.CONTINUITY_OVER)) {
+      settleEnd(tx, address(current));
+    }
   }
 
-  private static boolean end(DSLContext tx, Address address, EndReason reason) {
+  private static boolean recordEnd(DSLContext tx, Address address, EndReason reason) {
     lockForWork(tx, address.region());
     var s = binding(tx, address);
-    if (s == null || s.get("end_reason") != null) return false;
+    if (s == null) return false;
+    // A later independent end can still cancel waiting work. Never downgrade a terminal reason.
+    if (s.get("end_reason") != null) {
+      if (!EndReason.DISCONNECTED.name().equals(s.get("end_reason")))
+        return number(s, "places_used") > 0;
+      if (reason == EndReason.DISCONNECTED) return false;
+    }
     close(tx, s);
     tx.execute(
         """
@@ -786,6 +883,16 @@ public final class PostgresRegionCommands
         s.get("tenant_id"),
         s.get("game_instance_id"),
         s.get("session_id"));
+    // The saved commands keep their places until finish. Draining cannot race past them.
+    return reason != EndReason.DISCONNECTED && number(s, "places_used") > 0;
+  }
+
+  private static boolean settleEnd(DSLContext tx, Address address) {
+    lockForWork(tx, address.region());
+    var s = binding(tx, address);
+    if (s == null || s.get("end_reason") == null) return false;
+    var reason = EndReason.valueOf(text(s, "end_reason"));
+    if (reason == EndReason.DISCONNECTED) return false;
     var rows =
         tx.fetch(
             """

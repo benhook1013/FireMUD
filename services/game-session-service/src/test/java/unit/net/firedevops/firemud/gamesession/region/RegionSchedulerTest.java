@@ -9,7 +9,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
@@ -29,7 +28,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -44,12 +47,18 @@ import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
 import net.firedevops.firemud.gamesession.region.RegionCommands.RecipientKind;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Result;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Target;
+import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
+import net.firedevops.firemud.gamesession.repository.RegionalLeaseOwner;
 import net.firedevops.firemud.gamesession.service.impl.TickScheduler;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
+import org.jooq.SQLDialect;
+import org.jooq.impl.DSL;
+import org.jooq.tools.jdbc.MockConnection;
+import org.jooq.tools.jdbc.MockResult;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -100,7 +109,7 @@ class RegionSchedulerTest {
   }
 
   @Test
-  void transferDuringStartupQueuesOneFreshScanAndUsesNormalRecovery() throws InterruptedException {
+  void transferDuringStartupQueuesOneFreshScanAndUsesNormalRecovery() throws Exception {
     var reading = new CountDownLatch(1);
     var release = new CountDownLatch(1);
     var second = new CountDownLatch(1);
@@ -123,17 +132,23 @@ class RegionSchedulerTest {
         .when(lease)
         .activated(any());
     try (var scheduler = clock(250)) {
+      var discoveryField = RegionScheduler.class.getDeclaredField("discovery");
+      discoveryField.setAccessible(true);
+      var discovery = (ScheduledExecutorService) discoveryField.get(scheduler);
+      Future<?> countChecked;
       scheduler.start();
       try {
         assertThat(reading.await(5, TimeUnit.SECONDS)).isTrue();
         for (int i = 0; i < 100; i++) scheduler.requestDiscovery(REGION, 1);
         verify(leases, never()).acquire(any(), anyLong(), anyLong());
+        // The first scan is still held. Queue the count check after every requested
+        // follow-up and before the periodic scan can be rescheduled.
+        countChecked = discovery.submit(() -> verify(recovery, times(2)).targets());
       } finally {
         release.countDown();
       }
-      // The periodic scan cannot run until a second after the first scan finishes.
       assertThat(second.await(750, TimeUnit.MILLISECONDS)).isTrue();
-      verify(recovery, after(50).times(2)).targets();
+      countChecked.get(5, TimeUnit.SECONDS);
       assertThat(serving.await(5, TimeUnit.SECONDS)).isTrue();
       var order = inOrder(leases, recovery, calls, lease);
       order.verify(leases).acquire(REGION, 1, 300);
@@ -159,7 +174,7 @@ class RegionSchedulerTest {
     when(lease.renew()).thenReturn(true);
     try (var scheduler = clock(cadence)) {
       scheduler.reconcile(List.of(target(REGION, cadence)));
-      pulseUntil(scheduler, () -> !ticks.isEmpty());
+      pulseUntil(scheduler, () -> !ticks.isEmpty() && !scheduler.selecting());
       pulseUntil(
           scheduler,
           () -> {
@@ -168,6 +183,7 @@ class RegionSchedulerTest {
                 Math.min(t + TimeUnit.MILLISECONDS.toNanos(4), TimeUnit.MILLISECONDS.toNanos(90)));
             return false;
           });
+      pulseUntil(scheduler, () -> !scheduler.selecting());
       time.set(TimeUnit.MILLISECONDS.toNanos(cadence - 1));
       scheduler.pulse();
       assertThat(ticks).containsExactly(0L, 0L);
@@ -208,6 +224,101 @@ class RegionSchedulerTest {
             return false;
           });
       assertThat(callsStarted.get()).isEqualTo(2);
+    }
+  }
+
+  @Test
+  void groupedAndIsolatedSelectionAlternateWhenOnlyOneWorkerRemains() throws Exception {
+    var group = REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build();
+    var retryA = REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build();
+    var retryB = REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build();
+    var blocker = REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build();
+    var seeded = java.util.concurrent.ConcurrentHashMap.<CommandRegion>newKeySet();
+    var admissions = new java.util.concurrent.CopyOnWriteArrayList<CommandRegion>();
+    var contending = new java.util.concurrent.atomic.AtomicBoolean();
+    var blockerEntered = new CountDownLatch(1);
+    var blockerRelease = new CountDownLatch(1);
+    var firstRelease = new CountDownLatch(1);
+    var secondRelease = new CountDownLatch(1);
+    when(lease.renew()).thenReturn(true);
+    when(db.pickOrAdvance(any(), any()))
+        .thenAnswer(i -> {
+          List<CommandTurn> turns = i.getArgument(0);
+          var picks = new HashMap<CommandTurn, PlanMovesRequest>();
+          if (turns.stream().anyMatch(t -> t.getOwner().getRegion().equals(blocker))) {
+            assertThat(turns).hasSize(1);
+            blockerEntered.countDown();
+            assertThat(blockerRelease.await(5, TimeUnit.SECONDS)).isTrue();
+            for (var turn : turns) {
+              picks.put(turn, PlanMovesRequest.newBuilder().setTurn(turn).build());
+            }
+            return picks;
+          }
+          if (!contending.get()) {
+            for (var turn : turns) {
+              var region = turn.getOwner().getRegion();
+              seeded.add(region);
+              if (region.equals(group)) {
+                picks.put(turn, PlanMovesRequest.newBuilder().setTurn(turn).build());
+              }
+            }
+            return picks;
+          }
+          assertThat(turns).hasSize(1);
+          var turn = turns.getFirst();
+          var region = turn.getOwner().getRegion();
+          admissions.add(region);
+          if (admissions.size() == 1) {
+            assertThat(firstRelease.await(5, TimeUnit.SECONDS)).isTrue();
+          } else if (admissions.size() == 2) {
+            assertThat(secondRelease.await(5, TimeUnit.SECONDS)).isTrue();
+          }
+          // Grouped work advances a tick. Isolated work remains eligible for retry.
+          if (region.equals(group)) {
+            picks.put(turn, PlanMovesRequest.newBuilder().setTurn(turn).build());
+          }
+          return picks;
+        });
+    try (var scheduler = clock(250)) {
+      try {
+        var initial = List.of(target(group, 250), target(retryA, 250), target(retryB, 250));
+        scheduler.reconcile(initial);
+        // Complete the initial selection so both retries are isolated and the group
+        // is due at the next tick. Do not advance fake time until all three settle.
+        pulseUntil(scheduler, () -> seeded.size() == 3 && !scheduler.selecting());
+        scheduler.reconcile(
+            List.of(
+                target(group, 250),
+                target(retryA, 250),
+                target(retryB, 250),
+                target(blocker, 250)));
+        pulseUntil(scheduler, () -> blockerEntered.getCount() == 0);
+
+        contending.set(true);
+        time.set(TimeUnit.MILLISECONDS.toNanos(250));
+        pulseUntil(scheduler, () -> admissions.size() == 1);
+        assertThat(admissions).containsExactly(group);
+        for (int i = 0; i < 20; i++) scheduler.pulse();
+        assertThat(admissions).hasSize(1);
+
+        // Advance the clock before the group completes so it is still due
+        // when the other worker becomes available; the retries are due too.
+        time.set(TimeUnit.MILLISECONDS.toNanos(500));
+        firstRelease.countDown();
+        pulseUntil(scheduler, () -> admissions.size() == 2);
+        assertThat(admissions.get(1)).isIn(retryA, retryB);
+        for (int i = 0; i < 20; i++) scheduler.pulse();
+        assertThat(admissions).hasSize(2);
+
+        // The other isolated retry is due, so grouped work must get its turn.
+        secondRelease.countDown();
+        pulseUntil(scheduler, () -> admissions.size() >= 3);
+        assertThat(admissions.get(2)).isEqualTo(group);
+      } finally {
+        firstRelease.countDown();
+        secondRelease.countDown();
+        blockerRelease.countDown();
+      }
     }
   }
 
@@ -363,13 +474,13 @@ class RegionSchedulerTest {
       order.verify(sessions).stopOutput(address);
       order.verify(recovery).end(address, EndReason.ENDED_BY_ACCOUNT);
       scheduler.deliver();
-      scheduler.drain();
+      drainAndWait(scheduler);
       verify(recovery, never()).acknowledgeNotices(any());
       verify(recovery, never()).acknowledgeTeardown(any());
     }
     try (var restarted = clock(250)) {
       restarted.deliver();
-      restarted.drain();
+      drainAndWait(restarted);
       verify(recovery).acknowledgeNotices(List.of("notice"));
       verify(recovery).acknowledgeTeardown(address);
     }
@@ -384,6 +495,91 @@ class RegionSchedulerTest {
             .setBindingGeneration("1")
             .setFrontEndGeneration(generation)
             .build());
+  }
+
+  private static void drainAndWait(RegionScheduler scheduler) {
+    scheduler.drain();
+    awaitTeardowns(scheduler);
+  }
+
+  private static void awaitTeardowns(RegionScheduler scheduler) {
+    org.awaitility.Awaitility.await()
+        .pollInterval(1, TimeUnit.MILLISECONDS)
+        .atMost(5, TimeUnit.SECONDS)
+        .until(() -> !scheduler.draining());
+  }
+
+  @Test
+  void nextScanTakesNewWorkBeforeRetryWhileThreeAcknowledgementsWait() throws Exception {
+    var retry = generation(1);
+    var first = generation(2);
+    var second = generation(3);
+    var third = generation(4);
+    var waiting = List.of(first, second, third);
+    var healthy = generation(5);
+    var entered = new CountDownLatch(3);
+    var answered = new CountDownLatch(1);
+    var returned = new AtomicInteger();
+    when(recovery.drained())
+        .thenReturn(List.of(retry))
+        .thenReturn(List.of(retry, first, second, third))
+        .thenReturn(List.of(retry, first, second, third, healthy));
+    doThrow(new IllegalStateException()).doNothing().when(sessions).teardown(retry);
+    doAnswer(
+            call -> {
+              Address address = call.getArgument(0);
+              if (waiting.contains(address)) {
+                entered.countDown();
+                if (answered.await(5, TimeUnit.SECONDS)) returned.incrementAndGet();
+              } else if (address.equals(healthy)) {
+                answered.countDown();
+              }
+              return null;
+            })
+        .when(recovery)
+        .acknowledgeTeardown(any());
+    try (var scheduler = clock(250)) {
+      drainAndWait(scheduler);
+      scheduler.drain();
+      assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+      time.set(TimeUnit.SECONDS.toNanos(1));
+      drainAndWait(scheduler);
+      assertThat(returned.get()).isEqualTo(3);
+      for (var address : waiting) {
+        verify(sessions).teardown(address);
+        verify(recovery).acknowledgeTeardown(address);
+      }
+      var order = inOrder(recovery);
+      order.verify(recovery).acknowledgeTeardown(healthy);
+      order.verify(recovery).acknowledgeTeardown(retry);
+    }
+  }
+
+  @Test
+  void aScanCannotRequeueAConfirmedGenerationFromItsOlderSnapshot() {
+    var address = generation(1);
+    var snapshot = new CountDownLatch(1);
+    var confirmations = new AtomicInteger();
+    doAnswer(
+            call -> {
+              if (snapshot.await(5, TimeUnit.SECONDS)) confirmations.incrementAndGet();
+              return null;
+            })
+        .when(recovery)
+        .acknowledgeTeardown(address);
+    try (var scheduler = clock(250)) {
+      when(recovery.drained())
+          .thenReturn(List.of(address))
+          .thenAnswer(call -> {
+            snapshot.countDown();
+            awaitTeardowns(scheduler);
+            return List.of(address);
+          });
+      scheduler.drain();
+      drainAndWait(scheduler);
+      assertThat(confirmations.get()).isOne();
+      verify(sessions).teardown(address);
+    }
   }
 
   @Test
@@ -406,7 +602,7 @@ class RegionSchedulerTest {
     try (var scheduler = clock(250)) {
       for (int second = 0; second <= 19; second++) {
         time.set(TimeUnit.SECONDS.toNanos(second));
-        scheduler.drain();
+        drainAndWait(scheduler);
         if (second == 2) verify(recovery).acknowledgeTeardown(healthy);
       }
       assertThat(attempts).containsExactly(0L, 1L, 3L, 7L, 12L, 17L, 18L, 19L);
@@ -428,7 +624,7 @@ class RegionSchedulerTest {
     try (var scheduler = clock(250)) {
       for (int secondOfRun : List.of(0, 1, 2, 3, 7, 25, 29)) {
         time.set(TimeUnit.SECONDS.toNanos(secondOfRun));
-        scheduler.drain();
+        drainAndWait(scheduler);
       }
       verify(recovery, times(5)).acknowledgeTeardown(first);
       verify(sessions, times(5)).teardown(second);
@@ -439,16 +635,16 @@ class RegionSchedulerTest {
       // Another server finished the second. The first still needs an acknowledgement.
       when(recovery.drained()).thenReturn(List.of(first));
       time.set(TimeUnit.SECONDS.toNanos(30));
-      scheduler.drain();
+      drainAndWait(scheduler);
       time.set(TimeUnit.SECONDS.toNanos(31));
-      scheduler.drain();
+      drainAndWait(scheduler);
       assertThat(log.list).hasSize(2);
       doNothing().when(recovery).acknowledgeTeardown(first);
       time.set(TimeUnit.SECONDS.toNanos(35));
-      scheduler.drain();
+      drainAndWait(scheduler);
       assertThat(log.list).hasSize(3);
       when(recovery.drained()).thenReturn(List.of());
-      scheduler.drain();
+      drainAndWait(scheduler);
       assertThat(log.list)
           .extracting(ILoggingEvent::getFormattedMessage)
           .containsExactly(
@@ -458,6 +654,89 @@ class RegionSchedulerTest {
     } finally {
       logger.detachAppender(log);
       log.stop();
+    }
+  }
+
+  @Test
+  void teardownLooksUpTheTransitionWithLocalLockAndStatementLimits() {
+    var statements = new ArrayList<String>();
+    var transition = UUID.randomUUID();
+    var db =
+        DSL.using(
+            new MockConnection(context -> {
+              String sql = context.sql();
+              statements.add(sql);
+              var postgres = DSL.using(SQLDialect.POSTGRES);
+              var id = DSL.field("transition_id", UUID.class);
+              var rows = postgres.newResult(id);
+              if (sql.contains("select transition_id"))
+                rows.add(postgres.newRecord(id).values(transition));
+              return new MockResult[] {new MockResult(rows.size(), rows)};
+            }),
+            SQLDialect.POSTGRES);
+    var roster = new RegionRoster(db, "pod", 250);
+    var registrations = mock(RegionalLeaseOwner.class);
+    when(registrations.registered(REGION)).thenReturn(Optional.of(SEVEN));
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    when(teardown.end(transition)).thenReturn(AdmittedGameplayTeardown.Outcome.ENDED);
+    var connections = roster.connections(teardown, registrations);
+    statements.clear();
+    connections.teardown(roster.address(SEVEN, NORTH.getPlayer().getSessionId(), "1"));
+    assertThat(statements)
+        .satisfiesExactly(
+            sql -> assertThat(sql).contains("read committed"),
+            sql ->
+                assertThat(sql)
+                    .contains("'lock_timeout','500ms',true", "'statement_timeout','2s',true"),
+            sql -> assertThat(sql).contains("select transition_id", "binding_generation"));
+    verify(teardown).end(transition);
+  }
+
+  @Test
+  void fourFailedLookupsFreeTheWorkersForAnotherSessionBeforeRetry() {
+    var page = IntStream.rangeClosed(1, 5).mapToObj(RegionSchedulerTest::generation).toList();
+    var busy = page.subList(0, 4);
+    var healthy = page.getLast();
+    var entered = new CountDownLatch(4);
+    var cleaned = ConcurrentHashMap.<Thread>newKeySet();
+    var reused = new AtomicInteger();
+    when(recovery.drained()).thenReturn(page, busy, busy);
+    doAnswer(
+            call -> {
+              Address address = call.getArgument(0);
+              if (time.get() == 0 && busy.contains(address)) {
+                try {
+                  entered.countDown();
+                  if (!entered.await(2, TimeUnit.SECONDS))
+                    throw new AssertionError("Expected four workers");
+                  throw new org.jooq.exception.DataAccessException("Statement timeout");
+                } finally {
+                  cleaned.add(Thread.currentThread());
+                }
+              }
+              if (address.equals(healthy) && cleaned.contains(Thread.currentThread())) {
+                reused.incrementAndGet();
+              }
+              return null;
+            })
+        .when(sessions)
+        .teardown(any());
+    try (var scheduler = clock(250)) {
+      drainAndWait(scheduler);
+      assertThat(cleaned).hasSize(4);
+      assertThat(reused.get()).isOne();
+      verify(recovery).acknowledgeTeardown(healthy);
+      drainAndWait(scheduler);
+      for (var address : busy) {
+        verify(sessions).teardown(address);
+        verify(recovery, never()).acknowledgeTeardown(address);
+      }
+      time.set(TimeUnit.SECONDS.toNanos(1));
+      drainAndWait(scheduler);
+      for (var address : busy) {
+        verify(sessions, times(2)).teardown(address);
+        verify(recovery).acknowledgeTeardown(address);
+      }
     }
   }
 
@@ -477,7 +756,7 @@ class RegionSchedulerTest {
         .when(sessions)
         .teardown(any());
     try (var scheduler = clock(250)) {
-      scheduler.drain();
+      drainAndWait(scheduler);
       verify(recovery).acknowledgeTeardown(first);
       verify(recovery).acknowledgeTeardown(second);
     }
@@ -539,8 +818,24 @@ class RegionSchedulerTest {
     }
   }
 
+  // These cases drive pulses directly; no periodic clock or discovery is started.
+  // Drain the whole recovery executor, including any queued INSTALL work, before
+  // inspecting the mocks. A single sentinel would not join every worker.
+  private static void awaitRecoveryWork(RegionScheduler scheduler) throws Exception {
+    var poolField = RegionScheduler.class.getDeclaredField("recovery");
+    poolField.setAccessible(true);
+    var pool = poolField.get(scheduler);
+    var workersField = pool.getClass().getDeclaredField("workers");
+    workersField.setAccessible(true);
+    var workers = (ExecutorService) workersField.get(pool);
+    workers.shutdown();
+    assertThat(workers.awaitTermination(5, TimeUnit.SECONDS))
+        .as("all submitted recovery work completed")
+        .isTrue();
+  }
+
   @Test
-  void startupRefusesTwoEnginesAndAnInEpochCadenceChange() {
+  void startupRefusesTwoEnginesAndAnInEpochCadenceChange() throws Exception {
     var beans = new DefaultListableBeanFactory();
     beans.registerSingleton("numeric", mock(TickScheduler.class));
     assertThatThrownBy(() ->
@@ -550,6 +845,7 @@ class RegionSchedulerTest {
     try (var scheduler = clock(250)) {
       scheduler.reconcile(List.of(target(REGION, 100)));
       scheduler.pulse();
+      awaitRecoveryWork(scheduler);
       verify(leases, never()).acquire(any(), anyLong(), anyLong());
     }
 
@@ -559,7 +855,8 @@ class RegionSchedulerTest {
         scheduler.reconcile(List.of(prior));
         scheduler.pulse();
       }
-      verify(leases, after(50).never()).acquire(any(), anyLong(), anyLong());
+      awaitRecoveryWork(scheduler);
+      verify(leases, never()).acquire(any(), anyLong(), anyLong());
       verify(recovery, never()).install(any(), any(), anyString());
     }
   }

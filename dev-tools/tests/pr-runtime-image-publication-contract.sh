@@ -303,6 +303,15 @@ assert.equal(admits(trigger, success, true), false);
   const pending = {...source, status: "in_progress", conclusion: null};
   assert.equal((await resolve({runs: [pending, source]})).reads, 2);
   const callbackContext = {...baseContext, eventName: "workflow_run", payload: {repository, workflow_run: source}};
+  const smoke = {name: "PR Full-Stack Smoke (runtime-required=true)", status: "completed", conclusion: "success"};
+  for (const context of [baseContext, callbackContext]) {
+    const single = await resolve({context, jobs: [smoke]});
+    assert.equal(single.output.artifact_name, direct.output.artifact_name);
+    const failed = {...source, conclusion: "failure"};
+    const event = context === baseContext ? context : {...context, payload: {repository, workflow_run: failed}};
+    await assert.rejects(resolve({context: event, runs: [failed], jobs: [{...smoke, conclusion: "failure"}]}),
+      /source run did not succeed/);
+  }
   const callback = await resolve({context: callbackContext});
   assert.equal(callback.output.title, direct.output.title);
   assert.equal(callback.output.artifact_name, direct.output.artifact_name);
@@ -926,7 +935,7 @@ source_tree = fixture / "stacked-source"
 (source_tree / "fake-bin").mkdir()
 for name in ("build-local-smoke-images.sh", "build-compose-service-jars.sh"):
     shutil.copyfile(root / "dev-tools" / name, source_tree / "dev-tools" / name)
-for name in ("collect-gradle-compile-failure.py", "compile-failure-facts.init.gradle", "heavy-job-runner.sh"):
+for name in ("collect-gradle-compile-failure.py", "compile-failure-facts.init.gradle", "heavy-job-runner.sh", "source-images.sh"):
     shutil.copyfile(root / "dev-tools/validation" / name, source_tree / "dev-tools/validation" / name)
 services = [
     "account-service", "automation-scripting-service", "entity-management-service",
@@ -966,8 +975,7 @@ if kind == "gradle":
         libs = root / "services" / service / "build/libs"
         libs.mkdir(parents=True)
         (libs / "current-boot.jar").write_text("fresh bootJar fixture")
-elif kind == "docker":
-    assert args[0] == "build", "no registry pull, login, push, or image discovery is allowed"
+elif kind == "docker" and args[0] == "build":
     events = [json.loads(line) for line in log.read_text().splitlines()]
     assert events[0]["kind"] == "gradle"
     assert all((root / "services" / service / "build/libs/current-boot.jar").is_file() for service in services)
@@ -979,15 +987,18 @@ elif kind == "docker":
     else:
         assert images[0] == base_image, "merge-local base must be built before service images"
         service = services[len(images) - 1]
-        image = f"ghcr.io/benhook1013/{service}:{merge}"
+        image = args[2]
+        assert image.startswith("firemud-local-build:") and image not in images
         assert args == [
-            "build", "--build-context", f"repo_root={root}", "--build-arg", f"BASE_IMAGE={base_image}",
-            "--label", f"net.firedevops.firemud.play.source={merge}",
-            "--file", str(root / "services" / service / "Dockerfile"), "--tag", image,
+            "build", "--tag", image, "--label", f"net.firedevops.firemud.play.source={merge}",
+            "--build-context", f"repo_root={root}", "--build-arg", f"BASE_IMAGE={base_image}",
+            "--file", str(root / "services" / service / "Dockerfile"),
             str(root / "services" / service / "build/libs"),
         ], args
     images.append(image)
     images_path.write_text(json.dumps(images))
+elif kind == "docker":
+    assert args[:2] in (["image", "tag"], ["image", "rm"]), "only local tag and cleanup are allowed"
 else:
     raise AssertionError(f"unexpected command sink {kind}")
 with log.open("a") as output:
@@ -1010,6 +1021,14 @@ set -euo pipefail
 exec python3 "$STACKED_SOURCE_TREE/command-sink.py" docker "$@"
 ''')
 docker.chmod(0o755)
+# Build from a real, clean checkout. Generated jars and the command sink stay outside its inputs.
+(source_tree / ".gitignore").write_text("**/build/\n/images.json\n/commands.jsonl\n")
+git = ["git", "-C", str(source_tree)]
+subprocess.run([*git, "init", "-q"], check=True)
+subprocess.run([*git, "add", "."], check=True)
+subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "--no-gpg-sign", "-qm", "stacked source"], check=True)
+merge_sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
 env = {
     **os.environ,
     "PATH": str(source_tree / "fake-bin") + os.pathsep + os.environ["PATH"],
@@ -1022,10 +1041,15 @@ completed = subprocess.run(["bash", str(source_tree / "dev-tools/build-local-smo
                            env=env, text=True, capture_output=True)
 assert completed.returncode == 0, completed.stdout + completed.stderr
 images = json.loads((source_tree / "images.json").read_text())
-assert images == [f"ghcr.io/benhook1013/firemud-base:{merge_sha}",
-                  *[f"ghcr.io/benhook1013/{service}:{merge_sha}" for service in services]]
+assert images[0] == f"ghcr.io/benhook1013/firemud-base:{merge_sha}"
+assert len(images) == len(services) + 1
 commands = [json.loads(line) for line in (source_tree / "commands.jsonl").read_text().splitlines()]
-assert [command["kind"] for command in commands] == ["gradle", *(["docker"] * 12)]
+assert [command["kind"] for command in commands] == ["gradle", *(["docker"] * 24)]
+assert [command["args"] for command in commands[13:]] == [
+    *[["image", "tag", stage, f"ghcr.io/benhook1013/{service}:{merge_sha}"]
+      for service, stage in zip(services, images[1:], strict=True)],
+    ["image", "rm", *images[1:]],
+]
 assert not list((source_tree / "empty-gradle-home").iterdir()), "simulation must not populate a real Gradle cache"
 PY
 

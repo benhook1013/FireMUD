@@ -711,6 +711,9 @@ ADR_ALLOCATION_EXPECTATIONS = {
     "design/architecture/decisions/adr-0190-mutual-tls-for-internal-telnet-forwarding.md": adr_allocation(
         "PO-2", "Accepted", "SF-1"
     ),
+    "design/architecture/decisions/adr-0191-regional-command-execution.md": adr_allocation(
+        "GR-1", "Proposed - Pending Human Review", "SF-2", "PO-4"
+    ),
 }
 MICROSERVICE_STANDARD_CLASSIFICATIONS = {
     "README.md": "Service overview",

@@ -407,12 +407,13 @@ public final class AccountGameplayAdmissionLeaseClient
   public LineageCheck checkOriginalNewLineages(List<OriginalNewLineage> lineages) {
     requireNoAmbientSql("Lineage check requires no ambient SQL");
     var wireRequest = AccountGameplayAdmissionLeaseGrpcCodec.toLineageCheckRequest(lineages);
+    Deadline deadline = Deadline.after(LINEAGE_CHECK_DEADLINE_SECONDS, TimeUnit.SECONDS);
     try {
       return AccountGameplayAdmissionLeaseGrpcCodec.parseLineageCheckResponse(
           lineages,
-          requireInitializedStub("Account lease service is not initialized")
-              .withDeadlineAfter(LINEAGE_CHECK_DEADLINE_SECONDS, TimeUnit.SECONDS)
-              .checkOriginalNewGameplayLineages(wireRequest));
+          withPublishedInitializedStub(
+              "Account lease service is not initialized",
+              stub -> stub.withDeadline(deadline).checkOriginalNewGameplayLineages(wireRequest)));
     } catch (StatusRuntimeException failure) {
       throw statusFailure("Account lineage check is unavailable", failure);
     } catch (IllegalArgumentException malformed) {

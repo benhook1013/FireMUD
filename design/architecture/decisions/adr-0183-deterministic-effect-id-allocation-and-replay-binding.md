@@ -19,7 +19,7 @@ Command-plan ordering, root allocation, the exact scalar, and manifest binding a
 - Primary capability: `GR-1.2` effect execution and reconciliation
 - Affected capabilities: `GR-1.4`, `GR-4.1`, `AS-1.2`, `AS-1.4`, `SF-1.4`, `SF-2.3`, `PO-4.2`
 - Decision owner: FireMUD human product and architecture owner
-- Decision provenance: The human owner delegated the technical choice to the Overseer on 2026-10-04; the Overseer selected acceptance. This records delegated acceptance and does not claim that the human owner performed a detailed technical review.
+- Decision provenance: The human owner delegated the technical choice to the Overseer on 2026-10-04; the Overseer selected acceptance. The recorded human review status of Completed denotes this delegated acceptance; it does not claim that the human owner performed a detailed technical review.
 
 ## Context
 

@@ -51,9 +51,7 @@ fi
 echo "Restoring $KEY"
 PSQL_ARGS=(-X -v ON_ERROR_STOP=1 --single-transaction -f -)
 if restores_compose_postgres; then
-  close_compose_postgres
-  compose_postgres psql "${PSQL_ARGS[@]}" <"$SQL"
-  open_compose_postgres
+  restore_closed_compose_postgres psql "${PSQL_ARGS[@]}" <"$SQL"
 else
   refuse_account_data "$SQL"
   psql "${PSQL_ARGS[@]}" \
