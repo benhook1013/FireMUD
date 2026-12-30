@@ -144,6 +144,8 @@ ExecStart=<python3> dev-tools/hosted/account-bootstrap/first-walk/first_walk_ins
 TimeoutStartSec=30min
 Restart=always
 RestartSec=10
+# Damaged data: only a restore helps.
+RestartPreventExitStatus=40
 
 [Install]
 WantedBy=multi-user.target
