@@ -15,6 +15,7 @@ import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -86,7 +87,7 @@ class CanonicalGameplayRegionLeaseInstallDeadlineTest {
 
   private static int renewals(CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant grant) {
     synchronized (grant) {
-      return (int) ReflectionTestUtils.getField(grant, "renewing");
+      return (int) Objects.requireNonNull(ReflectionTestUtils.getField(grant, "renewing"));
     }
   }
 

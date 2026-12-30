@@ -71,11 +71,12 @@ class CanonicalGameplayAdmittedTeardownRepositoryTest {
               DataAccessException.class, e -> assertThat(e.sqlState()).isEqualTo("57014"));
       // One owner statement only. Server-side statement_timeout remains independent.
       var query = ArgumentCaptor.forClass(String.class);
-      verify(connection).prepareStatement(query.capture());
-      assertThat(query.getValue())
-          .contains("FROM game_session_")
-          .doesNotContainIgnoringCase("statement_timeout");
-      verify(connection, never()).createStatement();
+      try (var _ = verify(connection).prepareStatement(query.capture());
+          var _ = verify(connection, never()).createStatement()) {
+        assertThat(query.getValue())
+            .contains("FROM game_session_")
+            .doesNotContainIgnoringCase("statement_timeout");
+      }
       verify(statement, never()).setQueryTimeout(anyInt());
       if (expectedMillis == driverMillis) {
         verify(pg).getQueryTimeoutMs();
@@ -100,7 +101,8 @@ class CanonicalGameplayAdmittedTeardownRepositoryTest {
         new CanonicalGameplayAdmittedTeardownRepository(DSL.using(connection, SQLDialect.POSTGRES));
     assertThatThrownBy(() -> repository.claimReceipt(UUID.randomUUID()))
         .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
-    verify(connection, never()).prepareStatement(anyString());
-    verify(connection, never()).setAutoCommit(anyBoolean());
+    try (var _ = verify(connection, never()).prepareStatement(anyString())) {
+      verify(connection, never()).setAutoCommit(anyBoolean());
+    }
   }
 }
