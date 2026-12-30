@@ -62,7 +62,7 @@ Game Session V1094 and World V1081 install the tables through Flyway and registe
 
 [Shared examples](../../services/common-platform-core/src/testFixtures/java/net/firedevops/firemud/common/command/RegionCommandExamples.java) exercise the same inputs and outcomes for each owner. The predicates below describe permitted transitions on validated, scoped inputs. Each service must authenticate its caller, enforce the exact method allowlist, validate the complete player and domain context, and apply the transitions atomically under its own locks.
 
-The existing [playable-dev first-walk settings](microservices/game-session-service/api-contracts.md) select the private listeners and the regional scheduler together. Other profiles retain their existing command paths. This wiring does not authorize public activation.
+In the proposed private `playable-dev` configuration, enabling the existing [first-walk settings](microservices/game-session-service/api-contracts.md) selects the private listeners and regional scheduler together. These settings are off by default. Other profiles retain their existing command paths. Keep the existing player path and private-listener boundary until the review, implementation and cutover evidence required by [ADR 0191](./decisions/adr-0191-regional-command-execution.md) are complete. This wiring authorizes neither a private nor a public cutover.
 
 ### Saving a group
 
