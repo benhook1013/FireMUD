@@ -20,6 +20,7 @@ from first_walk_cluster import (
     _container,
     create_kind_cluster,
     delete_own_cluster,
+    require_no_kind_cluster,
     require_owner_uid,
     wait_until,
 )
@@ -109,6 +110,8 @@ class FirstWalkInstall:
             if self.journal.state(name) == "ATTEMPTED" and name in _ONCE:
                 receipt = self._recover(name)
             else:
+                # What fails here can simply be repeated: the once-only part has not begun.
+                getattr(self, "prepare_" + name.replace("-", "_"), lambda: None)()
                 self.journal.attempt(name)
                 receipt = step()
             self.journal.finish(name, receipt)
@@ -141,6 +144,9 @@ class FirstWalkInstall:
     def step_terms(self):
         """The operator's own wording, checked before anything exists."""
         return creator_terms.retain(self.folder, self.options, self.journal.operation)
+
+    def prepare_cluster(self):
+        require_no_kind_cluster(self.options.kind, pinned_node_image(), runner=self._runner)
 
     def step_cluster(self):
         create_kind_cluster(self.folder, self.options.kind, pinned_node_image(),
@@ -233,9 +239,12 @@ class FirstWalkInstall:
             self.journal.receipt("images")["driver"], self.journal.operation)
         return receipt
 
-    def step_databases(self):
+    def prepare_databases(self):
+        """Starting PostgreSQL again changes no data."""
         self.cluster.start("postgres")
         migration.require_verified(self.cluster, self.journal.receipt("migration"))
+
+    def step_databases(self):
         migration.create_databases(self.cluster, self.keys)
         return {"databases": sorted(layout.DATABASES.values())}
 
@@ -448,13 +457,15 @@ SELECT json_build_object(
         self.bind()
         if not self._finish_restart():
             self.ensure_registered()
+        with self._answering() as attestor:
+            keep_open(self.cluster, self.keys, attestor, before_play=self._give_up_start_rooms, out=self._out)
+
+    def _give_up_start_rooms(self):
+        """Whoever plays now may walk away, so a later proof can't expect the school any more."""
         for person in layout.PLAYERS:
             if self.journal.state(f"start-room-{person}") is None:
-                # Whoever plays now may walk away, so a later proof can't expect the school any more.
                 self._out(f"play: nobody has checked yet that the {person} starts in the school; now it can't be checked")
                 self.journal.attempt(f"start-room-{person}")
-        with self._answering() as attestor:
-            keep_open(self.cluster, self.keys, attestor, out=self._out)
 
     def restart_services(self):
         """Stop and start every service on the same volumes, then register the new processes."""

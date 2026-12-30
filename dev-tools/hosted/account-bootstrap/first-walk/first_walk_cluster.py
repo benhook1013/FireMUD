@@ -23,11 +23,15 @@ _MARKER = "cluster-marker"  # Written before the cluster exists, in the folder o
 _SESSION_SECONDS = 30  # How long an open database session may take to answer or to end.
 
 
-def create_kind_cluster(folder, kind, node_image, marker, *, runner=run):
-    """Create the one dedicated cluster. An existing cluster of this name is never adopted here."""
+def require_no_kind_cluster(kind, node_image, *, runner=run):
+    """What must hold before the cluster is created. It changes nothing, so it can be repeated."""
     require(_PINNED_NODE_IMAGE.fullmatch(node_image) is not None, "A pinned kindest/node image is required")
     require(layout.CLUSTER not in runner([*_KIND_ENVIRONMENT, str(kind), "get", "clusters"]).split(),
             "The cluster already exists but this folder did not finish creating it; see the README")
+
+
+def create_kind_cluster(folder, kind, node_image, marker, *, runner=run):
+    """Create the one dedicated cluster. Kind refuses a name that exists, so no other cluster is ever adopted."""
     owner = folder / "owner"
     for path in (owner, owner / "initial-account"):
         path.mkdir(mode=0o700, exist_ok=True)
