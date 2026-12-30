@@ -437,6 +437,62 @@ class ClusterCommandTest(unittest.TestCase):
             "kubectl", "--kubeconfig", "/x/kubeconfig", "--context", "kind-firemud-playable-dev", "--namespace",
             "playable-dev", "get", "pods"])
 
+    def test_migration_fence_rechecks_the_deadline_before_each_kubernetes_read(self):
+        storage = ObservedCluster(None)
+        pods = [
+            {"metadata": {"name": name, "uid": name}, "spec": {"nodeName": layout.NODE, "containers": [{}]},
+             "status": {"phase": "Running", "containerStatuses": [
+                 {"name": name, "containerID": name, "imageID": SHA, "restartCount": 0,
+                  "ready": True, "state": {"running": {"startedAt": "then"}}}]}}
+            for name in ("postgres", "redis-coord")
+        ]
+        requests = [("pods",)]
+        for name in layout.BACKING:
+            requests.extend([("pvc", f"{name}-data"), ("pv", f"{layout.NAMESPACE}-{name}")])
+        reads = []
+        now = 0
+
+        def run(argv, _body, *, timeout):
+            nonlocal now
+            self.assertEqual(argv[:len(self.cluster.kube)], self.cluster.kube)
+            command = argv[len(self.cluster.kube):]
+            if command[0] in ("apply", "wait"):
+                return ""
+            self.assertEqual((command[0], command[-2:]), ("get", ["-o", "json"]))
+            resource = tuple(command[1:-2])
+            reads.append((resource, timeout))
+            now += 1  # Each read uses one second, starting with the empty inventory before apply.
+            if resource == ("pods",):
+                return json.dumps({"items": [] if now == 1 else pods})
+            return json.dumps(storage.get(*resource))
+
+        def driver(*_args, require_fence, **_kwargs):
+            def remaining(limit):
+                if now >= deadline:
+                    raise TimeoutError("migration deadline")
+                return min(limit, deadline - now)
+
+            self.assertEqual(reads, [(resource, 50) for resource in [("pods",), *requests]])
+            reads.clear()
+            deadline = now + 50.5
+            require_fence(remaining)
+            self.assertEqual(reads, [(resource, min(50, 50.5 - i)) for i, resource in enumerate(requests)])
+            reads.clear()
+            deadline = now + 2
+            require_fence(remaining)  # Expire between the first claim and its volume.
+
+        with (
+            patch.object(self.cluster, "_run", run),
+            patch.object(self.cluster, "node_empty", return_value=True),
+            patch.object(migration, "migration_objects", return_value=({"ca.crt": b"fixture"}, [])),
+            patch.object(migration, "_postgres_observation", return_value={"systemIdentifier": "1", "databaseOid": "2"}),
+            patch.object(migration, "_redis_observation", return_value={"runId": "3"}),
+            patch.object(migration, "run_fenced_migration", driver),
+            self.assertRaisesRegex(TimeoutError, "migration deadline"),
+        ):
+            migration.run_migration(self.cluster, {}, SimpleNamespace(password=lambda _: None), None, None, str)
+        self.assertEqual(reads, [(("pods",), 2), (("pvc", "postgres-data"), 1)])
+
     def test_changes_revoke_first_and_reads_do_not(self):
         self.cluster.read("get", "pods")
         self.assertEqual(self.cluster.sql("game_session_service", "SELECT 7;"), "7")
