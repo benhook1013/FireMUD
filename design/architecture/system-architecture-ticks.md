@@ -49,6 +49,8 @@ The [26 December decision inventory](../project-management/design-alignment/cons
 
 [ADR 0191](./decisions/adr-0191-regional-command-execution.md) is **Proposed - Pending Human Review**. All detailed regional designs in this section and its following subsections through LOOK and contract checks, including their lock, ordering, session, recovery, retention, manual resend and cutover rules, are proposed implementation contracts for review rather than additional accepted decisions. A proposal, schema, receiving RPC or test does not authorize activation.
 
+The acknowledgement in the proposed regional-only flow concerns durable storage of the saved command, not acknowledgement of an allocated work-bearing root `EffectId`. The proposed allocation at seal therefore differs from the existing accepted [work-bearing target acknowledgement boundary](./system-architecture-tick-execution-flows.md). This distinction requires explicit human review under pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md); it does not amend the accepted rule or authorize activation.
+
 | Owner | Contract |
 | --- | --- |
 | Game Session | [Forwarding, region ownership, picked commands and LOOK evidence](../../protos/game-session/v1/region_command.proto). [Cutoff, region, session, actor, working command, history, batch and notice tables](../../services/game-session-service/src/main/resources/db/migration/V1094__region_commands.sql). |
