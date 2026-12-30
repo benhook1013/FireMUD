@@ -21,7 +21,7 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "first-walk"))
@@ -437,6 +437,23 @@ class OverlayTest(unittest.TestCase):
         }
         for message, objects in cases.items():
             with self.subTest(message=message), self.assertRaisesRegex(RuntimeError, message):
+                manifests.pinned_overlay(objects, self.images, 1001)
+
+    def test_the_helper_can_reach_the_signing_key_in_no_way(self):
+        signer = layout.SIGNER_SECRET
+        mounted = [{"name": "signer", "mountPath": "/x"}]
+        for volume, access in (
+            ({"name": "signer", "secret": {"secretName": signer}}, {"volumeMounts": mounted}),
+            ({"name": "signer", "projected": {"sources": [{"secret": {"name": signer}}]}}, {"volumeMounts": mounted}),
+            (None, {"envFrom": [{"secretRef": {"name": signer}}]}),
+        ):
+            objects = json.loads(json.dumps(self.objects))
+            spec = manifests.deployments(objects)[layout.ACCOUNT]["spec"]["template"]["spec"]
+            spec["volumes"] += [volume] if volume else []
+            (helper,) = spec["initContainers"]
+            for name, rows in access.items():
+                helper[name] = [*helper.get(name, ()), *rows]
+            with self.subTest(volume=volume), self.assertRaisesRegex(RuntimeError, "unexpected helper"):
                 manifests.pinned_overlay(objects, self.images, 1001)
 
     def test_only_game_session_runs_as_the_folder_owner(self):
@@ -1231,7 +1248,19 @@ class OpenForPlayersTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "did not open port"):
             broken.start()
 
-    def open(self, answering, page=lambda _folder: None):
+    def test_the_start_rooms_are_given_up_after_the_ports_open_and_before_any_answer(self):
+        self.open(lambda _stopped: self.ports.append("answering"), before_play=lambda: self.ports.append("given up"))
+        self.assertEqual(self.ports[:4], ["start Telnet", "start The Gateway", "given up", "answering"])
+        self.ports.clear()
+
+        def taken(_folder):
+            return SimpleNamespace(port=5173, start=Mock(side_effect=RuntimeError("in use")), stop=lambda: None)
+
+        with patch.object(opened, "instructions", lambda *_: ""), self.assertRaisesRegex(RuntimeError, "in use"):
+            self.open(lambda _stopped: None, taken, before_play=lambda: self.ports.append("given up"))
+        self.assertNotIn("given up", self.ports)
+
+    def open(self, answering, page=lambda _folder: None, **options):
         shown = []
 
         def pod_port(_cluster, _deployment, name, _port):
@@ -1241,7 +1270,7 @@ class OpenForPlayersTest(unittest.TestCase):
 
         with patch.object(opened, "pod_port", pod_port):
             opened.keep_open(self.cluster, self.keys, SimpleNamespace(keep_answering=answering),
-                             out=shown.append, page=page)
+                             out=shown.append, page=page, **options)
         return "\n".join(shown)
 
     def test_the_screen_never_shows_a_password_and_ctrl_c_closes_everything(self):
@@ -1501,6 +1530,7 @@ class InstallOrderTest(unittest.TestCase):
         for target, name, value in (
             (installer.FirstWalkInstall, "bind", self.bind),
             (installer.FirstWalkInstall, "step_keys", fake_keys),
+            (installer.FirstWalkInstall, "prepare_cluster", lambda _t: self.maybe_fail("look for a cluster")),
             (installer.FirstWalkInstall, "step_cluster", lambda _t: events.append("create cluster") or {}),
             (installer.FirstWalkInstall, "step_images", lambda _t: events.append("images") or {
                 "head": self.git["rev-parse"], "driver": "d", "materializer": "m", "workloads": {}}),
@@ -1728,6 +1758,17 @@ class InstallOrderTest(unittest.TestCase):
             self.run_tool()
         self.assertEqual(self.events, ["empty storage", *FULL_ORDER[FULL_ORDER.index("migrate"):]])
 
+    def test_a_check_that_fails_before_a_once_only_step_can_be_repeated(self):
+        self.failing = "look for a cluster"
+        self.assertRaises(state.OutcomeUnknown, self.run_tool)
+        self.assertIsNone(self.tool.journal.state("cluster"))
+        with patch.object(FakeInstallCluster, "start", side_effect=RuntimeError("timed out")):
+            self.assertRaisesRegex(RuntimeError, "timed out", self.run_tool)
+        self.assertIsNone(self.tool.journal.state("databases"))
+        self.assertNotIn("create databases", self.events)
+        self.run_tool()
+        self.assertEqual([self.events.count(name) for name in ("create cluster", "migrate", "create databases")], [1, 1, 1])
+
     def test_databases_are_accepted_only_when_exact(self):
         self.failing = "create databases"
         with self.assertRaises(state.OutcomeUnknown):
@@ -1881,7 +1922,10 @@ class InstallOrderTest(unittest.TestCase):
     def test_after_playing_by_hand_the_first_room_is_no_longer_expected(self):
         self.failing = "walk before the first look"
         self.assertRaises(state.OutcomeUnknown, self.run_tool)
-        with patch.object(installer, "keep_open", lambda *_a, **_k: None):
+        with patch.object(installer, "keep_open", side_effect=RuntimeError("Port 5173 is in use")):
+            self.assertRaises(RuntimeError, self.tool.play)
+        self.assertIsNone(self.tool.journal.state("start-room-player"))
+        with patch.object(installer, "keep_open", lambda *_a, before_play, **_k: before_play()):
             self.tool.play()
         self.run_tool()
         self.assertEqual(self.tool.journal.receipt("walk"), {"sessions": []})
@@ -1978,7 +2022,6 @@ class InstallRefusalTest(unittest.TestCase):
             clusters.FirstWalkCluster.bind(Path("/x"), {"containerId": "1" * 64}, before_change=None, container=lambda _n: node)
 
     def test_existing_cluster_and_unpinned_node_are_refused(self):
-        folder = private_temporary(self)
         pinned = installer.pinned_node_image()
         calls = []
 
@@ -1987,9 +2030,9 @@ class InstallRefusalTest(unittest.TestCase):
             return layout.CLUSTER + "\n"
 
         with self.assertRaisesRegex(RuntimeError, "already exists"):
-            clusters.create_kind_cluster(folder, "/kind", pinned, A, runner=runner)
+            clusters.require_no_kind_cluster("/kind", pinned, runner=runner)
         with self.assertRaisesRegex(RuntimeError, "pinned"):
-            clusters.create_kind_cluster(folder, "/kind", "kindest/node:latest", A, runner=runner)
+            clusters.require_no_kind_cluster("/kind", "kindest/node:latest", runner=runner)
         self.assertEqual(calls, [[*clusters._KIND_ENVIRONMENT, "/kind", "get", "clusters"]])
 
     def test_only_this_folders_own_cluster_is_deleted(self):

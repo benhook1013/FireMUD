@@ -281,8 +281,31 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
           return;
         }
       }
+      if (regional != null) awaitRegional(regional, deadline);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
+    }
+  }
+
+  /** The regional scheduler tears its admissions down, and stops only after this returns. */
+  private static void awaitRegional(RegionalPlay regional, long deadline)
+      throws InterruptedException {
+    var waiter =
+        Thread.ofVirtual()
+            .name("regional-teardown-wait")
+            .start(() -> {
+              try {
+                regional.awaitTeardowns();
+              } catch (InterruptedException expired) {
+                Thread.currentThread().interrupt();
+              }
+            });
+    try {
+      if (!awaitUntil(waiter, deadline)) {
+        LOG.warn("Game Session stops before every regional teardown finished; a restart resumes");
+      }
+    } finally {
+      waiter.interrupt();
     }
   }
 
@@ -465,6 +488,9 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     private final Object registration = new Object();
     private AdmittedSessions.Session served;
     private OrdinaryGameplayAdmissionOwner.Admitted servedAdmission;
+    // The exact regional session of the served admission. Its end callback keeps this reference
+    // after the connection has let go of it.
+    private AtomicReference<Address> servedRegion = new AtomicReference<>();
     private volatile RegionPlayerCommands player;
     // Pinned before dispatch. An open can commit without ever returning a player.
     private volatile Address opening;
@@ -730,8 +756,10 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       if (regional != null && owner == null) throw unavailable();
       synchronized (registration) {
         if (owner != null && served == null) {
-          served = owner.serve(admitted, reason -> closeEndedAdmission(admitted, reason));
+          var region = new AtomicReference<Address>();
+          served = owner.serve(admitted, reason -> closeEndedAdmission(admitted, region, reason));
           servedAdmission = admitted;
+          servedRegion = region;
         }
       }
       if (regional != null && player == null) {
@@ -744,6 +772,9 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     private void pinOpening(Address address) {
       if (opening != null && !opening.equals(address)) throw unavailable();
       opening = address;
+      synchronized (registration) {
+        servedRegion.set(address);
+      }
     }
 
     String walkingPace() {
@@ -760,7 +791,9 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     }
 
     private void closeEndedAdmission(
-        OrdinaryGameplayAdmissionOwner.Admitted ended, AdmittedSessions.EndReason reason) {
+        OrdinaryGameplayAdmissionOwner.Admitted ended,
+        AtomicReference<Address> region,
+        AdmittedSessions.EndReason reason) {
       var endedFor =
           switch (reason) {
             case ENDED_BY_ACCOUNT -> EndReason.ENDED_BY_ACCOUNT;
@@ -770,14 +803,23 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
           };
       // An end can race an unfinished PLAY or a later LOGIN. Check the exact registration
       // without waiting on either the command lock or the borrower's lifetime lock.
+      boolean closes;
+      Address closedElsewhere;
       synchronized (registration) {
-        if (served == null
-            || servedAdmission != ended
-            || !isCurrent()
-            || !closing.compareAndSet(false, true)) return;
-        endReason = endedFor;
+        boolean serving = served != null && servedAdmission == ended;
+        // A close that has not retired the player yet reports this reason, also for a PLAY that
+        // has not pinned its region.
+        if (serving) endReason = endedFor;
+        closes = serving && isCurrent() && closing.compareAndSet(false, true);
+        closedElsewhere = region.get();
       }
-      finishClose(ADMISSION_ENDED);
+      if (closes) {
+        finishClose(ADMISSION_ENDED);
+      } else if (closedElsewhere != null) {
+        // A disconnect won, and on its own it keeps saved moves. Record this independent end for
+        // the original session only. The store never downgrades it.
+        regional.end(closedElsewhere, endedFor);
+      }
     }
 
     private void stopServing() {

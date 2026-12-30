@@ -169,8 +169,8 @@ def _tell_systemd(state):
             sender.sendto(state.encode("ascii"), "\0" + address[1:] if address[0] == "@" else address)
 
 
-def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, registered, processes, out=print,
-          signals=stop_signals, clock=time.monotonic):
+def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, registered, processes,
+          before_play=lambda: None, out=print, signals=stop_signals, clock=time.monotonic):
     """The same as ``keep_open`` for a service manager: no page, no passwords and nothing to read.
 
     It ends with an error once a covered service runs as another process, because World and Account refuse until
@@ -210,6 +210,7 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
         try:
             for port in ports:
                 port.start()
+            before_play()
             with open(os.devnull, "w", encoding="utf-8") as nowhere, redirect_stdout(nowhere):
                 attestor.keep_answering(stopped)
             _tell_systemd("STOPPING=1")
@@ -219,7 +220,9 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
     out("play: closed")
 
 
-def keep_open(cluster, keys, attestor, *, out=print, signals=stop_signals, page=play_page):
+def keep_open(cluster, keys, attestor, *, before_play=lambda: None, out=print, signals=stop_signals,
+              page=play_page):
+    """``before_play`` runs once every port is open and before anything answers a PLAY."""
     ports = [pod_port(cluster, layout.TCP_PROXY, "Telnet", TELNET_PORT),
              pod_port(cluster, layout.GATEWAY, "The Gateway", WEBSOCKET_PORT)]
     web = page(cluster.folder)
@@ -238,6 +241,7 @@ def keep_open(cluster, keys, attestor, *, out=print, signals=stop_signals, page=
             for port in ports:
                 port.start()
             out(instructions(keys, write_sign_ins(cluster.folder, keys), web))
+            before_play()
             # Every answer writes a line, which would soon push the instructions off the screen. Refusals still show.
             log = os.open(cluster.folder / "play.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with open(log, "w", encoding="utf-8") as answers, redirect_stdout(answers):

@@ -7,7 +7,10 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
+import java.util.List;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -82,11 +85,55 @@ class RegionalPlayTest {
             org.mockito.ArgumentMatchers.any(), eq(1L), eq(1L), eq(TimeUnit.SECONDS));
   }
 
+  @Test
+  void shutdownWaitsOnlyForThisServersTeardownsThatCanFinish() throws Exception {
+    var scheduler = mock(RegionScheduler.class);
+    var commands = mock(PostgresRegionCommands.class);
+    var connections = mock(RegionConnections.class);
+    var ours = mock(Address.class);
+    var older = mock(Address.class);
+    var elsewhere = mock(Address.class);
+    when(scheduler.requestTeardowns()).thenReturn(true);
+    when(scheduler.isRunning()).thenReturn(true);
+    when(connections.current(ours)).thenReturn(true);
+    when(connections.superseded(older)).thenReturn(true);
+    // PostgreSQL lists no session that still has saved or sealed work.
+    when(commands.drained())
+        .thenReturn(List.of(elsewhere, ours, older))
+        .thenThrow(new IllegalStateException("unavailable"))
+        .thenReturn(List.of(elsewhere, older))
+        .thenReturn(List.of(elsewhere));
+    var play = play(mock(ScheduledExecutorService.class), scheduler, commands, connections);
+
+    play.awaitTeardowns();
+
+    verify(commands, times(4)).drained();
+    verify(scheduler).requestTeardowns();
+  }
+
+  @Test
+  void shutdownDoesNotWaitForASchedulerThatHasStopped() throws Exception {
+    var scheduler = mock(RegionScheduler.class);
+    var commands = mock(PostgresRegionCommands.class);
+    play(mock(ScheduledExecutorService.class), scheduler, commands, mock(RegionConnections.class))
+        .awaitTeardowns();
+    verifyNoInteractions(commands);
+  }
+
   private static RegionalPlay play(ScheduledExecutorService workers, RegionScheduler scheduler) {
+    return play(
+        workers, scheduler, mock(PostgresRegionCommands.class), mock(RegionConnections.class));
+  }
+
+  private static RegionalPlay play(
+      ScheduledExecutorService workers,
+      RegionScheduler scheduler,
+      PostgresRegionCommands commands,
+      RegionConnections connections) {
     return new RegionalPlay(
         mock(RegionRoster.class),
-        mock(PostgresRegionCommands.class),
-        mock(RegionConnections.class),
+        commands,
+        connections,
         workers,
         scheduler,
         mock(AdmittedSessions.class),
