@@ -86,6 +86,27 @@ class RegionalPlayTest {
   }
 
   @Test
+  void retainedEndsSettleOnTheRecoveryConnections() {
+    var commands = mock(PostgresRegionCommands.class);
+    var recovery = mock(PostgresRegionCommands.class);
+    var first = mock(Address.class);
+    var second = mock(Address.class);
+    when(recovery.unfinishedEnds()).thenReturn(List.of(first, second));
+    doThrow(new IllegalStateException("unavailable")).when(recovery).settleEnd(first);
+
+    play(
+            mock(ScheduledExecutorService.class),
+            mock(RegionScheduler.class),
+            commands,
+            recovery,
+            mock(RegionConnections.class))
+        .recoverEnds();
+
+    verify(recovery).settleEnd(second);
+    verifyNoInteractions(commands);
+  }
+
+  @Test
   void shutdownWaitsOnlyForThisServersTeardownsThatCanFinish() throws Exception {
     var scheduler = mock(RegionScheduler.class);
     var commands = mock(PostgresRegionCommands.class);
@@ -128,11 +149,21 @@ class RegionalPlayTest {
   private static RegionalPlay play(
       ScheduledExecutorService workers,
       RegionScheduler scheduler,
+      PostgresRegionCommands recovery,
+      RegionConnections connections) {
+    return play(workers, scheduler, mock(PostgresRegionCommands.class), recovery, connections);
+  }
+
+  private static RegionalPlay play(
+      ScheduledExecutorService workers,
+      RegionScheduler scheduler,
       PostgresRegionCommands commands,
+      PostgresRegionCommands recovery,
       RegionConnections connections) {
     return new RegionalPlay(
         mock(RegionRoster.class),
         commands,
+        recovery,
         connections,
         workers,
         scheduler,
