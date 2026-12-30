@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -32,6 +33,23 @@ import org.postgresql.jdbc.PgStatement;
 
 /** Real jOOQ statement preparation over fabricated JDBC connections. */
 class CanonicalGameplayAdmittedTeardownRepositoryTest {
+  @Test
+  void networkLimitKeepsShorterTimeoutsAndReturnsAnUnusableLoan() throws Exception {
+    var pool = mock(DataSource.class);
+    var first = mock(Connection.class);
+    var failed = mock(Connection.class);
+    when(pool.getConnection()).thenReturn(first, failed);
+    when(first.getNetworkTimeout()).thenReturn(500);
+    when(failed.getNetworkTimeout()).thenThrow(new SQLTimeoutException());
+    var recovery = new RegionalPlayConfiguration.RecoveryConnections(pool);
+    try (var loan = recovery.acquire()) {
+      assertThat(loan).isSameAs(first);
+      verify(first, never()).setNetworkTimeout(any(), anyInt());
+    }
+    assertThatThrownBy(recovery::acquire).hasCauseInstanceOf(SQLTimeoutException.class);
+    verify(failed).close();
+  }
+
   @ParameterizedTest
   @CsvSource({"0,0,2000", "10,9000,2000", "1,0,1000", "1,250,250", "8,1750,1750"})
   void cancellationLeavesReadsAndAutocommitClaimsUnconfirmed(
