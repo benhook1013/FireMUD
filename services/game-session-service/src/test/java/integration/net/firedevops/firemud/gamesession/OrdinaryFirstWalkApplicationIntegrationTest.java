@@ -2,14 +2,20 @@ package net.firedevops.firemud.gamesession;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.grpc.BindableService;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPairGenerator;
 import java.security.interfaces.RSAPublicKey;
+import java.sql.Connection;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import javax.sql.DataSource;
 import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
@@ -45,6 +51,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -187,6 +194,25 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
       assertThatThrownBy(() -> ticks.processTick(1L, 2L))
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Numeric ticks are disabled in first walk");
+    }
+
+    @Test
+    void endRecoveryAndShutdownWorkWhileCommandsHoldEveryPrimaryConnection() throws Exception {
+      var play = context.getBean(RegionalPlay.class);
+      var primary = context.getBean(DataSource.class).unwrap(HikariDataSource.class);
+      var held = new ArrayList<Connection>();
+      try {
+        for (int i = 0; i < primary.getMaximumPoolSize(); i++) held.add(primary.getConnection());
+        // Waiting for a primary connection would outlast this limit.
+        assertTimeoutPreemptively(
+            Duration.ofSeconds(10),
+            () -> {
+              ReflectionTestUtils.invokeMethod(play, "recoverEnds");
+              play.awaitTeardowns();
+            });
+      } finally {
+        for (var connection : held) connection.close();
+      }
     }
 
     @Test

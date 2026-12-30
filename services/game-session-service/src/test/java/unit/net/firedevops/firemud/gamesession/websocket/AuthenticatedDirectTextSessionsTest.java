@@ -54,6 +54,8 @@ import net.firedevops.firemud.gamesession.service.InstalledFixtureActorPlacement
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
+import org.apache.tomcat.websocket.Constants;
+import org.apache.tomcat.websocket.WsSession;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -65,6 +67,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
+import org.springframework.web.socket.adapter.standard.StandardWebSocketSession;
 
 /** Process-local custody proof with controlled Account result/cleanup sources, not admission. */
 class AuthenticatedDirectTextSessionsTest {
@@ -863,6 +866,22 @@ class AuthenticatedDirectTextSessionsTest {
     } finally {
       blocked.countDown();
     }
+  }
+
+  @Test
+  void aStalledSendCannotHoldTheSocketPastTheOutputLimit() throws Exception {
+    var attributes = socket().getAttributes();
+    var transport = mock(WsSession.class);
+    var properties = new java.util.HashMap<String, Object>();
+    when(transport.getUserProperties()).thenReturn(properties);
+    var socket = mock(StandardWebSocketSession.class);
+    when(socket.getAttributes()).thenReturn(attributes);
+    when(socket.isOpen()).thenReturn(true);
+    when(socket.getNativeSession()).thenReturn(transport);
+
+    new AuthenticatedDirectTextSessions().open(socket);
+
+    assertThat(properties).containsEntry(Constants.BLOCKING_SEND_TIMEOUT_PROPERTY, 2000L);
   }
 
   @Test

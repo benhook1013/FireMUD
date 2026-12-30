@@ -157,6 +157,7 @@ class RegionalPlayConfiguration {
   RegionalPlay regionalPlay(
       RegionRoster roster,
       @Qualifier("regionCommands") PostgresRegionCommands commands,
+      @Qualifier("regionRecovery") PostgresRegionCommands recovery,
       RegionConnections connections,
       @Qualifier("playerCommandWorkers") ScheduledExecutorService workers,
       RegionScheduler scheduler,
@@ -168,6 +169,7 @@ class RegionalPlayConfiguration {
     return new RegionalPlay(
         roster,
         commands,
+        recovery,
         connections,
         workers,
         scheduler,
