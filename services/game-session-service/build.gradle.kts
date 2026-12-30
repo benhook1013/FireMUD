@@ -396,6 +396,8 @@ val gameSessionClassesProofJar by tasks.registering(Jar::class) {
         include("redis/scripts/game-session-region-transfer-receipt.json")
     }
     from("src/main/resources") {
+        include("redis/lua/game-session-command-lease.lua")
+        include("redis/scripts/game-session-command-lease.json")
         include("redis/lua/game-session-region-lease-acquire.lua")
         include("redis/scripts/game-session-region-lease-acquire.json")
         include("redis/lua/game-session-region-lease-acquire-bounded.lua")

@@ -19,6 +19,15 @@ final class SteadyLoad {
 
   private SteadyLoad() {}
 
+  enum Arrival {
+    SPREAD,
+    TOGETHER;
+
+    long offset(int player, int players) {
+      return this == SPREAD ? player * SECOND / players : 0;
+    }
+  }
+
   private record Reply(Command command, boolean accepted, long due, long offered, long completed) {}
 
   /** A direct worker interrupt observed after this harness starts cancelling outstanding work. */
@@ -29,10 +38,25 @@ final class SteadyLoad {
   }
 
   static Result run(CommandDriver driver, CommandScenario scenario, int seconds) throws Exception {
-    return run(driver, scenario, seconds, System::nanoTime);
+    return run(driver, scenario, seconds, Arrival.SPREAD);
+  }
+
+  static Result run(CommandDriver driver, CommandScenario scenario, int seconds, Arrival arrival)
+      throws Exception {
+    return run(driver, scenario, seconds, arrival, System::nanoTime);
   }
 
   static Result run(CommandDriver driver, CommandScenario scenario, int seconds, LongSupplier clock)
+      throws Exception {
+    return run(driver, scenario, seconds, Arrival.SPREAD, clock);
+  }
+
+  private static Result run(
+      CommandDriver driver,
+      CommandScenario scenario,
+      int seconds,
+      Arrival arrival,
+      LongSupplier clock)
       throws Exception {
     int players = scenario.players();
     if (players < 1 || scenario.worlds() < 1 || seconds < 1) {
@@ -59,7 +83,7 @@ final class SteadyLoad {
         while (true) {
           int second = sent / players;
           int player = sent % players;
-          long due = start + second * SECOND + player * SECOND / players;
+          long due = start + second * SECOND + arrival.offset(player, players);
           long stall = measured.lastAnswer + CommandScenario.NO_PROGRESS.toNanos();
           long now = clock.getAsLong();
           long remaining = Math.min(due - now, stall - now);
@@ -130,6 +154,8 @@ final class SteadyLoad {
         looks,
         measured.views,
         window.waiting(elapsed),
+        p99(measured.lookDelays),
+        p99(measured.moveDelays),
         countSnapshotStarted,
         countSnapshotFinished,
         new CommandScenario.Result(
@@ -144,6 +170,8 @@ final class SteadyLoad {
   private static final class ReplyMeasurements {
     private final MeasurementWindow window;
     private final List<Long> delays = new ArrayList<>();
+    private final List<Long> lookDelays = new ArrayList<>();
+    private final List<Long> moveDelays = new ArrayList<>();
     private long lastAnswer;
     private int views;
     private int refused;
@@ -158,7 +186,9 @@ final class SteadyLoad {
         return; // A reply after cutoff was still outstanding during the measurement.
       }
       if (reply.accepted()) {
-        delays.add(reply.completed() - reply.due());
+        long elapsed = reply.completed() - reply.due();
+        delays.add(elapsed);
+        (reply.command() == Command.LOOK ? lookDelays : moveDelays).add(elapsed);
         lastAnswer = Math.max(lastAnswer, reply.completed());
         if (reply.command() == Command.LOOK) views++;
       } else {
@@ -229,11 +259,20 @@ final class SteadyLoad {
     return second % 4 < 2 ? Command.NORTH : Command.SOUTH;
   }
 
+  static String p99(List<Long> values) {
+    if (values.isEmpty()) return "n/a";
+    var sorted = values.stream().sorted().toList();
+    return String.format(
+        Locale.ROOT, "%.2fms", sorted.get((sorted.size() * 99 + 99) / 100 - 1) / 1e6);
+  }
+
   record Result(
       int sent,
       int looks,
       int views,
       List<Integer> waiting,
+      String lookP99,
+      String moveP99,
       long countSnapshotStarted,
       long countSnapshotFinished,
       CommandScenario.Result stats) {
@@ -249,7 +288,7 @@ final class SteadyLoad {
       return String.format(
           Locale.ROOT,
           "%s sent=%d (LOOK=%d MOVE=%d) answered=%d (LOOK=%d MOVE=%d) refused=%d waiting=%d "
-              + "due-to-answer p50=%s p95=%s p99=%s moves/s=%.2f waiting-by-second=%s growing=%s%s "
+              + "due-to-answer p50=%s p95=%s p99=%s LOOK-p99=%s MOVE-p99=%s moves/s=%.2f waiting-by-second=%s growing=%s%s "
               + "reply-window=%.2fms counter-snapshot=%.2f..%.2fms-from-start",
           stats.jammed() ? "JAMMED" : "finished",
           sent,
@@ -263,6 +302,8 @@ final class SteadyLoad {
           stats.percentile(50),
           stats.percentile(95),
           stats.percentile(99),
+          lookP99,
+          moveP99,
           (answered - views) * 1e9 / stats.elapsed(),
           waiting,
           growth(),

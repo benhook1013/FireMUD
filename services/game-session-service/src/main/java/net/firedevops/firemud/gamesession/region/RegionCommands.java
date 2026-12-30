@@ -86,6 +86,7 @@ public interface RegionCommands {
   /**
    * Discovery is independent of command arrival. Prior is empty only on first use. Closing means a
    * successor has already shut the prior owner out, so only a new installation can open the region.
+   * While a batch is open, its original epoch and interval mask the current assignment.
    */
   @SuppressFBWarnings(value = "EI_EXPOSE_REP", justification = "Immutable protobuf value")
   record Target(
@@ -93,9 +94,10 @@ public interface RegionCommands {
       long epoch,
       Optional<RegionOwner> prior,
       int intervalMs,
-      boolean closing) {
+      boolean closing,
+      boolean openBatch) {
     public Target(CommandRegion region, long epoch, Optional<RegionOwner> prior, int intervalMs) {
-      this(region, epoch, prior, intervalMs, false);
+      this(region, epoch, prior, intervalMs, false, false);
     }
   }
 
