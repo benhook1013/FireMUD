@@ -16,6 +16,7 @@ import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import org.jooq.DSLContext;
+import org.springframework.scheduling.annotation.Scheduled;
 
 /** One logical playable-dev front end. Discovery is a request to acquire, never a lease. */
 public final class RegionRoster {
@@ -39,19 +40,29 @@ public final class RegionRoster {
     this.db = db;
     this.server = server;
     this.intervalMs = intervalMs;
+    refresh();
+  }
+
+  // The previous Pod can install a region after this Pod starts. This is still one logical
+  // server. Discovering its row never grants permission to execute a turn.
+  @Scheduled(initialDelay = 5000, fixedDelay = 5000)
+  void refresh() {
     for (var row :
         db.fetch(
             """
             select * from gs_command_region where state in ('ACTIVE','SETTLING','CLOSING')
             """)) {
       var owner = CommandSql.owner(row);
-      targets.put(
+      targets.compute(
           owner.getRegion(),
-          new Target(
-              owner.getRegion(),
-              owner.getRegionEpoch(),
-              Optional.of(owner),
-              row.get("tick_interval_ms", Integer.class)));
+          (region, known) ->
+              known != null && known.epoch() >= owner.getRegionEpoch()
+                  ? known
+                  : new Target(
+                      region,
+                      owner.getRegionEpoch(),
+                      Optional.of(owner),
+                      row.get("tick_interval_ms", Integer.class)));
     }
   }
 
