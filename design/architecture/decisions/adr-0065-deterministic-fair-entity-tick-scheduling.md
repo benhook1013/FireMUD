@@ -98,7 +98,7 @@ Deferred because entity locks do not prove independence from shared room or mult
 
 Proof must cover one actor action plus bounded effects, per-entity ordering, owner-allocated persisted child ordinals and replay-stable mappings, cost-aware rotating/deficit fairness, bounded non-best-effort deferral, reserved lane budgets, source-flood resistance, crash before and after batch persistence, replay from the recorded manifest, epoch reset and scheduler-state recovery.
 
-Prove that the scheduler never overlaps ticks in one region, including during takeover. Tick `N+1` must wait while tick `N` has an unfinished batch or an uncommitted empty-tick watermark. Once the corresponding transaction commits, prove that the next tick can proceed under the current owner without a Redis cleanup step.
+Prove that the scheduler never overlaps ticks in one region, including during takeover. For regional execution, tick `N+1` must wait while tick `N` has an unfinished batch or an uncommitted empty-tick watermark. Once the corresponding transaction commits, prove that the next tick can proceed under the current owner without a Redis cleanup step. For the legacy Redis-staging executor, retain the matching coordination cleanup-gate proof described above.
 
 The current runtime remains narrower and game-instance scoped; this decision does not claim the region scheduler or proof exists.
 
