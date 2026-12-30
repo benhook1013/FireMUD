@@ -46,12 +46,18 @@ import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
 import net.firedevops.firemud.gamesession.region.RegionCommands.RecipientKind;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Result;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Target;
+import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
+import net.firedevops.firemud.gamesession.repository.RegionalLeaseOwner;
 import net.firedevops.firemud.gamesession.service.impl.TickScheduler;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
+import org.jooq.SQLDialect;
+import org.jooq.impl.DSL;
+import org.jooq.tools.jdbc.MockConnection;
+import org.jooq.tools.jdbc.MockResult;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -562,6 +568,78 @@ class RegionSchedulerTest {
     } finally {
       logger.detachAppender(log);
       log.stop();
+    }
+  }
+
+  @Test
+  void teardownLooksUpTheTransitionWithLocalLockAndStatementLimits() {
+    var statements = new ArrayList<String>();
+    var transition = UUID.randomUUID();
+    var db =
+        DSL.using(
+            new MockConnection(context -> {
+              String sql = context.sql();
+              statements.add(sql);
+              var postgres = DSL.using(SQLDialect.POSTGRES);
+              var id = DSL.field("transition_id", UUID.class);
+              var rows = postgres.newResult(id);
+              if (sql.contains("select transition_id"))
+                rows.add(postgres.newRecord(id).values(transition));
+              return new MockResult[] {new MockResult(rows.size(), rows)};
+            }),
+            SQLDialect.POSTGRES);
+    var roster = new RegionRoster(db, "pod", 250);
+    var registrations = mock(RegionalLeaseOwner.class);
+    when(registrations.registered(REGION)).thenReturn(Optional.of(SEVEN));
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    when(teardown.end(transition)).thenReturn(AdmittedGameplayTeardown.Outcome.ENDED);
+    var connections = roster.connections(teardown, registrations);
+    statements.clear();
+    connections.teardown(roster.address(SEVEN, NORTH.getPlayer().getSessionId(), "1"));
+    assertThat(statements)
+        .satisfiesExactly(
+            sql -> assertThat(sql).contains("read committed"),
+            sql ->
+                assertThat(sql)
+                    .contains("'lock_timeout','500ms',true", "'statement_timeout','2s',true"),
+            sql -> assertThat(sql).contains("select transition_id", "binding_generation"));
+    verify(teardown).end(transition);
+  }
+
+  @Test
+  void fourFailedLookupsFreeTheWorkersForAnotherSessionBeforeRetry() {
+    var page = IntStream.rangeClosed(1, 5).mapToObj(RegionSchedulerTest::generation).toList();
+    var busy = page.subList(0, 4);
+    var healthy = page.getLast();
+    var entered = new CountDownLatch(4);
+    when(recovery.drained()).thenReturn(page, busy, busy);
+    doAnswer(
+            call -> {
+              Address address = call.getArgument(0);
+              if (time.get() == 0 && busy.contains(address)) {
+                entered.countDown();
+                if (!entered.await(2, TimeUnit.SECONDS))
+                  throw new AssertionError("Expected four workers");
+                throw new org.jooq.exception.DataAccessException("Statement timeout");
+              }
+              return null;
+            })
+        .when(sessions)
+        .teardown(any());
+    try (var scheduler = clock(250)) {
+      scheduler.drain();
+      verify(recovery).acknowledgeTeardown(healthy);
+      scheduler.drain();
+      for (var address : busy) {
+        verify(sessions).teardown(address);
+        verify(recovery, never()).acknowledgeTeardown(address);
+      }
+      time.set(TimeUnit.SECONDS.toNanos(1));
+      scheduler.drain();
+      for (var address : busy) {
+        verify(sessions, times(2)).teardown(address);
+        verify(recovery).acknowledgeTeardown(address);
+      }
     }
   }
 
