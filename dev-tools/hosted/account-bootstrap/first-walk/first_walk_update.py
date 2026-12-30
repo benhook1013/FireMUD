@@ -54,7 +54,8 @@ def update(tool, release):
     if tool.journal.state(STEP) == "ATTEMPTED":
         put_back(tool)
         raise PutBack("An earlier update was cut off. The version before it runs again; start this update once more")
-    if release["commit"] == before["head"]:
+    # The same commit can be built again, for example on a repaired base image.
+    if release["commit"] == before["head"] and release["images"] == before.get("release"):
         tool.out(f"update: {before['head']} is already installed")
         return False
     if tool.journal.state("characters") != "DONE":

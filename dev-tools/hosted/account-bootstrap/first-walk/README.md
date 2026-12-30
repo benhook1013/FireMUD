@@ -117,7 +117,7 @@ Data that was put back is marked before Game Session starts, so that it keeps ev
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | The new version runs, or it was already installed. |
+| 0 | The new version runs, or exactly these images were already installed. Other images of the installed commit count as a new version. |
 | 1 | It stopped before it changed anything, for a reason that can be fixed: a missing image, a wrong checkout, too little disk space. |
 | 10 | This version can't keep the installed world. Nothing was changed and the old version still runs. |
 | 20 | The new version failed. The old version is back on its old data. |

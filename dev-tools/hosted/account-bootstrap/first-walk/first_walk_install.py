@@ -242,8 +242,8 @@ class FirstWalkInstall:
             for name, reference in local.items()
         }
         redis = pinned.pop("redis")
-        return {"head": head, "local": services, "driver": pinned.pop(DRIVER),
-                "materializer": pinned.pop(layout.MATERIALIZER),
+        return {"head": head, "release": release["images"] if release else None, "local": services,
+                "driver": pinned.pop(DRIVER), "materializer": pinned.pop(layout.MATERIALIZER),
                 "workloads": {**dict.fromkeys(layout.REDIS, redis), **pinned}}
 
     def postgres_major(self):

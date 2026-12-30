@@ -2108,7 +2108,9 @@ class InstallRefusalTest(unittest.TestCase):
                 tool.options.release.write_text(json.dumps(
                     {"schema": releases.SCHEMA, "commit": commit, "images": named}), encoding="utf-8")
                 with stops:
-                    self.assertEqual(tool.import_images()["local"][layout.WORLD], f"firemud-playable-dev-{layout.WORLD}:{head}")
+                    imported = tool.import_images()
+                    self.assertEqual(imported["local"][layout.WORLD], f"firemud-playable-dev-{layout.WORLD}:{head}")
+                    self.assertEqual(imported["release"], named)
             tool.options.release = None
             answers["status"] = " M file"
             with self.assertRaisesRegex(RuntimeError, "uncommitted"):

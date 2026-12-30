@@ -250,7 +250,7 @@ class FakeTool:
         self.said.append(line)
 
     def images(self, head):
-        return {"head": head, "local": {name: name for name in layout.SERVICES}, "driver": f"d@{head}",
+        return {"head": head, "release": release()["images"], "local": {name: name for name in layout.SERVICES}, "driver": f"d@{head}",
                 "materializer": f"m@{head}", "workloads": {"redis-coord": "redis@1", layout.WORLD: f"w@{head}",
                                                          layout.ACCOUNT: self.cluster.account[head]}}
 
@@ -357,6 +357,13 @@ class UpdateTest(unittest.TestCase):
         self.tool.events.clear()
         self.assertFalse(updates.update(self.tool, release()))
         self.assertEqual(self.tool.events, [])
+
+    def test_other_images_of_the_installed_commit_are_a_new_version(self):
+        rebuilt = {**release()["images"], layout.WORLD: f"ghcr.io/x/{layout.WORLD}@sha256:{'e' * 64}"}
+        self.assertFalse(updates.update(self.tool, release(commit=OLD)))
+        self.assertEqual(self.tool.events, [])
+        self.assertTrue(updates.update(self.tool, release(commit=OLD, images=rebuilt)))
+        self.assertEqual(self.tool.cluster.data, "new data")
 
     def test_a_move_before_the_services_stopped_counts(self):
         stop = self.tool.stop_services
