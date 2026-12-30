@@ -350,7 +350,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
   static final class SocketOutput {
     private final ArrayDeque<BooleanSupplier> pending = new ArrayDeque<>();
     private final Runnable disconnect;
-    private boolean writing;
+    private Thread writer;
     private boolean failed;
     private boolean finishing;
 
@@ -358,21 +358,29 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       this.disconnect = disconnect;
     }
 
-    // LOGOUT owns the terminal reply. A pending regional write is now obsolete.
+    // LOGOUT only owns the terminal reply once the regional end succeeds. Keep
+    // accepted writes in order until then, including when the current write finishes.
+    synchronized void suspend() {
+      if (!failed) finishing = true;
+    }
+
     synchronized void finish() {
-      finishing = true;
       pending.clear();
     }
 
     synchronized void resume() {
+      if (!finishing) return;
       finishing = false;
+      // An in-flight write may have failed while LOGOUT held the stream.
+      if (failed) Thread.startVirtualThread(disconnect);
+      else startWriter();
     }
 
     // If a writer owns the stream it also owns failure and disconnect. Never bypass a full queue.
     synchronized boolean follow(BooleanSupplier write) {
       if (finishing) return false;
       if (failed) return true;
-      if (!writing) return false;
+      if (writer == null) return false;
       offer(write);
       return true;
     }
@@ -384,20 +392,21 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         return false;
       }
       pending.addLast(write);
-      if (!writing) {
-        writing = true;
-        Thread.startVirtualThread(this::drain);
-      }
+      startWriter();
       return true;
+    }
+
+    private void startWriter() {
+      if (writer == null && !pending.isEmpty()) writer = Thread.startVirtualThread(this::drain);
     }
 
     private void drain() {
       while (true) {
         BooleanSupplier write;
         synchronized (this) {
-          write = pending.pollFirst();
+          write = finishing ? null : pending.pollFirst();
           if (write == null) {
-            writing = false;
+            writer = null;
             return;
           }
         }
@@ -418,11 +427,11 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     }
 
     private synchronized void fail() {
-      writing = false;
-      if (finishing || failed) return;
+      writer = null;
+      if (failed) return;
       failed = true;
       pending.clear();
-      Thread.startVirtualThread(disconnect);
+      if (!finishing) Thread.startVirtualThread(disconnect);
     }
   }
 
@@ -789,13 +798,14 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       if (!command.isHeldByCurrentThread()) throw unavailable();
       AdmittedGameplayTeardown.Outcome result;
       if (player != null) {
-        output.finish();
+        output.suspend();
         try {
           regional.end(player.address(), EndReason.LOGOUT);
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | Error failure) {
           output.resume();
           throw failure;
         }
+        output.finish();
         player = null;
         // The scheduler tears down the admission after the session drains.
         result = AdmittedGameplayTeardown.Outcome.CLOSING;
@@ -938,18 +948,32 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     }
 
     private void drainAndRetire(boolean ended, CompletableFuture<Void> canClose) {
-      Optional<UUID> admitted = Optional.empty();
-      Address endingRegion = null;
-      InitialGameplayLoginOwner.Outcome owned = null;
       try {
         drainPredecessor();
         // Revoking the socket alone cannot stop the scheduler picking a waiting step.
         // An unfinished PLAY still needs the pinned-address cleanup after the command drains.
         var endedPlayer = ended ? player : null;
-        if (endedPlayer != null) {
-          canClose.complete(null);
-          regional.end(endedPlayer.address(), endReason);
+        try {
+          if (endedPlayer != null) {
+            canClose.complete(null);
+            regional.end(endedPlayer.address(), endReason);
+          }
+        } finally {
+          // A preliminary end failure still propagates, after releasing local custody.
+          retireLocal(ended, endedPlayer, canClose);
         }
+      } finally {
+        // Also unblock a normal close if draining the predecessor failed.
+        canClose.complete(null);
+      }
+    }
+
+    private void retireLocal(
+        boolean ended, RegionPlayerCommands endedPlayer, CompletableFuture<Void> canClose) {
+      Optional<UUID> admitted = Optional.empty();
+      Address endingRegion = null;
+      InitialGameplayLoginOwner.Outcome owned = null;
+      try {
         // Revocation already made beginCommand reject new work. Wait for the current
         // command to finish, then release its lock before draining LOGIN borrowers.
         if (ended) {

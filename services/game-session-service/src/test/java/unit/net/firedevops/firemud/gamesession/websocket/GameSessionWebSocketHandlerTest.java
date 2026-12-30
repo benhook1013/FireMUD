@@ -13,6 +13,7 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -67,6 +68,7 @@ import org.mockito.Mockito;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
+import org.springframework.web.socket.WebSocketMessage;
 import org.springframework.web.socket.WebSocketSession;
 
 class GameSessionWebSocketHandlerTest {
@@ -253,6 +255,7 @@ class GameSessionWebSocketHandlerTest {
                   () -> false))
           .isTrue();
       assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      var writer = AuthenticatedDirectTextSessionsTest.outputWriter(connection);
       assertThat(sessions.queueBehindRegional(socket, "queued")).isTrue();
       handler.handleMessage(socket, new TextMessage("LOGOUT"));
       var order = Mockito.inOrder(socket);
@@ -261,6 +264,10 @@ class GameSessionWebSocketHandlerTest {
           .sendMessage(argThat(message -> "OK LOGOUT".equals(message.getPayload())));
       order.verify(socket).close(new CloseStatus(1000, "logout"));
       verify(socket).close(any(CloseStatus.class));
+      assertThat(writer.join(Duration.ofSeconds(3))).isTrue();
+      ArgumentCaptor<WebSocketMessage<?>> sent = ArgumentCaptor.captor();
+      verify(socket).sendMessage(sent.capture());
+      assertThat(sent.getValue().getPayload()).isEqualTo("OK LOGOUT");
     } finally {
       release.countDown();
       sessions.closeAll();
