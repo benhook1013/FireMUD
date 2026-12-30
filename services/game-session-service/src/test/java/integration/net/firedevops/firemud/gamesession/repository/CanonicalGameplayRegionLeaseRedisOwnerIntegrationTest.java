@@ -179,7 +179,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         redis.admin().pexpire(key, 10000);
         long before = redis.admin().pexpiretime(key);
         var entered = new java.util.concurrent.CountDownLatch(1);
-        var interrupted = new java.util.concurrent.CountDownLatch(1);
+        var interruptedProbe = new CompletableFuture<Thread>();
         var release = new java.util.concurrent.CountDownLatch(1);
         when(recovery.active(successor, next.correlation(), "successor"))
             .thenAnswer(call -> {
@@ -187,7 +187,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
               try {
                 release.await(5, TimeUnit.SECONDS);
               } catch (InterruptedException expired) {
-                interrupted.countDown();
+                interruptedProbe.complete(Thread.currentThread());
                 Thread.currentThread().interrupt();
               }
               return true;
@@ -199,7 +199,11 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
                       .renewForTransfer(loan, Duration.ofSeconds(30)))
               .isInstanceOf(IllegalStateException.class);
           assertThat(entered.getCount()).isZero();
-          assertThat(interrupted.await(2, TimeUnit.SECONDS)).isTrue();
+          // Cancellation can return before the scheduler read leaves its callback.
+          Thread probe = interruptedProbe.get(2, TimeUnit.SECONDS);
+          assertThat(probe.join(Duration.ofSeconds(2)))
+              .as("the interrupted scheduler read exited before the expiry check")
+              .isTrue();
           assertThat(redis.admin().pexpiretime(key)).isEqualTo(before);
         } finally {
           release.countDown();

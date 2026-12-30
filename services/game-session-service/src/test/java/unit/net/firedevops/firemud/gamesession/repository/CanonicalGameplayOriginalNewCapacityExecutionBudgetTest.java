@@ -18,6 +18,7 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.zaxxer.hikari.HikariDataSource;
@@ -1645,10 +1646,6 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     RedisClient redis = mock();
     StatefulRedisConnection<byte[], byte[]> shared = mock();
     StatefulRedisConnection<byte[], byte[]> separate = mock();
-    RedisAsyncCommands<byte[], byte[]> commands = mock();
-    RedisFuture<String> principal = mock();
-    RedisFuture<String> loaded = mock();
-    RedisFuture<Long> evaluated = mock();
     var catalog =
         RedisScriptCatalog.fromContributions(
             List.of(new CanonicalGameplayRegionLeaseRedisScriptContribution()));
@@ -1675,35 +1672,12 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     when(redis.connectAsync(eq(ByteArrayCodec.INSTANCE), any(RedisURI.class)))
         .thenReturn(ConnectionFuture.from(address, CompletableFuture.completedFuture(shared)))
         .thenReturn(ConnectionFuture.from(address, CompletableFuture.completedFuture(separate)));
-    for (var connection : List.of(shared, separate)) {
-      when(connection.getOptions())
-          .thenReturn(ClientOptions.builder().autoReconnect(false).build());
-      when(connection.async()).thenReturn(commands);
-    }
-    when(commands.aclWhoami()).thenReturn(principal);
-    when(principal.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn("gamesession_coord_app");
-    when(commands.scriptLoad(any(byte[].class))).thenReturn(loaded);
-    var digest = MessageDigest.getInstance("SHA-1");
-    when(loaded.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
-        .thenReturn(
-            HexFormat.of()
-                .formatHex(
-                    digest.digest(
-                        regionScript(
-                            catalog,
-                            CanonicalGameplayRegionLeaseRedisScriptContribution
-                                .BOUNDED_ACQUIRE_ID))),
-            HexFormat.of()
-                .formatHex(
-                    digest.digest(
-                        regionScript(
-                            catalog,
-                            CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID))));
-    stubRedisTime(commands);
-    when(commands.<Long>evalsha(any(), any(), any(byte[][].class), any(byte[][].class)))
-        .thenReturn(evaluated);
-    // Every command gets a definitive synthetic reply. Only physical disposal is outstanding.
-    when(evaluated.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(1L);
+    var acquire =
+        regionScript(
+            catalog, CanonicalGameplayRegionLeaseRedisScriptContribution.BOUNDED_ACQUIRE_ID);
+    var renew = regionScript(catalog, CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID);
+    var sharedCommands = stubLeaseCommands(shared, acquire, renew);
+    var separateCommands = stubLeaseCommands(separate, renew);
     var sharedClose = pendingClose();
     var separateClose = pendingClose();
     when(shared.closeAsync()).thenReturn(sharedClose);
@@ -1731,6 +1705,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                           })))
           .isInstanceOf(
               CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      verifyLeaseCommands(sharedCommands, acquire, renew);
+      verifyNoInteractions(separateCommands);
       var grant = retained.get();
       assertThatThrownBy(() -> grant.handoffTo(receiver)).isInstanceOf(IllegalStateException.class);
       assertThatThrownBy(() ->
@@ -1743,6 +1719,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
                   }))
           .isInstanceOf(
               CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      verifyLeaseCommands(separateCommands, renew);
+      verifyNoMoreInteractions(sharedCommands);
       verify(shared).closeAsync();
       verify(separate).closeAsync();
       sharedClose.complete(null);
@@ -1756,6 +1734,48 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
       sharedClose.complete(null);
       separateClose.complete(null);
     }
+  }
+
+  private static RedisAsyncCommands<byte[], byte[]> stubLeaseCommands(
+      StatefulRedisConnection<byte[], byte[]> connection, byte[]... scripts) throws Exception {
+    RedisAsyncCommands<byte[], byte[]> commands = mock();
+    RedisFuture<String> principal = mock();
+    RedisFuture<Long> evaluated = mock();
+    when(connection.getOptions()).thenReturn(ClientOptions.builder().autoReconnect(false).build());
+    when(connection.async()).thenReturn(commands);
+    when(commands.aclWhoami()).thenReturn(principal);
+    when(principal.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn("gamesession_coord_app");
+    for (var script : scripts) {
+      RedisFuture<String> loaded = mock();
+      when(commands.scriptLoad(script)).thenReturn(loaded);
+      when(loaded.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(leaseScriptSha(script));
+    }
+    stubRedisTime(commands);
+    when(commands.<Long>evalsha(any(), any(), any(byte[][].class), any(byte[][].class)))
+        .thenReturn(evaluated);
+    // Every command gets a definitive synthetic reply. Only physical disposal is outstanding.
+    when(evaluated.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(1L);
+    return commands;
+  }
+
+  private static void verifyLeaseCommands(
+      RedisAsyncCommands<byte[], byte[]> commands, byte[]... scripts) throws Exception {
+    verify(commands, times(scripts.length)).aclWhoami();
+    verify(commands, times(scripts.length)).time();
+    for (var script : scripts) {
+      verify(commands).scriptLoad(script);
+      verify(commands)
+          .evalsha(
+              eq(leaseScriptSha(script)),
+              eq(ScriptOutputType.INTEGER),
+              any(byte[][].class),
+              any(byte[][].class));
+    }
+    verifyNoMoreInteractions(commands);
+  }
+
+  private static String leaseScriptSha(byte[] script) throws Exception {
+    return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(script));
   }
 
   private static byte[] regionScript(RedisScriptCatalog catalog, String id) throws Exception {

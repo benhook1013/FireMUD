@@ -41,6 +41,8 @@ import net.firedevops.firemud.gamesession.region.RegionIntake.Reply;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class RegionPlayerCommandsTest {
   private static final Address FIRST_SOCKET = new Address(REGION, "front", HOLDER_A);
@@ -114,13 +116,17 @@ class RegionPlayerCommandsTest {
   }
 
   private static Result applied(Input input, long room) {
+    return applied(input, room, input.command().getSessionSequence());
+  }
+
+  private static Result applied(Input input, long room, long version) {
     return new Result(
         Optional.of(FIRST_SOCKET),
         input.command().getCommandId(),
         State.APPLIED,
         Optional.empty(),
         "",
-        Optional.of(input.command().getSessionSequence()),
+        Optional.of(version),
         Optional.of(room));
   }
 
@@ -700,6 +706,76 @@ class RegionPlayerCommandsTest {
     player.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), replies::add);
     assertThat(replies.poll(3, TimeUnit.SECONDS).commandResult().accepted()).isTrue();
     assertThat(checks).hasValue(6);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"0, false", "1, false", "2, true"})
+  void matchingRoomRequiresCoverageOfEveryInterveningNotice(long finishedThrough, boolean accepted)
+      throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var snapshot = PlayerOutput.message("Snapshot", "message.gameplay.received");
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          started.countDown();
+          assertThat(release.await(4, TimeUnit.SECONDS)).isTrue();
+          return new RegionPlayerLook.View(101, snapshot, finishedThrough);
+        });
+    // Both inputs and their notices are local fixtures. Location versions are
+    // deliberately unrelated to the binding's sequence numbers 1 and 2.
+    player.receive(step("north"), replies::add);
+    player.receive(step("south"), replies::add);
+    var first = applied(take(), 102, 41);
+    var second = applied(take(), 101, 42);
+    var answer = new CompletableFuture<TextCommandInterpretationResult>();
+    player.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), answer::complete);
+    try {
+      assertThat(started.await(1, TimeUnit.SECONDS)).isTrue();
+      assertThat(connections.deliver(notice(first, second))).isTrue();
+      assertThat(replies).hasSize(2);
+      assertThat(answer).isNotDone();
+    } finally {
+      release.countDown();
+    }
+    var result = answer.get(1, TimeUnit.SECONDS);
+    assertThat(result.commandResult().accepted()).isEqualTo(accepted);
+    if (accepted) assertThat(result.outputs()).containsExactly(snapshot);
+    else {
+      assertThat(result.commandResult().errorCode()).isEqualTo("STEP_UNDER_WAY");
+      assertThat(result.outputs()).doesNotContain(snapshot);
+    }
+    verify(look).attempt(any(), anyLong(), any(), any(), any());
+  }
+
+  @Test
+  void anotherLooksCorrectionIsNeverCoveredByTheStepSequence() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var older = PlayerOutput.message("Older", "message.gameplay.received");
+    var newer = PlayerOutput.message("Newer", "message.gameplay.received");
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          started.countDown();
+          assertThat(release.await(4, TimeUnit.SECONDS)).isTrue();
+          return new RegionPlayerLook.View(102, older, 0);
+        })
+        .thenReturn(new RegionPlayerLook.View(102, newer, 0));
+    var command = new TextCommand(TextCommandType.LOOK, List.of(), "look");
+    var answer = new CompletableFuture<TextCommandInterpretationResult>();
+    player.receive(command, answer::complete);
+    try {
+      assertThat(started.await(1, TimeUnit.SECONDS)).isTrue();
+      player.receive(command, replies::add);
+      assertThat(replies.poll(1, TimeUnit.SECONDS).outputs()).containsExactly(newer);
+      assertThat(answer).isNotDone();
+    } finally {
+      release.countDown();
+    }
+    var result = answer.get(1, TimeUnit.SECONDS);
+    assertThat(result.commandResult().errorCode()).isEqualTo("STEP_UNDER_WAY");
+    assertThat(result.outputs()).doesNotContain(older);
   }
 
   @Test
