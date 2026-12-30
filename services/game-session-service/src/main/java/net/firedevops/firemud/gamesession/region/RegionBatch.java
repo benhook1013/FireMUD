@@ -67,6 +67,10 @@ final class RegionBatch {
             join jsonb_array_elements_text(?::jsonb) i(id) on c.command_id=i.id::uuid
             where (tenant_id,game_instance_id,region_id,region_epoch)=(?::uuid,?::uuid,?::uuid,?)
               and state='WAITING' and first_tick<=? and lane='ACTION' and source_kind='PLAYER' and is_step
+              and not exists (select from gs_command_session s
+                where (s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id)
+                     =(c.tenant_id,c.game_instance_id,c.namespace_id,c.actor_id)
+                  and s.end_reason is not null and s.end_reason <> 'DISCONNECTED')
             """,
             json(ids),
             scope.getTenantId(),

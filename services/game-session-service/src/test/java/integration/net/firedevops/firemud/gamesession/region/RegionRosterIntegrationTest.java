@@ -60,6 +60,8 @@ class RegionRosterIntegrationTest {
     }
     var db = DSL.using(source, SQLDialect.POSTGRES);
     var first = new RegionRoster(db, "pod-before", 250);
+    var second = new RegionRoster(db, "pod-after", 250);
+    assertThat(second.targets()).isEmpty();
     var epoch = SEVEN.getRegionEpoch();
     first.assigned(REGION, epoch);
     var store = new PostgresRegionCommands(db, "pod-before", first::targets, Duration.ofSeconds(5));
@@ -129,7 +131,8 @@ class RegionRosterIntegrationTest {
       assertThat(old.current(address)).isTrue();
       assertThat(first.abandoned()).isEmpty();
       assertThat(old.superseded(address)).isFalse();
-      var second = new RegionRoster(db, "pod-after", 250);
+      // No assignment notification reached the replacement after it read the empty roster.
+      second.refresh();
       var recovery =
           new PostgresRegionCommands(db, "pod-after", second::targets, Duration.ofSeconds(5));
       var target = recovery.targets().iterator().next();

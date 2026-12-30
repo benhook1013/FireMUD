@@ -32,7 +32,10 @@ public final class RegionalPlay {
   private final RegionConnections connections;
   private final ScheduledExecutorService workers;
   private final RegionScheduler scheduler;
-  private final ConcurrentHashMap<Address, ScheduledFuture<?>> endRetries =
+
+  private record EndRetry(Address address, EndReason reason) {}
+
+  private final ConcurrentHashMap<EndRetry, ScheduledFuture<?>> endRetries =
       new ConcurrentHashMap<>();
   private final AdmittedSessions admissions;
   private final RegionIntake intake;
@@ -65,6 +68,17 @@ public final class RegionalPlay {
     // A Pod can overlap its terminating predecessor. Discovery alone authorizes nothing.
     for (var lost : roster.abandoned()) {
       if (connections.superseded(lost)) end(lost, EndReason.DISCONNECTED);
+    }
+  }
+
+  @Scheduled(fixedDelay = 1000)
+  void recoverEnds() {
+    for (var pending : commands.unfinishedEnds()) {
+      try {
+        commands.settleEnd(pending);
+      } catch (RuntimeException unavailable) {
+        LOG.warn("Regional end still awaits settlement");
+      }
     }
   }
 
@@ -182,13 +196,13 @@ public final class RegionalPlay {
       // Output is already closed. Keep one retry until PostgreSQL accepts this generation's end.
       if (!workers.isShutdown()) {
         endRetries.computeIfAbsent(
-            address,
+            new EndRetry(address, reason),
             key -> {
               LOG.warn("Regional session end will be retried");
               return workers.scheduleWithFixedDelay(
                   () -> {
                     try {
-                      finishEnd(key, reason);
+                      finishEnd(key.address(), key.reason());
                     } catch (RuntimeException retryLater) {
                       // Let the same task retry. Throwing here would cancel it.
                     }
@@ -204,7 +218,7 @@ public final class RegionalPlay {
 
   private void finishEnd(Address address, EndReason reason) {
     scheduler.sessionEnded(address, reason);
-    var retry = endRetries.remove(address);
+    var retry = endRetries.remove(new EndRetry(address, reason));
     if (retry != null) retry.cancel(false);
   }
 }
