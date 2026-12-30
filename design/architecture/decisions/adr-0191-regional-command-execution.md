@@ -33,6 +33,8 @@ The inventory records the 26 December decisions in amendments to the named exist
 
 The proposed regional-only intake acknowledgement means the command has been durably saved; it is distinct from the later allocation of a work-bearing root `EffectId` at seal in the proposed flow. This differs from the existing accepted [work-bearing target contract](../system-architecture-tick-execution-flows.md), which requires root allocation before acknowledgement. The distinction is pending explicit human review under this ADR, not an accepted exception or amendment to that rule. Existing accepted rules and activation gates remain unchanged.
 
+To the extent that the proposed regional cancellation text would end durably admitted waiting commands solely because transport or a holder is lost, it describes a proposed-only exception to accepted [ADR 0133](./adr-0133-fresh-edge-reconnect-without-client-input-replay.md). The accepted contract remains unchanged: durably admitted commands retain their identity and ordinary execution and reconciliation contract after transport loss unless an applicable lifecycle independently permits cancellation. The exception has not been approved and requires explicit human review before cutover. No current identity, lifecycle, authority or acknowledgement rule changes, and no activation follows from this proposal.
+
 ## Proposed amendment
 
 - Under [ADR 0009](./adr-0009-coordination-redis-ownership-boundary.md) and [ADR 0058](./adr-0058-class-specific-redis-loss-outcomes.md), Game Session saves each waiting command once in PostgreSQL. Redis holds the region lease and optional wake-up hints. Losing a hint cannot lose a command.
