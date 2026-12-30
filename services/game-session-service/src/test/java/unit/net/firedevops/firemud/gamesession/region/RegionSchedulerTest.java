@@ -28,6 +28,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -473,13 +474,13 @@ class RegionSchedulerTest {
       order.verify(sessions).stopOutput(address);
       order.verify(recovery).end(address, EndReason.ENDED_BY_ACCOUNT);
       scheduler.deliver();
-      scheduler.drain();
+      drainAndWait(scheduler);
       verify(recovery, never()).acknowledgeNotices(any());
       verify(recovery, never()).acknowledgeTeardown(any());
     }
     try (var restarted = clock(250)) {
       restarted.deliver();
-      restarted.drain();
+      drainAndWait(restarted);
       verify(recovery).acknowledgeNotices(List.of("notice"));
       verify(recovery).acknowledgeTeardown(address);
     }
@@ -494,6 +495,91 @@ class RegionSchedulerTest {
             .setBindingGeneration("1")
             .setFrontEndGeneration(generation)
             .build());
+  }
+
+  private static void drainAndWait(RegionScheduler scheduler) {
+    scheduler.drain();
+    awaitTeardowns(scheduler);
+  }
+
+  private static void awaitTeardowns(RegionScheduler scheduler) {
+    org.awaitility.Awaitility.await()
+        .pollInterval(1, TimeUnit.MILLISECONDS)
+        .atMost(5, TimeUnit.SECONDS)
+        .until(() -> !scheduler.draining());
+  }
+
+  @Test
+  void nextScanTakesNewWorkBeforeRetryWhileThreeAcknowledgementsWait() throws Exception {
+    var retry = generation(1);
+    var first = generation(2);
+    var second = generation(3);
+    var third = generation(4);
+    var waiting = List.of(first, second, third);
+    var healthy = generation(5);
+    var entered = new CountDownLatch(3);
+    var answered = new CountDownLatch(1);
+    var returned = new AtomicInteger();
+    when(recovery.drained())
+        .thenReturn(List.of(retry))
+        .thenReturn(List.of(retry, first, second, third))
+        .thenReturn(List.of(retry, first, second, third, healthy));
+    doThrow(new IllegalStateException()).doNothing().when(sessions).teardown(retry);
+    doAnswer(
+            call -> {
+              Address address = call.getArgument(0);
+              if (waiting.contains(address)) {
+                entered.countDown();
+                if (answered.await(5, TimeUnit.SECONDS)) returned.incrementAndGet();
+              } else if (address.equals(healthy)) {
+                answered.countDown();
+              }
+              return null;
+            })
+        .when(recovery)
+        .acknowledgeTeardown(any());
+    try (var scheduler = clock(250)) {
+      drainAndWait(scheduler);
+      scheduler.drain();
+      assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+      time.set(TimeUnit.SECONDS.toNanos(1));
+      drainAndWait(scheduler);
+      assertThat(returned.get()).isEqualTo(3);
+      for (var address : waiting) {
+        verify(sessions).teardown(address);
+        verify(recovery).acknowledgeTeardown(address);
+      }
+      var order = inOrder(recovery);
+      order.verify(recovery).acknowledgeTeardown(healthy);
+      order.verify(recovery).acknowledgeTeardown(retry);
+    }
+  }
+
+  @Test
+  void aScanCannotRequeueAConfirmedGenerationFromItsOlderSnapshot() {
+    var address = generation(1);
+    var snapshot = new CountDownLatch(1);
+    var confirmations = new AtomicInteger();
+    doAnswer(
+            call -> {
+              if (snapshot.await(5, TimeUnit.SECONDS)) confirmations.incrementAndGet();
+              return null;
+            })
+        .when(recovery)
+        .acknowledgeTeardown(address);
+    try (var scheduler = clock(250)) {
+      when(recovery.drained())
+          .thenReturn(List.of(address))
+          .thenAnswer(call -> {
+            snapshot.countDown();
+            awaitTeardowns(scheduler);
+            return List.of(address);
+          });
+      scheduler.drain();
+      drainAndWait(scheduler);
+      assertThat(confirmations.get()).isOne();
+      verify(sessions).teardown(address);
+    }
   }
 
   @Test
@@ -516,7 +602,7 @@ class RegionSchedulerTest {
     try (var scheduler = clock(250)) {
       for (int second = 0; second <= 19; second++) {
         time.set(TimeUnit.SECONDS.toNanos(second));
-        scheduler.drain();
+        drainAndWait(scheduler);
         if (second == 2) verify(recovery).acknowledgeTeardown(healthy);
       }
       assertThat(attempts).containsExactly(0L, 1L, 3L, 7L, 12L, 17L, 18L, 19L);
@@ -538,7 +624,7 @@ class RegionSchedulerTest {
     try (var scheduler = clock(250)) {
       for (int secondOfRun : List.of(0, 1, 2, 3, 7, 25, 29)) {
         time.set(TimeUnit.SECONDS.toNanos(secondOfRun));
-        scheduler.drain();
+        drainAndWait(scheduler);
       }
       verify(recovery, times(5)).acknowledgeTeardown(first);
       verify(sessions, times(5)).teardown(second);
@@ -549,16 +635,16 @@ class RegionSchedulerTest {
       // Another server finished the second. The first still needs an acknowledgement.
       when(recovery.drained()).thenReturn(List.of(first));
       time.set(TimeUnit.SECONDS.toNanos(30));
-      scheduler.drain();
+      drainAndWait(scheduler);
       time.set(TimeUnit.SECONDS.toNanos(31));
-      scheduler.drain();
+      drainAndWait(scheduler);
       assertThat(log.list).hasSize(2);
       doNothing().when(recovery).acknowledgeTeardown(first);
       time.set(TimeUnit.SECONDS.toNanos(35));
-      scheduler.drain();
+      drainAndWait(scheduler);
       assertThat(log.list).hasSize(3);
       when(recovery.drained()).thenReturn(List.of());
-      scheduler.drain();
+      drainAndWait(scheduler);
       assertThat(log.list)
           .extracting(ILoggingEvent::getFormattedMessage)
           .containsExactly(
@@ -612,30 +698,41 @@ class RegionSchedulerTest {
     var busy = page.subList(0, 4);
     var healthy = page.getLast();
     var entered = new CountDownLatch(4);
+    var cleaned = ConcurrentHashMap.<Thread>newKeySet();
+    var reused = new AtomicInteger();
     when(recovery.drained()).thenReturn(page, busy, busy);
     doAnswer(
             call -> {
               Address address = call.getArgument(0);
               if (time.get() == 0 && busy.contains(address)) {
-                entered.countDown();
-                if (!entered.await(2, TimeUnit.SECONDS))
-                  throw new AssertionError("Expected four workers");
-                throw new org.jooq.exception.DataAccessException("Statement timeout");
+                try {
+                  entered.countDown();
+                  if (!entered.await(2, TimeUnit.SECONDS))
+                    throw new AssertionError("Expected four workers");
+                  throw new org.jooq.exception.DataAccessException("Statement timeout");
+                } finally {
+                  cleaned.add(Thread.currentThread());
+                }
+              }
+              if (address.equals(healthy) && cleaned.contains(Thread.currentThread())) {
+                reused.incrementAndGet();
               }
               return null;
             })
         .when(sessions)
         .teardown(any());
     try (var scheduler = clock(250)) {
-      scheduler.drain();
+      drainAndWait(scheduler);
+      assertThat(cleaned).hasSize(4);
+      assertThat(reused.get()).isOne();
       verify(recovery).acknowledgeTeardown(healthy);
-      scheduler.drain();
+      drainAndWait(scheduler);
       for (var address : busy) {
         verify(sessions).teardown(address);
         verify(recovery, never()).acknowledgeTeardown(address);
       }
       time.set(TimeUnit.SECONDS.toNanos(1));
-      scheduler.drain();
+      drainAndWait(scheduler);
       for (var address : busy) {
         verify(sessions, times(2)).teardown(address);
         verify(recovery).acknowledgeTeardown(address);
@@ -659,7 +756,7 @@ class RegionSchedulerTest {
         .when(sessions)
         .teardown(any());
     try (var scheduler = clock(250)) {
-      scheduler.drain();
+      drainAndWait(scheduler);
       verify(recovery).acknowledgeTeardown(first);
       verify(recovery).acknowledgeTeardown(second);
     }
