@@ -303,6 +303,15 @@ assert.equal(admits(trigger, success, true), false);
   const pending = {...source, status: "in_progress", conclusion: null};
   assert.equal((await resolve({runs: [pending, source]})).reads, 2);
   const callbackContext = {...baseContext, eventName: "workflow_run", payload: {repository, workflow_run: source}};
+  const smoke = {name: "PR Full-Stack Smoke (runtime-required=true)", status: "completed", conclusion: "success"};
+  for (const context of [baseContext, callbackContext]) {
+    const single = await resolve({context, jobs: [smoke]});
+    assert.equal(single.output.artifact_name, direct.output.artifact_name);
+    const failed = {...source, conclusion: "failure"};
+    const event = context === baseContext ? context : {...context, payload: {repository, workflow_run: failed}};
+    await assert.rejects(resolve({context: event, runs: [failed], jobs: [{...smoke, conclusion: "failure"}]}),
+      /source run did not succeed/);
+  }
   const callback = await resolve({context: callbackContext});
   assert.equal(callback.output.title, direct.output.title);
   assert.equal(callback.output.artifact_name, direct.output.artifact_name);
