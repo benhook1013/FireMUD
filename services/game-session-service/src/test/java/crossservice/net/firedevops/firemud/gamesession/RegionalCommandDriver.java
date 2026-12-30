@@ -390,7 +390,11 @@ final class RegionalCommandDriver implements CommandDriver {
             TextCommandType.LOOK,
             completionOrder.peek(),
             "LOOK must be returned during the walking delay");
-      } else assertTrue(send(0, Command.SOUTH));
+      } else {
+        long before = destinations.sum();
+        assertTrue(send(0, Command.SOUTH));
+        assertEquals(before + 1, destinations.sum());
+      }
       Thread.sleep(1100);
     }
     selection = Selection.PAUSE_AFTER_MOVE;
@@ -454,7 +458,6 @@ final class RegionalCommandDriver implements CommandDriver {
     assertEquals(0, refused.sum());
     assertEquals(moves + 2L, applied.sum());
     assertEquals(applied.sum(), receipts);
-    assertEquals(applied.sum(), destinations.sum());
     verifyPace();
     assertEquals(
         0,
