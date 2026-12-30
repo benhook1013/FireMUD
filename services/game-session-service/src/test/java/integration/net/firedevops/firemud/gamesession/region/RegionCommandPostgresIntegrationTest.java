@@ -648,7 +648,16 @@ class RegionCommandPostgresIntegrationTest {
     save(c);
     var planned = pick(OWNER, 0);
     var original = address(c);
-    assertThat(store.recordEnd(original, EndReason.ENDED_BY_ACCOUNT)).isTrue();
+    // Losing the first commit leaves the move waiting. A live retry can still record the
+    // independent Account end after a disconnect, even if that retry loses its reply.
+    var refused = brokenCommit(false);
+    assertThatThrownBy(() -> refused.end(original, EndReason.ENDED_BY_ACCOUNT))
+        .isInstanceOf(RuntimeException.class);
+    assertThat(connect().unfinishedEnds()).isEmpty();
+    connect().end(original, EndReason.DISCONNECTED);
+    var interrupted = brokenCommit(true);
+    assertThatThrownBy(() -> interrupted.end(original, EndReason.ENDED_BY_ACCOUNT))
+        .isInstanceOf(RuntimeException.class);
     // The old worker stopped before archiving. Even a plan already at SEAL cannot apply.
     var resumed = connect();
     assertThat(resumed.seal(planned, plan(planned, false))).isEmpty();
@@ -2376,6 +2385,16 @@ class RegionCommandPostgresIntegrationTest {
     }
   }
 
+  private static PostgresRegionCommands brokenCommit(boolean committed) {
+    var configuration =
+        new DefaultConfiguration()
+            .set(SQLDialect.POSTGRES)
+            .set(new DataSourceConnectionProvider(POOL));
+    configuration.set(new BrokenCommit(configuration.transactionProvider(), committed));
+    return new PostgresRegionCommands(
+        DSL.using(configuration), "commands", () -> List.of(target(OWNER)), Duration.ofSeconds(5));
+  }
+
   @Test
   void aFailedOrUnansweredFinishingCommitStillEndsEachCommandOnce() throws Exception {
     for (boolean committed : List.of(false, true)) {
@@ -2383,17 +2402,7 @@ class RegionCommandPostgresIntegrationTest {
         reset();
         var mixed = mixedBatch();
         var before = rows();
-        var configuration =
-            new DefaultConfiguration()
-                .set(SQLDialect.POSTGRES)
-                .set(new DataSourceConnectionProvider(POOL));
-        configuration.set(new BrokenCommit(configuration.transactionProvider(), committed));
-        var failing =
-            new PostgresRegionCommands(
-                DSL.using(configuration),
-                "commands",
-                () -> List.of(target(OWNER)),
-                Duration.ofSeconds(5));
+        var failing = brokenCommit(committed);
         assertThatThrownBy(() -> mixed.finish(failing, OWNER)).isInstanceOf(RuntimeException.class);
         if (committed) assertEndedOnce(mixed);
         else assertThat(rows()).isEqualTo(before);
