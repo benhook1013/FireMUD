@@ -819,7 +819,34 @@ public final class PostgresRegionCommands
 
   @Override
   public void end(Address address, EndReason reason) {
-    transaction(db, tx -> end(tx, address, reason));
+    // The acceptance survives even if archiving waiting commands later rolls back.
+    if (recordEnd(address, reason)) settleEnd(address);
+  }
+
+  boolean recordEnd(Address address, EndReason reason) {
+    return transaction(db, tx -> recordEnd(tx, address, reason));
+  }
+
+  /** A sealed command settles normally. Only unsealed work needs end recovery. */
+  public List<Address> unfinishedEnds() {
+    return transaction(
+        db,
+        tx ->
+            tx.fetch(
+                    """
+                    select s.*,a.region_id from gs_command_session s join gs_command_actor a
+                      using(tenant_id,game_instance_id,namespace_id,actor_id)
+                    where s.end_reason is not null and s.end_reason <> 'DISCONNECTED'
+                      and s.places_used>0 and exists (
+                        select from gs_region_command c where c.state='WAITING' and c.session_id is not null
+                          and (c.tenant_id,c.game_instance_id,c.namespace_id,c.actor_id)
+                           =(s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id))
+                    """)
+                .map(CommandSql::address));
+  }
+
+  public void settleEnd(Address address) {
+    transaction(db, tx -> settleEnd(tx, address));
   }
 
   /** Run in the transaction recording the logout intent, after locking the admitted binding. */
@@ -832,17 +859,21 @@ public final class PostgresRegionCommands
             where s.end_reason is null or s.end_reason='DISCONNECTED'
             """,
             transitionId);
-    if (current != null) end(tx, address(current), EndReason.CONTINUITY_OVER);
+    if (current != null && recordEnd(tx, address(current), EndReason.CONTINUITY_OVER)) {
+      settleEnd(tx, address(current));
+    }
   }
 
-  private static boolean end(DSLContext tx, Address address, EndReason reason) {
+  private static boolean recordEnd(DSLContext tx, Address address, EndReason reason) {
     lockForWork(tx, address.region());
     var s = binding(tx, address);
     if (s == null) return false;
     // A later independent end can still cancel waiting work. Never downgrade a terminal reason.
-    if (s.get("end_reason") != null
-        && (reason == EndReason.DISCONNECTED
-            || !EndReason.DISCONNECTED.name().equals(s.get("end_reason")))) return false;
+    if (s.get("end_reason") != null) {
+      if (!EndReason.DISCONNECTED.name().equals(s.get("end_reason")))
+        return number(s, "places_used") > 0;
+      if (reason == EndReason.DISCONNECTED) return false;
+    }
     close(tx, s);
     tx.execute(
         """
@@ -853,7 +884,15 @@ public final class PostgresRegionCommands
         s.get("game_instance_id"),
         s.get("session_id"));
     // The saved commands keep their places until finish. Draining cannot race past them.
-    if (reason == EndReason.DISCONNECTED) return true;
+    return reason != EndReason.DISCONNECTED && number(s, "places_used") > 0;
+  }
+
+  private static boolean settleEnd(DSLContext tx, Address address) {
+    lockForWork(tx, address.region());
+    var s = binding(tx, address);
+    if (s == null || s.get("end_reason") == null) return false;
+    var reason = EndReason.valueOf(text(s, "end_reason"));
+    if (reason == EndReason.DISCONNECTED) return false;
     var rows =
         tx.fetch(
             """

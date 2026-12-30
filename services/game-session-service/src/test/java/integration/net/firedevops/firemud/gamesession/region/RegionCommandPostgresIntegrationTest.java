@@ -643,6 +643,37 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
+  void aNewWorkerSettlesAnAcceptedAccountEndEvenIfTheCallerNeverReturns() {
+    var c = player(OWNER, 1);
+    save(c);
+    var planned = pick(OWNER, 0);
+    var original = address(c);
+    assertThat(store.recordEnd(original, EndReason.ENDED_BY_ACCOUNT)).isTrue();
+    // The old worker stopped before archiving. Even a plan already at SEAL cannot apply.
+    var resumed = connect();
+    assertThat(resumed.seal(planned, plan(planned, false))).isEmpty();
+    assertThat(resumed.drained()).isEmpty();
+    assertThat(resumed.unfinishedEnds()).containsExactly(original);
+    resumed.unfinishedEnds().forEach(resumed::settleEnd);
+    assertThat(connect().drained()).containsExactly(original);
+    connect().settleEnd(original);
+    assertThat(scalar("select count(*) from gs_command_history where reason='ENDED_BY_ACCOUNT'"))
+        .isOne();
+    assertThat(connect().unfinishedEnds()).isEmpty();
+    resumed.acknowledgeTeardown(original);
+    var fresh =
+        next(c, 1).toBuilder()
+            .setBindingGeneration("2")
+            .setPlayer(c.getPlayer().toBuilder().setSessionId(uuid()))
+            .build();
+    open(fresh, 1);
+    save(fresh);
+    connect().settleEnd(original);
+    assertThat(scalar("select count(*) from gs_region_command where state='WAITING'")).isOne();
+    assertThat(connect().drained()).isEmpty();
+  }
+
+  @Test
   void sessionEndRacingSealWinsOnceAndTeardownSurvivesRestart() throws Exception {
     try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
       for (int i = 0; i < 5; i++) {
