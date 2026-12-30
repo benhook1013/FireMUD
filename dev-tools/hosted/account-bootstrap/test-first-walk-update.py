@@ -535,7 +535,7 @@ class UpdateTest(unittest.TestCase):
                 # An operator retrying play must hit the same barrier before browser admission.
                 client = installer.FirstWalkInstall(self.tool.folder, SimpleNamespace(service=False), out=self.tool.out)
                 client.cluster, client.registration = cluster, self.tool.registration
-                client.checkout = lambda: OLD
+                client.clean_checkout = lambda: OLD
                 client.open_browser = Mock()
                 client.start_services = Mock()
                 with self.assertRaisesRegex(RuntimeError, "browser logout"):
@@ -682,7 +682,7 @@ class CommandTest(unittest.TestCase):
                 raise failure
 
         errors = io.StringIO()
-        with (patch.object(installer.FirstWalkInstall, "checkout", lambda _t: head),
+        with (patch.object(installer.FirstWalkInstall, "clean_checkout", lambda _t: head),
               patch.object(installer.FirstWalkInstall, command, act), redirect_stderr(errors)):
             return installer.main([command, "--folder", str(folder), "--release", str(path)]), errors.getvalue()
 

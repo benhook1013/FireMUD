@@ -193,6 +193,19 @@ public final class WorldPlayerMovementRepository {
     var scope = move.actor().scope();
     return Objects.requireNonNull(
         transaction.execute(status -> {
+          // Launch mode is immutable. A delayed dispatch cannot acquire write authority
+          // in a first-walk instance, even before its first regional settlement.
+          if (dsl.fetchOptional(
+                  """
+                  SELECT 1 FROM world_runtime_instance_launch_mode
+                  WHERE canonical_game_instance_id = ? AND launch_mode = 'FULL'
+                  """,
+                  scope.gameInstanceId())
+              .isEmpty()) {
+            return readReceipt(move)
+                .orElseThrow(() ->
+                    new IllegalStateException("Legacy movement requires a full installation"));
+          }
           var row =
               dsl.fetchSingle(
                   "SELECT * FROM world_commit_player_movement(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

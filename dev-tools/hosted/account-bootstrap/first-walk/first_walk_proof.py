@@ -95,7 +95,8 @@ class BrowserPlayer(Player):
 
     def _line(self, line, expected, label, timeout):
         return send_websocket_command_and_expect(
-            self.socket, self._responses, line, expected, label, timeout, retry_upstream_failure=False)
+            self.socket, self._responses, line, expected, label, timeout, retry_upstream_failure=False,
+            monotonic_deadline=time.monotonic() + timeout)
 
     def _account(self, label, path, body=None):
         """One Account call through Gateway's public port. Its answer is never printed: it can hold a token."""
@@ -238,7 +239,7 @@ def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_p
             other.leave()
         with browser(cluster, keys) as other:
             sessions.append(round_trip(other, second, keys.sign_in(second), expected=layout.FAR_ROOM,
-                                       playing=playing))
+                                       playing=playing, arrived=stayed))
             other.leave()
         stayed()
         player.leave()

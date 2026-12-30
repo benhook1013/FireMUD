@@ -4,6 +4,7 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Instant;
 import java.util.concurrent.Executor;
 import net.firedevops.firemud.common.LoggingUtil;
+import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.gamesession.entity.GameplayCommand;
 import net.firedevops.firemud.gamesession.repository.GameplayCommandRepository;
 import net.firedevops.firemud.gamesession.service.GameplayCommandRecoveryService;
@@ -18,6 +19,10 @@ import org.springframework.stereotype.Service;
 
 @Service
 @Profile("!(installed-play-kind & installed-play-first-open-only & !prod & !production)")
+@ConditionalOnProperty(
+    name = FirstWalkWorkload.ENABLED,
+    havingValue = "false",
+    matchIfMissing = true)
 @ConditionalOnProperty(
     prefix = "firemud.database",
     name = "enabled",

@@ -141,7 +141,7 @@ public interface RegionCommands {
 
     void acknowledgeNotices(List<String> ids);
 
-    /** Drop waiting work only. Queue teardown durably when this generation has no sealed work. */
+    /** Keep saved work on disconnect. Teardown waits for every command to settle. */
     void end(Address address, EndReason reason);
 
     /** Include ends drained by finish and those left over from a previous process. */

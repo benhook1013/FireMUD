@@ -77,6 +77,7 @@ When Coordination Redis recovers after an outage or severe degradation:
 
 1. **Detect**
    - Elevated cache miss rates, eviction spikes, or Redis memory alerts.
+   - Current Game Session ordinary command admission depends on the legacy per-session limiter on Cache/Rate-Limit Redis. If that limiter is unavailable, its existing fail-closed behavior prevents command admission even while Coordination Redis is healthy. This is distinct from loss of Coordination authority; the in-process limiter migration under [ADR 0034](./decisions/adr-0034-layered-abuse-controls-without-attacker-triggered-account-locks.md) remains follow-up work.
 2. **Stabilize**
    - Throttle non-essential cache usage or, only through an explicitly documented cache-owner/deployment control, temporarily reduce TTLs for non-lease, disposable Class B cache prefixes. That control must identify the authorized operator or workload, exact deployment/scope, bounded duration, audit record, and rollback/readback proof; owner-token leases, including test/readiness capacity owner leases, are excluded unless their owner contract explicitly defines a semantic minimum lifetime plus renewal or reacquisition behavior. Operators must not issue Redis TTL commands directly.
    - Confirm that coordination keys are not co-located with caches.

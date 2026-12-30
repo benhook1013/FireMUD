@@ -43,7 +43,7 @@ from kind_smoke_images import install_smoke_image
 from run_installed_smoke import local_backing_image, pinned_postgres_source, runtime_image_tag
 
 _REPOSITORY = "docker.io/library/firemud-playable-dev"
-_SOURCE_LABEL = "net.firedevops.firemud.play.source"  # Written by play-proof.sh build.
+_SOURCE_LABEL = "net.firedevops.firemud.play.source"  # Checked against the clean checkout before import.
 # Account's sign-in limit script accepts exactly this Redis version. Coordination keeps its own.
 _CACHE_IMAGE = "redis:8.10-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3"
 _AUTHORING = (layout.ACCOUNT, layout.GAME_DESIGN)
@@ -195,9 +195,9 @@ class FirstWalkInstall:
         """Import local images by digest. Nothing is pulled into the cluster."""
         return self.import_images()
 
-    def checkout(self):
+    def clean_checkout(self):
         head = self.runner(["git", "-C", str(layout.REPO), "rev-parse", "HEAD"], None).strip()
-        dirty = self.runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=no"], None)
+        dirty = self.runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=normal"], None)
         require(not dirty.strip(), "The checkout has uncommitted changes, so its images have no exact source")
         return head
 
@@ -205,11 +205,11 @@ class FirstWalkInstall:
         """This tool compares the installation with the scripts, manifests and counts of its own checkout."""
         if self.journal.state("images") == "DONE":
             installed = self.journal.receipt("images")["head"]
-            require(self.checkout() == installed,
+            require(self.clean_checkout() == installed,
                     f"This installation runs {installed}. Use the checkout of that commit, or update to another one")
 
     def import_images(self):
-        head = self.checkout()
+        head = self.clean_checkout()
         release = self.options.release and read_release(self.options.release)
         require(not release or release["commit"] == head, "The checkout is not on the commit that the release file names")
         if release:
@@ -731,7 +731,9 @@ def require_reviewed_content(draft):
         elif "roomExit" in row:
             exits.append(row["roomExit"])
         else:
-            names.append(next(row[kind]["name"] for kind in ("region", "zone") if kind in row))
+            revision_kind = next((kind for kind in ("region", "zone") if kind in row), None)
+            require(revision_kind is not None, "The prepared Draft is not the reviewed school and forest")
+            names.append(row[revision_kind]["name"])
     found["exits"] = [
         {"from": rooms[row["fromRoomId"]], "direction": row["direction"], "to": rooms[row["toRoomId"]]} for row in exits
     ]

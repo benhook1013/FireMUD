@@ -1,7 +1,9 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -30,6 +32,11 @@ public final class RegionalPlay {
   private final RegionConnections connections;
   private final ScheduledExecutorService workers;
   private final RegionScheduler scheduler;
+
+  private record EndRetry(Address address, EndReason reason) {}
+
+  private final ConcurrentHashMap<EndRetry, ScheduledFuture<?>> endRetries =
+      new ConcurrentHashMap<>();
   private final AdmittedSessions admissions;
   private final RegionIntake intake;
   private final RegionPlayerLook look;
@@ -61,6 +68,17 @@ public final class RegionalPlay {
     // A Pod can overlap its terminating predecessor. Discovery alone authorizes nothing.
     for (var lost : roster.abandoned()) {
       if (connections.superseded(lost)) end(lost, EndReason.DISCONNECTED);
+    }
+  }
+
+  @Scheduled(fixedDelay = 1000)
+  void recoverEnds() {
+    for (var pending : commands.unfinishedEnds()) {
+      try {
+        commands.settleEnd(pending);
+      } catch (RuntimeException unavailable) {
+        LOG.warn("Regional end still awaits settlement");
+      }
     }
   }
 
@@ -146,7 +164,10 @@ public final class RegionalPlay {
   private RegionOwner awaitOwner(
       CommandRegion region, long epoch, BooleanSupplier served, AdmittedSessions.Binding binding) {
     long start = System.nanoTime();
-    while (served.getAsBoolean() && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(3)) {
+    boolean stillServed;
+    boolean waitInterrupted = false;
+    while ((stillServed = served.getAsBoolean())
+        && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(3)) {
       var owner = roster.owner(region, epoch);
       if (owner.isPresent()
           && connections.current(
@@ -158,20 +179,46 @@ public final class RegionalPlay {
         Thread.sleep(100);
       } catch (InterruptedException interrupted) {
         Thread.currentThread().interrupt();
+        waitInterrupted = true;
         break;
       }
+    }
+    if (stillServed && !waitInterrupted) {
+      throw new OrdinaryGameplayAdmissionOwner.RegionStartingException();
     }
     throw new IllegalStateException("Region is still settling");
   }
 
   public void end(Address address, EndReason reason) {
     try {
-      scheduler.sessionEnded(address, reason);
+      finishEnd(address, reason);
     } catch (RuntimeException unavailable) {
-      // Output is already closed. Keep the generation until PostgreSQL has accepted the end.
-      LOG.warn("Regional session end will be retried");
-      if (!workers.isShutdown()) workers.schedule(() -> end(address, reason), 1, TimeUnit.SECONDS);
+      // Output is already closed. Keep one retry until PostgreSQL accepts this generation's end.
+      if (!workers.isShutdown()) {
+        endRetries.computeIfAbsent(
+            new EndRetry(address, reason),
+            key -> {
+              LOG.warn("Regional session end will be retried");
+              return workers.scheduleWithFixedDelay(
+                  () -> {
+                    try {
+                      finishEnd(key.address(), key.reason());
+                    } catch (RuntimeException retryLater) {
+                      // Let the same task retry. Throwing here would cancel it.
+                    }
+                  },
+                  1,
+                  1,
+                  TimeUnit.SECONDS);
+            });
+      }
       if (reason == EndReason.LOGOUT) throw unavailable;
     }
+  }
+
+  private void finishEnd(Address address, EndReason reason) {
+    scheduler.sessionEnded(address, reason);
+    var retry = endRetries.remove(new EndRetry(address, reason));
+    if (retry != null) retry.cancel(false);
   }
 }

@@ -177,6 +177,37 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         assertThatThrownBy(() -> play.renew(loan, Duration.ofMinutes(1)))
             .isInstanceOf(IllegalStateException.class);
         redis.admin().pexpire(key, 10000);
+        long before = redis.admin().pexpiretime(key);
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var interruptedProbe = new CompletableFuture<Thread>();
+        var release = new java.util.concurrent.CountDownLatch(1);
+        when(recovery.active(successor, next.correlation(), "successor"))
+            .thenAnswer(call -> {
+              entered.countDown();
+              try {
+                release.await(5, TimeUnit.SECONDS);
+              } catch (InterruptedException expired) {
+                interruptedProbe.complete(Thread.currentThread());
+                Thread.currentThread().interrupt();
+              }
+              return true;
+            })
+            .thenReturn(true);
+        try {
+          assertThatThrownBy(() ->
+                  play.forHandoffDeadline(Clock.systemUTC(), System.currentTimeMillis() + 2_000)
+                      .renewForTransfer(loan, Duration.ofSeconds(30)))
+              .isInstanceOf(IllegalStateException.class);
+          assertThat(entered.getCount()).isZero();
+          // Cancellation can return before the scheduler read leaves its callback.
+          Thread probe = interruptedProbe.get(2, TimeUnit.SECONDS);
+          assertThat(probe.join(Duration.ofSeconds(2)))
+              .as("the interrupted scheduler read exited before the expiry check")
+              .isTrue();
+          assertThat(redis.admin().pexpiretime(key)).isEqualTo(before);
+        } finally {
+          release.countDown();
+        }
         play.forHandoffDeadline(Clock.systemUTC(), System.currentTimeMillis() + 5000)
             .renewForTransfer(loan, Duration.ofSeconds(3));
         assertThat(redis.admin().pttl(key)).isGreaterThan(20000L);
@@ -336,8 +367,10 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         .orElse(0);
   }
 
-  @Test
-  void interruptionAfterRelinquishingLeavesNoRenewerUntilExpiry() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void interruptedHandoffCanResumeOnlyWithTheSameGrantAndRecipient(boolean expired)
+      throws Exception {
     try (var redis = RedisFixture.open()) {
       var play =
           new CanonicalGameplayRegionLeaseRedisOwner(
@@ -347,7 +380,10 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
       var grant = play.acquire(source, 7, Duration.ofSeconds(30), identity("play"));
       long expiry = redis.admin().pexpiretime(ascii(grant.key()));
       // Simulate failure at the receiver before publishing the retained grant.
-      var factory = new LettuceConnectionFactory(REDIS.getHost(), REDIS.getMappedPort(PORT));
+      var config = new RedisStandaloneConfiguration(REDIS.getHost(), REDIS.getMappedPort(PORT));
+      config.setUsername(PRINCIPAL);
+      config.setPassword(PASSWORD);
+      var factory = new LettuceConnectionFactory(config);
       factory.afterPropertiesSet();
       try (var receiver =
           new RegionalLeaseOwner(
@@ -359,6 +395,32 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         assertThatThrownBy(() -> play.renew(grant, Duration.ofMinutes(1)))
             .isInstanceOf(IllegalStateException.class);
         assertThat(redis.admin().pexpiretime(ascii(grant.key()))).isEqualTo(expiry);
+        var other = mock(RegionalLeaseOwner.class);
+        assertThatThrownBy(() -> grant.handoffTo(other)).isInstanceOf(IllegalStateException.class);
+        org.mockito.Mockito.verifyNoInteractions(other);
+
+        factory.start();
+        if (expired) {
+          redis.admin().pexpire(ascii(grant.key()), 0);
+          assertThatThrownBy(() -> grant.handoffTo(receiver))
+              .isInstanceOf(IllegalStateException.class);
+          assertThat(play.isLost(grant)).isTrue();
+        } else {
+          grant.handoffTo(receiver);
+          grant.handoffTo(receiver);
+        }
+        var region =
+            CommandRegion.newBuilder()
+                .setTenantId(TENANT_ID.toString())
+                .setGameInstanceId(GAME_INSTANCE_ID_A.toString())
+                .setRegionId(OPERATIONAL_REGION_ID.toString())
+                .build();
+        var retained = receiver.acquire(region, 7, 30000).orElseThrow();
+        if (expired) assertThat(retained.correlation()).isNotEqualTo(grant.tokenCorrelation());
+        else assertThat(retained.correlation()).isEqualTo(grant.tokenCorrelation());
+        assertThat(retained.current()).isTrue();
+        assertThat(receiver.acquire(region, 7, 30000)).isEmpty();
+        retained.retire();
       } finally {
         factory.destroy();
       }

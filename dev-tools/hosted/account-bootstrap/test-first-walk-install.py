@@ -207,8 +207,15 @@ class KeysTest(unittest.TestCase):
     def test_private_authority_never_enters_the_cluster(self):
         keys = shared_keys()
         rows = [*keys.secrets(base_config()), *keys.public_config()]
-        values = {base64.b64decode(value) for row in rows for value in {**row.get("data", {}), **row.get("binaryData", {})}
-                  .values() if row["kind"] == "Secret"}
+        values = set()
+        for row in rows:
+            data = row.get("data", {}).values()
+            if row["kind"] == "Secret":
+                values.update(base64.b64decode(value, validate=True) for value in data)
+            else:
+                self.assertEqual(row["kind"], "ConfigMap")
+                values.update(value.encode() for value in data)
+                values.update(base64.b64decode(value, validate=True) for value in row.get("binaryData", {}).values())
         for name in ("workload-ca/ca.key", "operator-ca/ca.key", "operator/tls.key", "harness/tls.key",
                      "attestor/private.pem"):
             self.assertNotIn(keys.read(name), values)
@@ -491,6 +498,62 @@ class ClusterCommandTest(unittest.TestCase):
             "kubectl", "--kubeconfig", "/x/kubeconfig", "--context", "kind-firemud-playable-dev", "--namespace",
             "playable-dev", "get", "pods"])
 
+    def test_migration_fence_rechecks_the_deadline_before_each_kubernetes_read(self):
+        storage = ObservedCluster(None)
+        pods = [
+            {"metadata": {"name": name, "uid": name}, "spec": {"nodeName": layout.NODE, "containers": [{}]},
+             "status": {"phase": "Running", "containerStatuses": [
+                 {"name": name, "containerID": name, "imageID": SHA, "restartCount": 0,
+                  "ready": True, "state": {"running": {"startedAt": "then"}}}]}}
+            for name in ("postgres", "redis-coord")
+        ]
+        requests = [("pods",)]
+        for name in layout.BACKING:
+            requests.extend([("pvc", f"{name}-data"), ("pv", f"{layout.NAMESPACE}-{name}")])
+        reads = []
+        now = 0
+
+        def run(argv, _body, *, timeout):
+            nonlocal now
+            self.assertEqual(argv[:len(self.cluster.kube)], self.cluster.kube)
+            command = argv[len(self.cluster.kube):]
+            if command[0] in ("apply", "wait"):
+                return ""
+            self.assertEqual((command[0], command[-2:]), ("get", ["-o", "json"]))
+            resource = tuple(command[1:-2])
+            reads.append((resource, timeout))
+            now += 1  # Each read uses one second, starting with the empty inventory before apply.
+            if resource == ("pods",):
+                return json.dumps({"items": [] if now == 1 else pods})
+            return json.dumps(storage.get(*resource))
+
+        def driver(*_args, require_fence, **_kwargs):
+            def remaining(limit):
+                if now >= deadline:
+                    raise TimeoutError("migration deadline")
+                return min(limit, deadline - now)
+
+            self.assertEqual(reads, [(resource, 50) for resource in [("pods",), *requests]])
+            reads.clear()
+            deadline = now + 50.5
+            require_fence(remaining)
+            self.assertEqual(reads, [(resource, min(50, 50.5 - i)) for i, resource in enumerate(requests)])
+            reads.clear()
+            deadline = now + 2
+            require_fence(remaining)  # Expire between the first claim and its volume.
+
+        with (
+            patch.object(self.cluster, "_run", run),
+            patch.object(self.cluster, "node_empty", return_value=True),
+            patch.object(migration, "migration_objects", return_value=({"ca.crt": b"fixture"}, [])),
+            patch.object(migration, "_postgres_observation", return_value={"systemIdentifier": "1", "databaseOid": "2"}),
+            patch.object(migration, "_redis_observation", return_value={"runId": "3"}),
+            patch.object(migration, "run_fenced_migration", driver),
+            self.assertRaisesRegex(TimeoutError, "migration deadline"),
+        ):
+            migration.run_migration(self.cluster, {}, SimpleNamespace(password=lambda _: None), None, None, str)
+        self.assertEqual(reads, [(("pods",), 2), (("pvc", "postgres-data"), 1)])
+
     def test_changes_revoke_first_and_reads_do_not(self):
         self.cluster.read("get", "pods")
         self.assertEqual(self.cluster.sql("game_session_service", "SELECT 7;"), "7")
@@ -537,6 +600,26 @@ class ClusterCommandTest(unittest.TestCase):
             for changed in ({"observedGeneration": 1, "updatedReplicas": 1}, {"observedGeneration": 2}):
                 deployment["status"] = changed
                 self.assertRaisesRegex(RuntimeError, "not the ready one", self.cluster.pod_of, "tcp-proxy-service")
+
+    def test_an_interrupted_stop_cannot_start_or_confirm_a_second_game_session(self):
+        live = {"spec": {"replicas": 0}}
+        old = {"metadata": {}}
+        pods = [old]
+        with (
+            patch.object(self.cluster, "get", return_value=live),
+            patch.object(self.cluster, "items", return_value=pods),
+        ):
+            self.assertRaisesRegex(RuntimeError, "previous Game Session", self.cluster.start, layout.GAME_SESSION)
+            live["spec"]["replicas"] = 1
+            old["metadata"]["deletionTimestamp"] = "now"
+            self.assertRaisesRegex(RuntimeError, "previous Game Session", self.cluster.start, layout.GAME_SESSION)
+            pods.append({"metadata": {}})
+            self.assertRaisesRegex(RuntimeError, "still stopping", self.cluster.pod_of, layout.GAME_SESSION)
+            self.assertEqual(self.calls, [])
+            pods.clear()
+            with patch.object(self.cluster, "pod_of"):
+                self.cluster.start(layout.GAME_SESSION)
+            self.assertEqual(self.calls[0][0][7:10], ["scale", "deployment/game-session-service", "--replicas=1"])
 
     def test_secrets_travel_only_through_standard_input(self):
         keys = shared_keys()
@@ -1941,6 +2024,20 @@ class InstallRefusalTest(unittest.TestCase):
         self.assertEqual(calls[-1], [*clusters._KIND_ENVIRONMENT, "/kind", "delete", "cluster", "--name", layout.CLUSTER, "--kubeconfig",
                                      str(folder / "kubeconfig")])
 
+    def test_untracked_source_refuses_import_even_when_git_hides_it(self):
+        checkout = private_temporary(self)
+        git = ["git", "-C", str(checkout)]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "--allow-empty", "--no-gpg-sign", "-qm", "fixture"], check=True)
+        subprocess.run([*git, "config", "status.showUntrackedFiles", "no"], check=True)
+        tool = installer.FirstWalkInstall(private_temporary(self), None)
+        with patch.object(layout, "REPO", checkout):
+            self.assertEqual(tool.clean_checkout(), subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip())
+            (checkout / "Extra.java").write_text("class Extra {}")
+            with self.assertRaisesRegex(RuntimeError, "uncommitted"):
+                tool.clean_checkout()
+
     def test_images_must_come_from_this_clean_checkout(self):
         head, answers = "f" * 40, {}
         tool = installer.FirstWalkInstall(
@@ -2186,6 +2283,16 @@ class SignerTest(unittest.TestCase):
         self.assertRaisesRegex(RuntimeError, "expired unused.*discard", self.establish)
         self.assertEqual(len(self.sent), 1)
 
+    def test_an_unreadable_validator_list_can_be_retried_but_a_missing_validator_stops(self):
+        self.assertRaises(state.OutcomeUnknown, self.establish, "refused")
+        with patch.object(self.cluster, "exec", side_effect=RuntimeError("internal command output")), \
+                self.assertRaises(RuntimeError) as failure:
+            self.establish()
+        self.assertEqual(str(failure.exception), "Could not read Account's validator list. Run the same command again.")
+        with patch.object(self.cluster, "exec", return_value='{"validators": []}'):
+            self.assertRaisesRegex(RuntimeError, "lost its validators.*discard", self.establish)
+        self.assertEqual(len(self.sent), 1)
+
     def test_a_restarted_validator_stops_before_delivery(self):
         self.assertRaises(state.OutcomeUnknown, self.establish, "refused")
         self.cluster.pod_uids[layout.GAME_SESSION] = A
@@ -2397,6 +2504,17 @@ class CreatorTermsTest(unittest.TestCase):
             creator_terms.validate(json.dumps(TERMS).encode(), b" ")
 
 
+    def test_terms_effective_at_preserves_account_microsecond_precision(self):
+        for fraction in ("", ".1", ".123456", ".1234560", ".12345600", ".123456000", ".000000000"):
+            with self.subTest(fraction=fraction):
+                effective_at = f"2020-01-31T00:00:00{fraction}Z"
+                validated = creator_terms.validate(json.dumps({**TERMS, "effectiveAt": effective_at}).encode(), b"x")
+                self.assertEqual(validated["effectiveAt"], effective_at)
+        for fraction in (".1234567", ".12345601", ".123456001", ".000000001", ".1234560000"):
+            with self.subTest(fraction=fraction), self.assertRaisesRegex(RuntimeError, "past UTC"):
+                creator_terms.validate(json.dumps({**TERMS, "effectiveAt": f"2020-01-31T00:00:00{fraction}Z"}).encode(), b"x")
+
+
 class OperatorCallsTest(unittest.TestCase):
     def setUp(self):
         self.journal, self.replies, self.calls = state.Journal(private_temporary(self)), [], []
@@ -2448,11 +2566,31 @@ class OperatorCallsTest(unittest.TestCase):
         self.assertEqual(self.operators.publish(b"receipt"), name)
         self.assertEqual((len(self.calls), len(set(self.sign_ins()))), (4, 1))
 
+    def test_clock_rollback_stops_publication_without_replacing_the_saved_sign_in(self):
+        publish = self.journal.operation("draft-publish")
+        original = self.journal.sign_in("draft-publish", self.now, owners._SAME_SIGN_IN_SECONDS)
+        before = self.journal._path.read_bytes()
+        self.replies = [wire.message((1, 1), (2, publish), (3, "PUBLISHED"), (4, "name"))]
+        self.now -= 1
+        with self.assertRaisesRegex(RuntimeError, "clock"):
+            self.operators.publish(b"receipt")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.journal._path.read_bytes(), before)
+
+        self.now += 1
+        self.operators.journal = state.Journal(self.journal._path.parent)
+        self.assertEqual(self.operators.publish(b"receipt"), "name")
+        self.assertEqual(self.sign_ins(), [original])
+
     def test_a_publication_is_not_repeated_after_its_sign_in_and_later_uses_a_new_one(self):
         publish = self.journal.operation("draft-publish")
+        self.journal.operation("draft-commit")
+        self.journal.sign_in("draft-publish", self.now, owners._SAME_SIGN_IN_SECONDS)
+        before = self.journal._path.read_bytes()
         self.replies = [state.OutcomeUnknown("lost")] * 100
         started = self.now
         self.assertRaises(state.OutcomeUnknown, self.operators.publish, b"receipt")
+        self.assertEqual(self.journal._path.read_bytes(), before)
         self.assertEqual((self.now - started, len(set(self.sign_ins()))), (owners._SAME_SIGN_IN_SECONDS, 1))
         self.replies = [wire.message((1, 1), (2, publish), (3, "PUBLISHED"), (4, "name"))]
         self.operators.publish(b"receipt")
@@ -2781,8 +2919,12 @@ class WalkingProofTest(unittest.TestCase):
         self.assertEqual(sessions[2]["rooms"], [layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
         self.assertEqual((world.together, world.playing, world.brackets), (2, set(), 5))
         self.assertEqual(sum(line.endswith("LOGIN") for line in world.lines), 5)
-        # Where the first player stands: four times itself, after each of the other's three moves, and twice at the end.
-        self.assertEqual(world.lines.count("player: LOOK"), 9)
+        # Each MOVE by the second player, including both browser moves, must be observed before the next one.
+        moves = [i for i, line in enumerate(world.lines) if line.startswith("second-player: MOVE ")]
+        self.assertEqual(len(moves), 5)
+        for index in moves:
+            self.assertEqual(world.lines[index + 1:index + 3], ["second-player: LOOK", "player: LOOK"])
+        self.assertEqual(world.lines.count("player: LOOK"), 11)
         self.assertEqual(world.lines[restarts[0]:][:1], ["player: LOGIN"])
         self.assertEqual(world.lines[:9], [f"player: {line}" for line in (
             "LOGIN", "WORLDS", "REALMS first-walk/school-and-forest", "JOIN first-walk/school-and-forest", "PLAY first-walk/school-and-forest", "LOOK",
@@ -2807,6 +2949,16 @@ class WalkingProofTest(unittest.TestCase):
             self.assertEqual(world.lines.count(f"{person}: MOVE EAST"), 1)
         with self.assertRaisesRegex(RuntimeError, "started in Forest"):
             prove()
+
+    def test_a_browser_command_sets_one_deadline_across_control_frames(self):
+        player = proof.BrowserPlayer(0)
+        with (
+            patch.object(proof, "time", SimpleNamespace(monotonic=lambda: 100)),
+            patch.object(proof, "send_websocket_command_and_expect") as send,
+        ):
+            player.say("LOOK", "OK LOOK", "LOOK", 20)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.kwargs["monotonic_deadline"], 120)
 
     def test_a_browser_signs_in_through_gateway_and_never_shows_its_token(self):
         seen = []

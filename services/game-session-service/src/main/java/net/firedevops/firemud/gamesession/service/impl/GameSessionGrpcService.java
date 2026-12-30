@@ -19,6 +19,7 @@ import net.firedevops.firemud.gamesession.command.text.TextCommandInterpreter;
 import net.firedevops.firemud.gamesession.dto.GameInstanceDto;
 import net.firedevops.firemud.gamesession.dto.StartSessionRequest;
 import net.firedevops.firemud.gamesession.entity.GameInstance;
+import net.firedevops.firemud.gamesession.region.RegionScheduler;
 import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository.AttemptSnapshot;
@@ -97,6 +98,13 @@ public final class GameSessionGrpcService
       value = "EI_EXPOSE_REP2",
       justification = "TickService is injected and not exposed")
   private final TickService tickService;
+
+  private boolean regional;
+
+  @Autowired(required = false)
+  void regionalScheduler(RegionScheduler scheduler) {
+    regional = true;
+  }
 
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
@@ -849,6 +857,20 @@ public final class GameSessionGrpcService
       PauseTicksRequest request, StreamObserver<PauseTicksResponse> responseObserver) {
     try {
       requireGlobalPrivilegedRole();
+      if (regional) {
+        PauseTicksResponse response =
+            PauseTicksResponse.newBuilder()
+                .setSuccess(false)
+                .setError(
+                    GrpcAppErrors.error(
+                        meterRegistry,
+                        "FAILED_PRECONDITION",
+                        "Pause and resume are not supported for regional worlds yet."))
+                .build();
+        responseObserver.onNext(response);
+        responseObserver.onCompleted();
+        return;
+      }
       tickService.pauseTicks(request.getReason());
       PauseTicksResponse response = PauseTicksResponse.newBuilder().setSuccess(true).build();
       responseObserver.onNext(response);
@@ -878,6 +900,20 @@ public final class GameSessionGrpcService
       ResumeTicksRequest request, StreamObserver<ResumeTicksResponse> responseObserver) {
     try {
       requireGlobalPrivilegedRole();
+      if (regional) {
+        ResumeTicksResponse response =
+            ResumeTicksResponse.newBuilder()
+                .setSuccess(false)
+                .setError(
+                    GrpcAppErrors.error(
+                        meterRegistry,
+                        "FAILED_PRECONDITION",
+                        "Pause and resume are not supported for regional worlds yet."))
+                .build();
+        responseObserver.onNext(response);
+        responseObserver.onCompleted();
+        return;
+      }
       tickService.resumeTicks(request.getReason());
       ResumeTicksResponse response = ResumeTicksResponse.newBuilder().setSuccess(true).build();
       responseObserver.onNext(response);

@@ -229,6 +229,8 @@ def keep_open(cluster, keys, attestor, *, out=print, signals=stop_signals, page=
     with signals() as stop:
         def stopped(seconds):
             for port in ports:
+                if stop.is_set():
+                    return True
                 port.keep()
             return stop.wait(seconds)
 
