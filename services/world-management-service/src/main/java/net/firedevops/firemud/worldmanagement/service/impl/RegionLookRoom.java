@@ -81,7 +81,9 @@ public final class RegionLookRoom {
             .deriveAppending(
                 ExecuteListener.onExecuteStart(ctx -> {
                   try {
-                    var statement = ctx.statement().unwrap(PgStatement.class);
+                    var jdbc = ctx.statement();
+                    if (jdbc == null) throw Status.UNAVAILABLE.asRuntimeException();
+                    var statement = jdbc.unwrap(PgStatement.class);
                     var deadline = Context.current().getDeadline();
                     statement.setQueryTimeoutMs(
                         RegionLookEvidence.statementTimeoutMillis(deadline));
