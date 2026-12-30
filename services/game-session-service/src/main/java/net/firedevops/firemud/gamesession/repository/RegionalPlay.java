@@ -216,6 +216,26 @@ public final class RegionalPlay {
     }
   }
 
+  /**
+   * Waits until this server owes no teardown that can finish now. A session with saved or sealed
+   * work is not ready, so it is left to its successor. The caller bounds the wait by interrupting
+   * it.
+   */
+  public void awaitTeardowns() throws InterruptedException {
+    if (!scheduler.requestTeardowns()) return;
+    while (scheduler.isRunning()) {
+      try {
+        // An end that PostgreSQL has not accepted yet still has its own retry.
+        if (endRetries.isEmpty()
+            && commands.drained().stream()
+                .noneMatch(a -> connections.current(a) || connections.superseded(a))) return;
+      } catch (RuntimeException unavailable) {
+        // Unconfirmed. Ask again until the caller's limit, which reports it.
+      }
+      Thread.sleep(100);
+    }
+  }
+
   private void finishEnd(Address address, EndReason reason) {
     scheduler.sessionEnded(address, reason);
     var retry = endRetries.remove(new EndRetry(address, reason));

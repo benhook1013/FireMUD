@@ -211,6 +211,17 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         play.forHandoffDeadline(Clock.systemUTC(), System.currentTimeMillis() + 5000)
             .renewForTransfer(loan, Duration.ofSeconds(3));
         assertThat(redis.admin().pttl(key)).isGreaterThan(20000L);
+        // The transfer needs longer than the scheduler's own 30 seconds. A concurrent scheduler
+        // renewal must not take that time away before the installation commits.
+        play.forHandoffDeadline(Clock.systemUTC(), System.currentTimeMillis() + 5000)
+            .renewForTransfer(loan, Duration.ofSeconds(60));
+        long transferExpiry = redis.admin().pexpiretime(key);
+        assertThat(next.renew()).isTrue();
+        assertThat(next.current()).isTrue();
+        assertThat(redis.admin().pexpiretime(key)).isEqualTo(transferExpiry);
+        redis.admin().pexpire(key, 10000);
+        assertThat(next.renew()).isTrue();
+        assertThat(redis.admin().pttl(key)).isBetween(20000L, 30000L);
         next.retire();
         assertThat(scheduler.forTransfer(source, 7, server)).isEmpty();
         assertThat(scheduler.isActive(loan)).isFalse();
