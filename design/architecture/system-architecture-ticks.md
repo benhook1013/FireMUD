@@ -90,12 +90,12 @@ One region row has three users, and only an owner change may stop intake.
 | Work | Region lock | Runs alongside |
 | --- | --- | --- |
 | Intake and every other producer of due work, on ACTIVE regions only | `FOR KEY SHARE` | Intake, ticks and session changes |
-| Pick, idle, seal, finish, retry and stall, plus opening, transferring or ending a session and breaking a path | `FOR NO KEY UPDATE` | Intake |
+| Pick, idle, seal, finish, retry and stall, plus opening, transferring or ending a session, breaking a path, and entering `CLOSING` | `FOR NO KEY UPDATE` | Intake |
 | Installing an owner, asking its holders about waiting commands and activating it | `FOR UPDATE` | Nothing |
 
 Intake must not take `FOR SHARE`. With steady typing some intake always holds the region, so every pick would skip it and its clock would stop.
 
-PostgreSQL lets new intake join while an owner change waits, so that wait could last as long as people type. An installation by a new owner therefore first commits the region as CLOSING under its recorded owner. Intake then answers from an unlocked read, and the owner change waits only for intake already under way. The change itself records the new owner and moves the region to SETTLING, and only that owner's activation makes it ACTIVE. Repeating an installation that already committed changes nothing.
+PostgreSQL lets new intake join while an owner change waits, so that wait could last as long as people type. An installation by a new owner therefore first commits the region as CLOSING under its recorded owner. Intake then answers from an unlocked read, and the owner change waits only for intake already under way. The change itself records the new owner and moves the region to SETTLING, and only that owner's activation makes it ACTIVE. Repeating an installation that already committed changes nothing. In the existing implementation, entering `CLOSING` belongs to the update row above, and subsequent owner installation belongs to the separate installation row. Intake rechecks the recorded state and owner after acquiring its existing lock. This is a serialization requirement, not a fairness or time-to-close guarantee. The accepted [ADR 0052](./decisions/adr-0052-redis-liveness-lease-with-durable-executor-fence.md) governs the existing contract; [ADR 0191](./decisions/adr-0191-regional-command-execution.md) remains proposed.
 
 The prior owner can finish its sealed batch in a CLOSING region but can never activate it again, however late its request arrives. If the installer stops between the two steps, the next installation starts from the prior owner. Should that owner still hold a lease, it withdraws at its next discovery scan, so the region never stays closed.
 
