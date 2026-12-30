@@ -132,8 +132,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     if (player == null) return false;
     return connection.output.follow(() -> {
       synchronized (socket) {
-        if (!connection.isCurrent() || connection.player != player || !player.served())
-          return false;
+        if (!connection.isCurrent() || connection.player != player) return false;
+        if (!player.served()) return connection.cancelledByAdmissionEnd(player);
         try {
           socket.sendMessage(new TextMessage(text));
           return true;
@@ -152,13 +152,13 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       Supplier<BooleanSupplier> prepare) {
     if (connection.player != player || !connection.isCurrent() || !player.served()) return false;
     return connection.output.offer(() -> {
-      if (connection.player != player || !connection.isCurrent() || !player.served()) return false;
+      if (connection.player != player || !connection.isCurrent()) return false;
+      if (!player.served()) return connection.cancelledByAdmissionEnd(player);
       var write = prepare.get();
       synchronized (socket) {
-        return connection.player == player
-            && connection.isCurrent()
-            && player.served()
-            && write.getAsBoolean();
+        if (connection.player != player || !connection.isCurrent()) return false;
+        if (!player.served()) return connection.cancelledByAdmissionEnd(player);
+        return write.getAsBoolean();
       }
     });
   }
@@ -740,6 +740,14 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     String walkingPace() {
       var currentPlayer = player;
       return currentPlayer == null ? "" : ". " + currentPlayer.pace();
+    }
+
+    // The writer discards obsolete output. Only this registration's callback can supply the
+    // reason and close the admission. An ordinary lookup miss still fails the write.
+    private boolean cancelledByAdmissionEnd(RegionPlayerCommands expected) {
+      synchronized (registration) {
+        return player == expected && served != null && served.endingByCallback();
+      }
     }
 
     private void closeEndedAdmission(

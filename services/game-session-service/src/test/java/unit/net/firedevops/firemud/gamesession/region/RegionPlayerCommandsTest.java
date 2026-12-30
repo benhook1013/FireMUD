@@ -513,6 +513,50 @@ class RegionPlayerCommandsTest {
   }
 
   @Test
+  void aNumberedRefusalWaitsForTheEarlierNoticeToReserveOutput() throws Exception {
+    var player =
+        open(
+            FIRST_SOCKET,
+            inputs -> {
+              if (inputs.getFirst().command().getSessionSequence() != 2) return save(inputs);
+              saved.addAll(inputs);
+              return List.of(
+                  Optional.of(
+                      new Reply(
+                          Admission.EARLIER_STEP_FAILED,
+                          Optional.empty(),
+                          "EARLIER_STEP_FAILED",
+                          1)));
+            });
+    player.receive(step("north"), replies::add);
+    var north = take();
+    player.receive(step("east"), replies::add);
+    assertThat(take().command().getPathNumber()).isOne();
+    // The third save can only start once the second admission has settled.
+    player.receive(step("south"), replies::add);
+    var south = take();
+    var later = notice(applied(south, 103));
+    assertThat(connections.deliver(later)).isFalse();
+    assertThat(replies).isEmpty();
+    var failed =
+        notice(
+            new Result(
+                Optional.of(FIRST_SOCKET),
+                north.command().getCommandId(),
+                State.REFUSED,
+                Optional.of(1L),
+                "blocked",
+                Optional.empty(),
+                Optional.empty()));
+    assertThat(connections.deliver(failed)).isTrue();
+    assertThat(connections.deliver(failed)).isTrue();
+    assertThat(connections.deliver(later)).isTrue();
+    assertThat(replies)
+        .extracting(answer -> answer.commandResult().errorCode())
+        .containsExactly("MOVE_NOT_APPLIED", "EARLIER_STEP_FAILED", null);
+  }
+
+  @Test
   void aFailedWriteRetriesOnlyTheUnansweredResult() throws Exception {
     var commands = open(FIRST_SOCKET, this::save);
     var available = new AtomicBoolean(false);

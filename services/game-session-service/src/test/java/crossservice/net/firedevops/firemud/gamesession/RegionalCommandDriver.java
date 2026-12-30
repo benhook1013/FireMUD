@@ -85,17 +85,16 @@ final class RegionalCommandDriver implements CommandDriver {
 
     private void startNext() {
       Runnable reply = pending.getFirst();
-      Thread.startVirtualThread(
-          () -> {
-            try {
-              reply.run();
-            } finally {
-              synchronized (this) {
-                pending.removeFirst();
-                if (!pending.isEmpty()) startNext();
-              }
-            }
-          });
+      Thread.startVirtualThread(() -> {
+        try {
+          reply.run();
+        } finally {
+          synchronized (this) {
+            pending.removeFirst();
+            if (!pending.isEmpty()) startNext();
+          }
+        }
+      });
     }
   }
 
@@ -324,8 +323,9 @@ final class RegionalCommandDriver implements CommandDriver {
     // The writer must drain even after the load generator stops waiting at cutoff.
     RegionPlayerCommands.QueuedAnswer writer =
         prepare -> {
-          replyWriters.get(player).enqueue(
-              () -> {
+          replyWriters
+              .get(player)
+              .enqueue(() -> {
                 try {
                   var reply = prepare.get().atWrite();
                   boolean success = reply.commandResult().accepted();

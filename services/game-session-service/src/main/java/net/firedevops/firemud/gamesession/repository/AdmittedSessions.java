@@ -486,6 +486,12 @@ public final class AdmittedSessions implements AutoCloseable {
       return new Served(binding, until.isBefore(continuityEnds) ? until : continuityEnds);
     }
 
+    /** This registration has committed to its end callback, even before the callback runs. */
+    public boolean endingByCallback() {
+      var reason = over.get();
+      return reason != null && reason != EndReason.NOT_SERVED;
+    }
+
     /** The player left; whoever closes the session also ends its durable admission. */
     public void close() {
       over.compareAndSet(null, EndReason.NOT_SERVED);

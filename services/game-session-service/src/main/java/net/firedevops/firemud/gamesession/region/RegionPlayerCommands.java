@@ -4,6 +4,7 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Deadline;
 import java.math.BigDecimal;
 import java.util.ArrayDeque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -109,6 +110,8 @@ public final class RegionPlayerCommands {
   private final ArrayDeque<Step> unsaved = new ArrayDeque<>();
   // The only command IDs eligible for a reply. Remove on acknowledged write, never on timeout.
   private final LinkedHashMap<String, Step> unanswered = new LinkedHashMap<>();
+  // Only numbered, unanswered steps can have a definite refusal without a notice.
+  private final Map<String, String> refusals = new HashMap<>();
   private boolean checkingWait;
   private final Set<Read> reads = new HashSet<>();
   private final Object inputLock = new Object();
@@ -166,6 +169,7 @@ public final class RegionPlayerCommands {
     synchronized (inputLock) {
       unsaved.clear();
       unanswered.clear();
+      refusals.clear();
       for (var read : reads) {
         if (read.running != null) read.running.interrupt();
       }
@@ -382,7 +386,6 @@ public final class RegionPlayerCommands {
   }
 
   private void settled(List<Step> group, List<Reply> replies) {
-    // A definite refusal can remove an unanswered move just like a terminal notice.
     synchronized (delivery) {
       synchronized (inputLock) {
         if (stopped) return;
@@ -393,16 +396,40 @@ public final class RegionPlayerCommands {
           path = CommandTransitions.resumedPath(path, reply.brokenPath());
           // Stored commands answer exclusively via the transactional notice, even when a retry
           // returned a terminal record. A definite pre-admission refusal has no notice.
+          String id = step.command().getCommandId();
           if (reply.stored().isEmpty()
               && reply.decision() != Admission.ACCEPT
-              && unanswered.remove(step.command().getCommandId()) != null) {
-            immediate(step.reply(), refusal(reply.reason()));
+              && unanswered.containsKey(id)) {
+            refusals.put(id, reply.reason());
           }
         }
         changed(group.getFirst().command().getSessionSequence());
       }
+      workers.execute(this::nextGroup);
+      drainRefusals();
     }
-    workers.execute(this::nextGroup);
+  }
+
+  /** Under delivery, reserve output in typing order, without holding the input lock. */
+  private void drainRefusals() {
+    while (true) {
+      Step step;
+      String reason;
+      synchronized (inputLock) {
+        var first = unanswered.firstEntry();
+        if (first == null) return;
+        reason = refusals.get(first.getKey());
+        if (reason == null) return;
+        step = first.getValue();
+      }
+      if (!served() || !step.reply().write(refusal(reason))) return;
+      synchronized (inputLock) {
+        String id = step.command().getCommandId();
+        refusals.remove(id);
+        unanswered.remove(id);
+        changed(step.command().getSessionSequence());
+      }
+    }
   }
 
   private void changed(long firstSequence) {
@@ -459,6 +486,7 @@ public final class RegionPlayerCommands {
         unanswered.remove(id);
         changed(step.command().getSessionSequence());
       }
+      drainRefusals();
       return true;
     }
   }
