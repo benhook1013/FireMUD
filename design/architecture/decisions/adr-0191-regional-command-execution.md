@@ -6,7 +6,7 @@ Proposed - Pending Human Review
 
 ## Implementation Status
 
-World stores regional move answers. The player path still uses its existing executor. The [regional cutover](../system-architecture-ticks.md#proposed-regional-command-contract) remains proposed and requires separate review and proof before activation. Current implementation and proof status are tracked in [Game Session Runtime and Tick Coordination](../../project-management/implementation-tracking/game-session-runtime-and-tick-coordination.md#current-status) and [World Runtime and Movement](../../project-management/implementation-tracking/world-runtime-and-movement.md#current-status).
+World stores regional move answers. Game Session's regional scheduler and player path are implemented behind the private `playable-dev` [first-walk settings](../microservices/game-session-service/api-contracts.md), which are off by default. While they are off, players keep the existing executor. The [regional cutover](../system-architecture-ticks.md#proposed-regional-command-contract) remains proposed: switching these settings on requires separate human review and proof first. Current implementation and proof status are tracked in [Game Session Runtime and Tick Coordination](../../project-management/implementation-tracking/game-session-runtime-and-tick-coordination.md#current-status) and [World Runtime and Movement](../../project-management/implementation-tracking/world-runtime-and-movement.md#current-status).
 
 ## Canonical Design
 
