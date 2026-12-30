@@ -81,6 +81,8 @@ All proto files use `syntax = "proto3"` and set `java_package` and `java_multipl
 
 Every gRPC service registers the `LoggingInterceptor`, `MetricsInterceptor`, and `TracingInterceptor` from the [Shared Libraries](./system-architecture-shared-libraries.md). These interceptors add trace identifiers to logs, record request metrics, and create OpenTelemetry spans so observability is consistent across services.
 
+The private Entity character creation and Account tenant-operation entitlement listeners use `PrivateMethodAccess` in `common-security`. Before starting, each listener binds its complete set of service definitions against a fixed table of canonical workload identities and exact full RPC names. Every registered method needs a caller and every grant needs a registered method. The interceptor derives the caller from the TLS leaf certificate and checks the table before decoding the request. The handler requires the resulting authorization for that listener and method. A missing or ambiguous identity yields `UNAUTHENTICATED` if the transport allows the call to reach the interceptor. A disallowed caller or method yields `PERMISSION_DENIED`. Both return a generic structured error under [ADR 0092](./decisions/adr-0092-grpc-status-and-typed-domain-outcome-boundary.md). [ADR 0024](./decisions/adr-0024-trusted-gameplay-workload-delegation.md) owns the workload identity rules.
+
 ## Schema Evolution Rules
 
 These rules apply throughout a declared compatibility window. A window exists when external consumers upgrade independently, old and new binaries overlap, binary rollback is supported, or retained messages/data require an older reader:

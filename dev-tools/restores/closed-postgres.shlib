@@ -1,0 +1,299 @@
+# shellcheck shell=bash
+# Account proves some waits on its own running clock and ties them to one run of its database server.
+# It may be out of sight, without one open connection, and come back later. So its database is only
+# restored while the server takes no network connection, and the server restarts before it does.
+#
+# This needs the Compose PostgreSQL. On any other server the caller must refuse Account's data.
+
+# shellcheck disable=SC2034 # Callers use it too.
+COMPOSE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+COMPOSE_FILES=(-f "$COMPOSE_ROOT/docker/docker-compose.yml" -f "$COMPOSE_ROOT/docker/docker-compose.override.yml")
+
+restores_compose_postgres() {
+  case "${FIREMUD_POSTGRES_HOST:-localhost}" in
+    localhost | 127.0.0.1 | ::1 | postgres) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Usage: refuse_account_data <file with the names or statements of the dump>
+refuse_account_data() {
+  local scan=0
+  grep -q -- "account_service" "$1" 2>/dev/null || scan=$?
+  # Only a completed scan with no match permits the remote restore.
+  if (( scan == 1 )); then return 0; fi
+  echo "This dump may hold Account's data, or its ownership is ambiguous. Account data requires the closed local Compose PostgreSQL restore procedure. Confirm trusted backup ownership with the recovery owner; nothing was changed." >&2
+  return 1
+}
+
+# Fail closed with a fixed diagnostic; never print connection strings or raw
+# client/inspection errors. An interrupted operation is not permission to reopen.
+compose_target_refusal() {
+  local database="${FIREMUD_POSTGRES_DB:-}"
+  [[ "$database" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ ]] || database="unspecified-or-invalid"
+  if [[ "${COMPOSE_OPERATION_MUTATED:-0}" == 0 ]]; then
+    echo "Selected database $database: $1; nothing was changed. See dev-tools/restores/README.md for operator recovery." >&2
+  else
+    echo "Selected database $database: $1; operation stopped. See dev-tools/restores/README.md before resuming clients." >&2
+  fi
+  return 1
+}
+
+require_explicit_compose_target() {
+  local port="${FIREMUD_POSTGRES_PORT:-}" selector
+  if [[ "${FIREMUD_POSTGRES_HOST:-}" != 127.0.0.1 ]] \
+    || [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )) \
+    || [[ ! "${FIREMUD_POSTGRES_DB:-}" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ ]] \
+    || [[ ! "${FIREMUD_POSTGRES_USER:-}" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ ]] \
+    || [[ ! "${COMPOSE_PROJECT_NAME:-}" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+    compose_target_refusal "require explicit local IPv4 endpoint, port, database, user and Compose project"
+    return 1
+  fi
+  # A separately selected libpq route or Docker host makes the caller's
+  # intended destination ambiguous. Do not silently override it.
+  for selector in PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER PGSERVICE PGSERVICEFILE PGOPTIONS PGTARGETSESSIONATTRS PGLOADBALANCEHOSTS DOCKER_HOST; do
+    if [[ -n "${!selector:-}" ]]; then
+      compose_target_refusal "ambiguous connection settings ($selector)"
+      return 1
+    fi
+  done
+  if [[ -n "${PGPASSWORD:-}" && -n "${FIREMUD_POSTGRES_PASSWORD:-}" && "$PGPASSWORD" != "$FIREMUD_POSTGRES_PASSWORD" ]]; then
+    compose_target_refusal "conflicting connection authentication settings"
+    return 1
+  fi
+}
+
+# These helpers operate on the explicit project/context and exact existing
+# container. They never start or adopt a different PostgreSQL container.
+compose_project() {
+  docker --context "$COMPOSE_TARGET_CONTEXT" compose "${COMPOSE_FILES[@]}" -p "$COMPOSE_PROJECT_NAME" "$@"
+}
+
+resolve_compose_container() {
+  local container details ports line ipv4=0
+  container="$(compose_project ps -q postgres 2>/dev/null)" || return 1
+  [[ "$container" =~ ^[a-f0-9]{64}$ ]] || return 1
+  details="$(docker --context "$COMPOSE_TARGET_CONTEXT" inspect --type container \
+    --format '{{.Id}}|{{.State.Running}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}' "$container" 2>/dev/null)" || return 1
+  [[ "$details" == "$container|true|$COMPOSE_PROJECT_NAME|postgres" ]] || return 1
+  ports="$(docker --context "$COMPOSE_TARGET_CONTEXT" port "$container" 5432/tcp 2>/dev/null)" || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      "127.0.0.1:$FIREMUD_POSTGRES_PORT" | "0.0.0.0:$FIREMUD_POSTGRES_PORT") ipv4=$((ipv4 + 1)) ;;
+      "[::]:$FIREMUD_POSTGRES_PORT") ;;
+      *) return 1 ;;
+    esac
+  done <<<"$ports"
+  [[ "$ipv4" -eq 1 ]] || return 1
+  printf '%s' "$container"
+}
+
+verify_compose_container() {
+  local endpoint container
+  endpoint="$(docker context inspect "$COMPOSE_TARGET_CONTEXT" --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" || return 1
+  [[ "$endpoint" == "$COMPOSE_TARGET_ENDPOINT" ]] || return 1
+  container="$(resolve_compose_container)" || return 1
+  [[ "$container" == "$COMPOSE_TARGET_CONTAINER" ]]
+}
+
+# All database clients, including the maintenance database, use the selected
+# user and exact existing container's local socket, not a mutable service alias.
+compose_postgres_database() {
+  local database="$1" client="$2"
+  shift 2
+  # shellcheck disable=SC2016 # The container's shell selects the explicit socket.
+  docker --context "$COMPOSE_TARGET_CONTEXT" exec -i "$COMPOSE_TARGET_CONTAINER" \
+    sh -ec 'unset PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER PGSERVICE PGSERVICEFILE PGOPTIONS PGTARGETSESSIONATTRS PGLOADBALANCEHOSTS; client=$1; user=$2; database=$3; shift 3; exec "$client" -w -h /var/run/postgresql -p 5432 -U "$user" -d "$database" "$@"' sh "$client" "$FIREMUD_POSTGRES_USER" "$database" "$@"
+}
+
+# Compare server and database identity plus the current postmaster run over
+# both the published endpoint and pinned socket before closing the listener.
+COMPOSE_IDENTITY_SQL="SELECT control.system_identifier::text, db.oid::text, pg_catalog.current_database(), current_user, extract(epoch from pg_catalog.pg_postmaster_start_time())::text FROM pg_catalog.pg_control_system() AS control CROSS JOIN pg_catalog.pg_database AS db WHERE db.datname = pg_catalog.current_database() AND NOT pg_catalog.pg_is_in_recovery()"
+
+socket_postgres_identity() {
+  compose_postgres_database "$FIREMUD_POSTGRES_DB" psql -XAtq -F '|' -v ON_ERROR_STOP=1 -c "$COMPOSE_IDENTITY_SQL" </dev/null 2>/dev/null
+}
+
+endpoint_postgres_identity() {
+  local password="${FIREMUD_POSTGRES_PASSWORD:-${PGPASSWORD:-}}"
+  PGPASSWORD="$password" PGCONNECT_TIMEOUT=5 psql -XAtqw -h "$FIREMUD_POSTGRES_HOST" -p "$FIREMUD_POSTGRES_PORT" \
+    -U "$FIREMUD_POSTGRES_USER" -d "$FIREMUD_POSTGRES_DB" -F '|' -v ON_ERROR_STOP=1 -c "$COMPOSE_IDENTITY_SQL" </dev/null 2>/dev/null
+}
+
+valid_postgres_identity() {
+  local identity="$1" stable="${1%|*}" started="${1##*|}" systemid oid
+  systemid="${stable%%|*}"
+  oid="${stable#*|}"
+  oid="${oid%%|*}"
+  [[ "$systemid" =~ ^[0-9]+$ && "$oid" =~ ^[0-9]+$ && "$started" =~ ^[0-9]+([.][0-9]+)?$ \
+    && "$stable" == "$systemid|$oid|$FIREMUD_POSTGRES_DB|$FIREMUD_POSTGRES_USER" ]]
+}
+
+verify_open_compose_postgres() {
+  local phase="$1" socket endpoint
+  if ! verify_compose_container; then
+    compose_target_refusal "Compose container or published endpoint changed"
+    return 1
+  fi
+  if ! socket="$(socket_postgres_identity)" || ! endpoint="$(endpoint_postgres_identity)" \
+    || ! valid_postgres_identity "$socket" || [[ "$socket" != "$endpoint" ]]; then
+    compose_target_refusal "endpoint and socket identity unavailable or unequal"
+    return 1
+  fi
+  if [[ -n "${COMPOSE_STABLE_ID:-}" && "${socket%|*}" != "$COMPOSE_STABLE_ID" ]] \
+    || [[ "$phase" == same && -n "${COMPOSE_LIVE_ID:-}" && "$socket" != "$COMPOSE_LIVE_ID" ]] \
+    || [[ "$phase" == restarted && "$socket" == "$COMPOSE_LIVE_ID" ]]; then
+    compose_target_refusal "server or database identity changed unexpectedly"
+    return 1
+  fi
+  COMPOSE_STABLE_ID="${socket%|*}"
+  COMPOSE_LIVE_ID="$socket"
+}
+
+verify_closed_compose_postgres() {
+  local phase="$1" socket addresses
+  if ! verify_compose_container || ! socket="$(socket_postgres_identity)" \
+    || ! valid_postgres_identity "$socket" || [[ "${socket%|*}" != "$COMPOSE_STABLE_ID" ]] \
+    || [[ "$phase" == same && "$socket" != "$COMPOSE_LIVE_ID" ]] \
+    || [[ "$phase" == restarted && "$socket" == "$COMPOSE_LIVE_ID" ]]; then
+    compose_target_refusal "closed server identity unavailable or changed"
+    return 1
+  fi
+  addresses="$(compose_postgres psql -XAtqc "SELECT 'closed' WHERE pg_catalog.current_setting('listen_addresses') = ''" </dev/null 2>/dev/null)" || {
+    compose_target_refusal "closed listener status unreadable"
+    return 1
+  }
+  if [[ "$addresses" != "closed" ]]; then
+    echo "PostgreSQL still takes network connections, so nothing was restored" >&2
+    return 1
+  fi
+  COMPOSE_LIVE_ID="$socket"
+}
+
+qualify_compose_postgres_target() {
+  require_explicit_compose_target || return
+  COMPOSE_OPERATION_MUTATED=0
+  COMPOSE_STABLE_ID=""
+  COMPOSE_LIVE_ID=""
+  if ! COMPOSE_TARGET_CONTEXT="$(docker context show 2>/dev/null)" \
+    || [[ ! "$COMPOSE_TARGET_CONTEXT" =~ ^[A-Za-z0-9_.-]+$ ]] \
+    || ! COMPOSE_TARGET_ENDPOINT="$(docker context inspect "$COMPOSE_TARGET_CONTEXT" --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" \
+    || [[ ! "$COMPOSE_TARGET_ENDPOINT" =~ ^unix:///[^[:cntrl:]]+$ ]] \
+    || ! COMPOSE_TARGET_CONTAINER="$(resolve_compose_container)" \
+    || ! docker --context "$COMPOSE_TARGET_CONTEXT" exec -i "$COMPOSE_TARGET_CONTAINER" \
+      sh -ec 'test "$POSTGRES_USER" = "$1"' sh "$FIREMUD_POSTGRES_USER" </dev/null >/dev/null 2>&1; then
+    compose_target_refusal "existing local Compose container, role or published endpoint not verified"
+    return 1
+  fi
+  verify_open_compose_postgres initial || return
+  refuse_listener_override
+}
+
+# Closing overwrites a listen_addresses override in postgresql.auto.conf, and
+# reopening removes it. Its earlier value would be lost, so refuse one up front.
+refuse_listener_override() {
+  local overrides
+  overrides="$(compose_postgres psql -XAtq -v ON_ERROR_STOP=1 -c "SELECT pg_catalog.count(*) FROM pg_catalog.pg_file_settings WHERE name = 'listen_addresses' AND sourcefile LIKE '%/postgresql.auto.conf'" </dev/null 2>/dev/null)" || overrides=""
+  if [[ "$overrides" != 0 ]]; then
+    compose_target_refusal "listen_addresses is set through ALTER SYSTEM or could not be checked"
+    return 1
+  fi
+}
+
+# Server-wide readiness and listen_addresses changes must not target a restore
+# database that may be unavailable.
+compose_postgres() {
+  compose_postgres_database postgres "$@"
+}
+
+validate_compose_postgres_database() {
+  # libpq interprets these forms as connection parameters, not a database name.
+  # Never allow a restore or reset selector to redirect the client off the local server.
+  case "$1" in
+    *=* | postgres://* | postgresql://*)
+      echo "FIREMUD_POSTGRES_DB must be a database name, not a connection string; nothing was changed" >&2
+      return 1 ;;
+  esac
+}
+
+restore_closed_compose_postgres() {
+  local database="${FIREMUD_POSTGRES_DB:-}"
+  validate_compose_postgres_database "$database" || return
+  require_explicit_compose_target || return
+  with_closed_compose_postgres compose_postgres_database "$database" "$@"
+}
+
+# One host-wide lock, independent of the selected database, Compose project or
+# checkout. Keep the directory (and therefore its inode) across invocations.
+# Hold the descriptor through the caller's complete local operation, including
+# schema repair and service recovery for resets.
+with_compose_postgres_lock() (
+  local lock_dir=/tmp/firemud-compose-postgres-restore.lock lock_fd
+  if ! command -v flock >/dev/null 2>&1 \
+    || ! (umask 022 && mkdir -p "$lock_dir") \
+    || [[ -L "$lock_dir" ]] \
+    || ! exec {lock_fd}<"$lock_dir" \
+    || ! flock -x "$lock_fd"; then
+    echo "Could not acquire the local Compose PostgreSQL restore lock; nothing was changed" >&2
+    return 1
+  fi
+  "$@"
+)
+
+with_closed_compose_postgres() {
+  with_compose_postgres_lock _with_qualified_closed_compose_postgres "$@"
+}
+
+_with_qualified_closed_compose_postgres() {
+  qualify_compose_postgres_target || return
+  _with_closed_compose_postgres_locked "$@"
+}
+
+# Internal closure sequence; callers must already hold the host-wide lock.
+# Do not acquire it again inside a reset.
+_with_closed_compose_postgres_locked() {
+  close_compose_postgres </dev/null || return
+  verify_closed_compose_postgres same || return
+  "$@" || {
+    local status=$?
+    echo "Load failed. PostgreSQL remains closed to the network. Keep clients stopped and see dev-tools/restores/README.md for interrupted recovery." >&2
+    return "$status"
+  }
+  open_compose_postgres </dev/null
+}
+
+wait_for_compose_postgres() {
+  local attempt
+  for ((attempt = 0; attempt < 60; attempt++)); do
+    if compose_postgres psql -XAtqc "SELECT 1" </dev/null >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "PostgreSQL did not become ready" >&2
+  return 1
+}
+
+# Close and restart only the already-proved container. An interrupted or
+# unreadable target cannot be automatically readopted or reopened on another run.
+close_compose_postgres() {
+  verify_open_compose_postgres same || return
+  COMPOSE_OPERATION_MUTATED=1
+  compose_postgres psql -Xqc "ALTER SYSTEM SET listen_addresses = ''" -v ON_ERROR_STOP=1 </dev/null || return
+  docker --context "$COMPOSE_TARGET_CONTEXT" restart "$COMPOSE_TARGET_CONTAINER" >/dev/null || return
+  wait_for_compose_postgres || return
+  verify_closed_compose_postgres restarted
+}
+
+# Reopen only after the exact closed target still matches the original identity.
+open_compose_postgres() {
+  if verify_closed_compose_postgres same \
+    && compose_postgres psql -Xqc "ALTER SYSTEM RESET listen_addresses" -v ON_ERROR_STOP=1 </dev/null \
+    && docker --context "$COMPOSE_TARGET_CONTEXT" restart "$COMPOSE_TARGET_CONTAINER" >/dev/null \
+    && wait_for_compose_postgres \
+    && verify_open_compose_postgres restarted; then
+    return 0
+  fi
+  echo "Could not confirm PostgreSQL reopened. See dev-tools/restores/README.md for operator recovery." >&2
+  return 1
+}

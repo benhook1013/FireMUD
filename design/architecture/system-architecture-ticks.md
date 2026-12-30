@@ -25,6 +25,8 @@ This file provides a **condensed overview and anchor headings** so other docs ca
 
 ## Implementation Notes
 
+Under the accepted December amendments, the regional direction keeps waiting commands, sealed batches and committed ticks in PostgreSQL. The Redis staging, staging-specific entity locks, tick metadata and cleanup rules below apply only to the legacy executor that stages in Redis. Operation-specific actor locks, including the [DROP/PICKUP actor lock and MOVE barrier contract](./system-architecture-transactions.md#droppickup-targeting-and-actor-fence-critical-section), remain required. The regional owner still needs the Redis lease and the durable executor fence. The detailed [regional command path](#proposed-regional-command-contract) remains proposed; this direction does not establish cutover approval.
+
 The target-state tick architecture in this document is intentionally broader than the current live runtime boundary.
 
 Current live substrate to keep in mind while reading:
@@ -39,6 +41,159 @@ Current live substrate to keep in mind while reading:
 - Deterministic command-plan ordering, `planOrdinal`, and command-root allocation are accepted under [ADR 0183](./decisions/adr-0183-deterministic-effect-id-allocation-and-replay-binding.md). The current `tickBatchId`/`effectKey` derivation does not implement that allocation behavior.
 
 ---
+
+## Proposed regional command contract
+
+The [26 December decision inventory](../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) records approval of the named amendments to ADRs 0009, 0052, 0058, 0065 and 0071 (PostgreSQL-only regional command and tick storage), and ADR 0056 (Game Session dispatches MOVE to World and owns the deadline while Game Logic plans). The existing player path remains in use until a qualified cutover. Accepted fairness, identity, authority and recovery constraints still apply.
+
+[ADR 0191](./decisions/adr-0191-regional-command-execution.md) is **Proposed - Pending Human Review**. All detailed regional designs in this section and its following subsections through LOOK and contract checks, including their lock, ordering, session, recovery, retention, manual resend and cutover rules, are proposed implementation contracts for review rather than additional accepted decisions. A proposal, schema, receiving RPC or test does not authorize activation.
+
+The acknowledgement in the proposed regional-only flow concerns durable storage of the saved command, not acknowledgement of an allocated work-bearing root `EffectId`. The proposed allocation at seal therefore differs from the existing accepted [work-bearing target acknowledgement boundary](./system-architecture-tick-execution-flows.md). This distinction requires explicit human review under pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md); it does not amend the accepted rule or authorize activation.
+
+| Owner | Contract |
+| --- | --- |
+| Game Session | [Forwarding, region ownership, picked commands and LOOK evidence](../../protos/game-session/v1/region_command.proto). |
+| Game Logic | [Planning and LOOK composition](../../protos/game-logic/v1/region_planning.proto). |
+| World | [Route facts, sealed moves, answers, settlement and room reads](../../protos/world-management/v1/region_moves.proto). [Region owner and retained answer sets](../../services/world-management-service/src/main/resources/db/migration/V1081__region_move_answers.sql). |
+| Entity | [Room entity and ground reads](../../protos/entity-management/v1/region_look.proto). |
+
+World V1081 installs the regional answer table through Flyway and registers it in the runtime catalog. World retains the V1078 movement receipts, their uniqueness and recovery readers. The Game Session storage and scheduler follow separately.
+
+[Shared examples](../../services/common-platform-core/src/testFixtures/java/net/firedevops/firemud/common/command/RegionCommandExamples.java) exercise the same inputs and outcomes for each owner. The predicates below describe permitted transitions on validated, scoped inputs. Each service must authenticate its caller, enforce the exact method allowlist, validate the complete player and domain context, and apply the transitions atomically under its own locks.
+
+Until cutover, only tests wire the new private listeners. The proposed cutover would replace the old LOOK and MOVE executors together under the existing playable-dev first-walk setting, without adding a runtime switch. This is not a grant of cutover or public activation authority.
+
+### Saving a group
+
+Game Session owns admission, the durable queue, scheduling, dispatch, retry and the whole tick deadline. The connection holder assigns a canonical UUIDv7, a sequence within the connection generation and the current path number when the player types a command. Send one group of consecutive sequences at a time per generation, in typed order. A skipped lock or lost reply keeps the group in place. Resolve each outcome by ID or retry the group with the same IDs and sequences before sending the next group. Only committed decisions count as settled.
+
+[Admission](../../services/common-platform-core/src/main/java/net/firedevops/firemud/common/command/CommandIntake.java) runs in a short transaction. Use short lock deadlines and release connections before remote calls.
+
+1. Lock regions `FOR KEY SHARE` in ID order, skipping a region whose owner is changing. This lets ticks and other intake run alongside, as set out under [region locks](#region-locks). Then lock sessions and actors for update, each in ID order. Check the installed region epoch, opaque fence and owner count, then the served session, open binding generation and front-end generation, then the next positive sequence. A wrong owner or stale binding changes nothing. On a definite wrong-owner answer refresh the route and resend the original IDs. Ahead of the next sequence is a GAP. At or below the last settled sequence is REPEATED. Neither settles a sequence, takes a place or breaks a path.
+2. Take `FOR SHARE` on the single durable ID cutoff after the other locks and hold it through commit. `FOR KEY SHARE` would let the cutoff advance. Fail closed on a missing cutoff. Check UUIDv7 time against the cutoff and fresh database time, including on retries. Never execute an expired ID or one beyond the future allowance. Look up tenant, game instance and ID in both working rows and history in the same snapshot as the locked sequence. Require the same subject, actor and 32-byte SHA-256 fingerprint of the versioned normalized request. Return a match without charging a place. Never reveal a mismatch's status.
+3. For a new ID, refuse place-dependent commands at or below the actor's broken path as an earlier step failure. Check capacity and reserve one place under the same locks. A matching non-null group key lets the new command reuse the place of that actor's WAITING player command. On acceptance, release the old place, record NOT_APPLIED with reason REPLACED and save the replacement in one transaction. Group replacement never displaces sealed work. Allocate the next persistent actor order under the actor lock. Set the first eligible tick no earlier than the next tick this transaction read. A tick may close before the command commits, so this is a lower bound. The next open tick picks the command up. Store the nullable realm for planning and the original connection server, session and generations for output. Acknowledge only after commit.
+4. Settle the next sequence for an acceptance, a matching existing record or a definite refusal (refused ID, no place or earlier step failed). A definite refusal of place-dependent input breaks its own path in this transaction. Never settle a gap or a repeated sequence.
+
+REPEATED and an authorized status lookup both return a matching stored record, even for an expired ID. Both are read-only. For an otherwise valid request with no working or history row, only a replay under the sequence lock can prove refusal.
+
+| Missing ID | REPEATED under the settled sequence lock | Standalone status |
+| --- | --- | --- |
+| Within the admission window | `REFUSED_NEVER_SAVED` | `UNKNOWN` |
+| Past the cutoff | `EXPIRED_UNKNOWN` | `EXPIRED_UNKNOWN` |
+
+A status miss cannot settle the group. `EXPIRED_UNKNOWN` from a replay under the sequence lock does let the holder move on, because that sequence is already settled. The holder reports the outcome as unknown, never sends that command again under a new ID by itself, and continues with the next sequence in the same connection generation. `EXPIRED_UNKNOWN` from a standalone status lookup does not. Never infer that a timed-out step failed. For example, NORTH is refused and EAST on the next path is saved. The group reply is lost. While the IDs are in the window, retrying the same group returns the refusal for NORTH and EAST's original record, so the holder can advance without saving either again.
+
+The [command transitions](../../services/common-platform-core/src/main/java/net/firedevops/firemud/common/command/CommandTransitions.java) fit the [command status lifecycle](decisions/adr-0016-canonical-gameplay-command-status-lifecycle.md). Input before save is volatile. A saved WAITING row survives a pre-staging crash and remains work to recover. WAITING can become IN_BATCH or end as NOT_APPLIED with an explicit reason (canonical ABANDONED) only when the locked record proves it is unclaimed and unapplied and the applicable lifecycle permits cancellation. The same conditional transition competes with sealing, so only one wins. LOST_BEFORE_STAGING with NOT_APPLIED is reserved for proven-lost, unbound ACCEPTED_VOLATILE input under the accepted lifecycle; a surviving saved command is not lost. Durable intake follows its feature-specific replay or post-abandon re-drive contract. IN_BATCH finishes as APPLIED with the new location version, REFUSED with a reason, or NEVER. Release capacity once on a terminal transition. A timeout proves no outcome.
+
+### Region locks
+
+One region row has three users, and only an owner change may stop intake.
+
+| Work | Region lock | Runs alongside |
+| --- | --- | --- |
+| Intake and every other producer of due work, on ACTIVE regions only | `FOR KEY SHARE` | Intake, ticks and session changes |
+| Pick, idle, seal, finish, retry and stall, plus opening, transferring or ending a session, breaking a path, and entering `CLOSING` | `FOR NO KEY UPDATE` | Intake |
+| Installing an owner, asking its holders about waiting commands and activating it | `FOR UPDATE` | Nothing |
+
+Intake must not take `FOR SHARE`. With steady typing some intake always holds the region, so every pick would skip it and its clock would stop.
+
+PostgreSQL lets new intake join while an owner change waits, so that wait could last as long as people type. An installation by a new owner therefore first commits the region as CLOSING under its recorded owner. Intake then answers from an unlocked read, and the owner change waits only for intake already under way. The change itself records the new owner and moves the region to SETTLING, and only that owner's activation makes it ACTIVE. Repeating an installation that already committed changes nothing. In the existing implementation, entering `CLOSING` belongs to the update row above, and subsequent owner installation belongs to the separate installation row. Intake rechecks the recorded state and owner after acquiring its existing lock. This is a serialization requirement, not a fairness or time-to-close guarantee. The accepted [ADR 0052](./decisions/adr-0052-redis-liveness-lease-with-durable-executor-fence.md) governs the existing contract; [ADR 0191](./decisions/adr-0191-regional-command-execution.md) remains proposed.
+
+The prior owner can finish its sealed batch in a CLOSING region but can never activate it again, however late its request arrives. If the installer stops between the two steps, the next installation starts from the prior owner. Should that owner still hold a lease, it withdraws at its next discovery scan, so the region never stays closed.
+
+A transaction waits at most 500 ms for a lock. A shorter wait rolls back and repeats whole groups under load, which costs more than waiting.
+
+The region lock no longer keeps intake away from a tick, so the session and actor locks do. Everyone takes the region first, then sessions, then actors, each in ID order. Seal locks the picked actors, and nothing in it touches a session. Finish and a path break lock the sessions and actors they touch. Each then reads the commands in a later statement, whose fresh view includes whatever intake saved while it waited. A step saved during a finish is therefore paced or dropped by that finish, and a command being replaced is either sealed or replaced, never both.
+
+### Sessions and path numbers
+
+Create the session row when the binding opens and refuse intake if it is missing. Keep the actor row across empty queues, owner crashes and connection changes. Transfer closes its old binding generation before the final transfer step, then opens the new generation on success or restores the old one on abort. The sequence belongs to the binding. The actor order, pace, saved commands, original output addresses and path survive. Suppress output to superseded bindings. A successor sees the character's movement and resumes at the greater of the last path and broken path plus one.
+
+Transport or holder loss alone is not a cancellation permission under accepted [ADR 0133](./decisions/adr-0133-fresh-edge-reconnect-without-client-input-replay.md). To the extent that the draft cancellation rules below would end already durably admitted waiting work solely on that basis, they describe a proposed-only regional exception requiring explicit human review under pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md) before cutover. The accepted contract remains unchanged: that work retains its existing identity, execution fences and reconciliation contract unless an applicable lifecycle independently permits cancellation. The draft exception changes no current identity, lifecycle, authority or acknowledgement rule and grants no activation authority.
+
+On ENDED_BY_ACCOUNT, UNCONFIRMED, CONTINUITY_OVER, LOGOUT or DISCONNECTED, mark the session ended. Under the region lock drop its waiting work as NOT_APPLIED with the reason. Finish sealed work, suppress its output and notify teardown for that generation only when the last sealed batch finishes. A local NOT_SERVED from `AdmittedSessions.current` means only a lookup miss. Refuse new input there and consult the actual holder. Never send NOT_SERVED as an end reason.
+
+A session owes teardown only when it has an end reason, zero places used and verified absence of sealed work for that binding generation. Scan for these rows on startup and takeover and recheck all three conditions before notifying teardown. Acknowledgement deletes the drained row by scope, session ID and binding generation. A repeated acknowledgement is harmless. Opening another session for that character waits for deletion. Only transfer can replace a live binding in place.
+
+On region handoff ask the governing connection holder about waiting commands. It checks service in memory. Record the local monotonic start of the first query for that holder. Under the actor lock recheck the queried session and generations before acting. Hold during transfer and ask the successor if control changed. SERVED always keeps work, even after 50 seconds. GONE drops it. With no reply, wait 50 seconds from the first query before dropping it. Retrying the same holder does not restart this wait. A proven server restart permits cancellation of only the unclaimed, unapplied waiting commands from its lost front-end generation for sessions that did not transfer, with the explicit NOT_APPLIED reason under the applicable lifecycle. It does not make their surviving saved rows lost.
+
+Only steps are paced. Use the greater of the next tick and the actor's last successful step tick plus the game delay rounded up to whole ticks. Re-evaluate waiting steps at finish. A step at tick 10 with a one-second delay and 250 ms ticks allows the next step at tick 14, even if the queue was empty in between.
+
+A failed step, damage or combat start breaks the affected path. In the same transaction (finish for a step), write `broken_path = greatest(broken_path, failed_path)` under the actor lock, drop waiting place-dependent commands on the failed path and lower paths, and write the broken path for the current holder as described under [delivery](#delivering-results-and-path-breaks). Refuse later arrivals on broken paths. A notice for path n advances the connection to the greater of its current path and n + 1. A step back increments the path at typing, consumes the actor's turn and drops only lower waiting paths on acceptance. Refusing the step back breaks its own path without dropping older waiting work. Never cancel sealed work this way.
+
+### Commands without a player session
+
+Every command requires an actor. A working row with `source_kind = 'PLAYER'` requires subject, session ID, binding and front-end generations, session sequence, connection server and path number together. All seven are null for any other source. History allows a null subject. A result version is optional for APPLIED except that finish must verify it for a successful step. Other outcomes carry no version. Release a place only when the command has one.
+
+The first Game Session planner will pick and seal only player MOVE. If selection finds unsupported due work, it must mark that region STALLED and leave its clock unchanged. A sealed batch awaiting a World answer follows the [retry rule](#planning-sealing-and-finishing).
+
+### Choosing work and advancing idle ticks
+
+The full scheduler must support pick, seal, idle, finish and cleanup without a session. Use the same eligibility query for pick and idle. For each actor, determine the eligible place-dependent candidate by taking the first waiting command in that dependency queue by actor order alone, across priorities and due times. Test that head's first tick only after choosing it. A higher-priority HIT behind a paced NORTH cannot pass it or keep an idle clock from advancing. Place-independent work has its own order per actor and lane. This head check filters eligibility; it does not replace the accepted priority ordering among eligible candidates. Apply [fair scheduling](decisions/adr-0065-deterministic-fair-entity-tick-scheduling.md) using the [persisted ordering tuple](#scheduling-lanes-and-phase-order) with actor order as `entity_enqueue_seq`, at most one intentional action per actor and reserved effect capacity. Include timers, retries and follow-ups.
+
+Every producer of due work first takes the [intake region lock](#region-locks). For idle, lock free due regions and check eligibility in a second statement with a fresh view. Work that commits after that view waits for the next tick. Require the current lease, matching owner, active state, immediate next tick and no open batch. If nothing is eligible advance only the clock. Retry busy regions within milliseconds.
+
+The region's `(region_epoch, last_tick)` is the latest committed progress. Every tick through that number has committed. Update it in the idle transaction and return the regions and ticks advanced. Paused and stalled regions stand still. Use `gs_tick_notice` only for command answers and path breaks.
+
+With timers, each owner will send the latest progress for many regions in one call about once a second and immediately after takeover or reconnect. Skipped numbers are normal. The next send replaces a lost one.
+
+### Planning, sealing and finishing
+
+Pick once in a short read. Record the owner, tick and ordered immutable commands with revisions. With no database connection held, Game Logic reads route facts from World under a short deadline. It returns one bound plan per pick with cost, game delay and either the exact exit and versions or a refusal.
+
+[Seal](../../services/common-platform-core/src/main/java/net/firedevops/firemud/common/command/BatchTransitions.java) under the [region and actor locks](#region-locks) for the same owner and tick with no open batch. Keep only unchanged WAITING picks in order. Never substitute a later command. Omission is safe only for independent plans. Replan dependent operations. An empty seal consumes no tick. Recheck eligibility and pick again on this tick if needed. Otherwise persist fairness for actual members, original zero-based batch ordinals, local refusals, root effect UUIDv7 allocations (plan ordinal zero for MOVE) and the exact ordered World subset. Local refusals occupy ordinals but never go to World. A batch of only refusals finishes locally.
+
+Store one [binary manifest](../../services/common-platform-core/src/main/java/net/firedevops/firemud/common/command/MoveBatchContract.java) on the batch. It fixes field order, big-endian integers, 16-byte UUIDs and UTF-8 strings with 32-bit byte lengths. Tenant and instance occur once in the header and must match every player. Realm absence uses a nil UUID. SHARED and ISOLATED use byte values 0 and 1. Trace `request_id` is excluded. The wire digest is lowercase `sha256:` plus hex over the entire versioned manifest. SQL keeps the 32 digest bytes. Replay the same sealed bytes and identities. Never reconstruct the subset from current queues.
+
+Revalidate the Redis lease after installing the fence and before every send. If World gives no answer, treat it as an outage for retry timing. Once dispatch may have happened, the outcome remains unknown under [ADR 0076](decisions/adr-0076-failure-class-specific-durable-tick-retries.md). Keep the batch open and repeat only the exact sealed subset with the same batch ID, effect IDs and digest. Keep the same owner for an Apply retry. After a change of owner, use [settlement](#ownership-settlement-and-retention).
+
+Wait 250 ms after the first unanswered attempt, then 500 ms, 1 s, 2 s, 4 s and 5 s thereafter. Alert after the third unanswered attempt. Measure age from `gs_command_batch.sealed_at` using PostgreSQL time. Preserve the seal time, `attempts` and `last_attempt_at` across restarts and ownership changes.
+
+Stop automated retries and mark the region STALLED if the batch remains unanswered 24 hours after sealing or exhausts the 17,284 sends allowed by that schedule, including the first. Contradictory evidence such as a mismatched digest stalls the region immediately. In both cases keep the batch open for reconciliation, leave its tick uncommitted and never report that the command failed.
+
+Record the reason on the open batch in `gs_command_batch.retry_state`. It starts null. Only a stall at the age or attempt limit qualifies for EXHAUSTED. Record CONFLICT for contradictory evidence. A conflict never permits a manual send.
+
+Manual resend is proposed under pending ADR 0191, not authorized or implemented. The accepted [operator write ingress policy](./system-architecture-overview.md#architecture-decisions-canonical) requires external tick-remediation mutations to enter via Gateway through Logging & Admin for validation and audit. A direct database authorization mechanism would be a separate proposed policy exception requiring explicit human approval, with the exact held batch and separately provisioned operator authority unavailable to Game Session. This proposal grants neither role provisioning nor a resend; absent qualified audited authorization the region remains STALLED.
+
+Under the pending proposal, and only after a qualified audited operator grant, Game Session would verify the current lease and installed owner with the exact open batch before sending. Atomically change MANUAL to SENT and increment `attempts` once, leaving every other header field unchanged. Commit before sending the identical sealed subset. If the worker stops after consumption or no answer arrives, return the batch to EXHAUSTED and the region to STALLED. Only a fresh operator grant allows another send. Finish a verified answer normally and clear the retry state at the next seal. No player-facing resend API is proposed; the operator authorization and audit boundary remains mandatory.
+
+Finish requires the current writer, this exact open batch in the same epoch and the immediately preceding committed tick. Join the matching World answers with the stored local refusals in ordinal order. Commit all results, command and actor updates, service work ticks, region watermarks, closed batch and tick notice together. Every terminal transition deletes the working row and inserts one immutable history row in that same transaction. Retain identity, fingerprint, effect, tick, batch, ordinal, completion time and result. Discard the request and scheduling fields. Keep requests and manifest immutable until finish. Clear the finished manifest and retain its digest on the batch header until the next seal replaces that header. History carries no session, generation, server or path.
+
+The region keeps `last_finished_batch_id` across idle ticks and the next seal. For a repeated finish, read the actual terminal results in order by tenant, instance, region, epoch, tick and batch ID. Require the complete original membership and ordinals before returning the stored outcome. The last ID alone cannot prove the answers. Never write twice, touch the next batch, or manufacture success if evidence is missing. A repeated finish creates no notices and reconstructs no addresses. Later status requests by command ID read the stored result. Keep all pieces needed for outstanding recovery. Outside the retention promise missing results are unknown.
+
+### Delivering results and path breaks
+
+In the transaction that ends commands with output due or breaks a path, insert one `gs_tick_notice` per recipient in a single statement. This covers finish, session end where output remains allowed, a path break, group replacement and epoch change. Each UUIDv7 notice records scope, region, epoch, optional tick, recipient kind and name, creation time and a serialized `TickNoticePayload`. Delivery needs no history lookup and never prevents dropping a piece.
+
+A command answer carries the command ID, terminal state, reason and, for an applied move, the new location version and destination room. Send a player's answer to its original connection server, session and generations. Never redirect the answer to a successor.
+
+Every transaction that breaks a path also writes the broken path for the holder on the locked session row, even after transfer or when damage breaks a path with nothing waiting. Include it in an answer for that holder if there is one. Otherwise write a `CONNECTION` entry with only the current holder and broken path. Omit the command ID. For example, if NORTH from the old connection hits a wall after reconnect, the new connection advances its path without receiving NORTH's reply.
+
+- For `CONNECTION`, check the addressed session and both generations. Apply the greatest broken path even on a repeated delivery. Answer only a command ID that has not already been answered. An entry without an ID only advances the path. Retry until the server confirms delivery or every remaining holder is proven gone or superseded, then delete the notice.
+- For `SERVICE`, entries omit the holder. Delete the notice only on confirmation by the recipient.
+
+### Ownership, settlement and retention
+
+Game Session increments its persistent owner count by one on every installation, even across epochs. Each new fence is opaque and compared only for equality. At installation alone, also record `owner_server` and a separate non-secret `lease_token_correlation`. Use these to recognize a committed installation after a lost reply without increasing the count again. Never store the lease token or derive the fence from it. Ordinary ownership checks compare epoch, fence and owner count. World installs owners only through Settle, including first use. Apply and Settle lock the same World region until commit.
+
+- Apply verifies the sealed subset and digest. For a known batch ID return matching stored answers regardless of current owner or world lifecycle. Refuse a digest conflict. For new work require the exact installed owner (a missing row means wrong owner) and a tick above this epoch's last batch tick. Validate active world, lifecycle, source version, room and exact exit. Commit all answers, successful location changes, receipts and the batch watermark together. In the existing V1078 movement receipt, store the positive owner count in `executor_fence` and the batch digest including its `sha256:` prefix in `request_digest`. The digest binds the exact opaque fence, which remains on `world_move_region`.
+- Settle with a higher count retains stored answers or records NEVER for unanswered members and installs the new owner atomically. Counts may skip owners that never reached World. An equal count requires the same installation and subset ID and digest, or the same empty installation. Return the original answers. Reject a lower count. Send `nothing_for_world` only after the installed Game Session owner checks that no batch is open or that it contains only local refusals. Finish such refusals locally.
+- A new owner must settle and finish an open batch **in its original epoch** before changing epochs. Reject a different-epoch open batch. Install a higher epoch only with no open batch and `nothing_for_world`. Reset Game Session's tick, batch and work watermarks and World's last batch tick to -1 so tick zero is legal. Reconcile every waiting command under its original epoch and the [old-epoch evidence policy](./system-architecture-tick-failures-and-operations.md#inconclusive-old-epoch-reconciliation-policy) before reopening. A conclusively unclaimed, unapplied waiting command that cannot remain valid may end as NOT_APPLIED (canonical ABANDONED) with an explicit reset reason where its lifecycle permits it. Inconclusive work stays fenced and pending reconciliation; do not mark surviving durable rows LOST_BEFORE_STAGING or silently rebind them. Clear actor last served to -1 and last successful step to null when the actor changes epoch. Preserve actor order, binding, sequence and path numbers.
+
+World keeps exactly two answer slots on its locked region row. Each holds a batch ID and the complete serialized `MoveBatchAnswers`, including the digest. Search both before live checks. A fresh Apply replaces the latest slot only. A higher Settle with moves atomically sets both slots to its answer, while an empty installation clears only the settled slot. Replays change neither slot. The current owner's settlement therefore survives subsequent applies. Only a finished batch can be displaced because Game Session cannot seal again until finish commits. Older unretained sends get a stale tick or wrong owner, never an invented NEVER. Keep the epoch and tick watermark even after answers are replaced.
+
+### Command retention and recovery
+
+Game Session configures two windows, initially two hours each. Admission uses the timestamp in the command ID. Result retention starts at completion. Pre-create 15-minute history pieces partitioned by range on `command_id` using the UTC millisecond prefix of UUIDv7 and half-open bounds. No foreign keys enter or leave history. Monitor missing pieces and cleanup lag. Run cleanup periodically. Before starting Game Session on a restored database, set `gs_command_cutoff.restore_pending` to true. Continue preparing pieces so unfinished work can still complete. Clear the flag only after reconciling the common restore point, sender fences, work and outstanding references.
+
+1. Advance the cutoff in its own short transaction to the greater of the stored value and database time minus the admission window. Commit before considering a drop. Clock rollback or extending the window cannot lower it. Consider only pieces with exclusive upper bound at or below the committed cutoff.
+2. In one consistent view skip the whole range while any working row can finish into it or an effect, recovery, reconciliation or hold refers to it. Serialize reference changes with cleanup. Respect [service retention obligations](decisions/adr-0163-service-owned-retention-classes-with-cross-service-safety.md).
+3. After no further insert can enter the piece, require its newest completion to be at least the configured result window old. A move sealed at 10:01 and finished at 13:00 must have a place to finish and keep its answer until at least 15:00.
+4. Drop the whole eligible piece using a short lock timeout. Retry busy pieces later.
+
+### LOOK and contract checks
+
+The connection holder tracks preceding unanswered steps, including unsaved input. LOOK rechecks after each save and finish. Wait only for unsaved, sealed or next-tick-due steps. At timeout report a step under way without showing an old room. In one read obtain the common scope, epoch, room and finished tick, each service's last work tick and coverage of the intervening idle span. Game Logic reads World and Entity in parallel. Each proves its own work through that span and the common floor with an independent component version. A room correction permits one retry of both reads without lowering the floor.
 
 ## Hybrid Tick Model
 
@@ -94,7 +249,9 @@ Consumers that persist offsets must key stable consumer identity by `(tenantId, 
 
 ### Tick Commit Definition (Heartbeat Watermark)
 
-FireMUD uses two explicit tick boundaries for `<tenantId, gameInstanceId, regionId, regionEpoch, tickId>`:
+On the proposed [regional path](#planning-sealing-and-finishing), pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md), tick N+1 requires `durable_committed` for N, with no Redis staging cleanup gate. This does not remove the independent [old-epoch safety gate](./system-architecture-tick-failures-and-operations.md#inconclusive-old-epoch-reconciliation-policy): inconclusive prior-epoch work remains non-terminal outside the current-epoch commit predicate and must block unsafe next-tick progression, reset-scope convergence or reopening until authoritative evidence permits it. A work tick commits the batch, results and watermark together in PostgreSQL. A [genuinely idle tick](#choosing-work-and-advancing-idle-ticks) commits the fenced watermark without a batch. Publish the heartbeat after either commit. An open batch blocks the next tick until the owner finishes it.
+
+The Redis staging executor uses two explicit tick boundaries for `<tenantId, gameInstanceId, regionId, regionEpoch, tickId>`:
 
 - **`durable_committed`** (authoritative commit boundary):
   - The current-epoch commit predicate: terminal (`APPLIED` or `ABANDONED`) evidence is required, where the evidence policy permits terminalization, for every eligible ledger row in that tick's complete expected current-epoch participant set. Required-versus-optional classification affects command-result aggregation, not tick commit. Inconclusive old-epoch rows remain non-terminal reconciliation work outside this current-epoch commit predicate; they may still block unsafe next-tick progression, reset-scope convergence, or reopening. There are no remaining `SCHEDULED` ledger rows for that tick's batch.
@@ -113,7 +270,9 @@ If a crash occurs after `durable_committed` but before `coordination_cleared`, r
 
 ### In-Flight Clearance Boundary (Scheduler Behavior)
 
-`coordination_cleared` defines when a tick is no longer considered in flight for scheduler gating:
+The proposed regional execution contract (pending ADR 0191, not active) has no `coordination_cleared` transition. Recovery reads the PostgreSQL watermark and settles any open batch in its original epoch. The owner rechecks the Redis lease after installing its durable fence and before every domain dispatch. When a check finds the lease lost, the owner stops at once and dispatches nothing more. The check cannot recall a request already sent or stop a paused owner from resuming, so the durable fence comparison rejects stale writes, as [ADR 0052](./decisions/adr-0052-redis-liveness-lease-with-durable-executor-fence.md) requires.
+
+Only the Redis staging executor waits for `coordination_cleared` before advancing.
 
 - The region scheduler may treat `<tenantId, gameInstanceId, regionId>` as busy while previous tick coordination state remains uncleared.
 - The scheduler does not start the next tick for a region until the previous tick reaches `coordination_cleared` (or recovery explicitly resolves the stale coordination state).
@@ -388,7 +547,9 @@ See `system-architecture-tick-execution-flows.md` for the detailed algorithm, in
 
 ## Tick Staging and Commit Flow
 
-Tick execution uses a **staging/commit pattern**:
+Under the proposed contract pending ADR 0191, [regional commands](#planning-sealing-and-finishing) seal their selected work in PostgreSQL and retain the exact batch through settlement. They create no Redis pending entry.
+
+The Redis staging executor follows these steps.
 
 - Stage: compute intended effects and write them into Redis (`tick:{tenantRegionTag}:pending`) via Lua under the region lease.
 - Commit: call into domain services, which apply changes under the root/participant guard contract; the region-scoped tick timeline `(regionEpoch, tickId)` supplies ordering and fencing context across replays and resets.
@@ -484,7 +645,7 @@ For the complete contract, ledger schema, and endpoint semantics, see `system-ar
 
 ## Tick Execution and Redis Integration
 
-Redis provides:
+Under the proposed regional contract pending ADR 0191, Redis supplies [lease and wake-up coordination](./system-architecture-redis.md#regional-command-storage). Only the Redis staging executor uses the following staging structures; independent operation-specific actor-lock and durable barrier obligations remain unchanged.
 
 - Per-entity command queues.
 - Staging keys for tick effects.

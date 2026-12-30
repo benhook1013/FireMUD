@@ -245,12 +245,88 @@ import os
 import pathlib
 import sys
 
-pathlib.Path(os.environ["PSQL_CAPTURE"]).write_bytes(sys.stdin.buffer.read())
-pathlib.Path(os.environ["PSQL_ARGS_CAPTURE"]).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+args = sys.argv[1:]
+def value(flag):
+    return args[args.index(flag) + 1]
+pinned = os.environ.get("FAKE_PINNED") == "1"
+assert value("-h") == ("/var/run/postgresql" if pinned else "127.0.0.1")
+assert value("-p") == "5432" and value("-U") == "firemud"
+state_path = pathlib.Path(os.environ["FAKE_SERVER_STATE"])
+state = json.loads(state_path.read_text())
+if any("pg_control_system()" in arg for arg in args):
+    assert value("-d") == "firemud"
+    assert pinned or not state["closed"]
+    print(f"100|10|firemud|firemud|{state['run']}")
+elif "--single-transaction" in args:
+    assert pinned and state["closed"]
+    pathlib.Path(os.environ["PSQL_CAPTURE"]).write_bytes(sys.stdin.buffer.read())
+    pathlib.Path(os.environ["PSQL_ARGS_CAPTURE"]).write_text(json.dumps(args), encoding="utf-8")
+else:
+    assert pinned and value("-d") == "postgres"
+    if any("pg_file_settings" in arg for arg in args):
+        print("0")
+    elif any("RESET listen_addresses" in arg for arg in args):
+        state["closed"] = False
+    elif any("SET listen_addresses" in arg for arg in args):
+        state["closed"] = True
+    elif any("current_setting(" in arg for arg in args):
+        assert state["closed"]
+        print("closed")
+    else:
+        assert any("SELECT 1" in arg for arg in args)
+    state_path.write_text(json.dumps(state))
 ''',
     encoding="utf-8",
 )
-for tool in ("aws", "velero", "psql"):
+# Emulate only the selected existing synthetic Compose container and its
+# published endpoint; the real client-selection shell invokes fake psql.
+(fake_bin / "docker").write_text(
+    '''#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import sys
+
+args = sys.argv[1:]
+container = "a" * 64
+if args[:2] == ["context", "show"]:
+    print("fixture-context")
+elif args[:2] == ["context", "inspect"]:
+    print("unix:///fixture/docker.sock")
+else:
+    assert args[:2] == ["--context", "fixture-context"]
+    command, *args = args[2:]
+    if command == "compose":
+        assert args[-4:] == ["fixture", "ps", "-q", "postgres"]
+        print(container)
+    elif command == "inspect":
+        assert args[-1] == container
+        print(container + "|true|fixture|postgres")
+    elif command == "port":
+        assert args == [container, "5432/tcp"]
+        print("0.0.0.0:5432")
+    elif command == "restart":
+        assert args == [container]
+        state_path = pathlib.Path(os.environ["FAKE_SERVER_STATE"])
+        state = json.loads(state_path.read_text())
+        state["run"] += 1
+        state_path.write_text(json.dumps(state))
+    elif command == "exec":
+        assert args[:2] == ["-i", container]
+        shell = args[2:]
+        assert shell[:2] == ["sh", "-ec"]
+        if shell[2].startswith("test "):
+            assert shell[3:] == ["sh", "firemud"]
+        else:
+            assert shell[3:7] in (["sh", "psql", "firemud", "postgres"],
+                                  ["sh", "psql", "firemud", "firemud"])
+            os.execvpe(shell[0], shell, dict(os.environ, FAKE_PINNED="1"))
+    else:
+        raise AssertionError("unexpected synthetic Docker call")
+''',
+    encoding="utf-8",
+)
+for tool in ("aws", "docker", "velero", "psql"):
     (fake_bin / tool).chmod(0o755)
 
 objects_with_legacy_newer = [
@@ -270,7 +346,7 @@ objects_with_overlapping_runs = [
     {"Key": "15min/firemud_20260824120100.sql.gz", "LastModified": "2026-08-24T12:04:00Z"},
 ]
 
-def run(script, objects, *, expect_success, list_failure=False):
+def run(script, objects, *, expect_success, list_failure=False, implicit_target=False):
     query_log = tmp / (pathlib.Path(script).stem + "-query.txt")
     capture = tmp / (pathlib.Path(script).stem + "-psql.sql")
     args_capture = tmp / (pathlib.Path(script).stem + "-psql-args.json")
@@ -289,6 +365,20 @@ def run(script, objects, *, expect_success, list_failure=False):
             "FAKE_LIST_FAILURE": "1" if list_failure else "0",
         }
     )
+    if pathlib.Path(script).name == "restore-latest-db.sh":
+        capture.unlink(missing_ok=True)
+        args_capture.unlink(missing_ok=True)
+        state = tmp / "fake-server-state.json"
+        state.write_text(json.dumps({"closed": False, "run": 1}))
+        env["FAKE_SERVER_STATE"] = str(state)
+        if not implicit_target:
+            env.update(
+                {
+                    "FIREMUD_POSTGRES_HOST": "127.0.0.1",
+                    "FIREMUD_POSTGRES_PORT": "5432",
+                    "COMPOSE_PROJECT_NAME": "fixture",
+                }
+            )
     try:
         result = subprocess.run(
             [str(script)], env=env, text=True, capture_output=True, timeout=60
@@ -316,9 +406,11 @@ for script in (restore_script, verify_script):
         if capture.read_bytes() != b"-- selected valid hosted artifact\n":
             raise SystemExit(f"{script} streamed unexpected artifact bytes")
         psql_args = json.loads((tmp / "restore-latest-db-psql-args.json").read_text(encoding="utf-8"))
-        if ["-v", "ON_ERROR_STOP=1", "--single-transaction"] != psql_args[:3]:
+        if ["-w", "-h", "/var/run/postgresql", "-p", "5432", "-U", "firemud",
+            "-d", "firemud", "-X", "-v", "ON_ERROR_STOP=1", "--single-transaction",
+            "-f", "-"] != psql_args:
             raise SystemExit(
-                f"{script} did not enable fail-closed transactional psql restore: {psql_args!r}"
+                f"{script} did not select the requested database and enable fail-closed transactional psql restore: {psql_args!r}"
             )
     elif "firemud_20260824120000.sql.gz" not in result.stdout or "legacy-newer.dump" in result.stdout:
         raise SystemExit(f"{script} verified the wrong scheduled object: {result.stdout!r}")
@@ -335,6 +427,12 @@ for script in (restore_script, verify_script):
     result, _ = run(script, objects_without_valid, expect_success=False)
     if ".sql.gz" not in result.stderr:
         raise SystemExit(f"{script} did not report missing valid .sql.gz artifact: {result.stderr!r}")
+
+implicit_result, implicit_capture = run(
+    restore_script, objects_with_legacy_newer, expect_success=False, implicit_target=True
+)
+if "require explicit local IPv4 endpoint" not in implicit_result.stderr or implicit_capture.exists():
+    raise SystemExit(f"{restore_script} did not refuse the old implicit target before SQL")
 
 listing_failure, _ = run(restore_script, objects_without_valid, expect_success=False, list_failure=True)
 if "Unable to list pg_dump objects" not in listing_failure.stderr or "AWS credentials" not in listing_failure.stderr \
@@ -5583,8 +5681,14 @@ for label, content in (("scheduled backup script", scheduled_backup_script),):
             raise SystemExit(f"{label} does not declare required immutable UTC S3 publication contract: {required}")
     if "aws s3 cp" in content:
         raise SystemExit(f"{label} must not use overwrite-capable aws s3 cp publication")
-if 'gunzip -c "$FILE" | psql' not in scheduled_restore_script:
-    raise SystemExit("hosted scheduled restore script does not consume .sql.gz with gunzip | psql")
+decompress_guard = 'if ! gunzip -c "$FILE" >"$SQL"; then'
+compose_psql = 'restore_closed_compose_postgres psql "${PSQL_ARGS[@]}" <"$SQL"'
+remote_psql = '\n  psql "${PSQL_ARGS[@]}" '
+if any(scheduled_restore_script.count(marker) != 1 for marker in (decompress_guard, compose_psql, remote_psql)):
+    raise SystemExit("hosted scheduled restore script must have one decompression guard and both exact psql paths")
+decompress_end = scheduled_restore_script.find("\nfi\n", scheduled_restore_script.index(decompress_guard))
+if decompress_end < 0 or any(scheduled_restore_script.index(marker) <= decompress_end for marker in (compose_psql, remote_psql)):
+    raise SystemExit("hosted scheduled restore script must finish decompressing .sql.gz before psql starts")
 if "--single-transaction" not in scheduled_restore_script:
     raise SystemExit("hosted scheduled restore script must keep the plain-SQL restore atomic")
 if "pg_dump" not in local_backup_script or "-Fc" not in local_backup_script or "pg_restore" not in local_restore_script:

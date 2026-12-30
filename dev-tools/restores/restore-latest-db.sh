@@ -5,6 +5,8 @@ set -euo pipefail
 
 # shellcheck disable=SC1090,SC1091 # The helper path is resolved from this script.
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../backups/pg-dump-s3-selection.shlib"
+# shellcheck disable=SC1090,SC1091 # The helper path is resolved from this script.
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/closed-postgres.shlib"
 
 BUCKET=${PG_DUMP_BUCKET:?PG_DUMP_BUCKET must be set}
 ENDPOINT=${PG_DUMP_ENDPOINT:-}
@@ -15,6 +17,7 @@ command -v aws >/dev/null 2>&1 || {
 }
 
 TMP_DIR=$(mktemp -d)
+trap 'rm -rf -- "$TMP_DIR"' EXIT
 FILE="$TMP_DIR/latest.sql.gz"
 
 AWS_ENDPOINT_ARGS=()
@@ -37,11 +40,24 @@ esac
 
 aws s3 cp "s3://$BUCKET/$KEY" "$FILE" "${AWS_ENDPOINT_ARGS[@]}"
 
-echo "Restoring $KEY"
+# A corrupt gzip trailer can follow complete SQL statements. Check the whole
+# download before letting psql treat end of input as a successful transaction.
+SQL="$TMP_DIR/latest.sql"
+if ! gunzip -c "$FILE" >"$SQL"; then
+  echo "Could not unpack $KEY, so nothing was changed" >&2
+  exit 1
+fi
 
-gunzip -c "$FILE" | psql -v ON_ERROR_STOP=1 --single-transaction \
-                    -h "${FIREMUD_POSTGRES_HOST:-localhost}" \
-                    -U "${FIREMUD_POSTGRES_USER:-firemud}" \
-                    -d "${FIREMUD_POSTGRES_DB:-firemud}"
+echo "Restoring $KEY"
+PSQL_ARGS=(-X -v ON_ERROR_STOP=1 --single-transaction -f -)
+if restores_compose_postgres; then
+  restore_closed_compose_postgres psql "${PSQL_ARGS[@]}" <"$SQL"
+else
+  refuse_account_data "$SQL"
+  psql "${PSQL_ARGS[@]}" \
+    -h "$FIREMUD_POSTGRES_HOST" \
+    -U "${FIREMUD_POSTGRES_USER:-firemud}" \
+    -d "${FIREMUD_POSTGRES_DB:-firemud}" <"$SQL"
+fi
 
 echo "Database restored from $KEY"

@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package entity_management.v1;
+
+import "entity-management/v1/entity_management_service.proto";
+import "game-session/v1/region_command.proto";
+
+option java_package = "net.firedevops.firemud.entitymanagement.v1";
+option java_multiple_files = true;
+option java_outer_classname = "RegionLookProto";
+
+// Entity owns this read. Only Game Logic may request it.
+service RegionLookService {
+  rpc ReadLookEntities(ReadLookEntitiesRequest) returns (ReadLookEntitiesResponse);
+}
+
+message ReadLookEntitiesRequest {
+  game_session.v1.LookRead read = 1;
+}
+
+message ReadLookEntitiesResponse {
+  game_session.v1.LookProof proof = 1;
+  repeated RoomEntity entities = 2;
+  repeated RoomGroundInventoryItem ground = 3;
+}

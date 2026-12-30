@@ -2,19 +2,25 @@ package net.firedevops.firemud.worldmanagement.tenant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.google.protobuf.ByteString;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.Server;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.MetadataUtils;
 import java.net.ServerSocket;
 import java.util.Optional;
@@ -27,28 +33,41 @@ import net.firedevops.firemud.common.account.startsession.AccountStartSessionWor
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
+import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec;
+import net.firedevops.firemud.shared.v1.ErrorDetail;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.Pki;
 import net.firedevops.firemud.worldmanagement.tenant.WorldFirstWalkInstallationRegistry.Registration;
 import net.firedevops.firemud.worldmanagement.v1.AcquireCanonicalInitialAdmissionHoldRequest;
+import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchRequest;
+import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchResponse;
 import net.firedevops.firemud.worldmanagement.v1.FirstWalkInstallationState;
 import net.firedevops.firemud.worldmanagement.v1.ReadCurrentFirstWalkIssuerCohortRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadFirstWalkInstallationRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomResponse;
+import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldStartSessionExecutionTerminalRequest;
+import net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.RegisterFirstWalkInstallationRequest;
 import net.firedevops.firemud.worldmanagement.v1.RevokeFirstWalkInstallationRequest;
+import net.firedevops.firemud.worldmanagement.v1.SettleRegionRequest;
+import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkInstallationOperatorServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkIssuerCohortReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldStartSessionExecutionTerminalReadServiceGrpc;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
+import org.slf4j.LoggerFactory;
 import org.springframework.transaction.CannotCreateTransactionException;
 
-/** Real loopback mTLS for the two first-walk listeners; World storage is mocked. */
+/** Real loopback mTLS for the private first-walk listeners; World storage is mocked. */
 class WorldFirstWalkListenersMtlsTest {
   private static final String WORKLOAD = "spiffe://firemud/ns/playable-dev/sa/";
   private final WorldFirstWalkInstallationRegistry registry =
@@ -56,6 +75,136 @@ class WorldFirstWalkListenersMtlsTest {
   private final byte[] bytes = WorldFirstWalkInstallationFixture.bytes(root -> {});
   private final Registration registration =
       new Registration(5, WorldFirstWalkInstallationArtifact.parse(bytes), false);
+
+  @Test
+  void regionalMovesAllowOnlyTheExactWorkloadAndMethod() throws Exception {
+    var pki = pki();
+    var repository = mock(RegionMoveRepository.class);
+    var look = mock(RegionMovesGrpcService.LookRoomHandler.class);
+    var service = RegionMovesGrpcService.bind("playable-dev", repository, Optional.of(look));
+    var server =
+        OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
+                true,
+                "playable-dev",
+                address(),
+                OrdinaryDevAuthoringPrivateServerFactory.Purpose.WORLD_REGION_MOVES,
+                keys(pki),
+                pki.trustManagerFactory(),
+                new LoggingInterceptor(
+                    mock(net.firedevops.firemud.common.runtime.RuntimeIdentity.class)),
+                new MetricsInterceptor(
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
+                new TracingInterceptor(
+                    io.opentelemetry.api.OpenTelemetry.noop().getTracer("region-moves")),
+                java.util.List.of(service))
+            .start();
+    try {
+      var read = ReadMoveRoutesRequest.getDefaultInstance();
+      var room = ReadLookRoomRequest.getDefaultInstance();
+      var send = ApplyMoveBatchRequest.getDefaultInstance();
+      var settle = SettleRegionRequest.getDefaultInstance();
+      var token = new Metadata();
+      token.put(Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER), "Bearer x");
+      for (String denied : java.util.List.of("game-logic", "other-namespace", "account")) {
+        assertThat(refusal(pki, denied, server, c -> moves(c).applyMoveBatch(send)))
+            .isEqualTo(Status.Code.PERMISSION_DENIED);
+        assertThat(refusal(pki, denied, server, c -> moves(c).settleRegion(settle)))
+            .isEqualTo(Status.Code.PERMISSION_DENIED);
+      }
+      assertThat(refusal(pki, "game-session", server, c -> moves(c).readMoveRoutes(read)))
+          .isEqualTo(Status.Code.PERMISSION_DENIED);
+      assertThat(refusal(pki, "game-session", server, c -> moves(c).readLookRoom(room)))
+          .isEqualTo(Status.Code.PERMISSION_DENIED);
+      for (String denied :
+          java.util.List.of("account", "other-namespace", "other-namespace-logic")) {
+        assertThat(refusal(pki, denied, server, c -> moves(c).readMoveRoutes(read)))
+            .isEqualTo(Status.Code.PERMISSION_DENIED);
+        assertThat(refusal(pki, denied, server, c -> moves(c).readLookRoom(room)))
+            .isEqualTo(Status.Code.PERMISSION_DENIED);
+      }
+      assertThat(
+              refusal(
+                  pki,
+                  "game-session",
+                  server,
+                  c ->
+                      moves(c)
+                          .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(token))
+                          .applyMoveBatch(send)))
+          .isEqualTo(Status.Code.PERMISSION_DENIED);
+      verifyNoInteractions(repository, look);
+      when(repository.routes(read)).thenReturn(ReadMoveRoutesResponse.getDefaultInstance());
+      when(repository.apply(send.getBatch()))
+          .thenReturn(ApplyMoveBatchResponse.getDefaultInstance());
+      when(repository.settle(settle)).thenReturn(SettleRegionResponse.getDefaultInstance());
+      when(look.read(room)).thenReturn(ReadLookRoomResponse.getDefaultInstance());
+      call(pki, "game-logic", server, c -> moves(c).readMoveRoutes(read));
+      call(pki, "game-logic", server, c -> moves(c).readLookRoom(room));
+      call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send));
+      call(pki, "game-session", server, c -> moves(c).settleRegion(settle));
+      org.mockito.Mockito.verify(look).read(room);
+      org.mockito.Mockito.verify(repository).routes(read);
+      org.mockito.Mockito.verify(repository).apply(send.getBatch());
+      org.mockito.Mockito.verify(repository).settle(settle);
+      when(repository.routes(read)).thenThrow(new IllegalArgumentException("private request"));
+      assertRegionalFailure(
+          Status.Code.INVALID_ARGUMENT,
+          () -> call(pki, "game-logic", server, c -> moves(c).readMoveRoutes(read)));
+      when(repository.settle(settle))
+          .thenThrow(Status.ABORTED.withDescription("private conflict").asRuntimeException());
+      assertRegionalFailure(
+          Status.Code.ABORTED,
+          () -> call(pki, "game-session", server, c -> moves(c).settleRegion(settle)));
+      when(repository.apply(any())).thenThrow(storageLost());
+      var logger = (Logger) LoggerFactory.getLogger(RegionMovesGrpcService.class);
+      var appender = new ListAppender<ILoggingEvent>();
+      appender.start();
+      logger.addAppender(appender);
+      try {
+        assertRegionalFailure(
+            Status.Code.UNAVAILABLE,
+            () -> call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send)));
+        doThrow(new IllegalStateException("private invariant")).when(repository).apply(any());
+        assertRegionalFailure(
+            Status.Code.INTERNAL,
+            () -> call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send)));
+        doThrow(new org.springframework.transaction.TransactionSystemException("private commit"))
+            .when(repository)
+            .apply(any());
+        assertRegionalFailure(
+            Status.Code.UNAVAILABLE,
+            () -> call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send)));
+        assertThat(appender.list)
+            .anySatisfy(event ->
+                assertThat(event.getFormattedMessage())
+                    .contains("ApplyMoveBatch", "INTERNAL", "IllegalStateException"));
+        assertThat(appender.list)
+            .anySatisfy(event ->
+                assertThat(event.getFormattedMessage())
+                    .contains(
+                        "ApplyMoveBatch",
+                        "RegistryUnavailableException",
+                        "CannotCreateTransactionException"));
+        assertThat(appender.list)
+            .allSatisfy(event -> {
+              assertThat(event.getFormattedMessage())
+                  .doesNotContain(
+                      "storage", "connection lost", "private invariant", "private commit");
+              assertThat(event.getThrowableProxy()).isNull();
+            });
+      } finally {
+        logger.detachAppender(appender);
+        appender.stop();
+      }
+    } finally {
+      stop(server);
+    }
+  }
+
+  private static RegionMovesServiceGrpc.RegionMovesServiceBlockingStub moves(
+      ManagedChannel channel) {
+    return RegionMovesServiceGrpc.newBlockingStub(channel).withDeadlineAfter(10, TimeUnit.SECONDS);
+  }
 
   @Test
   void onlyTheDedicatedOperatorCertificateRegistersRevokesAndReads() throws Exception {
@@ -332,9 +481,12 @@ class WorldFirstWalkListenersMtlsTest {
         new IdentitySpec("world", WORKLOAD + "world-management-service", true),
         new IdentitySpec("operator", WORKLOAD + "playable-dev-installation-operator", false),
         new IdentitySpec("game-session", WORKLOAD + "game-session-service", false),
+        new IdentitySpec("game-logic", WORKLOAD + "game-logic-service", false),
         new IdentitySpec("account", WORKLOAD + "account-service", false),
         new IdentitySpec(
             "other-namespace", "spiffe://firemud/ns/dev/sa/game-session-service", false),
+        new IdentitySpec(
+            "other-namespace-logic", "spiffe://firemud/ns/dev/sa/game-logic-service", false),
         new IdentitySpec("unnamed", null, false));
   }
 
@@ -371,6 +523,22 @@ class WorldFirstWalkListenersMtlsTest {
       return refused.getStatus().getCode();
     }
     throw new AssertionError(alias + " was accepted");
+  }
+
+  private static void assertRegionalFailure(Status.Code expected, Executable call)
+      throws Exception {
+    var failure = assertThrows(StatusRuntimeException.class, call);
+    assertThat(failure.getStatus().getCode()).isEqualTo(expected);
+    var status = StatusProto.fromThrowable(failure);
+    assertThat(status).isNotNull();
+    assertThat(status.getMessage()).isEqualTo("World regional request failed");
+    assertThat(status.getDetailsCount()).isOne();
+    assertThat(status.getDetails(0).unpack(ErrorDetail.class))
+        .isEqualTo(
+            ErrorDetail.newBuilder()
+                .setCode(expected.name())
+                .setMessage(status.getMessage())
+                .build());
   }
 
   private static <T> T call(

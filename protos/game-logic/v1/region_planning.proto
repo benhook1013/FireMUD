@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package game_logic.v1;
+
+import "game-logic/v1/game_logic_service.proto";
+import "game-session/v1/region_command.proto";
+import "shared/v1/player_execution_context.proto";
+import "world-management/v1/region_moves.proto";
+
+option java_package = "net.firedevops.firemud.gamelogic.v1";
+option java_multiple_files = true;
+option java_outer_classname = "RegionPlanningProto";
+
+// Game Logic owns these messages. Both reads are for Game Session only.
+service RegionPlanningService {
+  rpc PlanMoves(PlanMovesRequest) returns (PlanMovesResponse);
+  rpc ResolveRegionLook(ResolveRegionLookRequest) returns (ResolveRegionLookResponse);
+}
+
+message PlanMovesRequest {
+  game_session.v1.CommandTurn turn = 1;
+  repeated game_session.v1.PickedMove moves = 2;
+}
+
+message MovePlan {
+  game_session.v1.PickedMove move = 1;
+  oneof decision {
+    world_management.v1.MoveRoute route = 2;
+    string refusal_reason = 3;
+  }
+  int32 cost = 4;
+  optional int64 step_delay_ms = 5;
+}
+
+message PlanMovesResponse {
+  game_session.v1.CommandTurn turn = 1;
+  repeated MovePlan plans = 2;
+}
+
+message ResolveRegionLookRequest {
+  shared.v1.PlayerExecutionContext player = 1;
+  game_session.v1.LookFloor floor = 2;
+  game_session.v1.LookWorkSpan world = 3;
+  game_session.v1.LookWorkSpan entity = 4;
+  string preferred_locale = 5;
+}
+
+message ResolveRegionLookResponse {
+  LookResult look = 1;
+  game_session.v1.LookProof world = 2;
+  game_session.v1.LookProof entity = 3;
+}
