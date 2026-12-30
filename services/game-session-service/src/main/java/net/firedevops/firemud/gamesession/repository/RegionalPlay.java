@@ -29,6 +29,8 @@ public final class RegionalPlay {
   private static final Logger LOG = LoggerFactory.getLogger(RegionalPlay.class);
   private final RegionRoster roster;
   private final PostgresRegionCommands commands;
+  // Its own connections, so a full command pool cannot hold up an end or a shutdown.
+  private final PostgresRegionCommands recovery;
   private final RegionConnections connections;
   private final ScheduledExecutorService workers;
   private final RegionScheduler scheduler;
@@ -45,6 +47,7 @@ public final class RegionalPlay {
   RegionalPlay(
       RegionRoster roster,
       PostgresRegionCommands commands,
+      PostgresRegionCommands recovery,
       RegionConnections connections,
       ScheduledExecutorService workers,
       RegionScheduler scheduler,
@@ -54,6 +57,7 @@ public final class RegionalPlay {
     if (stepDelayMs < 0) throw new IllegalArgumentException("Negative step delay");
     this.roster = roster;
     this.commands = commands;
+    this.recovery = recovery;
     this.connections = connections;
     this.workers = workers;
     this.scheduler = scheduler;
@@ -73,9 +77,9 @@ public final class RegionalPlay {
 
   @Scheduled(fixedDelay = 1000)
   void recoverEnds() {
-    for (var pending : commands.unfinishedEnds()) {
+    for (var pending : recovery.unfinishedEnds()) {
       try {
-        commands.settleEnd(pending);
+        recovery.settleEnd(pending);
       } catch (RuntimeException unavailable) {
         LOG.warn("Regional end still awaits settlement");
       }
@@ -227,7 +231,7 @@ public final class RegionalPlay {
       try {
         // An end that PostgreSQL has not accepted yet still has its own retry.
         if (endRetries.isEmpty()
-            && commands.drained().stream()
+            && recovery.drained().stream()
                 .noneMatch(a -> connections.current(a) || connections.superseded(a))) return;
       } catch (RuntimeException unavailable) {
         // Unconfirmed. Ask again until the caller's limit, which reports it.
