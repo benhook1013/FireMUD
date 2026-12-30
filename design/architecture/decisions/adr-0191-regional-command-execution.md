@@ -31,6 +31,8 @@ World stores regional move answers. The player path still uses its existing exec
 
 The inventory records the 26 December decisions in amendments to the named existing records. Those amendments are accepted; the detailed regional execution contract collected here remains proposed and pending human review. The original records and their review history stand. This proposal changes no other executor, session binding or authentication rule and grants no activation authority.
 
+The proposed regional-only intake acknowledgement means the command has been durably saved; it is distinct from the later allocation of a work-bearing root `EffectId` at seal in the proposed flow. This differs from the existing accepted [work-bearing target contract](../system-architecture-tick-execution-flows.md), which requires root allocation before acknowledgement. The distinction is pending explicit human review under this ADR, not an accepted exception or amendment to that rule. Existing accepted rules and activation gates remain unchanged.
+
 ## Proposed amendment
 
 - Under [ADR 0009](./adr-0009-coordination-redis-ownership-boundary.md) and [ADR 0058](./adr-0058-class-specific-redis-loss-outcomes.md), Game Session saves each waiting command once in PostgreSQL. Redis holds the region lease and optional wake-up hints. Losing a hint cannot lose a command.
