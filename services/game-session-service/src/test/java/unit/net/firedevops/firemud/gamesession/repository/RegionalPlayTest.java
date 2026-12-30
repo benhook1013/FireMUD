@@ -18,26 +18,42 @@ import net.firedevops.firemud.gamesession.region.RegionConnections;
 import net.firedevops.firemud.gamesession.region.RegionPlayerLook;
 import net.firedevops.firemud.gamesession.region.RegionRoster;
 import net.firedevops.firemud.gamesession.region.RegionScheduler;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 class RegionalPlayTest {
+  @Test
+  void anAccountEndStillRetriesAfterADisconnectHasSucceeded() {
+    var workers = mock(ScheduledExecutorService.class);
+    var scheduler = mock(RegionScheduler.class);
+    var play = play(workers, scheduler);
+    var address = mock(Address.class);
+    var retry = ArgumentCaptor.forClass(Runnable.class);
+    var task = mock(ScheduledFuture.class);
+    doReturn(task)
+        .when(workers)
+        .scheduleWithFixedDelay(retry.capture(), eq(1L), eq(1L), eq(TimeUnit.SECONDS));
+    doThrow(new IllegalStateException("unavailable"))
+        .doNothing()
+        .when(scheduler)
+        .sessionEnded(address, EndReason.ENDED_BY_ACCOUNT);
+
+    play.end(address, EndReason.ENDED_BY_ACCOUNT);
+    play.end(address, EndReason.DISCONNECTED);
+    verify(task, org.mockito.Mockito.never()).cancel(false);
+    retry.getValue().run();
+    verify(scheduler, times(2)).sessionEnded(address, EndReason.ENDED_BY_ACCOUNT);
+    verify(task).cancel(false);
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void repeatedLogoutsShareOneRetryUntilEitherCallerOrRetrySucceeds(boolean caller) {
     var workers = mock(ScheduledExecutorService.class);
     var scheduler = mock(RegionScheduler.class);
-    var play =
-        new RegionalPlay(
-            mock(RegionRoster.class),
-            mock(PostgresRegionCommands.class),
-            mock(RegionConnections.class),
-            workers,
-            scheduler,
-            mock(AdmittedSessions.class),
-            mock(RegionPlayerLook.class),
-            1000);
+    var play = play(workers, scheduler);
     var address = mock(Address.class);
     var retry = ArgumentCaptor.forClass(Runnable.class);
     var task = mock(ScheduledFuture.class);
@@ -64,5 +80,17 @@ class RegionalPlayTest {
     verify(workers, times(2))
         .scheduleWithFixedDelay(
             org.mockito.ArgumentMatchers.any(), eq(1L), eq(1L), eq(TimeUnit.SECONDS));
+  }
+
+  private static RegionalPlay play(ScheduledExecutorService workers, RegionScheduler scheduler) {
+    return new RegionalPlay(
+        mock(RegionRoster.class),
+        mock(PostgresRegionCommands.class),
+        mock(RegionConnections.class),
+        workers,
+        scheduler,
+        mock(AdmittedSessions.class),
+        mock(RegionPlayerLook.class),
+        1000);
   }
 }
