@@ -922,12 +922,29 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             .addPlans(RegionCommandExamples.ROUTE.toBuilder().setMove(picked.getMoves(0)))
             .build();
     var batch = store.seal(picked, plan).orElseThrow();
-    if (disconnect) store.end(address, EndReason.DISCONNECTED);
+    var waitingId = UUID.fromString(command.getCommandId());
+    if (disconnect) {
+      store.end(address, EndReason.DISCONNECTED);
+      var closed = dsl().fetchSingle("select end_reason,places_used from gs_command_session");
+      assertThat(closed.get("end_reason", String.class)).isEqualTo("DISCONNECTED");
+      assertThat(closed.get("places_used", Integer.class)).isEqualTo(2);
+      assertThat(
+              dsl()
+                  .fetchSingle("select state from gs_region_command where command_id=?", waitingId)
+                  .get(0, String.class))
+          .isEqualTo("WAITING");
+    }
     return () -> {
+      // Expiry independently ends the admission, even if the connection went away first.
       var session = dsl().fetchSingle("select end_reason,places_used from gs_command_session");
-      assertThat(session.get("end_reason", String.class))
-          .isEqualTo(disconnect ? "DISCONNECTED" : "CONTINUITY_OVER");
+      assertThat(session.get("end_reason", String.class)).isEqualTo("CONTINUITY_OVER");
       assertThat(session.get("places_used", Integer.class)).isOne();
+      var cancelled =
+          dsl()
+              .fetchSingle(
+                  "select state,reason from gs_command_history where command_id=?", waitingId);
+      assertThat(cancelled.get("state", String.class)).isEqualTo("NOT_APPLIED");
+      assertThat(cancelled.get("reason", String.class)).isEqualTo("CONTINUITY_OVER");
       // Even a caller that skips the sweep's preflight cannot start settlement yet.
       assertThatThrownBy(() ->
               dsl()
