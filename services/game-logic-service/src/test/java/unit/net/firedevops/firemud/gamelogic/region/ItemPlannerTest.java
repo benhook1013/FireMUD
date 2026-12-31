@@ -173,6 +173,8 @@ class ItemPlannerTest {
     assertThat(plan(wear, CLOAK).getItem().getItemId()).isEqualTo(CLOAK.getItemId());
     assertThat(plan(remove, worn).getItem().getItemId()).isEqualTo(CLOAK.getItemId());
     assertThat(plan(remove, CLOAK).getRefusalReason()).isEqualTo("NOT_WORN");
+    assertThat(plan(action(Kind.KIND_REMOVE, "cloak").setQuantity(2), worn).getRefusalReason())
+        .isEqualTo("NOT_ENOUGH");
     assertThat(plan(wear, worn, CLOAK.toBuilder().setItemId(id(5)).build()).getRefusalReason())
         .isEqualTo("SLOT_TAKEN");
     assertThat(
