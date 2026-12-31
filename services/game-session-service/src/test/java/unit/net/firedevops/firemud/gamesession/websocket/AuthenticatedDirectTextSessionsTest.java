@@ -1291,6 +1291,7 @@ class AuthenticatedDirectTextSessionsTest {
             beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class));
     var logout = new TextCommand(TextCommandType.LOGOUT, List.of(), "LOGOUT");
     assertThat(receiver.receive(socket, logout).commandResult().accepted()).isFalse();
+    assertThat(connection.isLogoutUnfinished()).isTrue();
     when(commands.receive(any(), any(), any(), any())).thenReturn(false);
     for (var command :
         List.of(
@@ -1302,6 +1303,7 @@ class AuthenticatedDirectTextSessionsTest {
           .isEqualTo("FEATURE_UNAVAILABLE");
     }
     assertThat(receiver.receive(socket, logout).commandResult().accepted()).isTrue();
+    assertThat(connection.isLogoutUnfinished()).isFalse();
     verify(regional, org.mockito.Mockito.times(2)).end(address, EndReason.LOGOUT);
     playing.close(socket, CloseStatus.NORMAL);
     verifyNoInteractions(teardown);
