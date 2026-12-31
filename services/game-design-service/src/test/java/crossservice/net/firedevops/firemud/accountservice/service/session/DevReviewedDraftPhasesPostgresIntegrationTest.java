@@ -793,6 +793,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   private void assertCommitted(DraftCommitBinding reviewed) {
     assertThat(world.count("world_draft_graph_application")).isEqualTo(1);
     assertThat(world.count("room")).isEqualTo(2);
+    assertThat(world.count("room_exit")).isEqualTo(2);
     assertThat(gameDesign.count("game_design_draft_commit")).isEqualTo(1);
     assertThat(
             account

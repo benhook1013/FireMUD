@@ -247,7 +247,6 @@ class RegionLookResolverTest {
                 completedFuture(
                     entities(query.getRead()).toBuilder().addItems(lamp).addItems(coins).build()),
             projection);
-    String start = "Still water.\nOn the ground: a brass lamp and 12 copper coins.\n";
     var bryn =
         ConnectedActor.newBuilder()
             .setName("Bryn")
@@ -263,22 +262,25 @@ class RegionLookResolverTest {
                     .setRoomInstanceId(102)
                     .setCharacterId(java.util.UUID.randomUUID().toString()))
             .addActors(bryn);
+    assertThat(resolver.resolve(request.build()).getLook().getPlayers()).isEqualTo("Bryn is here.");
     assertThat(resolver.resolve(request.build()).getLook().getLongDescription())
-        .isEqualTo(start + "Bryn is here.");
+        .isEqualTo("Still water.");
+    assertThat(resolver.resolve(request.build()).getLook().getGround())
+        .isEqualTo("On the ground: a brass lamp and 12 copper coins.");
     request.setActors(2, bryn.toBuilder().setAway(true));
-    assertThat(resolver.resolve(request.build()).getLook().getLongDescription())
-        .isEqualTo(start + "Bryn (away) is here.");
+    assertThat(resolver.resolve(request.build()).getLook().getPlayers())
+        .isEqualTo("Bryn (away) is here.");
     request
         .clearActors()
         .addActors(
             bryn.toBuilder().setName("Ash").setCharacterId(java.util.UUID.randomUUID().toString()))
         .addActors(bryn);
-    assertThat(resolver.resolve(request.build()).getLook().getLongDescription())
-        .isEqualTo(start + "Ash and Bryn are here.");
+    assertThat(resolver.resolve(request.build()).getLook().getPlayers())
+        .isEqualTo("Ash and Bryn are here.");
     for (int i = 0; i < 19; i++)
       request.addActors(bryn.toBuilder().setCharacterId(java.util.UUID.randomUUID().toString()));
-    assertThat(resolver.resolve(request.setOthers(11).build()).getLook().getLongDescription())
-        .isEqualTo(start + "Ash" + ", Bryn".repeat(19) + " and 12 others are here.");
+    assertThat(resolver.resolve(request.setOthers(11).build()).getLook().getPlayers())
+        .isEqualTo("Ash" + ", Bryn".repeat(19) + " and 12 others are here.");
   }
 
   @Test
@@ -301,7 +303,7 @@ class RegionLookResolverTest {
                     .setCharacterId(java.util.UUID.randomUUID().toString()))
             .setOthers(2)
             .build();
-    assertThat(resolver.resolve(request).getLook().getLongDescription()).isEqualTo("Still water.");
+    assertThat(resolver.resolve(request).getLook().getPlayers()).isEmpty();
     var privateItem =
         new RegionLookResolver(
             (query, limit) -> completedFuture(room(query.getRead())),
