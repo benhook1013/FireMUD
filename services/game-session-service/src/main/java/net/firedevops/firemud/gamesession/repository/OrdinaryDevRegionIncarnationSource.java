@@ -139,7 +139,8 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
             "pvcUid",
             "storageDirectoryIdentity",
             "aofDirectoryIdentity",
-            "configDigest"));
+            "configDigest",
+            "coordOpsRoAclDigest"));
     String attestation = digest(installation);
     var scripts = new LinkedHashMap<String, Object>();
     scripts.put("installedScript", cohort.get("installedScript"));
