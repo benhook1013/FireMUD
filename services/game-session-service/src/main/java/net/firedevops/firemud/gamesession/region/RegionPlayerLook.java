@@ -202,15 +202,12 @@ public final class RegionPlayerLook {
                              AND c.session_id = s.session_id AND c.binding_generation = s.binding_generation
                              AND c.front_end_generation = s.front_end_generation) AS first_waiting,
                          min(c.first_tick) FILTER (WHERE c.state = 'WAITING') AS first_step
-                  FROM (
-                    {waiting}
-                    UNION ALL
-                    SELECT * FROM gs_region_command w WHERE w.tenant_id = a.tenant_id AND w.game_instance_id = a.game_instance_id
-                      AND w.region_id = a.region_id AND w.region_epoch = a.region_epoch
-                      AND w.namespace_id = a.namespace_id AND w.actor_id = a.actor_id
-                      AND w.batch_id = r.open_batch_id AND w.state <> 'WAITING'
-                  ) c
-                  WHERE c.source_kind = 'PLAYER'
+                  FROM gs_region_command c
+                  WHERE c.tenant_id = a.tenant_id AND c.game_instance_id = a.game_instance_id
+                    AND c.region_id = a.region_id AND c.region_epoch = a.region_epoch
+                    AND c.namespace_id = a.namespace_id AND c.actor_id = a.actor_id
+                    AND c.source_kind = 'PLAYER'
+                    AND (c.state = 'WAITING' OR c.batch_id = r.open_batch_id)
                     AND (c.session_id <> s.session_id OR c.binding_generation <> s.binding_generation
                       OR c.front_end_generation <> s.front_end_generation OR c.session_sequence <= ?)
                 ) prior
@@ -234,8 +231,7 @@ public final class RegionPlayerLook {
                   AND a.namespace_id = ? AND a.actor_id = ?
                   AND s.subject_id = ? AND s.session_id = ? AND s.binding_generation = ?
                   AND s.connection_server = ? AND s.front_end_generation = ? AND s.end_reason IS NULL
-                """
-                    .replace("{waiting}", CommandSql.waitingWork("a")),
+                """,
                 target.lastStepSequence(),
                 corrected,
                 room,
