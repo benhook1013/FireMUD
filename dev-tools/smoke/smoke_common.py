@@ -568,6 +568,16 @@ def unexpected_explicit_failure_line(response, explicit_failure_prefixes, expect
     return None
 
 
+def _without_authored_text(response, authored_after):
+    """What the server itself says: everything up to the line that announces a world's own text."""
+    if authored_after is not None:
+        lines = response.splitlines(keepends=True)
+        for index, line in enumerate(lines):
+            if line.strip() == authored_after:
+                return "".join(lines[:index + 1])
+    return response
+
+
 def raise_for_explicit_failure(
     response,
     explicit_failure_prefixes,
@@ -575,8 +585,10 @@ def raise_for_explicit_failure(
     retry_upstream_failure,
     sanitize_response,
     retryable_upstream_prefixes=RETRYABLE_UPSTREAM_FAILURE_PREFIXES,
+    authored_after=None,
 ):
-    failure_line = unexpected_explicit_failure_line(response, explicit_failure_prefixes, expected_substrings)
+    failure_line = unexpected_explicit_failure_line(
+        _without_authored_text(response, authored_after), explicit_failure_prefixes, expected_substrings)
     if failure_line is None:
         return
     diagnostic_response = (sanitize_response(response) if sanitize_response else response).strip()
@@ -600,6 +612,7 @@ def wait_for_incremental_response(
     deadline=None,
     retryable_upstream_prefixes=RETRYABLE_UPSTREAM_FAILURE_PREFIXES,
     chunks_are_messages=False,
+    authored_after=None,
 ):
     if deadline is None:
         deadline = time.time() + timeout
@@ -616,6 +629,7 @@ def wait_for_incremental_response(
                 retry_upstream_failure,
                 sanitize_response,
                 retryable_upstream_prefixes,
+                authored_after,
             )
             if all(
                 any(
@@ -642,6 +656,7 @@ def wait_for_incremental_response(
                         retry_upstream_failure,
                         sanitize_response,
                         retryable_upstream_prefixes,
+                        authored_after,
                     )
                     response = drained_response
                 return response
@@ -766,6 +781,7 @@ def send_telnet_command_and_expect(
     step_results=None,
     retry_upstream_failure=True,
     retryable_upstream_prefixes=RETRYABLE_UPSTREAM_FAILURE_PREFIXES,
+    authored_after=None,
 ):
     line = _normalize_command_line(line)
     start_index = len(responses)
@@ -794,6 +810,7 @@ def send_telnet_command_and_expect(
         sanitize_response=lambda value: redact_login_credential(value, line),
         deadline=command_deadline,
         retryable_upstream_prefixes=retryable_upstream_prefixes,
+        authored_after=authored_after,
     )
     diagnostic_response = redact_login_credential(response, line)
     print(f"=== {label} response ===")
@@ -1045,7 +1062,7 @@ def send_websocket_command_and_expect(
     step_results=None,
     retry_upstream_failure=True,
     retryable_upstream_prefixes=RETRYABLE_UPSTREAM_FAILURE_PREFIXES,
-    *, monotonic_deadline=None,
+    *, monotonic_deadline=None, authored_after=None,
 ):
     line = _normalize_command_line(line)
     start_index = len(responses)
@@ -1072,6 +1089,7 @@ def send_websocket_command_and_expect(
                 deadline=command_deadline,
                 retryable_upstream_prefixes=retryable_upstream_prefixes,
                 chunks_are_messages=True,
+                authored_after=authored_after,
             )
     except ExplicitProtocolFailure as exc:
         if (

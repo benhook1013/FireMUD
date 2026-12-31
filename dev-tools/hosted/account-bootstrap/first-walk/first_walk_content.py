@@ -9,7 +9,7 @@ import os
 import subprocess
 import tempfile
 import unicodedata
-from collections import namedtuple
+from collections import Counter, namedtuple
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
@@ -115,13 +115,18 @@ def read(folder, retained):
 
 
 def route(raw):
-    """The first way out of the starting room whose room has another name, also as Telnet shows it: LOOK shows only names."""
+    """A way out of the starting room to a room with another name, also as Telnet shows it: the proof knows rooms by name.
+
+    A name that no other room has comes first, so that another pair of rooms can't pass for these two.
+    """
     content = json.loads(raw)
     rooms = content["rooms"]
     start = rooms[content["start"]]
-    for direction, target in sorted(start["exits"].items()):
-        if telnet_text(rooms[target]["name"]) != telnet_text(start["name"]):
-            return Route(start["name"], direction.upper(), rooms[target]["name"], _BACK[direction].upper())
+    used = Counter(telnet_text(str(room.get("name"))) for room in rooms.values())
+    ways = [(direction, rooms[target]["name"]) for direction, target in sorted(start["exits"].items())
+            if telnet_text(rooms[target]["name"]) != telnet_text(start["name"])]
+    for direction, far in sorted(ways, key=lambda way: used[telnet_text(way[1])] > 1):
+        return Route(start["name"], direction.upper(), far, _BACK[direction].upper())
     raise RuntimeError("The starting room needs a way to a room with another name, also as Telnet shows it, for the walking proof")
 
 
