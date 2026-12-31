@@ -2670,8 +2670,10 @@ class TelnetServerHandlerTest {
         new EmbeddedChannel(hold, undirectedHandler(new CompletableFuture<>()));
     channel.freezeTime();
     channel.outboundMessages().clear();
-    // Half the HELP write budget remains when the final DISCONNECT is queued.
-    long beforeCutoff = TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis() / 2;
+    // The earlier HELP deadline must still win if both writes stall.
+    long beforeCutoff =
+        TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis()
+            - TelnetServerHandler.DISCONNECT_WRITE_TIMEOUT.toMillis() / 2;
     channel.advanceTimeBy(
         TelnetServerHandler.FIRST_COMMAND_TIMEOUT.toMillis() - beforeCutoff, MILLISECONDS);
     channel.runScheduledPendingTasks();
@@ -2964,7 +2966,7 @@ class TelnetServerHandlerTest {
     assertTrue(fixture.channel().isWritable());
     fixture
         .channel()
-        .advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis() - 1, MILLISECONDS);
+        .advanceTimeBy(TelnetServerHandler.GAME_WRITE_TIMEOUT.toMillis() - 1, MILLISECONDS);
     fixture.channel().runScheduledPendingTasks();
     assertTrue(fixture.channel().isOpen());
     assertEquals(0, fixture.credits().get());

@@ -91,7 +91,7 @@ It also reads its Coordination user from `account-coordination/`, the Control UI
 
 ### Public Registration
 
-`firemud.account.public-registration.enabled` decides whether `POST /accounts` creates accounts for anyone who asks. With the ordinary first walk on it is `false` unless set, and the route answers 403; everywhere else it is `true`. The install tool registers its people through Account's operator listener, which this switch doesn't touch.
+`firemud.account.public-registration.enabled` decides whether `POST /accounts` creates accounts for anyone who asks. It defaults to `false` in the ordinary first walk and to `true` elsewhere; an explicit setting overrides either default. When false, the route answers 403. The install tool registers its people through Account's operator listener, which this switch doesn't touch.
 
 ### Browser Sign-In Tokens
 

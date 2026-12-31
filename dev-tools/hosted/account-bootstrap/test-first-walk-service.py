@@ -186,6 +186,10 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.ports, [("Telnet", 2323, 1), ("The Gateway", 8080, 2), "stop The Gateway", "stop Telnet"])
         self.assertEqual([path.name for path in self.folder.iterdir()], ["notify"])  # No password file.
 
+    def test_the_start_rooms_are_given_up_after_the_ports_open_and_before_any_answer(self):
+        self.serve(lambda _stopped: self.ports.append("answering"), before_play=lambda: self.ports.append("given up"))
+        self.assertEqual(self.ports[1:4], [("The Gateway", 8080, 2), "given up", "answering"])
+
     def test_it_is_ready_only_while_every_port_is_open(self):
         def answering(stopped):
             for closed in ({"Telnet"}, {"Telnet for the proxy"}, set()):

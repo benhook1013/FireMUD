@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -62,6 +63,7 @@ final class RegionalCommandDriver implements CommandDriver {
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
   private final ArrayDeque<AutoCloseable> cleanup = new ArrayDeque<>();
   private final List<RegionPlayerCommands> players = new ArrayList<>();
+  private final List<ReplyWriter> replyWriters = new ArrayList<>();
   private final LongAdder submitted = new LongAdder();
   private final LongAdder answers = new LongAdder();
   private final LongAdder applied = new LongAdder();
@@ -73,10 +75,41 @@ final class RegionalCommandDriver implements CommandDriver {
   private DSLContext world;
   private Restart restart;
 
+  private static final class ReplyWriter {
+    private final ArrayDeque<Runnable> pending = new ArrayDeque<>();
+
+    synchronized void enqueue(Runnable reply) {
+      pending.addLast(reply);
+      if (pending.size() == 1) startNext();
+    }
+
+    private void startNext() {
+      Runnable reply = pending.getFirst();
+      Thread.startVirtualThread(() -> {
+        try {
+          reply.run();
+        } finally {
+          synchronized (this) {
+            pending.removeFirst();
+            if (!pending.isEmpty()) startNext();
+          }
+        }
+      });
+    }
+  }
+
   @FunctionalInterface
   private interface Restart {
     void run() throws Exception;
   }
+
+  private enum Selection {
+    RUNNING,
+    PAUSE_AFTER_MOVE,
+    PAUSED
+  }
+
+  private volatile Selection selection = Selection.RUNNING;
 
   RegionalCommandDriver(Path scratch) {
     this.scratch = scratch;
@@ -164,6 +197,7 @@ final class RegionalCommandDriver implements CommandDriver {
               new RegionScheduler(
                   timed(commands), resumed, next, events, services.calls(), settings);
           cleanup.push(replacement);
+          selection = Selection.RUNNING;
           replacement.start();
           activeScheduler.set(replacement);
         };
@@ -231,6 +265,7 @@ final class RegionalCommandDriver implements CommandDriver {
               () -> scope.owner(region, 1).orElseThrow());
       events.open(player);
       players.add(player);
+      replyWriters.add(new ReplyWriter());
     }
     // Establish channels outside the measured interval and finish one round trip.
     assertTrue(send(0, Command.LOOK));
@@ -247,6 +282,8 @@ final class RegionalCommandDriver implements CommandDriver {
       @Override
       public Map<CommandTurn, PlanMovesRequest> pickOrAdvance(
           List<CommandTurn> due, Budget budget) {
+        // An omitted turn means busy. Leave intake, renewal and notice delivery running.
+        if (selection == Selection.PAUSED) return Map.of();
         long start = System.nanoTime();
         var result = commands.pickOrAdvance(due, budget);
         result.forEach((turn, pick) -> {
@@ -263,6 +300,8 @@ final class RegionalCommandDriver implements CommandDriver {
       @Override
       public List<Outcome> finish(
           RegionOwner owner, Sealed batch, Optional<MoveBatchAnswers> answers) {
+        // Arm before commit so the notice cannot wake the test ahead of the barrier.
+        if (selection == Selection.PAUSE_AFTER_MOVE) selection = Selection.PAUSED;
         var result = commands.finish(owner, batch, answers);
         Long start = starts.remove(batch.turn());
         if (start != null) work.add(System.nanoTime() - start);
@@ -284,18 +323,25 @@ final class RegionalCommandDriver implements CommandDriver {
     // The writer must drain even after the load generator stops waiting at cutoff.
     RegionPlayerCommands.QueuedAnswer writer =
         prepare -> {
-          Thread.startVirtualThread(() -> {
-            var reply = prepare.get().atWrite();
-            boolean success = reply.commandResult().accepted();
-            if (!success) refused.increment();
-            else if (step) {
-              applied.increment();
-              if (reply.outputs().getLast().payload() instanceof LookViewOutput)
-                destinations.increment();
-            }
-            answers.increment();
-            response.complete(success);
-          });
+          replyWriters
+              .get(player)
+              .enqueue(() -> {
+                try {
+                  var reply = prepare.get().atWrite();
+                  boolean success = reply.commandResult().accepted();
+                  if (!success) refused.increment();
+                  else if (step) {
+                    applied.increment();
+                    if (reply.outputs().getLast().payload() instanceof LookViewOutput)
+                      destinations.increment();
+                  }
+                  answers.increment();
+                  response.complete(success);
+                } catch (Throwable failure) {
+                  response.completeExceptionally(failure);
+                  throw failure;
+                }
+              });
           return true;
         };
     if (!players.get(player).receive(input, writer))
@@ -309,6 +355,7 @@ final class RegionalCommandDriver implements CommandDriver {
       var north = new CompletableFuture<Boolean>();
       var east = new CompletableFuture<Boolean>();
       var look = new CompletableFuture<String>();
+      var completionOrder = new ConcurrentLinkedQueue<TextCommandType>();
       long before = queries.sum();
       assertTrue(
           player.receive(
@@ -318,12 +365,16 @@ final class RegionalCommandDriver implements CommandDriver {
         assertTrue(
             player.receive(
                 new TextCommand(TextCommandType.MOVE, List.of("east"), "east"),
-                result -> east.complete(result.commandResult().accepted())));
+                result -> {
+                  completionOrder.add(TextCommandType.MOVE);
+                  return east.complete(result.commandResult().accepted());
+                }));
       }
       assertTrue(
           player.receive(
               new TextCommand(TextCommandType.LOOK, List.of(), "look"),
               result -> {
+                completionOrder.add(TextCommandType.LOOK);
                 if (result.outputs().getFirst().payload() instanceof LookViewOutput view)
                   return look.complete(view.roomId());
                 return look.complete("Refused");
@@ -334,11 +385,15 @@ final class RegionalCommandDriver implements CommandDriver {
           queries.sum() - before <= 8,
           "Session rechecks plus the two remote reads must fit ten queries");
       if (twoSteps) {
-        assertTrue(!east.isDone(), "LOOK must be returned during the walking delay");
         assertTrue(east.get(5, TimeUnit.SECONDS));
+        assertEquals(
+            TextCommandType.LOOK,
+            completionOrder.peek(),
+            "LOOK must be returned during the walking delay");
       } else assertTrue(send(0, Command.SOUTH));
       Thread.sleep(1100);
     }
+    selection = Selection.PAUSE_AFTER_MOVE;
     var first = new CompletableFuture<Boolean>();
     var second = new CompletableFuture<Boolean>();
     assertTrue(
@@ -350,8 +405,14 @@ final class RegionalCommandDriver implements CommandDriver {
             new TextCommand(TextCommandType.MOVE, List.of("south"), "south"),
             r -> second.complete(r.commandResult().accepted())));
     assertTrue(first.get(5, TimeUnit.SECONDS));
-    assertEquals(
-        1, db.fetchCount(DSL.table("gs_region_command"), DSL.condition("state='WAITING'")));
+    assertEquals(Selection.PAUSED, selection);
+    // SOUTH may have been submitted separately and still be committing.
+    await()
+        .atMost(Duration.ofSeconds(5))
+        .untilAsserted(() ->
+            assertEquals(
+                1,
+                db.fetchCount(DSL.table("gs_region_command"), DSL.condition("state='WAITING'"))));
     restart.run();
     assertTrue(second.get(10, TimeUnit.SECONDS));
     assertEquals(
@@ -393,6 +454,7 @@ final class RegionalCommandDriver implements CommandDriver {
     assertEquals(0, refused.sum());
     assertEquals(moves + 2L, applied.sum());
     assertEquals(applied.sum(), receipts);
+    assertEquals(applied.sum(), destinations.sum());
     verifyPace();
     assertEquals(
         0,

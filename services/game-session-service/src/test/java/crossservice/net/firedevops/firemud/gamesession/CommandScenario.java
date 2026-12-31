@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.junit.jupiter.api.Assumptions.abort;
 
+import java.net.SocketException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -10,11 +11,19 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.gamesession.CommandDriver.Command;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.PSQLState;
+import org.springframework.dao.DataAccessResourceFailureException;
 
 record CommandScenario(int players, int worlds, Mode mode) {
   enum Mode {
@@ -30,6 +39,13 @@ record CommandScenario(int players, int worlds, Mode mode) {
   static final int FIXED_SAMPLES = 12;
 
   private record Answer(int player, boolean north, boolean applied, long elapsed) {}
+
+  /** A worker interruption observed during this harness's shutdown. */
+  private static final class ShutdownInterrupted extends Exception {
+    ShutdownInterrupted(Exception cause) {
+      super(cause);
+    }
+  }
 
   void enter(CommandDriver driver) throws Exception {
     if (!driver.supports(this)) {
@@ -55,34 +71,137 @@ record CommandScenario(int players, int worlds, Mode mode) {
     };
   }
 
-  private Result ticks(CommandDriver driver, Duration stallLimit) throws Exception {
+  Result ticks(CommandDriver driver, Duration stallLimit) throws Exception {
     // Serial admission intentionally excludes producer contention and all enqueue work.
-    for (int player = 0; player < players; player++) {
-      driver.queueMove(player);
+    if (players > 0) {
+      long admissionStart = System.nanoTime();
+      var initial = driver.counts();
+      var shuttingDown = new AtomicBoolean();
+      TimedOutWorker timedOut = null;
+      try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+        for (int player = 0; player < players; player++) {
+          int index = player;
+          var admission =
+              workers.submit(shutdownAware(shuttingDown, () -> admit(driver, index, shuttingDown)));
+          try {
+            admission.get(stallLimit.toNanos(), TimeUnit.NANOSECONDS);
+          } catch (TimeoutException jam) {
+            try {
+              timedOut =
+                  new TimedOutWorker(
+                      admission,
+                      new Result(
+                          true,
+                          0,
+                          1,
+                          System.nanoTime() - admissionStart,
+                          List.of(),
+                          delta(initial, driver.counts())));
+            } finally {
+              shuttingDown.set(true);
+              workers.shutdownNow();
+            }
+            break;
+          }
+        }
+      }
+      if (timedOut != null) return timedOut.afterJoin();
     }
     var before = driver.counts();
     List<Long> samples = new ArrayList<>();
     long start = System.nanoTime();
+    var shuttingDown = new AtomicBoolean();
+    TimedOutWorker timedOut = null;
     try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
       for (int world = 0; world < worlds; world++) {
         int index = world;
         long due = System.nanoTime();
         var tick =
-            workers.submit(() -> {
-              driver.tick(index);
-              return System.nanoTime() - due;
-            });
+            workers.submit(
+                shutdownAware(
+                    shuttingDown,
+                    () -> {
+                      driver.tick(index);
+                      return System.nanoTime() - due;
+                    }));
         try {
           samples.add(tick.get(stallLimit.toNanos(), TimeUnit.NANOSECONDS));
         } catch (TimeoutException jam) {
-          tick.cancel(true);
-          return new Result(
-              true, 0, 1, System.nanoTime() - start, samples, delta(before, driver.counts()));
+          try {
+            timedOut =
+                new TimedOutWorker(
+                    tick,
+                    new Result(
+                        true,
+                        0,
+                        1,
+                        System.nanoTime() - start,
+                        samples,
+                        delta(before, driver.counts())));
+          } finally {
+            shuttingDown.set(true);
+            workers.shutdownNow();
+          }
+          break;
         }
       }
     }
+    if (timedOut != null) return timedOut.afterJoin();
     return new Result(
         false, 0, 0, System.nanoTime() - start, samples, delta(before, driver.counts()));
+  }
+
+  private static Void admit(CommandDriver driver, int player, AtomicBoolean shuttingDown)
+      throws Exception {
+    try {
+      driver.queueMove(player);
+      return null;
+    } catch (DataAccessResourceFailureException failure) {
+      if (shuttingDown.get()
+          && Thread.currentThread().isInterrupted()
+          && interruptedRead(failure)) {
+        throw new ShutdownInterrupted(failure);
+      }
+      throw failure;
+    }
+  }
+
+  // Java 25 closes the socket when a virtual thread is interrupted during a read.
+  // Only accept that single failure. A reset or a separate cleanup error still fails the run.
+  private static boolean interruptedRead(DataAccessResourceFailureException failure) {
+    return failure.getCause() instanceof PSQLException sql
+        && PSQLState.CONNECTION_FAILURE.getState().equals(sql.getSQLState())
+        && sql.getCause() instanceof SocketException socket
+        && "Closed by interrupt".equals(socket.getMessage())
+        && socket.getCause() == null
+        && failure.getSuppressed().length == 0
+        && sql.getNextException() == null
+        && sql.getSuppressed().length == 0
+        && socket.getSuppressed().length == 0;
+  }
+
+  private static <T> Callable<T> shutdownAware(AtomicBoolean shuttingDown, Callable<T> work) {
+    return () -> {
+      try {
+        return work.call();
+      } catch (InterruptedException interrupted) {
+        if (shuttingDown.get()) throw new ShutdownInterrupted(interrupted);
+        throw interrupted;
+      }
+    };
+  }
+
+  /** Inspect the future after joining the worker, without discarding its result on interruption. */
+  private record TimedOutWorker(Future<?> future, Result result) {
+    Result afterJoin() throws Exception {
+      if (!future.isDone()) throw new IllegalStateException("Joined worker has no terminal result");
+      try {
+        future.get();
+      } catch (ExecutionException failure) {
+        if (!(failure.getCause() instanceof ShutdownInterrupted)) throw failure;
+      }
+      return result;
+    }
   }
 
   private Result moves(CommandDriver driver, Duration stallLimit) throws Exception {
@@ -93,10 +212,13 @@ record CommandScenario(int players, int worlds, Mode mode) {
     boolean jammed = false;
     long start = System.nanoTime();
     long lastProgress = start;
-    try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-      var replies = new ExecutorCompletionService<Answer>(workers);
+    Result result;
+    var workers = Executors.newVirtualThreadPerTaskExecutor();
+    var replies = new ExecutorCompletionService<Answer>(workers);
+    var shuttingDown = new AtomicBoolean();
+    try (workers) {
       for (int player = 0; player < players; player++) {
-        send(driver, replies, player, true);
+        send(driver, replies, player, true, shuttingDown);
       }
       try {
         while (outstanding > 0) {
@@ -120,32 +242,54 @@ record CommandScenario(int players, int worlds, Mode mode) {
                   : System.nanoTime() - start < LOAD.toNanos();
           if (again) {
             boolean nextNorth = answer.applied() ? !answer.north() : answer.north();
-            send(driver, replies, answer.player(), nextNorth);
+            send(driver, replies, answer.player(), nextNorth, shuttingDown);
             outstanding++;
           }
         }
-        return new Result(
-            jammed,
-            refused,
-            outstanding,
-            System.nanoTime() - start,
-            samples,
-            delta(before, driver.counts()));
+        result =
+            new Result(
+                jammed,
+                refused,
+                outstanding,
+                System.nanoTime() - start,
+                samples,
+                delta(before, driver.counts()));
       } finally {
+        shuttingDown.set(true);
         workers.shutdownNow();
       }
     }
+    // The result is frozen. Joining workers does not surface their stored exceptions.
+    for (var reply = replies.poll(); reply != null; reply = replies.poll()) {
+      try {
+        reply.get();
+      } catch (CancellationException cancelled) {
+        // Cancelled work has no result to inspect.
+      } catch (ExecutionException failure) {
+        if (!(failure.getCause() instanceof ShutdownInterrupted)) throw failure;
+      }
+    }
+    return result;
   }
 
   private static void send(
-      CommandDriver driver, ExecutorCompletionService<Answer> replies, int player, boolean north) {
+      CommandDriver driver,
+      ExecutorCompletionService<Answer> replies,
+      int player,
+      boolean north,
+      AtomicBoolean shuttingDown) {
     replies.submit(() -> {
       long start = System.nanoTime();
-      boolean applied = driver.send(player, north ? Command.NORTH : Command.SOUTH);
-      if (!applied) {
-        Thread.sleep(20);
+      try {
+        boolean applied = driver.send(player, north ? Command.NORTH : Command.SOUTH);
+        if (!applied) {
+          Thread.sleep(20);
+        }
+        return new Answer(player, north, applied, System.nanoTime() - start);
+      } catch (InterruptedException interrupted) {
+        if (shuttingDown.get()) throw new ShutdownInterrupted(interrupted);
+        throw interrupted;
       }
-      return new Answer(player, north, applied, System.nanoTime() - start);
     });
   }
 

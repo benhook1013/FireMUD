@@ -4,8 +4,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.lettuce.core.resource.ClientResources;
 import io.lettuce.core.resource.DefaultClientResources;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
 import java.util.Queue;
@@ -22,10 +27,12 @@ class CoordinationRedisGateTest {
   private final RedisProperties properties = new RedisProperties();
   private final Queue<Properties> coordination = new ArrayDeque<>();
   private final Queue<Properties> cache = new ArrayDeque<>();
+  private final List<EmbeddedChannel> channels = new ArrayList<>();
   private CoordinationRedisGate gate;
 
   @AfterEach
   void close() {
+    channels.forEach(EmbeddedChannel::finishAndReleaseAll);
     gate.destroy();
     resources.shutdown();
   }
@@ -65,6 +72,7 @@ class CoordinationRedisGateTest {
     coordination.addAll(List.of(info("a", "noeviction"), info("a", "noeviction")));
     cache.add(info("cache", "allkeys-lru"));
     assertThat(check()).succeedsWithin(SOON);
+    gate.requireOpen();
     assertThat(checkCache("cache")).succeedsWithin(SOON);
     assertThat(checkCache("a"))
         .failsWithin(SOON)
@@ -123,6 +131,118 @@ class CoordinationRedisGateTest {
     assertThat(checkCache("a")).succeedsWithin(SOON);
   }
 
+  @Test
+  void replacementCannotUseACacheConnectionAdmittedByThePreviousProof() {
+    openBothRoles();
+    coordination.addAll(List.of(info("old", "noeviction"), info("old", "noeviction")));
+    cache.add(info("cache", "allkeys-lru"));
+    assertThat(check()).succeedsWithin(SOON);
+
+    // A temporary cache address reaches the replacement before Coordination sees it.
+    var delayedClose = new DelayedClose();
+    var stale = new EmbeddedChannel(delayedClose);
+    channels.add(stale);
+    var unrelated = channel();
+    assertThat(gate.checkCache(stale, answer("replacement"))).succeedsWithin(SOON);
+    assertThat(gate.checkCache(unrelated, answer("cache"))).succeedsWithin(SOON);
+
+    // INFO for another cache handshake is still in flight as the replacement is discovered.
+    var pendingInfo = new CompletableFuture<Properties>();
+    var pending = gate.checkCache(channel(), pendingInfo);
+    coordination.addAll(
+        List.of(info("replacement", "noeviction"), info("replacement", "noeviction")));
+    cache.add(info("replacement", "noeviction"));
+    var comparison = check();
+    assertThat(delayedClose.requested).isTrue();
+    assertThat(stale.isActive()).isTrue();
+    assertThat(comparison).isNotDone();
+    pendingInfo.complete(info("replacement", "noeviction"));
+    assertThat(pending).failsWithin(SOON);
+    assertThat(checkCache("replacement")).failsWithin(SOON);
+
+    delayedClose.finish();
+    assertThat(stale.isActive()).isFalse();
+    assertThat(comparison)
+        .failsWithin(SOON)
+        .withThrowableOfType(ExecutionException.class)
+        .havingRootCause()
+        .withMessageContaining("reach the same Redis process");
+    assertThat(unrelated.isActive()).isTrue();
+
+    // Fixing the cache address cannot strand the old connection, which is already closed.
+    coordination.addAll(
+        List.of(info("replacement", "noeviction"), info("replacement", "noeviction")));
+    cache.add(info("cache", "allkeys-lru"));
+    assertThat(check()).succeedsWithin(SOON);
+    gate.requireOpen();
+    assertThat(stale.isActive()).isFalse();
+    assertThat(unrelated.isActive()).isTrue();
+    assertThat(checkCache("replacement")).failsWithin(SOON);
+    // An old Coordination channel can still be open while the new identity is confirmed.
+    assertThat(checkCache("old")).failsWithin(SOON);
+    assertThat(checkCache("cache")).succeedsWithin(SOON);
+  }
+
+  @Test
+  void replacementCannotPublishSeparateProofUntilConflictingCacheChannelCloses() {
+    openBothRoles();
+    coordination.addAll(List.of(info("old", "noeviction"), info("old", "noeviction")));
+    cache.add(info("cache", "allkeys-lru"));
+    assertThat(check()).succeedsWithin(SOON);
+
+    var delayedClose = new DelayedClose();
+    var stale = new EmbeddedChannel(delayedClose);
+    channels.add(stale);
+    assertThat(gate.checkCache(stale, answer("replacement"))).succeedsWithin(SOON);
+
+    // The cache address has already been corrected, but its old connection still exists.
+    coordination.addAll(
+        List.of(info("replacement", "noeviction"), info("replacement", "noeviction")));
+    cache.add(info("cache", "allkeys-lru"));
+    var comparison = check();
+    assertThat(comparison).isNotDone();
+    assertThat(delayedClose.requested).isTrue();
+    assertThat(checkCache("replacement")).failsWithin(SOON);
+    delayedClose.finish();
+    assertThat(comparison).succeedsWithin(SOON);
+    assertThat(stale.isActive()).isFalse();
+    assertThat(checkCache("replacement")).failsWithin(SOON);
+  }
+
+  private static CompletableFuture<Properties> answer(String runId) {
+    return CompletableFuture.completedFuture(info(runId, "allkeys-lru"));
+  }
+
+  private EmbeddedChannel channel() {
+    var channel = new EmbeddedChannel();
+    channels.add(channel);
+    return channel;
+  }
+
+  private static final class DelayedClose extends ChannelOutboundHandlerAdapter {
+    private Runnable pendingClose;
+    private boolean requested;
+
+    @Override
+    public void close(ChannelHandlerContext ctx, ChannelPromise closePromise) {
+      if (requested) {
+        if (pendingClose != null) {
+          finish();
+        }
+        ctx.close(closePromise);
+        return;
+      }
+      requested = true;
+      pendingClose = () -> ctx.close(closePromise);
+    }
+
+    void finish() {
+      var closing = pendingClose;
+      pendingClose = null;
+      closing.run();
+    }
+  }
+
   private void openBothRoles() {
     properties.getCoord().setHost("coord.invalid");
     properties.getCache().setHost("cache.invalid");
@@ -138,11 +258,11 @@ class CoordinationRedisGateTest {
   }
 
   private CompletableFuture<Void> check() {
-    return gate.check(() -> next(coordination), () -> next(cache)).toCompletableFuture();
+    return gate.check(channel(), () -> next(coordination), () -> next(cache)).toCompletableFuture();
   }
 
   private CompletableFuture<Void> checkCache(String runId) {
-    return gate.checkCache(CompletableFuture.completedFuture(info(runId, "allkeys-lru")))
+    return gate.checkCache(channel(), CompletableFuture.completedFuture(info(runId, "allkeys-lru")))
         .toCompletableFuture();
   }
 

@@ -28,14 +28,16 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.format.datetime.standard.DurationFormatterUtils;
 import org.springframework.scheduling.annotation.Scheduled;
 
 /**
  * The admissions this process serves, and how recently Account confirmed each of them.
  *
- * <p>A command looks its session up here, in memory. Account is asked in the background, many
- * sessions in one call. A session that Account ended, or has not confirmed for {@link
- * #UNCONFIRMED_LIMIT}, stops being served and is torn down.
+ * <p>Background Account rechecks, many sessions in one call, govern local serving and teardown. A
+ * session that Account ended, or has not confirmed for {@link #UNCONFIRMED_LIMIT}, stops being
+ * served and is torn down. Command authorization does not yet use this in-memory lookup; {@link
+ * OrdinaryGameplayAdmissionOwner} still requires the exact active Account lineage on each use.
  *
  * <p>Account compares each lineage with the generations it was granted on, which only rise. So a
  * ban that was lifted again before the check still ends the sessions from before it.
@@ -50,10 +52,14 @@ public final class AdmittedSessions implements AutoCloseable {
   /** Leaves several more attempts before the limit when a check fails. */
   static final Duration RECHECK_AFTER = Duration.ofSeconds(25);
 
+  static final String RECHECK_INTERVAL =
+      "${firemud.game-session.admitted-sessions.recheck-ms:5000}";
+
   private static final Logger LOG = LoggerFactory.getLogger(AdmittedSessions.class);
 
   private static final int BATCH = AccountGameplayAdmissionLeaseGrpcCodec.MAX_LINEAGES_PER_CHECK;
   private static final int CATCH_UP_GROUPS = 10;
+  private static final int FRESH_BATCHES_BEFORE_RETRY = 2;
   private final ConcurrentHashMap<UUID, Session> sessions = new ConcurrentHashMap<>();
   private final ScheduledExecutorService checker =
       Executors.newSingleThreadScheduledExecutor(
@@ -66,6 +72,7 @@ public final class AdmittedSessions implements AutoCloseable {
   private final LinkedHashSet<Session> catchUp = new LinkedHashSet<>();
   private final LinkedHashSet<Session> routine = new LinkedHashSet<>();
   private final LinkedHashSet<Session> retries = new LinkedHashSet<>();
+  private int freshBatchesWhileRetriesWait;
   private final Context.CancellableContext lifetime = Context.ROOT.withCancellation();
   private Thread watcher;
   private boolean waking;
@@ -180,12 +187,19 @@ public final class AdmittedSessions implements AutoCloseable {
     long backoffMillis = 250;
     while (!lifetime.isCancelled()) {
       long connectedAt = System.nanoTime();
+      var ready = new AtomicBoolean();
       try {
-        client.receive(this::notice);
+        client.receive(notice -> {
+          if (isReadyNotice(notice)) ready.set(true);
+          this.notice(notice);
+        });
       } catch (RuntimeException unavailable) {
         if (!lifetime.isCancelled()) LOG.warn("Account authority watch interrupted, reconnecting");
       }
       if (lifetime.isCancelled()) return;
+      // One check for each established stream interruption. An attempt that
+      // did not reach READY does not restart the check for the preceding gap.
+      if (!recheckAfterStreamStop(ready.get())) return;
       if (System.nanoTime() - connectedAt > Duration.ofSeconds(30).toNanos()) backoffMillis = 250;
       try {
         Thread.sleep(ThreadLocalRandom.current().nextLong(backoffMillis / 2, backoffMillis));
@@ -197,22 +211,37 @@ public final class AdmittedSessions implements AutoCloseable {
     }
   }
 
+  /** A stopped stream starts a fresh check without changing any serving deadlines. */
+  synchronized boolean recheckAfterStreamStop(boolean ready) {
+    if (lifetime.isCancelled()) return false;
+    if (ready) queueCatchUp();
+    return true;
+  }
+
+  private static boolean isReadyNotice(WatchAuthorityChangesResponse notice) {
+    return notice.getKind() == WatchAuthorityChangesResponse.Kind.KIND_READY
+        && notice.getOutboxStreamKey().isEmpty()
+        && notice.getOutboxSequence().isEmpty();
+  }
+
   synchronized void notice(WatchAuthorityChangesResponse notice) {
     if (lifetime.isCancelled()) return;
-    if (notice.getKind() == WatchAuthorityChangesResponse.Kind.KIND_READY
-        && notice.getOutboxStreamKey().isEmpty()
-        && notice.getOutboxSequence().isEmpty()) {
-      // Invalidate outstanding questions now, even for the last group checked.
-      for (var session : sessions.values()) {
-        session.doubt++;
-        if (!urgent.contains(session) && !retries.contains(session)) catchUp.add(session);
-      }
-      groupSize = Math.ceilDiv(catchUp.size(), CATCH_UP_GROUPS);
-      scheduleGroup(ThreadLocalRandom.current().nextLong(1, 1001));
+    if (isReadyNotice(notice)) {
+      queueCatchUp();
       return;
     }
     for (var session : streams.affected(notice, sessions.values())) doubt(session);
     wake();
+  }
+
+  private void queueCatchUp() {
+    // Invalidate outstanding questions now, even for the last group checked.
+    for (var session : sessions.values()) {
+      session.doubt++;
+      if (!urgent.contains(session) && !retries.contains(session)) catchUp.add(session);
+    }
+    groupSize = Math.ceilDiv(catchUp.size(), CATCH_UP_GROUPS);
+    scheduleGroup(ThreadLocalRandom.current().nextLong(1, 1001));
   }
 
   private void doubt(Session session) {
@@ -246,8 +275,17 @@ public final class AdmittedSessions implements AutoCloseable {
         TimeUnit.MILLISECONDS);
   }
 
+  static void requireRecheckInterval(String value) {
+    // Use the scheduler's duration grammar, including milliseconds without a unit.
+    Duration interval = DurationFormatterUtils.detectAndParse(value);
+    if (!interval.isPositive() || interval.compareTo(Duration.ofSeconds(5)) > 0) {
+      throw new IllegalArgumentException(
+          "firemud.game-session.admitted-sessions.recheck-ms must be positive and at most 5000 ms");
+    }
+  }
+
   /** A slow Account must not delay the game tick or the end of an overdue session. */
-  @Scheduled(fixedDelayString = "${firemud.game-session.admitted-sessions.recheck-ms:5000}")
+  @Scheduled(fixedDelayString = RECHECK_INTERVAL, scheduler = "admittedSessionRecheckScheduler")
   synchronized void start() {
     endOverdue();
     if (sessions.isEmpty() || checker.isShutdown() || !checking.compareAndSet(false, true)) return;
@@ -290,17 +328,37 @@ public final class AdmittedSessions implements AutoCloseable {
 
   private record Question(Session session, long doubt) {}
 
-  private synchronized List<Question> takeBatch() {
+  private record Batch(List<Question> questions, boolean retry) {}
+
+  private synchronized Batch takeBatch(boolean retryAllowed) {
     if (!catchUp.isEmpty() && nanos.getAsLong() - groupAt >= 0) {
       for (int i = 0; i < groupSize && !catchUp.isEmpty(); i++) routine.add(catchUp.removeFirst());
       scheduleGroup(250);
     }
     var batch = new ArrayList<Question>();
+    // Allow a bounded number of fresh batches before offering a waiting retry its turn.
+    // Keep the two categories separate: one failing lineage must not sink fresh work.
+    if (retryAllowed && freshBatchesWhileRetriesWait >= FRESH_BATCHES_BEFORE_RETRY) {
+      take(retries, batch);
+      if (!batch.isEmpty()) {
+        freshBatchesWhileRetriesWait = 0;
+        return new Batch(batch, true);
+      }
+    }
     take(urgent, batch);
     take(routine, batch);
-    // Never fill a short fresh batch with retries. One failing lineage could sink both.
-    if (batch.isEmpty()) take(retries, batch);
-    return batch;
+    if (!batch.isEmpty()) {
+      freshBatchesWhileRetriesWait =
+          retries.isEmpty()
+              ? 0
+              : Math.min(FRESH_BATCHES_BEFORE_RETRY, freshBatchesWhileRetriesWait + 1);
+      return new Batch(batch, false);
+    }
+    if (retryAllowed) {
+      take(retries, batch);
+      freshBatchesWhileRetriesWait = 0;
+    }
+    return new Batch(batch, true);
   }
 
   private void take(LinkedHashSet<Session> queue, List<Question> batch) {
@@ -317,8 +375,10 @@ public final class AdmittedSessions implements AutoCloseable {
 
   /** One caller at a time, reselecting urgent work between batches. */
   private void drain() {
+    boolean retryAllowed = true;
     while (!checker.isShutdown()) {
-      var batch = takeBatch();
+      Batch selected = takeBatch(retryAllowed);
+      var batch = selected.questions();
       if (batch.isEmpty()) return;
       var lineages = batch.stream().map(q -> q.session.lineage).toList();
       long askedAt = nanos.getAsLong();
@@ -331,7 +391,10 @@ public final class AdmittedSessions implements AutoCloseable {
         synchronized (this) {
           for (var question : batch) question.session.retry = true;
         }
-        return;
+        if (!selected.retry()) return;
+        // A failed retry waits for another pass; it must not hold up the remaining fresh work.
+        retryAllowed = false;
+        continue;
       }
       for (var question : batch) accept(question, answer, askedAt);
     }
@@ -381,6 +444,12 @@ public final class AdmittedSessions implements AutoCloseable {
     private final long continuityExpiresAtMillis;
     private final Consumer<EndReason> onEnded;
     private final AtomicReference<EndReason> over = new AtomicReference<>();
+    // A command can observe the wall-clock expiry before a sweep. Keep
+    // that terminal observation even if the wall clock later rolls back;
+    // the sweep still owns removal and the exactly-once end callback.
+    private final AtomicBoolean continuityOver = new AtomicBoolean();
+    // Like continuity expiry, an observed confirmation expiry cannot be reversed.
+    private final AtomicBoolean unconfirmedOver = new AtomicBoolean();
     private long doubt;
     private boolean retry;
     private volatile long confirmedAt;
@@ -407,12 +476,20 @@ public final class AdmittedSessions implements AutoCloseable {
       var reason = over.get();
       if (reason != null) return new Ended(reason);
       long now = clock.millis();
-      if (now >= continuityExpiresAtMillis) return new Ended(EndReason.CONTINUITY_OVER);
+      if (now >= continuityExpiresAtMillis) continuityOver.set(true);
+      if (continuityOver.get()) return new Ended(EndReason.CONTINUITY_OVER);
       long left = UNCONFIRMED_LIMIT.toNanos() - unconfirmedFor();
-      if (left <= 0) return new Ended(EndReason.UNCONFIRMED);
+      if (left <= 0) unconfirmedOver.set(true);
+      if (unconfirmedOver.get()) return new Ended(EndReason.UNCONFIRMED);
       var until = Instant.ofEpochMilli(now).plusNanos(left);
       var continuityEnds = Instant.ofEpochMilli(continuityExpiresAtMillis);
       return new Served(binding, until.isBefore(continuityEnds) ? until : continuityEnds);
+    }
+
+    /** This registration has committed to its end callback, even before the callback runs. */
+    public boolean endingByCallback() {
+      var reason = over.get();
+      return reason != null && reason != EndReason.NOT_SERVED;
     }
 
     /** The player left; whoever closes the session also ends its durable admission. */

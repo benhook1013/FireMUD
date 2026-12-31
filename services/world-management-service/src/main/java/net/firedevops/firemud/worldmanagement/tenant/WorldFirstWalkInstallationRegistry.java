@@ -66,8 +66,8 @@ public final class WorldFirstWalkInstallationRegistry {
   /**
    * Registers exact observed bytes and reads them back independently. The same unrevoked bytes
    * return the original row. Revoked bytes never become current again, and another unrevoked
-   * registration must be revoked first. After its caller's deadline nothing is registered, so a
-   * revocation that is answered later can say for good that these bytes never were.
+   * registration must be revoked first. Calls already cancelled or expired when admitted under the
+   * serialisation lock are rejected; the deadline alone does not establish the final outcome.
    */
   public Registration register(byte[] exactArtifactBytes) {
     independent();

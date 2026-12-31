@@ -4,6 +4,7 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Deadline;
 import io.grpc.Status;
 import java.math.BigInteger;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Objects;
 import java.util.UUID;
@@ -29,6 +30,8 @@ import net.firedevops.firemud.gamesession.v1.LookRead;
 import net.firedevops.firemud.gamesession.v1.LookWorkSpan;
 import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
+import org.postgresql.jdbc.PgStatement;
 
 /** One LOOK attempt. The connection retries WAIT on a save or finish, outside the input reader. */
 public final class RegionPlayerLook {
@@ -104,6 +107,7 @@ public final class RegionPlayerLook {
 
   public Outcome attempt(
       Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
+    if (deadline.isExpired()) return Pending.STEP_UNDER_WAY;
     var world =
         worlds.computeIfAbsent(
             target.player().getGameInstanceId(), ignored -> new Semaphore(16, true));
@@ -137,8 +141,24 @@ public final class RegionPlayerLook {
     var holder = target.holder();
     // Saved steps survive transfer, but the sequence restarts on the new binding. Only
     // steps from this binding can have been typed after this LOOK.
+    if (deadline.isExpired()) return Pending.STEP_UNDER_WAY;
     var row =
-        dsl.resultQuery(
+        dsl.configuration()
+            .deriveAppending(
+                ExecuteListener.onExecuteStart(ctx -> {
+                  // Pool checkout and statement preparation consume the same two seconds.
+                  long remaining = deadline.timeRemaining(TimeUnit.MILLISECONDS);
+                  if (remaining <= 0) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+                  try {
+                    var jdbc = ctx.statement();
+                    if (jdbc == null) throw Status.UNAVAILABLE.asRuntimeException();
+                    jdbc.unwrap(PgStatement.class).setQueryTimeoutMs(Math.min(1000, remaining));
+                  } catch (SQLException failure) {
+                    throw Status.UNAVAILABLE.withCause(failure).asRuntimeException();
+                  }
+                }))
+            .dsl()
+            .resultQuery(
                 """
                 SELECT r.state, r.last_tick, r.world_work_tick, r.entity_work_tick, a.last_settled_sequence,
                        prior.sealed, prior.first_step, prior.inherited, prior.first_waiting
@@ -181,7 +201,6 @@ public final class RegionPlayerLook {
                 new BigInteger(holder.getBindingGeneration()),
                 target.server(),
                 holder.getFrontEndGeneration())
-            .queryTimeout(1)
             .fetchOne();
     if (row == null || !stillServed.getAsBoolean()) return Pending.STOPPED;
     if (!"ACTIVE".equals(row.get("state", String.class)))

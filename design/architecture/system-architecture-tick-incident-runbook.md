@@ -1,5 +1,7 @@
 # FireMUD Tick Incident Runbook
 
+Manual resend remains proposed and disabled pending separate human policy approval. Until then, keep the batch stalled.
+
 This runbook describes operator actions for **tick-related incidents**, including stalled regions, replay storms, durable commit/coordination cleanup divergence, and stuck tick effect ledger entries.
 
 For the detailed tick design, see:
@@ -302,6 +304,8 @@ The replay-ledger metrics in this section are target-only supporting evidence an
    - Consider temporarily reducing tick fan-out or region density for heavily affected regions until replay rates normalize.
 
 ## Durable Commit/Coordination Cleanup Divergence
+
+Use this procedure only for ticks staged in Redis. The documented counters have no proved separation of regional and staging commits within a shared `scope_class`; the comparisons below are valid only when the measured series are proved to cover staging ticks exclusively. Treat mixed or unproved series as `unknown`. For unknown series, the counter comparisons below cannot establish incident scope or convergence, including any apparent re-alignment. Base those conclusions only on the authoritative runtime and durable ledger evidence already required below; if that evidence is insufficient, keep the corresponding conclusion unknown and retain the existing approval, containment, and recovery gates. A bounded separation contract and proof remain unresolved prerequisites to regional activation under pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md). The proposed regional recovery procedure is target-only; current deployments follow the existing [staging recovery guidance](./system-architecture-tick-failures-and-operations.md#crash-recovery-and-replay).
 
 When this section uses target-only `tick_effects_*` replay-ledger metrics, require an advertised and proved capability with fresh required series. If unavailable, stale, or unproved, treat them as `unknown` and use authoritative durable ledger/runtime evidence and structured logs.
 
