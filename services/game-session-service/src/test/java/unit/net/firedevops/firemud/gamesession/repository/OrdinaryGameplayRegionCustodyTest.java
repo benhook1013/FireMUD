@@ -223,6 +223,40 @@ class OrdinaryGameplayRegionCustodyTest {
   }
 
   @Test
+  void aStalledHandoffReadEndsAtItsLimitAndTheSameHandoffCanBeRepeated() throws Exception {
+    var scheduler = mock(RegionalLeaseOwner.class);
+    when(owner.scheduler()).thenReturn(scheduler);
+    var held = custody(transfers);
+    var region = Region.of(identity);
+    var installed = installation(first, grant(), true);
+    when(owner.installForTransition(null, first, request, transfers, deadline))
+        .thenReturn(installed);
+    when(owner.isRegionGrantLive(eq(installed), anyLong()))
+        .thenThrow(new IllegalStateException("No time left to ask"));
+    var release = new CountDownLatch(1);
+    when(scheduler.isActive(installed.grant))
+        .thenAnswer(call -> {
+          release.await(10, TimeUnit.SECONDS);
+          return false;
+        })
+        .thenReturn(false);
+    held.install(identity, first, request, deadline);
+    long start = System.nanoTime();
+    try {
+      assertThatThrownBy(() -> held.handoff(region, installed))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(5));
+    } finally {
+      release.countDown();
+    }
+    assertThat(held.serving(region)).containsSame(installed);
+    verify(installed.grant, never()).handoffTo(scheduler);
+
+    held.handoff(region, installed);
+    verify(installed.grant).handoffTo(scheduler);
+  }
+
+  @Test
   void afterTakeoverOnlyTheNewSchedulerGrantMayServePlay() throws Exception {
     var scheduler = mock(RegionalLeaseOwner.class);
     when(owner.scheduler()).thenReturn(scheduler);
