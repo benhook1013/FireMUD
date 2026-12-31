@@ -3226,7 +3226,7 @@ class WalkingProofTest(unittest.TestCase):
         for header in ("Room: Elsewhere (ID: 9)", "Short: A door"):
             with self.assertRaisesRegex(RuntimeError, "LOOK"):
                 answer = f"OK LOOK\n{header}\nLong: A sign\nOK LOOK\nRoom: {ROUTE.start}\n"
-                proof.Player("telnet", lambda *_: answer).look(ROUTE)
+                proof.Player("telnet", lambda *_, answer=answer: answer).look(ROUTE)
 
     def walk(self, world, restart=lambda: None, unchecked=layout.PLAYERS):
         @contextmanager
