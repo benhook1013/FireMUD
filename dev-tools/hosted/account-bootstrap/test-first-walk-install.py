@@ -1316,7 +1316,7 @@ class OpenForPlayersTest(unittest.TestCase):
         shown = self.open(answering)
         self.assertNotIn("secret-of", shown)
         self.assertIn("npm ci", shown)
-        self.assertEqual(self.ports, ["start Telnet", "start The Gateway", "stop The Gateway", "stop Telnet"])
+        self.assertEqual(self.ports, ["start Telnet", "start The Gateway", *["stop The Gateway", "stop Telnet"] * 2])
         self.assertFalse((self.folder / "sign-ins.txt").exists())
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
@@ -3392,17 +3392,20 @@ class WalkingProofTest(unittest.TestCase):
                 "OK HELP\nCommands:\n- LOOK: See.\nTopics:\n- HELP LAMP: The lamp\n\n",
                 f"OK HELP\nThe lamp\n\n{body}\n\n",
                 f"OK LOOK\nRoom: {ROUTE.start} (ID: R-7)\nShort: {body}\nLong: {body}\n\n",
+                f"OK MOVE\nYou move east.\nRoom: {ROUTE.far} (ID: R-8)\nShort: {body}\nLong: {body}\n\n",
+                f"OK LOOK\nRoom: {ROUTE.far} (ID: R-8)\nShort: {body}\nLong: {body}\n\n",
             )) as player:
                 player.help({"lamp": "The lamp"})
                 self.assertEqual(player.look(ROUTE), ROUTE.start)
+                self.assertEqual(player.walk(ROUTE.start, ROUTE), ROUTE.far)
             for failure in ("ERROR UNAVAILABLE Try again.\n", "DISCONNECT idle\n", f"ERROR UNAVAILABLE\nOK LOOK\nRoom: {ROUTE.start}\n"):
                 with (self.subTest(transport, failure=failure), self.connected(transport, (failure,)) as player,
                       self.assertRaisesRegex(RuntimeError, "failed explicitly")):
                     player.look(ROUTE)
-            # Only HELP and LOOK answer with authored text.
-            with (self.subTest(transport, line="MOVE"), self.connected(transport, ("OK MOVE\nERROR UNAVAILABLE\n",)) as player,
+            # The other commands' answers hold no authored text.
+            with (self.subTest(transport, line="REALMS"), self.connected(transport, ("OK REALMS\nERROR UNAVAILABLE\n",)) as player,
                   self.assertRaisesRegex(RuntimeError, "failed explicitly")):
-                player.say("MOVE EAST", "OK MOVE", "MOVE")
+                player.say("REALMS x", "OK REALMS", "REALMS")
 
     def test_a_browser_command_sets_one_deadline_across_control_frames(self):
         player = proof.BrowserPlayer(0)

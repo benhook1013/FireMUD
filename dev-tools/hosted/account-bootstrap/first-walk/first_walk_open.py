@@ -27,7 +27,8 @@ _REOPEN_SECONDS = 180  # A replaced Pod is usually ready within a minute.
 class LocalPort:
     """One child program that serves one port on 127.0.0.1. ``keep`` starts it again if it ended by itself.
 
-    It has its own process group, so Ctrl+C reaches only this tool, which then stops it.
+    It has its own process group, so Ctrl+C reaches only this tool, which then stops it. If this tool is killed,
+    Linux kills the program too: a port that stays open would let players in while the next start holds play closed.
     """
 
     def __init__(self, name, port, command, log, *, cwd=None):
@@ -55,7 +56,7 @@ class LocalPort:
             return
         with open(os.open(self._log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as log:
             self._process = self.launch(
-                command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                ["setpriv", "--pdeathsig", "KILL", "--", *command], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                 cwd=self._cwd, start_new_session=True)
         deadline = time.monotonic() + 30
         while not self._answers():
@@ -182,6 +183,17 @@ def still_starting():
     _tell_systemd("EXTEND_TIMEOUT_USEC=120000000")
 
 
+def _closing(ports, stopped):
+    """Closes the ports as soon as the session stops. The last checks after that can each take most of a minute."""
+    def closing(seconds):
+        ended = stopped(seconds)
+        if ended:
+            for port in reversed(ports):
+                port.stop()
+        return ended
+    return closing
+
+
 @contextmanager
 def _open_ports(cluster, ports, stop, *, public):
     """After a stop it opens nothing more, and the caller must look at ``stop`` before it goes on."""
@@ -267,7 +279,7 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
         if not stop.is_set():
             before_play()
             with open(os.devnull, "w", encoding="utf-8") as nowhere, redirect_stdout(nowhere):
-                attestor.keep_answering(stopped)
+                attestor.keep_answering(_closing(ports, stopped))
         _tell_systemd("STOPPING=1")
     out("play: closed")
 
@@ -300,7 +312,7 @@ def keep_open(cluster, keys, attestor, *, before_play=lambda: None, out=print, s
                 # Every answer writes a line, which would soon push the instructions off the screen. Refusals still show.
                 log = os.open(cluster.folder / "play.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with open(log, "w", encoding="utf-8") as answers, redirect_stdout(answers):
-                    attestor.keep_answering(stopped)
+                    attestor.keep_answering(_closing(ports, stopped))
         finally:
             with suppress(FileNotFoundError):
                 sign_ins.unlink()

@@ -573,7 +573,7 @@ def _without_authored_text(response, authored_after):
     if authored_after is not None:
         lines = response.splitlines(keepends=True)
         for index, line in enumerate(lines):
-            if line.strip() == authored_after:
+            if f"{line.strip()} ".startswith(f"{authored_after} "):
                 return "".join(lines[:index + 1])
     return response
 

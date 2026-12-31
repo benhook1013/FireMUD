@@ -35,6 +35,9 @@ def backup(tool, target, *, before_restore=False):
     if not before_restore:
         tool.require_whole_coordination()
     require(target.is_absolute() and target.resolve() == target, "Give the backup folder as an absolute path, not a link")
+    # The names of new folders are kept in the folders above them, up to the first that was there before.
+    above = list(target.parents)
+    named = above[:next(place for place, folder in enumerate(above) if folder.is_dir()) + 1]
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(not target.stat().st_mode & 0o077 and not any(target.iterdir()), "The backup folder must be empty and private")
     tool.cluster.forget_copy()  # An older copy must never be taken for the one this makes.
@@ -62,11 +65,15 @@ def backup(tool, target, *, before_restore=False):
         require(tool.cluster.copy_is_whole(), "The copy misses a part of the data, so there is no backup")
         tool.cluster.save_copy(target / _DATA)
     finally:
-        tool.cluster.forget_copy()
+        try:
+            tool.cluster.forget_copy()
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            # The file is what counts, and the next backup or update removes the copy first.
+            tool.out("backup: the copy inside the node could not be removed and still takes up space")
     # Written last: a folder without it is not a backup.
     write_private(target / _FACTS, json.dumps({
         **facts, **{key: _digest(target / name) for name, key in _DIGESTS.items()}}, indent=2) + "\n")
-    for folder in (target, target.parent):
+    for folder in (target, *named):
         _keep_names(folder)
     if not before_restore:
         tool.open_browser()

@@ -20,7 +20,7 @@ _COOKIE = "Firemud-Connect-Token"
 _COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 _LOOK = re.compile(r"^OK LOOK\n", re.MULTILINE)
 # After its first line the rest of such an answer is the world's own text, which may look like a failure.
-_AUTHORED = {"HELP": "OK HELP", "LOOK": "OK LOOK"}
+_AUTHORED = {"HELP": "OK HELP", "LOOK": "OK LOOK", "MOVE": "OK MOVE"}
 _ROOM_LINE = re.compile(r"Room: (.+?)(?: \(ID: [^)\n]*\))?$", re.MULTILINE)
 
 
