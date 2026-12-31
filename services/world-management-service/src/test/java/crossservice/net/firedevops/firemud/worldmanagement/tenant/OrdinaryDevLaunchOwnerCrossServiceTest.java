@@ -503,12 +503,10 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    */
   @Test
   void aCharacterWalksToTheNextRoomAndIsStillThereAfterARestart() throws Exception {
+    var content = WorldContentFixture.largest(8, "words ");
     try (var launch =
         new Composition(
-            temporary,
-            new LossyChannels(),
-            Duration.ofMinutes(5),
-            Optional.of(WorldContentFixture.largest(8, "words ")))) {
+            temporary, new LossyChannels(), Duration.ofMinutes(5), Optional.of(content))) {
       var launched = launch.owner().launch(launch.claim, launch.request);
       launch.assertCommitted(launched);
       launch.restartGameSession();
@@ -559,6 +557,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         }
         try (var returning = playing(cluster, first, world, null)) {
           assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
+          var added = content.rooms().get(content.start());
+          assertThat(returning.type("MOVE NORTH")).contains(added.name());
+          assertThat(returning.type("LOOK")).contains(added.name(), added.description().strip());
         }
       }
     }
