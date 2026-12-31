@@ -465,8 +465,9 @@ final class RegionRun {
         entity.settled();
       }
       if (!permitted()) return;
-      services.recovery.entityReady(owner);
+      // Mark it first: a tick can use the stored readiness, and withdraw it, before we return.
       entity.ready();
+      services.recovery.entityReady(owner);
       int failures = entity.recovered();
       if (failures > 0) {
         LOG.info(
@@ -476,6 +477,7 @@ final class RegionRun {
       }
     } catch (RuntimeException unavailable) {
       // Retry independently. Selection keeps blocked items behind their own time gate.
+      entity.unavailable(now());
       itemsFailed(
           unavailable.getClass().getSimpleName()
               + " "
