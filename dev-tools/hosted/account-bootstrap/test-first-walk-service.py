@@ -10,6 +10,7 @@ import socket
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from hashlib import sha256
@@ -612,8 +613,27 @@ class ServiceTest(unittest.TestCase):
             with patch.dict(os.environ, {"NOTIFY_SOCKET": address}):
                 self.serve(answering)
             self.assertEqual(manager.recv(100), b"STOPPING=1")
-        self.assertEqual(self.ports, [("Telnet", 2323, 1), ("The Gateway", 8080, 2), "stop The Gateway", "stop Telnet"])
+        self.assertEqual(self.ports, [("Telnet", 2323, 1), ("The Gateway", 8080, 2), *["stop The Gateway", "stop Telnet"] * 2])
         self.assertEqual([path.name for path in self.folder.iterdir()], ["notify"])  # No password file.
+
+    def test_a_stop_closes_the_ports_before_the_last_checks(self):
+        for while_waiting in (True, False):
+            with self.subTest(while_waiting=while_waiting):
+                stop, self.ports = Event(), []
+
+                def wait(_seconds, stop=stop):
+                    stop.set()
+                    return True
+
+                def answering(stopped, stop=stop, while_waiting=while_waiting):
+                    if not while_waiting:
+                        stop.set()
+                    self.assertTrue(stopped(5))
+                    self.ports.append("last checks")
+
+                signals = SimpleNamespace(is_set=stop.is_set, wait=wait)
+                self.serve(answering, signals=lambda signals=signals: nullcontext(signals))
+                self.assertEqual(self.ports[2:5], ["stop The Gateway", "stop Telnet", "last checks"])
 
     def test_a_stop_starts_no_forward_again_and_reads_nothing(self):
         kept, waiting = [], Event()
@@ -655,6 +675,33 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(started, ["Telnet", "stop The Gateway", "stop Telnet"])
         self.assertEqual([line.split()[0] for line in self.said], ["play:", "Closed."])
         self.assertEqual([*self.folder.iterdir()], [])
+
+    def test_a_port_closes_when_the_tool_is_killed(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            number = probe.getsockname()[1]
+        child = os.fork()
+        if not child:
+            try:
+                opened.LocalPort("Telnet", number, lambda: [
+                    sys.executable, "-m", "http.server", str(number), "--bind", "127.0.0.1"], self.folder / "log").start()
+                (self.folder / "open").touch()
+                signal.pause()
+            finally:
+                os._exit(1)
+        port = opened.LocalPort("Telnet", number, None, None)
+        for _ in range(100):
+            if (self.folder / "open").exists():
+                break
+            time.sleep(0.1)
+        self.assertTrue(port._answers())
+        os.kill(child, signal.SIGKILL)
+        os.waitpid(child, 0)
+        for _ in range(50):
+            if not port._answers():
+                break
+            time.sleep(0.1)
+        self.assertFalse(port._answers())
 
     def test_a_port_stops_waiting_for_its_program(self):
         for during_lookup in (True, False):
@@ -982,6 +1029,33 @@ class BackupTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "V1039"):
             backups.restore(self.tool, target, keep=keep)
         self.assertEqual((self.events, keep.exists()), ([], False))
+
+    def test_a_copy_that_cannot_be_removed_costs_neither_the_backup_nor_the_first_error(self):
+        forget, said = self.cluster.forget_copy, []
+        self.tool.out = said.append
+
+        def stays():
+            if self.copy:
+                raise RuntimeError("no answer")
+
+        self.cluster.forget_copy = stays
+        target = private_temporary(self)
+        backups.backup(self.tool, target)
+        self.assertEqual(len([line for line in said if "could not be removed" in line]), 1)
+        forget()
+        self.cluster.save_copy = Mock(side_effect=RuntimeError("the disk is full"))
+        with self.assertRaisesRegex(RuntimeError, "disk is full"):
+            backups.backup(self.tool, private_temporary(self))
+        self.cluster.forget_copy = forget
+        backups.restore(self.tool, target)
+        self.assertEqual((self.data, self.events[-1]), (b"world", "reregister"))
+
+    def test_a_backup_keeps_the_name_of_every_new_folder(self):
+        root = private_temporary(self)
+        with patch.object(backups, "_keep_names") as keep:
+            backups.backup(self.tool, root / "new/deeper/backup")
+        self.assertEqual([call.args[0] for call in keep.call_args_list],
+                         [root / "new/deeper/backup", root / "new/deeper", root / "new", root])
 
     def test_a_backup_that_is_cut_off_never_puts_an_older_copy_back(self):
         self.copy = b"older"
