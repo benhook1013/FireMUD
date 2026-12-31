@@ -103,6 +103,11 @@ class RegionalPlanningTest {
     assertThat(speak(Kind.KIND_WHISPER, "Bryn", there).getRefusalReason())
         .isEqualTo("NO_LOCAL_PERSON");
     assertThat(speak(Kind.KIND_SAY, "", there).getSpeech().getListenersCount()).isZero();
+    // Names fold as they do in the name lookup, where a dotless i is another letter.
+    var iris = BRYN.toBuilder().setName("Iris").build();
+    assertThat(speak(Kind.KIND_WHISPER, "iRIS", List.of(ASH, iris)).hasSpeech()).isTrue();
+    assertThat(speak(Kind.KIND_WHISPER, "\u0131r\u0131s", List.of(ASH, iris)).getRefusalReason())
+        .isEqualTo("NO_LOCAL_PERSON");
     var hidden = speak(Kind.KIND_TELL, "Bryn", List.of(ASH));
     assertThat(hidden.getRefusalReason()).isEqualTo("NO_WORLD_PERSON");
     assertThat(hidden.hasSpeech()).isFalse();

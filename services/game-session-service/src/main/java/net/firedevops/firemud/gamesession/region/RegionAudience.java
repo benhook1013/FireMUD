@@ -134,11 +134,51 @@ final class RegionAudience {
                     .toList()),
             tenant,
             instance);
+    add(members, rows);
+    return members;
+  }
+
+  private static void add(Map<String, Member> members, Iterable<? extends Record> rows) {
     for (var row : rows) {
       var actor = actor(row);
       members.put(actor.getCharacterId(), new Member(actor, address(row)));
     }
-    return members;
+  }
+
+  /** People who joined since the seal can push a sealed listener out of the room's sample. */
+  private static void addSealed(
+      DSLContext tx, RegionOwner owner, Map<String, Member> members, Map<String, Address> sealed) {
+    var missing =
+        sealed.entrySet().stream()
+            .filter(e -> !members.containsKey(e.getKey()))
+            .map(e -> Map.of("id", e.getKey(), "session", e.getValue().holder().getSessionId()))
+            .toList();
+    if (missing.isEmpty()) return;
+    var region = owner.getRegion();
+    add(
+        members,
+        tx.fetch(
+            """
+            select a.display_name,a.room_instance_id,a.region_id,s.*
+            from jsonb_to_recordset(?::jsonb) k(id uuid,session uuid)
+            cross join lateral (
+              select * from gs_command_session
+              where session_id=k.session and tenant_id=?::uuid and game_instance_id=?::uuid
+              offset 0
+            ) s
+            cross join lateral (
+              select * from gs_command_actor
+              where (tenant_id,game_instance_id,namespace_id,actor_id)
+                   =(s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id)
+              offset 0
+            ) a
+            where s.actor_id=k.id and s.end_reason is null
+              and a.display_name is not null and a.room_instance_id is not null
+              and a.open_binding_generation=s.binding_generation
+            """,
+            json(missing),
+            region.getTenantId(),
+            region.getGameInstanceId()));
   }
 
   static Map<String, Address> atSeal(DSLContext tx, RegionOwner owner, List<MovePlan> plans) {
@@ -216,6 +256,7 @@ final class RegionAudience {
         moves.isEmpty()
             ? Map.<String, Member>of()
             : members(tx, batch.turn().getOwner(), moves, rooms);
+    if (!moves.isEmpty()) addSealed(tx, batch.turn().getOwner(), members, sealed);
     var before = members.values().stream().map(Member::actor).toList();
     var after = new LinkedHashMap<String, ConnectedActor>();
     before.forEach(a -> after.put(a.getCharacterId(), a));
