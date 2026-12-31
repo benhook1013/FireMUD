@@ -488,8 +488,9 @@ class TelnetServerHandlerTest {
     verify(executor, times(5)).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
   }
 
-  @Test
-  void helpGoesToTheGameAfterTheFirstOtherCommand() {
+  @ParameterizedTest
+  @ValueSource(strings = {"HELP\n", "HELP\r\n", "HELP school\n"})
+  void helpGoesToTheGameAfterTheFirstOtherCommand(String request) {
     TelnetServerHandler handler = newHandler(new SimpleMeterRegistry(), false);
     ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
     Channel channel = mock(Channel.class);
@@ -501,9 +502,9 @@ class TelnetServerHandlerTest {
     handler.setWebSocket(socket);
 
     handler.channelRead0(ctx, "WORLDS\n");
-    handler.channelRead0(ctx, "HELP school\n");
+    handler.channelRead0(ctx, request);
 
-    verify(socket).sendText("HELP school\n", true);
+    verify(socket).sendText(request, true);
     verify(ctx, never()).writeAndFlush(any());
   }
 
