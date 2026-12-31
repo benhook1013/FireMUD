@@ -1,5 +1,7 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Deadline;
+import io.grpc.StatusRuntimeException;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.util.Arrays;
@@ -7,6 +9,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
@@ -50,9 +53,16 @@ public final class OrdinaryGameplayAdmissionOwner {
       CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS
           - CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
 
-  private static final long COMPLETION_WAIT_MILLIS = 15_000;
+  private static final long COMPLETION_WAIT_MILLIS = 30_000;
+
+  /**
+   * How long one PLAY goes on repeating a step that other players' steps got in the way of. Waiting
+   * for a turn does not count.
+   */
+  private static final long CROWDED_NANOS = TimeUnit.SECONDS.toNanos(8);
 
   private final Semaphore completions = new Semaphore(COMPLETIONS, true);
+  private final ThreadLocal<PlayTurn> playTurn = new ThreadLocal<>();
   private final PreparationOwner preparation;
   private final CanonicalGameplayRegionBindingBridgeOwner bridge;
   private final AccountGameplayAdmissionLeaseClient leases;
@@ -141,7 +151,75 @@ public final class OrdinaryGameplayAdmissionOwner {
     return new Attempt(this, join);
   }
 
+  /**
+   * Players who type PLAY in the same moment share a few execution slots here and serializable
+   * transactions at Account. Both refuse the one who comes second, and nothing is wrong. Repeat
+   * then what the player's next PLAY would repeat: exactly the same original.
+   */
   public Admitted admit(
+      Attempt attempt,
+      CurrentJoin join,
+      CanonicalGameplayLoginResult login,
+      BooleanSupplier current) {
+    var turn = new PlayTurn();
+    playTurn.set(turn);
+    try {
+      return admitWhileCrowded(attempt, join, login, current, turn);
+    } finally {
+      playTurn.remove();
+      if (turn.held) completions.release();
+    }
+  }
+
+  private Admitted admitWhileCrowded(
+      Attempt attempt,
+      CurrentJoin join,
+      CanonicalGameplayLoginResult login,
+      BooleanSupplier current,
+      PlayTurn turn) {
+    long started = System.nanoTime();
+    Supplier<Admitted> step = () -> admitOnce(attempt, join, login, current);
+    while (true) {
+      try {
+        return step.get();
+      } catch (RuntimeException failure) {
+        long spent = System.nanoTime() - started - turn.waitedNanos;
+        if (!isCrowded(failure) || spent >= CROWDED_NANOS) throw failure;
+        pause(failure);
+        step =
+            () ->
+                recoverAdmitted(attempt, join.scope(), join.requestId(), login, current)
+                    .orElseGet(() -> admitOnce(attempt, join, login, current));
+      }
+    }
+  }
+
+  private static boolean isCrowded(RuntimeException failure) {
+    if (failure instanceof DurableCapacityDeniedException) return false;
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable) {
+        return true;
+      }
+      if (cause instanceof StatusRuntimeException status) {
+        return switch (status.getStatus().getCode()) {
+          case UNAVAILABLE, ABORTED, DEADLINE_EXCEEDED -> true;
+          default -> false;
+        };
+      }
+    }
+    return false;
+  }
+
+  private static void pause(RuntimeException failure) {
+    try {
+      Thread.sleep(ThreadLocalRandom.current().nextLong(50, 250));
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw failure;
+    }
+  }
+
+  private Admitted admitOnce(
       Attempt attempt,
       CurrentJoin join,
       CanonicalGameplayLoginResult login,
@@ -224,6 +302,18 @@ public final class OrdinaryGameplayAdmissionOwner {
    * stays and the next PLAY repeats it.
    */
   <T> T inTurn(long waitMillis, Supplier<T> completion) {
+    var turn = playTurn.get();
+    if (turn != null && turn.held) return completion.get();
+    takeTurn(waitMillis, turn);
+    try {
+      return completion.get();
+    } finally {
+      completions.release();
+    }
+  }
+
+  private void takeTurn(long waitMillis, PlayTurn turn) {
+    long started = System.nanoTime();
     try {
       if (!completions.tryAcquire(waitMillis, TimeUnit.MILLISECONDS)) {
         throw unavailable();
@@ -232,11 +322,13 @@ public final class OrdinaryGameplayAdmissionOwner {
       Thread.currentThread().interrupt();
       throw unavailable();
     }
-    try {
-      return completion.get();
-    } finally {
-      completions.release();
-    }
+    if (turn != null) turn.waitedNanos += System.nanoTime() - started;
+  }
+
+  /** The turn of the PLAY that runs on this thread. */
+  private static final class PlayTurn {
+    private boolean held;
+    private long waitedNanos;
   }
 
   /**
@@ -647,6 +739,31 @@ public final class OrdinaryGameplayAdmissionOwner {
      */
     public synchronized Optional<UUID> possiblyAdmittedTransition() {
       return finalDispatchStarted ? Optional.of(transitionId) : Optional.empty();
+    }
+
+    /**
+     * Takes this PLAY's turn and keeps it until the PLAY ends. The Account lease lives only
+     * seconds, so a PLAY waits for its turn before it asks for the lease and never after.
+     */
+    void keepTurn(Deadline deadline) {
+      var turn = owner.playTurn.get();
+      if (turn == null || turn.held) return;
+      owner.takeTurn(turnWaitMillis(deadline), turn);
+      turn.held = true;
+    }
+
+    private static long turnWaitMillis(Deadline deadline) {
+      return Math.min(deadline.timeRemaining(TimeUnit.MILLISECONDS), COMPLETION_WAIT_MILLIS);
+    }
+
+    /** Preparation shares the completions' turns where it uses the slots that they rely on. */
+    void inTurn(Deadline deadline, Runnable step) {
+      owner.inTurn(
+          turnWaitMillis(deadline),
+          () -> {
+            step.run();
+            return null;
+          });
     }
 
     void requireJoin(CurrentJoin join) {

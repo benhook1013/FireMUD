@@ -7,7 +7,6 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -190,9 +189,9 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
     }
     when(pool.getConnection())
         .thenAnswer(ignored -> {
+          borrowers.add(Thread.currentThread());
           var loan = loans.poll();
           if (loan == null) throw new SQLException("Unexpected fifth borrow");
-          borrowers.add(Thread.currentThread());
           borrowing.countDown();
           allowBorrow.acquireUninterruptibly();
           return loan;
@@ -234,7 +233,7 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
         assertThatThrownBy(() -> authenticated.run(() -> owner.requireActiveLineage(lineage)))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("Original-new bound gameplay credential is unavailable");
-        verify(pool, times(4)).getConnection();
+        assertThat(borrowers).hasSize(4);
       } finally {
         allowBorrow.release(4);
         allowClose.release(4);

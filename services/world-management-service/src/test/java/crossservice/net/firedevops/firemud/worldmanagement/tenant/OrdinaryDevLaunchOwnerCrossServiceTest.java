@@ -692,7 +692,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
           }
           severalJoinAtOnce(cluster, world);
-          assertThat(returning.type("LOGOUT")).startsWith("OK");
+          // This player stood in the second room and saw every one of them arrive.
+          assertThat(readsUntil(returning, "LOGOUT", "OK"))
+              .contains(TOGETHER.stream().map(name -> name + " arrives from the west.").toList());
         }
         // Leaving together must not refuse either player.
         for (int round = 0; round < 3; round++) {
@@ -1048,12 +1050,27 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     }
   }
 
+  private static final List<String> TOGETHER = List.of("Cole", "Dara", "Edda", "Finn", "Gwen");
+
+  /** Types one line and returns all that the player reads up to its answer. */
+  private static String readsUntil(
+      OrdinaryFirstWalkCluster.Connection player, String typed, String answer) throws Exception {
+    player.send(typed);
+    var read = new StringBuilder();
+    while (true) {
+      var next = player.next(TimeUnit.SECONDS.toNanos(40));
+      assertThat(next).as("answer to %s after <%s>", typed, read).isNotNull();
+      read.append(next).append('\n');
+      if (next.startsWith(answer)) return read.toString();
+    }
+  }
+
   /** Five players enter in the same moment and walk off in the same moment. Nobody types twice. */
   private static void severalJoinAtOnce(OrdinaryFirstWalkCluster cluster, String world)
       throws Exception {
     var players = new ArrayList<OrdinaryFirstWalkCluster.Connection>();
     try (var together = Executors.newFixedThreadPool(5)) {
-      for (var name : List.of("Cole", "Dara", "Edda", "Finn", "Gwen")) {
+      for (var name : TOGETHER) {
         var account = cluster.accounts().player(PASSWORD);
         var player = joined(cluster, account);
         players.add(player);
@@ -1068,7 +1085,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                     .toList());
         for (var answer : answers) assertThat(answer.get()).startsWith("OK");
       }
-      for (var player : players) assertThat(player.type("LOOK")).contains(SECOND_ROOM);
+      // Those who walk a moment later may arrive before this answer.
+      for (var player : players) readsUntil(player, "LOOK", SECOND_ROOM);
     } finally {
       for (var player : players) player.close();
     }

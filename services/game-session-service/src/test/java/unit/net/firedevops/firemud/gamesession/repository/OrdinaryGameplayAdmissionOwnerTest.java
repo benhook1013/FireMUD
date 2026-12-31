@@ -1098,6 +1098,56 @@ class OrdinaryGameplayAdmissionOwnerTest {
   }
 
   @Test
+  void aPlayKeepsItsTurnFromBeforeItsLeaseThroughEveryRepeatedStep() throws Exception {
+    var leasing = new java.util.concurrent.Semaphore(0);
+    var mayFail = new CountDownLatch(1);
+    var tries = new java.util.concurrent.ConcurrentHashMap<UUID, Integer>();
+    var owners = new java.util.concurrent.atomic.AtomicReference<OrdinaryGameplayAdmissionOwner>();
+    OrdinaryGameplayAdmissionOwner.PreparationOwner preparation =
+        (attempt, join, login, current) -> {
+          attempt.keepTurn(io.grpc.Deadline.after(10, TimeUnit.SECONDS));
+          if (tries.merge(attempt.transitionId(), 1, Integer::sum) == 1) {
+            leasing.release();
+            try {
+              assertThat(mayFail.await(10, TimeUnit.SECONDS)).isTrue();
+            } catch (InterruptedException interrupted) {
+              throw new AssertionError(interrupted);
+            }
+            // Another player's step held what this one needed.
+            throw new IllegalStateException(
+                io.grpc.Status.UNAVAILABLE.withDescription("crowded").asRuntimeException());
+          }
+          // Any step that asks for a turn runs in the one this PLAY still has.
+          owners.get().inTurn(0L, () -> null);
+          throw new IllegalStateException("refused for good");
+        };
+    var fixtures = List.of(new Fixture(), new Fixture(), new Fixture());
+    var owner = fixtures.getFirst().owner(preparation);
+    owners.set(owner);
+    try (var together = java.util.concurrent.Executors.newFixedThreadPool(3)) {
+      var plays = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+      for (var f : fixtures) {
+        plays.add(
+            together.submit(() -> owner.admit(owner.begin(f.join), f.join, f.login, () -> true)));
+      }
+      try {
+        assertThat(leasing.tryAcquire(2, 10, TimeUnit.SECONDS)).isTrue();
+        // The third player has no turn, so it must not have started the seconds of a lease.
+        assertThat(leasing.tryAcquire(200, TimeUnit.MILLISECONDS)).isFalse();
+      } finally {
+        mayFail.countDown();
+      }
+      for (var play : plays) {
+        assertThatThrownBy(play::get).hasRootCauseMessage("refused for good");
+      }
+    }
+    assertThat(tries).hasSize(3);
+    assertThat(tries.values()).containsOnly(2);
+    // Every turn came back.
+    assertThat(owner.<Integer>inTurn(0L, () -> owner.inTurn(0L, () -> 1))).isEqualTo(1);
+  }
+
+  @Test
   void unresolvedFinalIsFinishedByRepeatingOnlyTheExactOriginalUnderItsLiveLease()
       throws Exception {
     try (var p = new PreparedFixture()) {
