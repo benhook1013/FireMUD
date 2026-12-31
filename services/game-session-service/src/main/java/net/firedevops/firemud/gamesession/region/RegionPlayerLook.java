@@ -203,7 +203,7 @@ public final class RegionPlayerLook {
                              AND c.front_end_generation = s.front_end_generation) AS first_waiting,
                          min(c.first_tick) FILTER (WHERE c.state = 'WAITING') AS first_step
                   FROM (
-                    %s
+                    {waiting}
                     UNION ALL
                     SELECT * FROM gs_region_command w WHERE w.tenant_id = a.tenant_id AND w.game_instance_id = a.game_instance_id
                       AND w.region_id = a.region_id AND w.region_epoch = a.region_epoch
@@ -235,7 +235,7 @@ public final class RegionPlayerLook {
                   AND s.subject_id = ? AND s.session_id = ? AND s.binding_generation = ?
                   AND s.connection_server = ? AND s.front_end_generation = ? AND s.end_reason IS NULL
                 """
-                    .formatted(CommandSql.waitingWork("a")),
+                    .replace("{waiting}", CommandSql.waitingWork("a")),
                 target.lastStepSequence(),
                 corrected,
                 room,

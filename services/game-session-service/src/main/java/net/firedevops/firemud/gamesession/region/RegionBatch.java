@@ -459,15 +459,14 @@ final class RegionBatch {
             ), paced as (
               update gs_region_command c set first_tick=greatest(c.due_tick_id,a.next_step_tick),
                 command_revision=c.command_revision+1
-              from changed a cross join lateral %s found
+              from changed a cross join lateral {steps} found
               where c.ctid=found.place and found.is_step and a.broken=0
             )
-            select c.*,a.broken from changed a cross join lateral %s c
+            select c.*,a.broken from changed a cross join lateral {waiting} c
               where a.broken>0 and c.path_number<=a.broken
             """
-                .formatted(
-                    CommandSql.waitingPlaceWork("w.ctid as place,w.is_step", "a"),
-                    CommandSql.waitingPlaceWork("*", "a")),
+                .replace("{steps}", CommandSql.waitingPlaceWork("w.ctid as place,w.is_step", "a"))
+                .replace("{waiting}", CommandSql.waitingPlaceWork("*", "a")),
             scope.getTenantId(),
             scope.getGameInstanceId(),
             json(steps),
