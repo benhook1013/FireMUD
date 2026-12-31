@@ -60,8 +60,7 @@ class Journal:
             require(self._body.get("schema") == _JOURNAL_SCHEMA, "This folder holds another journal format")
         else:
             self._body = {"schema": _JOURNAL_SCHEMA, "operations": {}, "steps": {}, "registration": None,
-                          "signIns": {}}
-            self._write()
+                          "signIns": {}}  # The first change writes it. ``status`` reads without the lock.
 
     def _write(self, body=None):
         if body is None:
@@ -133,8 +132,10 @@ class Journal:
         return slot
 
     def attempt_restore(self, slot):
-        """Switch to the new, complete copy in one journal write."""
+        """Switch to the new, complete copy in one journal write. It also takes the place of a cut-off backup."""
         self._body["steps"]["restore"] = {"state": "ATTEMPTED", "slot": slot}
+        if self.backup_attempted():
+            self._body["steps"]["update"] = {"state": "DONE", "receipt": {"replaced": True}}
         self._write()
 
     def receipt(self, step):
@@ -146,6 +147,14 @@ class Journal:
         if step == "update":
             self._body["steps"][step]["copyRequired"] = False
         self._write()
+
+    def attempt_backup(self):
+        """Recovered like an update, but no version or data changed, so an explicit discard may replace it."""
+        self._body["steps"]["update"] = {"state": "ATTEMPTED", "copyRequired": False, "backup": True}
+        self._write()
+
+    def backup_attempted(self):
+        return self.state("update") == "ATTEMPTED" and self._body["steps"]["update"].get("backup") is True
 
     def mark_update_copy(self):
         """No manifest may change until rollback knows it must find this copy."""
