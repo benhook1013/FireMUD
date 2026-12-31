@@ -691,6 +691,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             assertThat(other.type("LOOK")).contains(FIRST_ROOM);
             assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
           }
+          severalJoinAtOnce(cluster, world);
           assertThat(returning.type("LOGOUT")).startsWith("OK");
         }
         // Leaving together must not refuse either player.
@@ -1044,6 +1045,32 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         player.close();
         throw failure;
       }
+    }
+  }
+
+  /** Five players enter in the same moment and walk off in the same moment. Nobody types twice. */
+  private static void severalJoinAtOnce(OrdinaryFirstWalkCluster cluster, String world)
+      throws Exception {
+    var players = new ArrayList<OrdinaryFirstWalkCluster.Connection>();
+    try (var together = Executors.newFixedThreadPool(5)) {
+      for (var name : List.of("Cole", "Dara", "Edda", "Finn", "Gwen")) {
+        var account = cluster.accounts().player(PASSWORD);
+        var player = joined(cluster, account);
+        players.add(player);
+        assertThat(cluster.assign(UUID.randomUUID(), account.accountId(), name))
+            .isEqualTo(ASSIGNED);
+      }
+      for (var typed : List.of("PLAY " + world, "MOVE EAST")) {
+        var answers =
+            together.invokeAll(
+                players.stream()
+                    .<Callable<String>>map(player -> () -> player.type(typed))
+                    .toList());
+        for (var answer : answers) assertThat(answer.get()).startsWith("OK");
+      }
+      for (var player : players) assertThat(player.type("LOOK")).contains(SECOND_ROOM);
+    } finally {
+      for (var player : players) player.close();
     }
   }
 

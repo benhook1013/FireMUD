@@ -103,8 +103,11 @@ public final class OrdinaryGameplayAdmissionOwner {
         CanonicalGameplayLoginResult login,
         BooleanSupplier current);
 
-    /** Whether the durable owner excluded this attempt from ever being admitted. */
-    default boolean settledWithoutAdmission(UUID transitionId) {
+    /**
+     * Whether durable records show that this attempt cannot be admitted: it was settled, or it
+     * ended before its binding was recorded. Ask only while no preparation of it is running.
+     */
+    default boolean excludesAdmission(UUID transitionId) {
       return false;
     }
   }
@@ -157,7 +160,7 @@ public final class OrdinaryGameplayAdmissionOwner {
       if (attempt.prepared == null) {
         // Set before calling the owner: a thrown or lost preparation reply
         // is not evidence that no upstream effect was attempted.
-        attempt.startPreparationDispatch();
+        attempt.preparationDispatchStarted = true;
         var prepared = preparation.prepare(attempt, join, login, current);
         requirePrepared(attempt, prepared);
         attempt.prepared = prepared;
@@ -237,8 +240,9 @@ public final class OrdinaryGameplayAdmissionOwner {
   }
 
   /**
-   * Cancel only a local attempt whose exact scope expired before any preparation dispatch. This
-   * supplies no durable cleanup proof and never abandons an unresolved owner invocation.
+   * Cancel only a local attempt whose exact scope expired and that either never started preparation
+   * or is durably excluded from admission. World keeps a completed placement, which belongs to the
+   * character and not to this attempt. An unresolved owner invocation is never abandoned.
    */
   public boolean cancelExpiredUnstartedAttempt(
       Attempt attempt, DirectTextAuthenticatedLobbyScope scope, UUID joinRequestId) {
@@ -249,16 +253,15 @@ public final class OrdinaryGameplayAdmissionOwner {
           || !Arrays.equals(attempt.originalScope.encode(), scope.encode())
           || !attempt.joinRequestId.equals(joinRequestId)
           || attempt.cancelled
-          || attempt.preparationDispatchStarted
-          || attempt.prepared != null
-          || attempt.bridgeObserved
-          || attempt.leaseObserved
-          || attempt.capacity != null
-          || attempt.finalDispatchStarted
           || attempt.result != null
           || scope.issued().isLive(clock)) {
         return false;
       }
+      boolean started =
+          attempt.preparationDispatchStarted
+              || attempt.prepared != null
+              || attempt.finalDispatchStarted;
+      if (started && !preparation.excludesAdmission(attempt.transitionId)) return false;
       // Fence use of this local identity even if the clock moves backwards.
       attempt.cancelled = true;
       return true;
@@ -268,8 +271,8 @@ public final class OrdinaryGameplayAdmissionOwner {
   /**
    * Permits replacing only the local transport latch after its original session cannot still be
    * current. This neither closes the durable original nor grants a new gameplay admission; the
-   * fresh preparation owner must independently resolve all existing owner fences. An attempt whose
-   * durable settlement already excludes FINAL can be replaced at once.
+   * fresh preparation owner must independently resolve all existing owner fences. An attempt that
+   * durable records already exclude from FINAL can be replaced at once.
    */
   public boolean mayReplaceExpiredLocalAttempt(Attempt attempt) {
     Objects.requireNonNull(attempt);
@@ -277,7 +280,7 @@ public final class OrdinaryGameplayAdmissionOwner {
       if (attempt.owner != this) return false;
       // An admitted player plays until LOGOUT or the end of the connection, not until a time.
       if (attempt.result != null) return false;
-      if (preparation.settledWithoutAdmission(attempt.transitionId)) return true;
+      if (preparation.excludesAdmission(attempt.transitionId)) return true;
       if (!attempt.leaseObserved) return false;
       long now = clock.millis();
       if (now <= 0) return false;
@@ -537,7 +540,6 @@ public final class OrdinaryGameplayAdmissionOwner {
     private PreparedOriginal prepared;
     private TenantCapacityAdmission.Request capacity;
     private boolean preparationDispatchStarted;
-    private boolean firstPreparationDispatch;
     private volatile boolean cancelled;
     // These avoid reissuing an already observed step, never authorize final admission. The
     // coordinator independently rechecks the actual Account/issuer/region owners.
@@ -545,19 +547,6 @@ public final class OrdinaryGameplayAdmissionOwner {
     private boolean leaseObserved;
     private long latestPossibleContinuityExpiry;
     private CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result;
-
-    private synchronized void startPreparationDispatch() {
-      firstPreparationDispatch = !preparationDispatchStarted;
-      preparationDispatchStarted = true;
-    }
-
-    /**
-     * The preparation owner reports that this call failed before it asked any owner for anything
-     * but a read. An earlier call may still have had effects, so only the first one is taken back.
-     */
-    synchronized void preparationHadNoEffects() {
-      if (firstPreparationDispatch) preparationDispatchStarted = false;
-    }
 
     // Only an exact actually committed original lease supplies this temporal upper bound.
     // It proves expiration, not durable cleanup, lack of admission or an Account rollback.

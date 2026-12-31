@@ -1290,7 +1290,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
             session.awaitPreparationExpiry(refused.decisionId());
             var cleanup = session.gs.expiredSettlement(session.client);
             cleanup.settleExpired(refused.candidate());
-            assertThat(cleanup.isSettled(refused.decisionId())).isTrue();
+            assertThat(cleanup.excludesAdmission(refused.decisionId())).isTrue();
             assertThat(session.leaseState(refused.requestId())).isEqualTo("ABORTED");
             assertThat(session.gs.servingIndexImage()).isEmpty();
             return null;
@@ -1705,7 +1705,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       // Setup may already have consumed the short lease's entire lifetime. Wait for expiry
       // without attempting settlement before the deadline.
       session.awaitLeaseExpiry(session.lease);
-      assertThat(owner.isSettled(attempt)).isFalse();
+      assertThat(owner.excludesAdmission(attempt)).isFalse();
+      // An attempt that recorded no binding has nothing left that could be admitted.
+      assertThat(owner.excludesAdmission(UUID.randomUUID())).isTrue();
       assertThat(session.transitionStatus()).isEqualTo("PROVISIONAL");
 
       // Account answers only Game Session, and only for the exact lease and its transition.
@@ -1736,7 +1738,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               });
       assertThatThrownBy(() -> stopped.settle(attempt))
           .hasMessage("Controlled stop before Account");
-      assertThat(owner.isSettled(attempt)).isTrue();
+      assertThat(owner.excludesAdmission(attempt)).isTrue();
       assertThat(session.transitionStatus()).isEqualTo("ABORTED");
       assertThatThrownBy(session::complete).isInstanceOf(RuntimeException.class);
       assertThatThrownBy(() -> session.gs.prepareReturningAdmission("undecided"))
@@ -1765,7 +1767,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .isInstanceOf(RuntimeException.class);
       owner.settleExpired(second.candidate());
       owner.sweep();
-      assertThat(owner.isSettled(second.decisionId())).isFalse();
+      assertThat(owner.excludesAdmission(second.decisionId())).isFalse();
       assertThat(second.physicalSession()).containsExactly(serving);
       assertThat(session.capacityUnits()).containsExactly(1L, 0L);
     }
@@ -1798,7 +1800,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       session.awaitLeaseExpiry(lease);
       var owner = session.gs.expiredSettlement(session.client);
       owner.sweep();
-      assertThat(owner.isSettled(attempt.decisionId())).isTrue();
+      assertThat(owner.excludesAdmission(attempt.decisionId())).isTrue();
       // The first settlement stands; another one for the same attempt is refused.
       assertAccountRefuses(
           session.client, lease, attempt.decisionId(), UUID.randomUUID(), Status.Code.UNAVAILABLE);
@@ -2053,7 +2055,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       } catch (java.util.concurrent.ExecutionException lateCaller) {
         // The held caller may find its own deadline over; the admission itself stands.
       }
-      assertThat(owner.isSettled(attempt)).isFalse();
+      assertThat(owner.excludesAdmission(attempt)).isFalse();
       assertThat(session.transitionStatus()).isEqualTo("COMMITTED");
       assertThat(session.expirySettlements()).isZero();
       assertThat(session.gs.physicalSession()).containsExactly(admitted);

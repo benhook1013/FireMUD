@@ -230,8 +230,8 @@ final class OrdinaryDevProvisionalAdmissionOwner {
         () -> capacityRequest(attempt, join, login, current, decision));
   }
 
-  boolean settledWithoutAdmission(UUID transitionId) {
-    return expired.isSettled(transitionId);
+  boolean excludesAdmission(UUID transitionId) {
+    return expired.excludesAdmission(transitionId);
   }
 
   /** An unknown region starts at 1. The region owner checks the epoch again when it installs. */

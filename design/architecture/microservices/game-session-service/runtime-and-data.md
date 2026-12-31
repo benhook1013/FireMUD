@@ -56,6 +56,8 @@ Expiry only makes an attempt eligible; it proves nothing by itself. Each step be
 
 A `PROVISIONAL` attempt is eligible when PostgreSQL's clock has passed its lease expiry. A `PREPARED` attempt is eligible 30 seconds after it was created and, if it retained a candidate, after that candidate's lease. Run-owned fixture attempts are excluded.
 
+PLAY can also fail before it records a transition, for example while the region is still starting. Such an attempt holds no lease, candidate or issuer place, so there is nothing to settle. World's completed placement belongs to the character and the next PLAY repeats it. The player can log in again at once, and once the JOIN has expired, the same connection can choose the world and JOIN again. The same holds after a settlement. An attempt with an unsettled transition keeps its connection's place.
+
 The closed session key, the settlement rows, the completed obligations and a closed capacity execution are retained. The session key names a session that is never used again, and none of the others occupies the character. A closed execution still counts against the tenant's retained evidence budget.
 
 ### Finalized capacity usage retirement

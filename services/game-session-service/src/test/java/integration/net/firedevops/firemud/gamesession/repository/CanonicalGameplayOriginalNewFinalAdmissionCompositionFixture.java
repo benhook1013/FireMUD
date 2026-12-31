@@ -1065,8 +1065,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       owner.sweep(new UUID(0, 0));
     }
 
-    public boolean isSettled(UUID transitionId) {
-      return owner.isSettled(transitionId);
+    public boolean excludesAdmission(UUID transitionId) {
+      return owner.excludesAdmission(transitionId);
     }
   }
 
