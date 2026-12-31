@@ -375,12 +375,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     install.set(
         telnet + "production-uri.uri-san", "spiffe://firemud/ns/playable-dev/sa/tcp-proxy-service");
     gateway =
-        start(
-            GATEWAY,
-            SpringCloudGatewayApplication.class,
-            install,
-            worldPostgres,
-            GATEWAY_SCHEMA);
+        start(GATEWAY, SpringCloudGatewayApplication.class, install, worldPostgres, GATEWAY_SCHEMA);
     var replay = gateway.getBean(ConnectTokenReplayOwner.class);
     var quarantined = replay.observe();
     TimeUnit.MILLISECONDS.sleep(
@@ -912,8 +907,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     // The next cluster is another installation. World, Game Session and Account get new schemas,
     // but these three have fixed names in a database that the next one uses too.
     for (var schema : List.of(ENTITY_SCHEMA, LOGIC_SCHEMA, GATEWAY_SCHEMA)) {
-      opened.addLast(
-          () -> world.dsl().execute("DROP SCHEMA IF EXISTS \"" + schema + "\" CASCADE"));
+      opened.addLast(() -> world.dsl().execute("DROP SCHEMA IF EXISTS \"" + schema + "\" CASCADE"));
     }
     // Coordination Redis must be empty too: the issuer refuses to open over what an earlier
     // installation left.
