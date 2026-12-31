@@ -114,7 +114,8 @@ public final class RegionalText {
       names.add(playerName(actor.getName()) + (actor.getAway() ? " (away)" : ""));
     if (more > 0) names.add(more + (more == 1 ? " other" : " others"));
     if (names.isEmpty()) return "";
-    return RegionalWords.join(names, "and") + (names.size() == 1 ? " is here." : " are here.");
+    return RegionalWords.join(names, "and")
+        + (names.size() == 1 && more <= 1 ? " is here." : " are here.");
   }
 
   static String refusal(String reason, List<String> choices) {
