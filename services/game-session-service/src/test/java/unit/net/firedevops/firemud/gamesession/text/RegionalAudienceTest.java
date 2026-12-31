@@ -111,6 +111,17 @@ class RegionalAudienceTest {
   }
 
   @Test
+  void sealedSpeechIsHeardAfterItsSpeakerDisconnects() {
+    for (var kind : List.of(Kind.KIND_SAY, Kind.KIND_WHISPER, Kind.KIND_TELL)) {
+      var plan = speech(kind, ASH.getCharacterId()).toBuilder();
+      plan.getPresentationBuilder().setActor("Bryn");
+      var line = observers(List.of(ASH), List.of(ASH), plan.build()).get(ASH.getCharacterId());
+      assertThat(line.getActor()).isEqualTo("Bryn");
+      assertThat(line.getObserver()).isTrue();
+    }
+  }
+
+  @Test
   void privateLinesNeverReachBystandersOrAReplacementListener() {
     var witness = actor(UUID.randomUUID().toString(), "Bryn", 101);
     var here = List.of(ASH, BRYN, witness);

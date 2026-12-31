@@ -9,6 +9,7 @@ import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -17,9 +18,12 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamelogic.v1.RegionPlanningServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.ActorPlace;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
+import net.firedevops.firemud.gamesession.v1.ConnectedActor;
 import net.firedevops.firemud.gamesession.v1.PickedMove;
+import net.firedevops.firemud.gamesession.v1.PlayerAction;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
 import net.firedevops.firemud.worldmanagement.v1.MoveRoute;
@@ -128,6 +132,80 @@ class MovePlannerTest {
         assertThat(plan.getStepDelayMs()).isZero();
       }
     }
+  }
+
+  @Test
+  void mixedReadFiltersSpeechAndRecombinesPlansInOriginalOrder() {
+    var picks = pick(4);
+    var place =
+        ActorPlace.newBuilder().setRoomInstanceId(4).setLocationVersion(0).setLifecycleEpoch(7);
+    var say = PlayerAction.newBuilder().setKind(PlayerAction.Kind.KIND_SAY).setText("hello");
+    var firstSpeech =
+        picks.getMoves(0).toBuilder().clearDirection().setPlace(place).setAction(say).build();
+    var moved = picks.getMoves(1);
+    var secondSpeech =
+        picks.getMoves(2).toBuilder().clearDirection().setPlace(place).setAction(say).build();
+    var refused = picks.getMoves(3);
+    var actors =
+        List.of(
+            ConnectedActor.newBuilder()
+                .setCharacterId(firstSpeech.getPlayer().getCharacterId())
+                .setRoomInstanceId(4)
+                .setName("Ash")
+                .build(),
+            ConnectedActor.newBuilder()
+                .setCharacterId(secondSpeech.getPlayer().getCharacterId())
+                .setRoomInstanceId(4)
+                .setName("Bryn")
+                .build());
+    var request =
+        picks.toBuilder()
+            .setMoves(0, firstSpeech)
+            .setMoves(2, secondSpeech)
+            .addAllActors(actors)
+            .build();
+    var route =
+        MoveRoute.newBuilder()
+            .setExitId(11)
+            .setFromRoomInstanceId(4)
+            .setFromLocationVersion(0)
+            .setToRoomInstanceId(5)
+            .setLifecycleEpoch(7)
+            .build();
+    var reads = new AtomicInteger();
+    var planner =
+        new MovePlanner(
+            query -> {
+              reads.incrementAndGet();
+              assertThat(query.getTurn()).isEqualTo(request.getTurn());
+              assertThat(query.getMovesList()).containsExactly(moved, refused);
+              return ReadMoveRoutesResponse.newBuilder()
+                  .setTurn(query.getTurn())
+                  .addAnswers(MoveRouteAnswer.newBuilder().setMove(moved).setRoute(route))
+                  .addAnswers(
+                      MoveRouteAnswer.newBuilder().setMove(refused).setRefusalReason("WALL"))
+                  .build();
+            },
+            region -> 1250);
+
+    var planned = planner.plan(request);
+    assertThat(reads.get()).isOne();
+    assertThat(planned.getTurn()).isEqualTo(request.getTurn());
+    assertThat(planned.getPlansCount()).isEqualTo(4);
+    for (int i = 0; i < request.getMovesCount(); i++) {
+      assertThat(planned.getPlans(i).getMove()).isEqualTo(request.getMoves(i));
+      assertThat(planned.getPlans(i).getCost()).isOne();
+    }
+    assertThat(planned.getPlans(0).hasStepDelayMs()).isFalse();
+    assertThat(planned.getPlans(0).getSpeech().getListenersList())
+        .containsExactly(secondSpeech.getPlayer().getCharacterId());
+    assertThat(planned.getPlans(1).getRoute()).isEqualTo(route);
+    assertThat(planned.getPlans(1).getStepDelayMs()).isEqualTo(1250);
+    assertThat(planned.getPlans(2).hasStepDelayMs()).isFalse();
+    assertThat(planned.getPlans(2).getSpeech().getListenersList())
+        .containsExactly(firstSpeech.getPlayer().getCharacterId());
+    assertThat(planned.getPlans(3).getRefusalReason()).isEqualTo("WALL");
+    assertThat(planned.getPlans(3).getStepDelayMs()).isZero();
   }
 
   @Test
