@@ -171,6 +171,11 @@ def _tell_systemd(state):
             sender.sendto(state.encode("ascii"), "\0" + address[1:] if address[0] == "@" else address)
 
 
+def still_starting():
+    """A wait may be longer than the service manager allows for a start. Each call gives it two more minutes."""
+    _tell_systemd("EXTEND_TIMEOUT_USEC=120000000")
+
+
 @contextmanager
 def _open_ports(cluster, ports, *, public):
     # HAProxy can use a forward as soon as kubectl binds it, even before READY=1.
