@@ -140,6 +140,8 @@ class RegionalTextTest {
     var ash = ConnectedActor.newBuilder().setName("Ash").setRoomInstanceId(101).build();
     var away = ash.toBuilder().setName("Bryn").setAway(true).build();
     assertThat(RegionalText.players(List.of(), 0)).isEmpty();
+    assertThat(RegionalText.players(List.of(), 1)).isEqualTo("1 other is here.");
+    assertThat(RegionalText.players(List.of(), 2)).isEqualTo("2 others are here.");
     assertThat(RegionalText.players(List.of(ash), 0)).isEqualTo("Ash is here.");
     assertThat(RegionalText.players(List.of(away), 0)).isEqualTo("Bryn (away) is here.");
     assertThat(RegionalText.players(List.of(ash, away), 0))

@@ -527,7 +527,7 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
           session,
           outputProjector.projectPlayerOutput(
               session,
-              PlayerOutput.notice("The world is slow. Your move is still waiting."),
+              PlayerOutput.notice("The world is slow. Your command is still waiting."),
               resolveLocaleTag(session),
               settingsResolver.presentation(null)));
       return true;

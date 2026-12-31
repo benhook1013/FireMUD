@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.region;
 
+import static net.firedevops.firemud.common.command.RegionalWords.playerName;
 import static net.firedevops.firemud.gamesession.region.CommandSql.*;
 
 import com.google.protobuf.CodedInputStream;
@@ -241,6 +242,44 @@ final class RegionAudience {
     }
   }
 
+  /** Saved speech outlives its connection, but planning only names connected players. */
+  private static Map<String, String> departedSpeakers(
+      DSLContext tx, Sealed batch, List<Outcome> outcomes) {
+    var unnamed = new ArrayList<Map<String, String>>();
+    for (int i = 0; i < outcomes.size(); i++) {
+      var plan = batch.plans().get(i);
+      if (outcomes.get(i).state() != State.APPLIED
+          || !plan.hasSpeech()
+          || !plan.getPresentation().getActor().isEmpty()) continue;
+      var player = plan.getMove().getPlayer();
+      unnamed.add(
+          Map.of(
+              "command",
+              outcomes.get(i).commandId(),
+              "namespace",
+              player.getPlayableStateNamespaceId(),
+              "id",
+              player.getCharacterId()));
+    }
+    var names = new HashMap<String, String>();
+    if (unnamed.isEmpty()) return names;
+    var region = batch.turn().getOwner().getRegion();
+    for (var row :
+        tx.fetch(
+            """
+            select k.command,a.display_name from jsonb_to_recordset(?::jsonb) k(command text,namespace uuid,id uuid)
+            join gs_command_actor a on (a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id)
+              =(?::uuid,?::uuid,k.namespace,k.id)
+            where a.display_name is not null
+            """,
+            json(unnamed),
+            region.getTenantId(),
+            region.getGameInstanceId())) {
+      names.put(text(row, "command"), text(row, "display_name"));
+    }
+    return names;
+  }
+
   static Map<String, Line> lines(
       DSLContext tx, Sealed batch, List<Outcome> outcomes, Map<String, Address> sealed) {
     var result = new HashMap<String, Line>();
@@ -273,11 +312,14 @@ final class RegionAudience {
       }
     }
     var finalActors = List.copyOf(after.values());
+    var departed = departedSpeakers(tx, batch, outcomes);
     for (int i = 0; i < outcomes.size(); i++) {
       var outcome = outcomes.get(i);
       var plan = batch.plans().get(i);
       var own = plan.getPresentation().toBuilder();
       if (plan.hasSpeech()) own.setText(plan.getMove().getAction().getText());
+      var name = departed.get(outcome.commandId());
+      if (name != null) own.setActor(playerName(name));
       if (outcome.state() != State.APPLIED) {
         own.setReason(outcome.state() == State.NEVER ? "NEVER" : outcome.reason());
       }
