@@ -30,6 +30,7 @@ import org.springframework.context.SmartLifecycle;
 public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(RegionScheduler.class);
   private static final int GROUP_SIZE = 128;
+  private static final int ITEM_WORKERS = 4;
   private static final int TEARDOWN_WORKERS = 4;
   private static final int FRESH_TEARDOWNS_BEFORE_RETRY = 3;
   private final Services services;
@@ -40,8 +41,6 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
   private final ScheduledExecutorService discovery =
       Executors.newSingleThreadScheduledExecutor(
           Thread.ofPlatform().daemon().name("region-discovery").factory());
-  private final ExecutorService installations =
-      Executors.newFixedThreadPool(4, Thread.ofVirtual().name("region-entity-", 0).factory());
   private final Teardowns teardowns = new Teardowns();
   private final ExecutorService endings =
       Executors.newFixedThreadPool(
@@ -55,6 +54,7 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
   private final Pool actions;
   private final Pool recovery;
   private final Pool renewals;
+  private final Pool items;
   private final Pool selection = new Pool("selection", 2, 1);
   private boolean closed;
   private boolean started;
@@ -82,6 +82,7 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
             settings.recoveryWorkers(),
             Math.min(settings.perWorld(), settings.recoveryWorkers() - 1));
     renewals = new Pool("renewal", settings.renewalWorkers(), settings.renewalWorkers() - 1);
+    items = new Pool("items", ITEM_WORKERS, Math.min(settings.perWorld(), ITEM_WORKERS - 1));
   }
 
   // Spring stops high phases first. AuthenticatedDirectTextSessions (MAX_VALUE) closes
@@ -332,7 +333,7 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
     var worlds = new java.util.HashSet<World>();
     for (var region : assigned.keySet())
       worlds.add(new World(region.getTenantId(), region.getGameInstanceId()));
-    for (var pool : List.of(actions, recovery, renewals))
+    for (var pool : List.of(actions, recovery, renewals, items))
       pool.lastServed.keySet().retainAll(worlds);
     long now = services.time().getAsLong();
     for (var target : targets) {
@@ -356,18 +357,21 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
     try {
       var eligible = new ArrayList<Slot>();
       var renew = new ArrayList<Slot>();
+      var install = new ArrayList<Slot>();
       for (var slot : regions.values()) {
         if (!slot.renewing && slot.run.renewalDue(now)) renew.add(slot);
         if (!slot.busy
+            && !slot.installing
             && !slot.run.lost()
             && slot.run.phase == Phase.DUE
-            && slot.run.needsEntity(now)) {
-          slot.run.installEntity(installations);
-        }
+            && slot.run.needsEntity(now)) install.add(slot);
         if (!slot.busy && slot.run.dispatchable() && now - slot.run.retryAt >= 0)
           eligible.add(slot);
       }
-      renewals.dispatch(renew, slot -> true, true);
+      renewals.dispatch(renew, slot -> true, Work.RENEWAL);
+      // Longest waiting first, so regions that keep failing cannot starve their own world.
+      install.sort(Comparator.comparingLong(slot -> slot.run.entityDue() - now));
+      items.dispatch(install, slot -> true, Work.ITEMS);
       eligible.sort(Comparator.comparingLong(slot -> slot.run.due - now));
       recovery.dispatch(
           eligible,
@@ -376,8 +380,8 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
                 case INSTALL, SETTLE, HOLDERS, APPLY, FINISH, STALL -> true;
                 default -> false;
               },
-          false);
-      actions.dispatch(eligible, slot -> slot.run.phase == Phase.PLAN, false);
+          Work.TICK);
+      actions.dispatch(eligible, slot -> slot.run.phase == Phase.PLAN, Work.TICK);
       var due =
           eligible.stream()
               .filter(slot -> !slot.busy && slot.run.phase == Phase.DUE && now - slot.run.due >= 0)
@@ -397,17 +401,17 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
       int firstRetry = 0;
       if (groupPending && !retries.isEmpty() && selection.available()) {
         if (preferIsolatedSelection) {
-          submit(selection, List.of(retries.getFirst()), false, true);
+          submit(selection, List.of(retries.getFirst()), Work.SELECTION);
           firstRetry = 1;
         } else {
-          submit(selection, group, false, true);
+          submit(selection, group, Work.SELECTION);
           groupPending = false;
         }
         preferIsolatedSelection = !preferIsolatedSelection;
       }
-      if (groupPending && selection.available()) submit(selection, group, false, true);
+      if (groupPending && selection.available()) submit(selection, group, Work.SELECTION);
       for (int i = firstRetry; i < retries.size() && selection.available(); i++) {
-        submit(selection, List.of(retries.get(i)), false, true);
+        submit(selection, List.of(retries.get(i)), Work.SELECTION);
       }
     } catch (RuntimeException failure) {
       LOG.error("Failed to schedule region work", failure);
@@ -427,11 +431,11 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
             discovery,
             teardown,
             endings,
-            installations,
             delivery,
             actions.workers,
             recovery.workers,
             renewals.workers,
+            items.workers,
             selection.workers);
     boolean drain;
     synchronized (this) {
@@ -467,6 +471,14 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
 
   private record World(String tenant, String instance) {}
 
+  /** Ticks and selection share a slot. Renewals and item installations run beside them. */
+  private enum Work {
+    TICK,
+    SELECTION,
+    RENEWAL,
+    ITEMS
+  }
+
   // All slot flags and pool accounting are guarded by the scheduler monitor. Submission
   // publishes a slot to its worker. Completion publishes the worker's changes to the clock.
   private static final class Slot {
@@ -474,11 +486,28 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
     final World world;
     boolean busy;
     boolean renewing;
+    boolean installing;
 
     Slot(RegionRun run) {
       this.run = run;
       var region = run.target.region();
       world = new World(region.getTenantId(), region.getGameInstanceId());
+    }
+
+    boolean occupied(Work work) {
+      return switch (work) {
+        case TICK, SELECTION -> busy;
+        case RENEWAL -> renewing;
+        case ITEMS -> installing;
+      };
+    }
+
+    void occupy(Work work, boolean value) {
+      switch (work) {
+        case TICK, SELECTION -> busy = value;
+        case RENEWAL -> renewing = value;
+        case ITEMS -> installing = value;
+      }
     }
   }
 
@@ -504,12 +533,12 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
       return active < capacity;
     }
 
-    void dispatch(List<Slot> candidates, Predicate<Slot> accepts, boolean renewal) {
+    void dispatch(List<Slot> candidates, Predicate<Slot> accepts, Work work) {
       while (available()) {
         Slot next = null;
         long oldest = Long.MAX_VALUE;
         for (var slot : candidates) {
-          if ((renewal ? slot.renewing : slot.busy)
+          if (slot.occupied(work)
               || !accepts.test(slot)
               || running.getOrDefault(slot.world, 0) >= limit) continue;
           long served = lastServed.getOrDefault(slot.world, 0L);
@@ -519,53 +548,48 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
           }
         }
         if (next == null) return;
-        submit(this, List.of(next), renewal, false);
+        submit(this, List.of(next), work);
       }
     }
   }
 
-  private synchronized void submit(Pool pool, List<Slot> slots, boolean renewal, boolean picking) {
+  private synchronized void submit(Pool pool, List<Slot> slots, Work work) {
     var first = slots.getFirst();
     for (var slot : slots) {
-      if (renewal ? slot.renewing : slot.busy)
-        throw new IllegalStateException("Duplicate region dispatch");
+      if (slot.occupied(work)) throw new IllegalStateException("Duplicate region dispatch");
     }
     pool.active++;
-    if (!picking) {
+    if (work != Work.SELECTION) {
       pool.lastServed.put(first.world, ++pool.sequence);
       pool.running.merge(first.world, 1, Integer::sum);
     }
-    for (var slot : slots) {
-      if (renewal) slot.renewing = true;
-      else slot.busy = true;
-    }
+    slots.forEach(slot -> slot.occupy(work, true));
     pool.workers.execute(() -> {
       try {
-        if (picking) RegionRun.select(slots.stream().map(s -> s.run).toList());
-        else if (renewal) first.run.renew();
-        else first.run.run();
+        switch (work) {
+          case TICK -> first.run.run();
+          case SELECTION -> RegionRun.select(slots.stream().map(s -> s.run).toList());
+          case RENEWAL -> first.run.renew();
+          case ITEMS -> first.run.installEntity();
+        }
       } catch (RuntimeException failure) {
         slots.forEach(s -> s.run.retire());
         LOG.error("Unexpected region worker failure", failure);
       } finally {
-        complete(pool, slots, renewal, picking);
+        complete(pool, slots, work);
       }
     });
   }
 
-  private synchronized void complete(
-      Pool pool, List<Slot> slots, boolean renewal, boolean picking) {
+  private synchronized void complete(Pool pool, List<Slot> slots, Work work) {
     pool.active--;
-    if (!picking)
+    if (work != Work.SELECTION)
       pool.running.compute(slots.getFirst().world, (world, count) -> count == 1 ? null : count - 1);
     for (var slot : slots) {
-      if (renewal) slot.renewing = false;
-      else {
-        slot.busy = false;
-        if (slot.run.finished) {
-          slot.run.finished = false;
-          resultsAvailable();
-        }
+      slot.occupy(work, false);
+      if ((work == Work.TICK || work == Work.SELECTION) && slot.run.finished) {
+        slot.run.finished = false;
+        resultsAvailable();
       }
     }
   }

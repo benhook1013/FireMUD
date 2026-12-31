@@ -1282,13 +1282,13 @@ final class RegionRunTest {
             RegionItemsServiceSettleRegionResponse.newBuilder()
                 .setInstalledWithoutItems(Empty.getDefaultInstance())
                 .build());
-    run.installEntity(Runnable::run);
+    run.installEntity();
     verify(recovery, never()).entityReady(any());
     tick(run);
     assertThat(outcome).isEqualTo("applied");
     time.addAndGet(TimeUnit.SECONDS.toNanos(2));
     assertThat(run.needsEntity(time.get())).isTrue();
-    run.installEntity(Runnable::run);
+    run.installEntity();
     verify(recovery).entityReady(any());
     assertThat(run.needsEntity(time.get())).isFalse();
   }

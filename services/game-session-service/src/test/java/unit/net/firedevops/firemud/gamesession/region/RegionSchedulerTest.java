@@ -29,10 +29,12 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -40,6 +42,8 @@ import java.util.function.BooleanSupplier;
 import java.util.stream.IntStream;
 import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionResponse;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Installed;
@@ -436,6 +440,59 @@ class RegionSchedulerTest {
       assertThat(blocked.get()).isOne();
     } finally {
       release.countDown();
+    }
+  }
+
+  @Test
+  void aSlowWorldLeavesItemWorkersForOthersAndTakesItsOwnRegionsInTurn() throws Exception {
+    var slow = new ArrayList<Target>();
+    for (int i = 0; i < 20; i++)
+      slow.add(
+          target(REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build(), 60_000));
+    var healthy = REGION.toBuilder().setGameInstanceId(UUID.randomUUID().toString()).build();
+    var asked = new CopyOnWriteArrayList<String>();
+    var release = new Semaphore(0);
+    var ready = new CountDownLatch(1);
+    when(lease.renew()).thenReturn(true);
+    when(calls.settleItems(any(), any()))
+        .thenAnswer(i -> {
+          RegionItemsServiceSettleRegionRequest request = i.getArgument(0);
+          var region = request.getInstalling().getRegion();
+          if (!region.equals(healthy)) {
+            asked.add(region.getRegionId());
+            assertThat(release.tryAcquire(10, TimeUnit.SECONDS)).isTrue();
+            throw new IllegalStateException("unavailable");
+          }
+          return RegionItemsServiceSettleRegionResponse.newBuilder()
+              .setInstalledWithoutItems(Empty.getDefaultInstance())
+              .build();
+        });
+    doAnswer(
+            i -> {
+              ready.countDown();
+              return null;
+            })
+        .when(recovery)
+        .entityReady(any());
+    try (var scheduler = clock(60_000)) {
+      scheduler.reconcile(slow);
+      pulseUntil(scheduler, () -> !asked.isEmpty());
+      var all = new ArrayList<>(slow);
+      all.add(target(healthy, 60_000));
+      scheduler.reconcile(all);
+      pulseUntil(scheduler, () -> ready.getCount() == 0);
+      // Every other slow region is still waiting. This world has one worker of its own.
+      assertThat(asked).hasSize(1);
+      // Each failure is due again at once, yet every region gets a turn before any second try.
+      for (int turn = 1; turn < slow.size(); turn++) {
+        int before = turn;
+        time.addAndGet(TimeUnit.SECONDS.toNanos(2));
+        release.release();
+        pulseUntil(scheduler, () -> asked.size() > before);
+      }
+      assertThat(asked).hasSize(slow.size()).doesNotHaveDuplicates();
+    } finally {
+      release.release(100);
     }
   }
 

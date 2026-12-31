@@ -11,7 +11,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executor;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
@@ -186,7 +185,6 @@ final class RegionRun {
   private static final class EntityReadiness {
     private boolean installed;
     private boolean published;
-    private boolean running;
     private long nextAttempt;
     private int failures;
 
@@ -195,11 +193,11 @@ final class RegionRun {
     }
 
     synchronized boolean due(long now) {
-      return !running && !published && now - nextAttempt >= 0;
+      return !published && now - nextAttempt >= 0;
     }
 
-    synchronized void started() {
-      running = true;
+    synchronized long nextAttempt() {
+      return nextAttempt;
     }
 
     synchronized boolean installed() {
@@ -230,7 +228,6 @@ final class RegionRun {
     }
 
     synchronized void ended(long retryAt) {
-      running = false;
       nextAttempt = retryAt;
     }
   }
@@ -431,6 +428,10 @@ final class RegionRun {
     return entity.due(time);
   }
 
+  long entityDue() {
+    return entity.nextAttempt();
+  }
+
   /** Report the first failure and then about once a minute. Never the message of a failure. */
   private void itemsFailed(String reason) {
     Metrics.counter("firemud.regions.items", "event", "not_ready").increment();
@@ -446,45 +447,42 @@ final class RegionRun {
 
   // This job never occupies the tick or lease renewal workers. A stale owner
   // cannot publish readiness, even if the RPC finished immediately before takeover.
-  void installEntity(Executor executor) {
-    entity.started();
-    executor.execute(() -> {
-      try {
-        if (!current()) return;
-        if (!entity.installed()) {
-          var request =
-              RegionItemsServiceSettleRegionRequest.newBuilder()
-                  .setInstalling(owner)
-                  .setNothingForEntity(Empty.getDefaultInstance())
-                  .build();
-          var reply = services.calls.settleItems(request, callLimit());
-          if (reply.hasStaleOwner()) retire();
-          if (!reply.hasInstalledWithoutItems()) {
-            if (!reply.hasStaleOwner()) itemsFailed("answer " + reply.getOutcomeCase());
-            return;
-          }
-          entity.settled();
+  void installEntity() {
+    try {
+      if (!current()) return;
+      if (!entity.installed()) {
+        var request =
+            RegionItemsServiceSettleRegionRequest.newBuilder()
+                .setInstalling(owner)
+                .setNothingForEntity(Empty.getDefaultInstance())
+                .build();
+        var reply = services.calls.settleItems(request, callLimit());
+        if (reply.hasStaleOwner()) retire();
+        if (!reply.hasInstalledWithoutItems()) {
+          if (!reply.hasStaleOwner()) itemsFailed("answer " + reply.getOutcomeCase());
+          return;
         }
-        if (!permitted()) return;
-        services.recovery.entityReady(owner);
-        entity.ready();
-        int failures = entity.recovered();
-        if (failures > 0) {
-          LOG.info(
-              "Region {} has items after {} failed attempts",
-              target.region().getRegionId(),
-              failures);
-        }
-      } catch (RuntimeException unavailable) {
-        // Retry independently. Selection keeps blocked items behind their own time gate.
-        itemsFailed(
-            unavailable.getClass().getSimpleName()
-                + " "
-                + Status.fromThrowable(unavailable).getCode());
-      } finally {
-        entity.ended(now() + TimeUnit.SECONDS.toNanos(1));
+        entity.settled();
       }
-    });
+      if (!permitted()) return;
+      services.recovery.entityReady(owner);
+      entity.ready();
+      int failures = entity.recovered();
+      if (failures > 0) {
+        LOG.info(
+            "Region {} has items after {} failed attempts",
+            target.region().getRegionId(),
+            failures);
+      }
+    } catch (RuntimeException unavailable) {
+      // Retry independently. Selection keeps blocked items behind their own time gate.
+      itemsFailed(
+          unavailable.getClass().getSimpleName()
+              + " "
+              + Status.fromThrowable(unavailable).getCode());
+    } finally {
+      entity.ended(now() + TimeUnit.SECONDS.toNanos(1));
+    }
   }
 
   private void settle() {
