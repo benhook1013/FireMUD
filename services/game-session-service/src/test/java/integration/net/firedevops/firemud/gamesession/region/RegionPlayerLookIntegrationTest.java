@@ -595,6 +595,35 @@ class RegionPlayerLookIntegrationTest {
     assertThat(cost[2][1]).isLessThan(cost[0][1] + 100);
   }
 
+  /** Other players' waiting and sealed steps are found by actor or batch, never by reading them all. */
+  @Test
+  void otherPlayersWaitingStepsDoNotSlowLook() throws Exception {
+    db.execute("ALTER TABLE gs_region_command SET (autovacuum_enabled=false)");
+    save(1, 11);
+    db.execute(
+        """
+        INSERT INTO gs_region_command SELECT (jsonb_populate_record(c, jsonb_build_object('command_id', uuidv7(),
+            'actor_id', gen_random_uuid(), 'session_id', gen_random_uuid()))).*
+        FROM gs_region_command c CROSS JOIN generate_series(1, 2000)
+        """);
+    db.execute("ANALYZE gs_region_command");
+    when(client.look(any(), any())).thenAnswer(call -> answer(call.getArgument(0), 101));
+    settle();
+    long before = commandsRead();
+    assertThat(attempt(0)).isInstanceOf(View.class);
+    settle();
+    assertThat(commandsRead() - before).isLessThan(50);
+  }
+
+  private long commandsRead() {
+    return db.fetchSingle(
+            """
+            SELECT coalesce(sum(seq_tup_read+idx_tup_fetch),0) FROM pg_stat_user_tables
+            WHERE schemaname=current_schema() AND relname='gs_region_command'
+            """)
+        .get(0, Long.class);
+  }
+
   private void settle() throws Exception {
     db.execute("SELECT pg_stat_force_next_flush()");
     Thread.sleep(50);

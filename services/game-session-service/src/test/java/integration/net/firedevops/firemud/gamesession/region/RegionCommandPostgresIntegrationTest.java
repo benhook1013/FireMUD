@@ -2853,7 +2853,7 @@ class RegionCommandPostgresIntegrationTest {
       autovacuum(false);
       player(OWNER, 1);
       if (!fresh) db.execute("analyze " + CROWDED);
-      crowd(single, otherWorlds);
+      crowd(single, 20000, otherWorlds);
       if (fresh) db.execute("analyze " + CROWDED);
       rowsRead(single);
       // The driver keeps a statement prepared after five uses. PostgreSQL can then reuse its plan.
@@ -2896,12 +2896,40 @@ class RegionCommandPostgresIntegrationTest {
               + (enabled ? " reset (autovacuum_enabled)" : " set (autovacuum_enabled=false)"));
   }
 
-  /** Copies the only player into this world 20,000 times and into each other world 100 times. */
-  private static void crowd(DSLContext single, int otherWorlds) {
+  /** In a world this small, PostgreSQL would rather read everybody than look up a few players. */
+  @Test
+  void savingOneStepInASmallWorldReadsOnlyThatPlayersRows() throws Exception {
+    try (var one = new HikariDataSource()) {
+      one.setJdbcUrl(POOL.getJdbcUrl());
+      one.setUsername(POOL.getUsername());
+      one.setPassword(POOL.getPassword());
+      one.setMaximumPoolSize(1);
+      var single = DSL.using(one, SQLDialect.POSTGRES);
+      store =
+          new PostgresRegionCommands(
+              single, "commands", () -> List.of(target(OWNER)), Duration.ofSeconds(5));
+      autovacuum(false);
+      player(OWNER, 1);
+      crowd(single, 500, 0);
+      db.execute("analyze " + CROWDED);
+      for (int i = 0; i < 12; i++) {
+        var input = step(player(OWNER, 4));
+        rowsRead(single);
+        assertThat(store.save(List.of(input)).getFirst().orElseThrow().decision())
+            .isEqualTo(Admission.ACCEPT);
+        assertThat(rowsRead(single)).isLessThan(50);
+      }
+    } finally {
+      autovacuum(true);
+    }
+  }
+
+  /** Copies the only player into this world many times and into each other world 100 times. */
+  private static void crowd(DSLContext single, int people, int otherWorlds) {
     single.execute(
         """
         with worlds as materialized (
-          select tenant_id t,game_instance_id i,region_id r,namespace_id ns,20000 people from gs_command_actor
+          select tenant_id t,game_instance_id i,region_id r,namespace_id ns,?::int people from gs_command_actor
           union all select gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),100
           from generate_series(1,?)
         ), regions as (
@@ -2918,6 +2946,7 @@ class RegionCommandPostgresIntegrationTest {
         insert into gs_command_actor(tenant_id,game_instance_id,region_id,region_epoch,namespace_id,actor_id,
           open_binding_generation) select t,i,r,1,ns,a,1 from people
         """,
+        people,
         otherWorlds);
   }
 
