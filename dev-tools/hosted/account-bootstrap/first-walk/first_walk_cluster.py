@@ -281,17 +281,38 @@ class FirstWalkCluster:
 
     def change_node(self, *command, timeout=50):
         self._before_change()
-        return self._run([*self.dock, *command], None, timeout=timeout)
+        return self._run(self._only_writer(*command), None, timeout=timeout)
 
-    def apply(self, objects, *, force=False, only_try=False):
+    def _only_writer(self, *command):
+        """One writer of the data or its copy at a time. The writer holds the lock itself, because it goes on in the
+        node when the ``docker`` that started it is killed. It never queues for the lock: it could then still run
+        after this tool has given up on it."""
+        self.wait_for_writer()
+        return [*self.dock, "flock", "--nonblock", _COPY + ".lock", *command]
+
+    def wait_for_writer(self, seconds=600):
+        """Until a writer that an interrupted command left in the node has ended."""
+        deadline = time.monotonic() + seconds
+        while self._run([*self.dock, "sh", "-c", f"flock --nonblock {_COPY}.lock true && echo free || echo busy"],
+                        None).strip() != "free":
+            require(time.monotonic() < deadline, "An interrupted command still writes data inside the node. "
+                                                 "Wait for it to end and run the same command again")
+            time.sleep(1)
+
+    def apply(self, objects, *, force=False, only_try=False, output="name"):
         """Server-side apply through standard input, so no Secret reaches argv or an annotation.
 
         ``only_try`` asks Kubernetes whether it would accept the objects and changes nothing.
         """
         options = [*(["--force-conflicts"] if force or only_try else []), *(["--dry-run=server"] if only_try else [])]
         send = self.read if only_try else self.change
-        send("apply", "--server-side", "--field-manager=firemud-first-walk-install", *options, "-f", "-", "-o", "name",
-             body="".join("---\n" + json.dumps(row, sort_keys=True) + "\n" for row in objects), timeout=120)
+        return send("apply", "--server-side", "--field-manager=firemud-first-walk-install", *options, "-f", "-",
+                    "-o", output, body="".join("---\n" + json.dumps(row, sort_keys=True) + "\n" for row in objects),
+                    timeout=120)
+
+    def would_become(self, row):
+        """The object that applying this would leave, as Kubernetes itself works it out. Nothing changes."""
+        return json.loads(self.apply([row], only_try=True, output="json"))
 
     def start(self, *deployments, timeout=360):
         if layout.GAME_SESSION in deployments:
@@ -329,6 +350,8 @@ class FirstWalkCluster:
             timeout=600)
 
     def has_copy(self):
+        """Whether a complete copy exists, also after one was cut off: only then can the stores start."""
+        self.wait_for_writer()
         return self._run([*self.dock, "sh", "-c", f"test -d {_COPY} && echo yes || echo no"], None).strip() == "yes"
 
     def copy_back(self):
@@ -343,7 +366,7 @@ class FirstWalkCluster:
 
     def forget_copy(self):
         """No revocation first: the copy is not part of what World registered. A power cut can't bring it back."""
-        self._run([*self.dock, "sh", "-ceu", f"rm -rf {_COPY} {_COPY}.pending; sync"], None, timeout=300)
+        self._run(self._only_writer("sh", "-ceu", f"rm -rf {_COPY} {_COPY}.pending; sync"), None, timeout=300)
 
     def forget_images(self, kept):
         """Remove this installation's images that neither the running nor the previous version uses."""

@@ -164,7 +164,7 @@ class FakeCluster:
         self.session = {head: reader_image(self.blobs, head, EFFECT_LABEL, EFFECT_READER) for head in (OLD, NEW)}
         self.running, self.data, self.copy, self.version = True, "old data", None, OLD
         self.where, self.refuse, self.room_left = {"c1": 1}, False, True
-        self.kept = None
+        self.kept, self.fixed = None, {}
 
     def sql(self, _database, _statement):
         return json.dumps(self.where)
@@ -207,6 +207,9 @@ class FakeCluster:
         (deployment,) = (row for row in objects if row["metadata"]["name"] == layout.WORLD)
         assert deployment["spec"]["replicas"] == 0
         self.version = deployment["spec"]["version"]
+
+    def would_become(self, row):
+        return {**self.find(row["kind"].lower(), row["metadata"]["name"]), **self.fixed}
 
     def change(self, verb, *args):
         self.events.append(" ".join((verb, *args[:2])))
@@ -563,6 +566,18 @@ class UpdateTest(unittest.TestCase):
             updates.update(self.tool, release())
         self.assertEqual(self.tool.events, [])
 
+    def test_a_retained_object_that_would_change_is_refused_before_any_change(self):
+        """Its rollback would leave the change, or would have to make the volume again."""
+        cluster = self.tool.cluster
+        cluster.fixed = {"spec": {"persistentVolumeReclaimPolicy": "Delete"}}
+        with self.assertRaisesRegex(updates.NeedsNewWorld, "persistentvolume v would change"):
+            updates.update(self.tool, release())
+        cluster.fixed, find = {}, cluster.find
+        cluster.find = lambda kind, name: None if kind == "persistentvolume" else find(kind, name)
+        with self.assertRaisesRegex(updates.NeedsNewWorld, "persistentvolume v would change"):
+            updates.update(self.tool, release())
+        self.assertEqual((self.tool.events, self.tool.journal.state("update")), ([], None))
+
     def test_live_account_must_be_the_reader_the_journal_names(self):
         self.tool.cluster.account[OLD] = self.tool.cluster.account[NEW]
         with self.assertRaisesRegex(updates.NeedsNewWorld, "browser logout"):
@@ -820,9 +835,33 @@ class CopyTest(unittest.TestCase):
         command = cluster.change_node.call_args.args[-1]
         self.assertTrue(command.endswith(f"mv {clusters._COPY}.pending {clusters._COPY}; sync -f {clusters._COPY}"))
 
-    def test_the_copy_is_complete_and_the_volume_directories_stay(self):
-        import subprocess
+    def test_a_writer_that_outlives_its_command_is_waited_for(self):
+        """Killing ``docker exec`` leaves its command running in the node."""
+        root = private_temporary(self)
+        for name in layout.BACKING:
+            (root / "data" / name).mkdir(parents=True)
+        cluster = object.__new__(clusters.FirstWalkCluster)
+        cluster.dock, cluster._before_change = [], lambda: None
+        cluster._run = lambda argv, _body, **_k: subprocess.run(argv, check=True, capture_output=True, text=True).stdout
+        with patch.object(layout, "NODE_DATA", str(root / "data")), patch.object(clusters, "_COPY", str(root / "copy")):
+            for then in (cluster.copy_data, cluster.copy_back, cluster.has_copy, cluster.forget_copy):
+                with self.subTest(then.__name__):
+                    left = subprocess.Popen(cluster._only_writer(
+                        "sh", "-c", f"echo; sleep 1; touch {root}/ended"), stdout=subprocess.PIPE)
+                    left.stdout.readline()
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, "still writes"):
+                            cluster.wait_for_writer(seconds=0)
+                        with self.assertRaises(subprocess.CalledProcessError):  # It never queues.
+                            subprocess.run(["flock", "--nonblock", f"{root}/copy.lock", "true"], check=True)
+                        then()
+                        self.assertTrue((root / "ended").exists())
+                        (root / "ended").unlink()
+                    finally:
+                        left.wait()
+                        left.stdout.close()
 
+    def test_the_copy_is_complete_and_the_volume_directories_stay(self):
         root = private_temporary(self)
         data = root / "data"
         for name in layout.BACKING:
