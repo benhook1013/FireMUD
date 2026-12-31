@@ -65,6 +65,7 @@ class CanonicalLaunchGrpcAuthWiringTest {
           "game_design.v1.PublishedRealmEntryPolicyService/ResolvePublishedRealmEntryPolicy",
           "game_design.v1.PublishedRealmEntryPolicyService/ListPublishedRealmEntryPolicies",
           "game_design.v1.PublishedRealmEntryPolicyService/ReadPublishedHelpTopics",
+          "game_design.v1.PublishedRealmEntryPolicyService/ReadPublishedThings",
           RESOLVE_LAUNCH_DESCRIPTOR_METHOD,
           GET_LAUNCH_DESCRIPTOR_METHOD,
           GET_COMPLETE_LAUNCH_BINDING_METHOD,
