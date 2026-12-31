@@ -268,7 +268,8 @@ public final class RegionalSpeedServices implements AutoCloseable {
   private final RegionLookClient client;
 
   public RegionalSpeedServices(
-      Path scratch, DataSource world, DSLContext entities, List<UUID> instances) throws Exception {
+      Path scratch, DataSource world, DataSource itemSource, List<UUID> instances)
+      throws Exception {
     pki =
         LoopbackMtlsTestPki.createInProcess(
             "regional-speed",
@@ -291,10 +292,6 @@ public final class RegionalSpeedServices implements AutoCloseable {
               instances);
       endpoints.setWorldManagementService(
           start(WORLD, service, GrpcRequestBytePolicy.worldRegionMoves()));
-      var itemSource =
-          ((org.jooq.impl.DataSourceConnectionProvider)
-                  entities.configuration().connectionProvider())
-              .dataSource();
       var itemDb = DSL.using(new TransactionAwareDataSourceProxy(itemSource), SQLDialect.POSTGRES);
       var repository =
           new RegionItemRepository(itemDb, new DataSourceTransactionManager(itemSource), 100, 200);

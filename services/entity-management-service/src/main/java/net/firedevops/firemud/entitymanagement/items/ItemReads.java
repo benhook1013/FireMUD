@@ -121,6 +121,9 @@ public final class ItemReads {
               WHERE tenant_id=q.tenant AND game_instance_id=q.world AND region_id=? LIMIT 1
             ) r ON true
             WHERE (r.region_epoch IS NULL OR r.region_epoch=?)
+              AND NOT EXISTS (SELECT 1 FROM entity_item_setup s
+                 WHERE s.tenant_id=q.tenant AND s.game_instance_id=q.world
+                   AND s.game_version_id<>a.canonical_version_uuid)
               AND NOT EXISTS (SELECT 1 FROM room_ground_inventory WHERE game_instance_id=q.world::text
                  UNION ALL SELECT 1 FROM container_instances WHERE game_instance_id=q.world::text
                  UNION ALL SELECT 1 FROM item_instances WHERE game_instance_id=q.world::text

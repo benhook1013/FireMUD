@@ -52,7 +52,10 @@ final class RegionalInput {
     int end = tokens.size();
     if (kind == Kind.KIND_TAKE || kind == Kind.KIND_PUT) {
       int index = tokens.indexOf(kind == Kind.KIND_TAKE ? "from" : "in");
-      if (index < 0 && kind == Kind.KIND_PUT) index = tokens.indexOf("into");
+      if (kind == Kind.KIND_PUT) {
+        int into = tokens.indexOf("into");
+        if (into >= 0 && (index < 0 || into < index)) index = into;
+      }
       if (index < 0 && kind == Kind.KIND_TAKE) {
         kind = Kind.KIND_GET;
       } else {
