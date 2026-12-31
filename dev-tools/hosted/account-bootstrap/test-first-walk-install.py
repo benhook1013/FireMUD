@@ -461,6 +461,35 @@ class ClusterCommandTest(unittest.TestCase):
             "kubectl", "--kubeconfig", "/x/kubeconfig", "--context", "kind-firemud-playable-dev", "--namespace",
             "playable-dev", "get", "pods"])
 
+    def test_the_kubernetes_api_is_allowed_only_at_the_nodes_own_address(self):
+        overlay = "kind: NetworkPolicy\nmetadata: {name: playable-dev-kubernetes-api}\n" \
+                  "spec: {egress: [{to: [{ipBlock: {cidr: 192.0.2.1/32}}], ports: [{protocol: TCP, port: 6443}]}]}\n"
+        self.cluster.address = "172.18.0.2"
+        self.cluster._run = lambda *_a, **_k: overlay
+        (policy,) = self.cluster.render_overlay()
+        self.assertEqual(policy["spec"]["egress"], [{
+            "to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]}])
+
+        changes = []
+        self.cluster.change = lambda *args, body: changes.append((args[:3], json.loads(body)))
+        for live in (None, policy):
+            self.cluster.find = lambda *_names, live=live: live
+            self.cluster.follow_node_address()
+        self.assertEqual(changes, [])
+        self.cluster.address = "172.18.0.3"
+        self.cluster.follow_node_address()
+        self.assertEqual(changes, [(("patch", "networkpolicy", "playable-dev-kubernetes-api"), [
+            {"op": "replace", "path": "/spec/egress/0/to", "value": [{"ipBlock": {"cidr": "172.18.0.3/32"}}]}])])
+
+    def test_the_node_address_is_the_one_docker_gives_it(self):
+        def node(**networks):
+            return {"NetworkSettings": {"Networks": {name: {"IPAddress": value} for name, value in networks.items()}}}
+
+        self.assertEqual(clusters._address_of(node(kind="172.18.0.2")), "172.18.0.2")
+        for unclear in (node(), node(kind=""), node(kind="172.18.0.2", other="10.0.0.2")):
+            with self.assertRaises(ValueError):
+                clusters._address_of(unclear)
+
     def test_migration_fence_rechecks_the_deadline_before_each_kubernetes_read(self):
         storage = ObservedCluster(None)
         pods = [
@@ -1294,7 +1323,7 @@ class FakeInstallCluster:
         self.folder, self.events, self._before = folder, events, before_change
         self.target, self.attempted, self.databases, self.lost = None, set(), False, set()
         self.ended, self.world_active = set(), False
-        self.scope = None
+        self.scope, self.moved = None, False
 
     def apply(self, objects):
         self._before()
@@ -1309,6 +1338,11 @@ class FakeInstallCluster:
 
     def read(self, *_args, **_kwargs):
         return ""
+
+    def follow_node_address(self):
+        if self.moved:
+            self.moved = False
+            self.change("follow the node")
 
     def render_overlay(self):
         return [{"kind": "Overlay", "metadata": {"name": "overlay"}}]
@@ -1886,6 +1920,19 @@ class InstallOrderTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Another target"):
             self.run_tool()
         self.assertNotIn(f"start {layout.WORLD}", self.events)
+
+    def test_a_restarted_node_with_another_address_can_be_called_before_account_is_needed(self):
+        self.run_tool()
+        self.cluster.pod_of = lambda name: self.events.append("ready " + name) or True
+        self.cluster.exec = lambda *_: ""
+        for resume, needed in ((self.tool.reregister, "ready " + layout.ACCOUNT),
+                               (self.tool.restart_services, "start " + layout.ACCOUNT), (self.run_tool, "walk")):
+            self.cluster.moved = True
+            self.events.clear()
+            with self.subTest(needed=needed):
+                resume()
+                self.assertLess(self.events.index("follow the node"), self.events.index(needed))
+                self.assertLess(self.events.index("revoke"), self.events.index("follow the node"))
 
     def test_restart_revokes_first_and_registers_last(self):
         self.run_tool()
