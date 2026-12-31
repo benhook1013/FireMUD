@@ -636,7 +636,8 @@ final class RegionRun {
       if (disposition == Disposition.WAIT || disposition == Disposition.ASK_HOLDER) ready = false;
       decisions.put(address, disposition);
     }
-    if (ready && target.prior().isPresent() && !stillAssigned()) {
+    // A pending holder reply must not keep a settled old epoch alive after reassignment.
+    if (target.prior().isPresent() && !stillAssigned()) {
       retire();
       return;
     }

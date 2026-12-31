@@ -9,6 +9,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -43,6 +44,8 @@ import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.gamesession.v1.RegionalLine;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class RegionPlayerCommandsTest {
   private static final Address FIRST_SOCKET = new Address(REGION, "front", HOLDER_A);
@@ -116,13 +119,17 @@ class RegionPlayerCommandsTest {
   }
 
   private static Result applied(Input input, long room) {
+    return applied(input, room, input.command().getSessionSequence());
+  }
+
+  private static Result applied(Input input, long room, long version) {
     return new Result(
         Optional.of(FIRST_SOCKET),
         input.command().getCommandId(),
         State.APPLIED,
         Optional.empty(),
         "",
-        Optional.of(input.command().getSessionSequence()),
+        Optional.of(version),
         Optional.of(room));
   }
 
@@ -186,10 +193,15 @@ class RegionPlayerCommandsTest {
         new RegionPlayerLook.View(
             999, PlayerOutput.message("Elsewhere", "message.gameplay.received"), 1);
     var late = new CompletableFuture<RegionPlayerLook.View>();
+    var lateReader = new CompletableFuture<Thread>();
     when(look.attempt(any(), anyLong(), any(), any(), any()))
         .thenThrow(new IllegalStateException("offline"))
         .thenReturn(stale)
-        .thenAnswer(call -> late.orTimeout(4, TimeUnit.SECONDS).get());
+        .thenAnswer(call -> {
+          lateReader.complete(Thread.currentThread());
+          // Keep the lookup pending through the move timeout's cancellation interrupt.
+          return late.orTimeout(4, TimeUnit.SECONDS).join();
+        });
     try {
       for (long room : List.of(102L, 103L, 104L)) {
         player.receive(step("north"), replies::add);
@@ -204,6 +216,15 @@ class RegionPlayerCommandsTest {
       assertThat(replies).isEmpty();
       assertThat(saved).isEmpty();
       assertThat(late).isNotDone();
+      var reader = lateReader.get(2, TimeUnit.SECONDS);
+      assertThat(reader.isAlive()).isTrue();
+      var arrival =
+          new RegionPlayerLook.View(
+              104, PlayerOutput.message("Arrival", "message.gameplay.received"), 3);
+      assertThat(late.complete(arrival)).isTrue();
+      assertThat(reader.join(Duration.ofSeconds(2))).isTrue();
+      assertThat(replies).isEmpty();
+      assertThat(saved).isEmpty();
     } finally {
       late.complete(stale);
     }
@@ -516,6 +537,50 @@ class RegionPlayerCommandsTest {
   }
 
   @Test
+  void aNumberedRefusalWaitsForTheEarlierNoticeToReserveOutput() throws Exception {
+    var player =
+        open(
+            FIRST_SOCKET,
+            inputs -> {
+              if (inputs.getFirst().command().getSessionSequence() != 2) return save(inputs);
+              saved.addAll(inputs);
+              return List.of(
+                  Optional.of(
+                      new Reply(
+                          Admission.EARLIER_STEP_FAILED,
+                          Optional.empty(),
+                          "EARLIER_STEP_FAILED",
+                          1)));
+            });
+    player.receive(step("north"), replies::add);
+    var north = take();
+    player.receive(step("east"), replies::add);
+    assertThat(take().command().getPathNumber()).isOne();
+    // The third save can only start once the second admission has settled.
+    player.receive(step("south"), replies::add);
+    var south = take();
+    var later = notice(applied(south, 103));
+    assertThat(connections.deliver(later)).isFalse();
+    assertThat(replies).isEmpty();
+    var failed =
+        notice(
+            new Result(
+                Optional.of(FIRST_SOCKET),
+                north.command().getCommandId(),
+                State.REFUSED,
+                Optional.of(1L),
+                "blocked",
+                Optional.empty(),
+                Optional.empty()));
+    assertThat(connections.deliver(failed)).isTrue();
+    assertThat(connections.deliver(failed)).isTrue();
+    assertThat(connections.deliver(later)).isTrue();
+    assertThat(replies)
+        .extracting(answer -> answer.commandResult().errorCode())
+        .containsExactly("MOVE_NOT_APPLIED", "EARLIER_STEP_FAILED", null);
+  }
+
+  @Test
   void aFailedWriteRetriesOnlyTheUnansweredResult() throws Exception {
     var commands = open(FIRST_SOCKET, this::save);
     var available = new AtomicBoolean(false);
@@ -544,6 +609,38 @@ class RegionPlayerCommandsTest {
                     "entity-management-service",
                     List.of(service))))
         .isFalse();
+  }
+
+  @Test
+  void aLaterMoveCannotPassAValidatedLookAtTheWrite() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var view = PlayerOutput.message("Room 101", "message.gameplay.received");
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenReturn(new RegionPlayerLook.View(101, view, 0));
+    var writing = new CountDownLatch(1);
+    var release = new CompletableFuture<Void>();
+    var order = new LinkedBlockingQueue<String>();
+    player.receive(
+        new TextCommand(TextCommandType.LOOK, List.of(), "look"),
+        answer -> {
+          writing.countDown();
+          release.orTimeout(5, TimeUnit.SECONDS).join();
+          return order.add(answer.commandResult().accepted() ? "look" : "refused");
+        });
+    var delivered = new CompletableFuture<Boolean>();
+    try {
+      assertThat(writing.await(2, TimeUnit.SECONDS)).isTrue();
+      player.receive(step("north"), answer -> order.add("move"));
+      var move = applied(take(), 102);
+      var sender = Thread.startVirtualThread(() -> delivered.complete(player.result(move)));
+      org.awaitility.Awaitility.await()
+          .atMost(2, TimeUnit.SECONDS)
+          .until(() -> sender.getState() == Thread.State.BLOCKED || delivered.isDone());
+    } finally {
+      release.complete(null);
+    }
+    assertThat(delivered.get(2, TimeUnit.SECONDS)).isTrue();
+    assertThat(order).containsExactly("look", "move");
   }
 
   @Test
@@ -595,6 +692,138 @@ class RegionPlayerCommandsTest {
     assertThat(answer.get(1, TimeUnit.SECONDS).commandResult().accepted()).isTrue();
     // After the first check, only the original save (if it was in flight) and finish matter.
     assertThat(checks).hasSizeLessThanOrEqualTo(2).endsWith(102L);
+  }
+
+  @Test
+  void inheritedFinishCanLeaveOurOwnStepPacedOnTheLastSnapshot() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var checks = new java.util.concurrent.atomic.AtomicInteger();
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call ->
+            checks.incrementAndGet() < 6
+                ? RegionPlayerLook.Pending.WAIT_INHERITED
+                : new RegionPlayerLook.View(
+                    102, PlayerOutput.message("Room 102", "message.gameplay.received"), 0));
+    player.receive(step("north"), replies::add);
+    take();
+    player.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), replies::add);
+    assertThat(replies.poll(3, TimeUnit.SECONDS).commandResult().accepted()).isTrue();
+    assertThat(checks).hasValue(6);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"0, false", "1, false", "2, true"})
+  void matchingRoomRequiresCoverageOfEveryInterveningNotice(long finishedThrough, boolean accepted)
+      throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var snapshot = PlayerOutput.message("Snapshot", "message.gameplay.received");
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          started.countDown();
+          assertThat(release.await(4, TimeUnit.SECONDS)).isTrue();
+          return new RegionPlayerLook.View(101, snapshot, finishedThrough);
+        });
+    // Both inputs and their notices are local fixtures. Location versions are
+    // deliberately unrelated to the binding's sequence numbers 1 and 2.
+    player.receive(step("north"), replies::add);
+    player.receive(step("south"), replies::add);
+    var first = applied(take(), 102, 41);
+    var second = applied(take(), 101, 42);
+    var answer = new CompletableFuture<TextCommandInterpretationResult>();
+    player.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), answer::complete);
+    try {
+      assertThat(started.await(1, TimeUnit.SECONDS)).isTrue();
+      assertThat(connections.deliver(notice(first, second))).isTrue();
+      assertThat(replies).hasSize(2);
+      assertThat(answer).isNotDone();
+    } finally {
+      release.countDown();
+    }
+    var result = answer.get(1, TimeUnit.SECONDS);
+    assertThat(result.commandResult().accepted()).isEqualTo(accepted);
+    if (accepted) assertThat(result.outputs()).containsExactly(snapshot);
+    else {
+      assertThat(result.commandResult().errorCode()).isEqualTo("STEP_UNDER_WAY");
+      assertThat(result.outputs()).doesNotContain(snapshot);
+    }
+    verify(look).attempt(any(), anyLong(), any(), any(), any());
+  }
+
+  @Test
+  void anotherLooksCorrectionIsNeverCoveredByTheStepSequence() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var older = PlayerOutput.message("Older", "message.gameplay.received");
+    var newer = PlayerOutput.message("Newer", "message.gameplay.received");
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          started.countDown();
+          assertThat(release.await(4, TimeUnit.SECONDS)).isTrue();
+          return new RegionPlayerLook.View(102, older, 0);
+        })
+        .thenReturn(new RegionPlayerLook.View(102, newer, 0));
+    var command = new TextCommand(TextCommandType.LOOK, List.of(), "look");
+    var answer = new CompletableFuture<TextCommandInterpretationResult>();
+    player.receive(command, answer::complete);
+    try {
+      assertThat(started.await(1, TimeUnit.SECONDS)).isTrue();
+      player.receive(command, replies::add);
+      assertThat(replies.poll(1, TimeUnit.SECONDS).outputs()).containsExactly(newer);
+      assertThat(answer).isNotDone();
+    } finally {
+      release.countDown();
+    }
+    var result = answer.get(1, TimeUnit.SECONDS);
+    assertThat(result.commandResult().errorCode()).isEqualTo("STEP_UNDER_WAY");
+    assertThat(result.outputs()).doesNotContain(older);
+  }
+
+  @Test
+  void newerMoveBackToTheHintSupersedesADelayedRoomCorrection() throws Exception {
+    checkDelayedCorrection(true);
+  }
+
+  @Test
+  void expirySettlesABlockedLookOnceAndDiscardsItsLateCorrection() throws Exception {
+    checkDelayedCorrection(false);
+  }
+
+  private void checkDelayedCorrection(boolean move) throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var started = new CompletableFuture<Thread>();
+    var release = new CompletableFuture<Void>();
+    var hints = new LinkedBlockingQueue<Long>();
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          hints.add(call.getArgument(1));
+          started.complete(Thread.currentThread());
+          release.join();
+          return new RegionPlayerLook.View(
+              102, PlayerOutput.message("Room 102", "message.gameplay.received"), 0);
+        });
+    var command = new TextCommand(TextCommandType.LOOK, List.of(), "look");
+    player.receive(command, replies::add);
+    try {
+      var reader = started.get(1, TimeUnit.SECONDS);
+      if (move) {
+        player.receive(step("north"), ignored -> true);
+        assertThat(connections.deliver(notice(applied(take(), 101)))).isTrue();
+        release.complete(null);
+      }
+      assertThat(replies.poll(3, TimeUnit.SECONDS).commandResult().accepted()).isFalse();
+      release.complete(null);
+      reader.join(1000);
+      assertThat(reader.isAlive()).isFalse();
+      assertThat(replies).isEmpty();
+      player.receive(command, replies::add);
+      assertThat(replies.poll(1, TimeUnit.SECONDS).commandResult().accepted()).isTrue();
+      assertThat(hints).containsExactly(101L, 101L);
+    } finally {
+      release.complete(null);
+    }
   }
 
   @Test
@@ -695,6 +924,48 @@ class RegionPlayerCommandsTest {
     assertThat(answer.outputs().get(1)).isEqualTo(room);
     assertThat(answer.outputs().getFirst().payload().toString()).contains("You move north.");
     assertThat(answer.outputs().getLast().payload().toString()).doesNotContain("You move");
+  }
+
+  @Test
+  void aRefusalBeforeStorageKeepsItsPlaceBetweenTwoAnswersOfOneNotice() throws Exception {
+    var player =
+        open(
+            FIRST_SOCKET,
+            inputs -> {
+              if (inputs.getFirst().command().getSessionSequence() != 2) return save(inputs);
+              saved.addAll(inputs);
+              return List.of(
+                  Optional.of(
+                      new Reply(
+                          Admission.EARLIER_STEP_FAILED,
+                          Optional.empty(),
+                          "EARLIER_STEP_FAILED",
+                          0)));
+            });
+    player.receive(step("north"), replies::add);
+    var north = take();
+    player.receive(step("east"), replies::add);
+    take();
+    // The third save can only start once the second admission has settled.
+    player.receive(step("south"), replies::add);
+    var both =
+        new Notice(
+            "tick",
+            RecipientKind.CONNECTION,
+            "front",
+            List.of(applied(north, 102), applied(take(), 103)),
+            List.of(),
+            new Source("one", 1, 10));
+
+    assertThat(connections.deliver(both)).isTrue();
+    assertThat(connections.deliver(both)).isTrue();
+
+    assertThat(replies).hasSize(1);
+    var output = replies.remove().outputs();
+    assertThat(output).hasSize(3);
+    assertThat(output.getFirst().payload().toString()).contains("You move north.");
+    assertThat(output.get(1).payload().toString()).doesNotContain("You move");
+    assertThat(output.getLast().payload().toString()).contains("You move south.");
   }
 
   @Test

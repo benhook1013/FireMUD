@@ -685,6 +685,17 @@ class TextCommandInterpreterTest {
   }
 
   @Test
+  void privatePlayStillEnqueuesBlock() {
+    interpreter.interpret("1", "LOGIN demo@example.com swordfish", false);
+    interpreter.interpret("1", PLAY_DEMO_PRODUCTION, false);
+
+    var result = interpreter.interpret("1", "BLOCK", true);
+
+    assertTrue(result.commandResult().accepted());
+    verify(commandService).enqueue("1", "BLOCK", true);
+  }
+
+  @Test
   void wearAfterPlayEnqueuesDurableMutation() {
     interpreter.interpret("1", "LOGIN demo@example.com swordfish", false);
     interpreter.interpret("1", PLAY_DEMO_PRODUCTION, false);

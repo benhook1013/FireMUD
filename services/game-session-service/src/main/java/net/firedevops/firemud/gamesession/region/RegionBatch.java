@@ -92,6 +92,10 @@ final class RegionBatch {
             ) a
             where (tenant_id,game_instance_id,region_id,region_epoch)=(?::uuid,?::uuid,?::uuid,?)
               and state='WAITING' and first_tick<=? and lane='ACTION' and source_kind='PLAYER'
+              and not exists (select from gs_command_session s
+                where (s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id)
+                     =(c.tenant_id,c.game_instance_id,c.namespace_id,c.actor_id)
+                  and s.end_reason is not null and s.end_reason <> 'DISCONNECTED')
             """,
             json(ids),
             scope.getTenantId(),
@@ -508,6 +512,7 @@ final class RegionBatch {
                 broken bigint,next_tick bigint,room bigint,version bigint,epoch bigint,stale boolean)), changed as (
               update gs_command_actor a set broken_path=greatest(a.broken_path,s.broken),
                 last_step_tick=case when s.broken=0 then ? else a.last_step_tick end,
+                next_step_tick=case when s.broken=0 then s.next_tick else a.next_step_tick end,
                 place_stale=case when s.stale then true when s.room is not null then false else a.place_stale end,
                 (room_instance_id,location_version,lifecycle_epoch)=(
                   select s.room,s.version,s.epoch where s.room is not null and
@@ -516,9 +521,9 @@ final class RegionBatch {
                     where s.room is null or (s.epoch,s.version)<=(a.lifecycle_epoch,a.location_version))
               from steps s where (a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id)
                  =(s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id)
-              returning a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id,s.broken,s.next_tick
+              returning a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id,s.broken,a.next_step_tick
             ), paced as (
-              update gs_region_command c set first_tick=greatest(c.due_tick_id,a.next_tick),
+              update gs_region_command c set first_tick=greatest(c.due_tick_id,a.next_step_tick),
                 command_revision=c.command_revision+1
               from changed a where c.state='WAITING' and c.is_step and a.broken=0
                 and (c.tenant_id,c.game_instance_id,c.namespace_id,c.actor_id)

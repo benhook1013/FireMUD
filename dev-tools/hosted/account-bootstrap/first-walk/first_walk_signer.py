@@ -298,7 +298,11 @@ JOIN account_jwt_signer_generation_results result ON result.operation_id = state
             return None
 
     def _require_same_validators(self):
-        inventory = json.loads(self._mounted(f"{_BINDINGS}/account-jwt-api/validator-inventory.json") or "{}")
+        try:
+            raw = self.cluster.exec(layout.ACCOUNT, "cat", f"{_BINDINGS}/account-jwt-api/validator-inventory.json")
+        except RuntimeError:
+            raise RuntimeError("Could not read Account's validator list. Run the same command again.") from None
+        inventory = json.loads(raw.strip() or "{}")
         for row in inventory.get("validators", ()):
             _, pod = self.cluster.pod_of(row["validatorId"])
             require(row["receiverPods"][0]["podUid"] == pod["metadata"]["uid"],

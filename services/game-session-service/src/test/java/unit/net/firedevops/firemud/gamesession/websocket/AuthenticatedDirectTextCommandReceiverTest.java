@@ -592,6 +592,23 @@ class AuthenticatedDirectTextCommandReceiverTest {
         .contains("Now playing Production");
     assertThat(connection.ordinaryAttempt).isSameAs(attempt);
     assertThat(connection.admittedOrdinary).isSameAs(admitted);
+    // Even after a successful PLAY, a command the regional path did not take must
+    // never fall through to the fixture or the numeric interpreter.
+    for (var unhandled :
+        List.of(
+            new TextCommand(TextCommandType.BLOCK, List.of(), "BLOCK"),
+            new TextCommand(TextCommandType.WEAR, List.of("torch"), "WEAR torch"),
+            new TextCommand(TextCommandType.REMOVE, List.of("torch"), "REMOVE torch"),
+            new TextCommand(TextCommandType.GET, List.of("stone"), "GET stone"),
+            new TextCommand(
+                TextCommandType.PUT, List.of("stone", "INTO", "bag"), "PUT stone INTO bag"),
+            new TextCommand(
+                TextCommandType.TAKE, List.of("stone", "FROM", "bag"), "TAKE stone FROM bag"))) {
+      assertThat(receiver.receive(socket, unhandled).commandResult().errorCode())
+          .as(unhandled.rawLine())
+          .isEqualTo("FEATURE_UNAVAILABLE");
+    }
+    assertThat(connection.admittedOrdinary).isSameAs(admitted);
     verify(ordinary).requireAdmitted(eq(admitted), eq(scope), eq(joinId), eq(login), any());
     verify(ordinary, times(2)).begin(currentJoin);
     verify(ordinary).admit(eq(attempt), eq(currentJoin), eq(login), any());

@@ -687,6 +687,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
             });
     return completeLineageCheck(
         result,
+        clock,
         (lineage, cutoff) -> {
           long budget =
               Math.min(
@@ -699,6 +700,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
   /** Only proven answers are returned, even when an exact fallback remains blocked. */
   static LineageCheck completeLineageCheck(
       AccountOriginalNewLineageCheckRepository.Result result,
+      Clock clock,
       BiConsumer<OriginalNewLineage, Deadline> fallback) {
     Context caller = Context.current();
     Deadline inbound = caller.getDeadline();
@@ -720,6 +722,13 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       if (answer.isEmpty()) continue;
       if (answer.get()) active.add(lineage);
       else ended.add(lineage);
+    }
+    // A connection wait or a slow fallback can cross either expiry even for a batch hit.
+    long answeredAt = clock.millis();
+    if (answeredAt <= 0L) throw unavailable();
+    for (var entry : result.expiresAtMillis().entrySet()) {
+      if (answeredAt >= entry.getValue() && active.remove(entry.getKey()))
+        ended.add(entry.getKey());
     }
     return new LineageCheck(active, ended);
   }

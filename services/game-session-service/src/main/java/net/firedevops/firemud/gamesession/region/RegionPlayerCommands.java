@@ -120,6 +120,8 @@ public final class RegionPlayerCommands {
   private final ArrayDeque<Step> unsaved = new ArrayDeque<>();
   // The only command IDs eligible for a reply. Remove on acknowledged write, never on timeout.
   private final LinkedHashMap<String, Step> unanswered = new LinkedHashMap<>();
+  // Only numbered, unanswered steps can have a definite refusal without a notice.
+  private final Map<String, String> refusals = new HashMap<>();
   private boolean checkingWait;
   private final Set<Read> reads = new HashSet<>();
   private final Object inputLock = new Object();
@@ -130,6 +132,9 @@ public final class RegionPlayerCommands {
   private long path;
   private long room;
   private long roomVersion;
+  private long roomRevision;
+  private long lastCorrectionRevision;
+  private long latestAppliedSequence;
   private boolean saving;
   // A TELL can come from any region of the world, and each counts its own ticks.
   private final Map<String, Source> lastHeard = new HashMap<>();
@@ -239,6 +244,10 @@ public final class RegionPlayerCommands {
     synchronized (inputLock) {
       unsaved.clear();
       unanswered.clear();
+      refusals.clear();
+      for (var read : reads) {
+        if (read.running != null) read.running.interrupt();
+      }
       reads.clear();
     }
   }
@@ -505,7 +514,6 @@ public final class RegionPlayerCommands {
   }
 
   private void settled(List<Step> group, List<Reply> replies) {
-    // A definite refusal can remove an unanswered move just like a terminal notice.
     synchronized (delivery) {
       synchronized (inputLock) {
         if (stopped) return;
@@ -516,20 +524,40 @@ public final class RegionPlayerCommands {
           path = CommandTransitions.resumedPath(path, reply.brokenPath());
           // Stored commands answer exclusively via the transactional notice, even when a retry
           // returned a terminal record. A definite pre-admission refusal has no notice.
+          String id = step.command().getCommandId();
           if (reply.stored().isEmpty()
               && reply.decision() != Admission.ACCEPT
-              && unanswered.remove(step.command().getCommandId()) != null) {
-            immediate(
-                step.reply(),
-                step.direction().isEmpty()
-                    ? actionRefusal(reply.reason())
-                    : refusal(reply.reason()));
+              && unanswered.containsKey(id)) {
+            refusals.put(id, reply.reason());
           }
         }
         changed(group.getFirst().command().getSessionSequence());
       }
+      workers.execute(this::nextGroup);
+      drainRefusals();
     }
-    workers.execute(this::nextGroup);
+  }
+
+  /** Under delivery, reserve output in typing order, without holding the input lock. */
+  private void drainRefusals() {
+    while (true) {
+      Step step;
+      String reason;
+      synchronized (inputLock) {
+        var first = unanswered.firstEntry();
+        if (first == null) return;
+        reason = refusals.get(first.getKey());
+        if (reason == null) return;
+        step = first.getValue();
+      }
+      if (!served() || !step.reply().write(refusal(step, reason))) return;
+      synchronized (inputLock) {
+        String id = step.command().getCommandId();
+        refusals.remove(id);
+        unanswered.remove(id);
+        changed(step.command().getSessionSequence());
+      }
+    }
   }
 
   private void changed(long firstSequence) {
@@ -549,6 +577,7 @@ public final class RegionPlayerCommands {
     synchronized (delivery) {
       var output = new ArrayList<PlayerOutput>();
       var answered = new ArrayList<String>();
+      var results = new HashMap<String, Result>();
       Destination arrival = null;
       Answer reply = observer;
       CommandEnqueueResult status = CommandEnqueueResult.success();
@@ -570,10 +599,27 @@ public final class RegionPlayerCommands {
             if (version > roomVersion) {
               roomVersion = version;
               room = destination;
+              roomRevision++;
+              latestAppliedSequence =
+                  Math.max(latestAppliedSequence, step.command().getSessionSequence());
             }
-            arrival = new Destination(step, result, output.size() + 1);
           }
-          var response = response(step, result);
+          results.put(id, result);
+        }
+        if (!own.isEmpty() && results.isEmpty()) changed(0);
+        // An earlier page may be waiting to retry its write. Process the new location
+        // immediately, but offer only a consecutive prefix of the typed commands. A command
+        // refused before storage has no result, so its refusal takes its place between them.
+        for (var typed : unanswered.entrySet()) {
+          if (results.isEmpty()) break;
+          var id = typed.getKey();
+          var step = typed.getValue();
+          var result = results.remove(id);
+          var refused = result == null ? refusals.get(id) : null;
+          if (result == null && refused == null) return false;
+          if (result != null && result.state() == State.APPLIED && !step.direction().isEmpty())
+            arrival = new Destination(step, result, output.size() + 1);
+          var response = result == null ? refusal(step, refused) : response(step, result);
           // The status is shown with the first line only. A later refusal has its own line.
           if (answered.isEmpty()) {
             reply = step.reply();
@@ -582,11 +628,6 @@ public final class RegionPlayerCommands {
           output.addAll(response.outputs());
           answered.add(id);
         }
-        if (!own.isEmpty() && answered.isEmpty()) changed(0);
-        // An earlier page may be waiting to retry its write. Process the new location
-        // immediately, but offer only a consecutive prefix of the typed commands.
-        var next = unanswered.keySet().iterator();
-        for (var id : answered) if (!next.hasNext() || !next.next().equals(id)) return false;
       }
       boolean newLines = !others.isEmpty() && source.after(lastHeard.get(source.region()));
       if (newLines && observer == null && answered.isEmpty()) return false;
@@ -613,13 +654,19 @@ public final class RegionPlayerCommands {
           long first = Long.MAX_VALUE;
           for (var id : answered) {
             var step = unanswered.remove(id);
+            refusals.remove(id);
             if (step != null) first = Math.min(first, step.command().getSessionSequence());
           }
           changed(first);
         }
       }
+      drainRefusals();
       return true;
     }
+  }
+
+  private TextCommandInterpretationResult refusal(Step step, String reason) {
+    return step.direction().isEmpty() ? actionRefusal(reason) : refusal(reason);
   }
 
   private TextCommandInterpretationResult response(Step step, Result result) {
@@ -712,10 +759,10 @@ public final class RegionPlayerCommands {
     private final RegionPlayerLook.Target target;
     // Reserve two reads apiece for World and Entity in case World corrects the room.
     private int remainingChecks = 6;
-    private boolean running;
+    private Thread running;
     private boolean dirty;
     private RegionPlayerLook.View awaitingNotice;
-    private long observedVersion;
+    private long observedRevision;
 
     private final boolean inventory;
 
@@ -728,8 +775,14 @@ public final class RegionPlayerCommands {
 
     void expire() {
       synchronized (inputLock) {
-        if (reads.contains(this)) wake();
+        if (!reads.remove(this)) return;
+        if (running != null) running.interrupt();
       }
+      Thread.startVirtualThread(() -> {
+        if (served()) {
+          reply.write(underWay());
+        }
+      });
     }
 
     // An inherited step's success is sent only to its original holder. Spread the remaining
@@ -742,7 +795,7 @@ public final class RegionPlayerCommands {
           () -> {
             synchronized (inputLock) {
               // A save or notice may already have woken this read.
-              if (!running && remainingChecks == budget && reads.contains(this)) wake();
+              if (running == null && remainingChecks == budget && reads.contains(this)) wake(true);
             }
           },
           delay,
@@ -750,91 +803,119 @@ public final class RegionPlayerCommands {
     }
 
     void wake() {
-      if (running) {
+      wake(false);
+    }
+
+    private void wake(boolean inherited) {
+      if (running != null) {
         dirty = true;
         return;
       }
       // A long run of steps can finish on consecutive ticks. Keep the last snapshot for
       // the end of that run. A step typed after LOOK never counts towards this wait.
-      if (awaitingNotice == null && !deadline.isExpired() && remainingChecks <= 1) {
+      // An inherited finish can leave our own step unanswered but paced beyond the next tick.
+      if (deadline.isExpired() || remainingChecks == 0) return;
+      if (awaitingNotice == null && !inherited && remainingChecks == 1) {
         var first = unanswered.firstEntry();
-        if (remainingChecks == 0
-            || (first != null
-                && first.getValue().command().getSessionSequence() <= target.lastStepSequence()))
-          return;
+        if (first != null
+            && first.getValue().command().getSessionSequence() <= target.lastStepSequence()) return;
       }
-      running = true;
-      Thread.startVirtualThread(this);
+      running = Thread.ofVirtual().unstarted(this);
+      running.start();
     }
 
     @Override
     public void run() {
       long hint;
       synchronized (inputLock) {
-        if (stopped) return;
+        if (!reads.contains(this)) return;
         dirty = false;
         hint = room;
-        if (awaitingNotice == null) observedVersion = roomVersion;
+        if (awaitingNotice == null) observedRevision = roomRevision;
       }
-      TextCommandInterpretationResult response;
+      RegionPlayerLook.Outcome result;
       try {
-        RegionPlayerLook.Outcome result =
+        result =
             awaitingNotice != null
                 ? awaitingNotice
-                : remainingChecks == 0
-                    ? RegionPlayerLook.Pending.STEP_UNDER_WAY
-                    : inventory
-                        ? look.inventory(target, hint, deadline, RegionPlayerCommands.this::served)
-                        : look.attempt(
-                            target, hint, locale, deadline, RegionPlayerCommands.this::served);
-        synchronized (inputLock) {
-          if (result == RegionPlayerLook.Pending.WAIT
-              || result == RegionPlayerLook.Pending.WAIT_INHERITED) {
-            remainingChecks--;
-            running = false;
-            if (dirty) wake();
-            else if (result == RegionPlayerLook.Pending.WAIT_INHERITED) recheckInherited();
-            return;
-          }
-          if (result == RegionPlayerLook.Pending.STOPPED) {
-            reads.remove(this);
-            return;
-          }
-          if (result instanceof RegionPlayerLook.View view) {
-            // Finish can commit before the notice reaches this socket. Keep the snapshot,
-            // waiting only for committed predecessors, never a step waiting for its pace.
-            var first = unanswered.firstEntry();
-            boolean waitingForAnswer =
-                first != null
-                    && first.getValue().command().getSessionSequence() <= view.finishedThrough();
-            if (waitingForAnswer && !deadline.isExpired()) {
-              awaitingNotice = view;
-              running = false;
-              return;
-            }
-            if (waitingForAnswer
-                || (!inventory && roomVersion != observedVersion && room != view.room())) {
-              response = failure("STEP_UNDER_WAY", "Your step is still under way.");
-            } else {
-              if (!inventory) room = view.room();
-              response = success(view.output());
-            }
-          } else
-            response =
-                failure(
-                    "STEP_UNDER_WAY",
-                    inventory
-                        ? "Your last command is still under way."
-                        : "Your step is still under way.");
-        }
+                : inventory
+                    ? look.inventory(target, hint, deadline, RegionPlayerCommands.this::served)
+                    : look.attempt(
+                        target, hint, locale, deadline, RegionPlayerCommands.this::served);
       } catch (RuntimeException failure) {
-        response =
-            inventory
-                ? failure("INVENTORY_UNAVAILABLE", RegionalText.UNAVAILABLE)
-                : failure("LOOK_UNAVAILABLE", "You can't look around right now.");
+        synchronized (inputLock) {
+          if (!reads.remove(this)) return;
+        }
+        if (served()) {
+          reply.write(deadline.isExpired() ? underWay() : unavailable());
+        }
+        return;
       }
+      // A newer move must not write between the final room check and the LOOK reply.
+      synchronized (delivery) {
+        finish(result);
+      }
+    }
+
+    private TextCommandInterpretationResult underWay() {
+      return failure(
+          "STEP_UNDER_WAY",
+          inventory ? "Your last command is still under way." : "Your step is still under way.");
+    }
+
+    private TextCommandInterpretationResult unavailable() {
+      return inventory
+          ? failure("INVENTORY_UNAVAILABLE", RegionalText.UNAVAILABLE)
+          : failure("LOOK_UNAVAILABLE", "You can't look around right now.");
+    }
+
+    private boolean current(RegionPlayerLook.View view) {
+      // What a player carries doesn't depend on the room.
+      if (inventory) return true;
+      // A snapshot can cover delayed predecessor notices, but never a correction
+      // by another LOOK or a later step that happens to end in the same room.
+      return observedRevision == roomRevision
+          || (room == view.room()
+              && observedRevision >= lastCorrectionRevision
+              && latestAppliedSequence <= view.finishedThrough());
+    }
+
+    private void finish(RegionPlayerLook.Outcome result) {
+      TextCommandInterpretationResult response;
       synchronized (inputLock) {
+        if (!reads.contains(this)) return;
+        if (result == RegionPlayerLook.Pending.WAIT
+            || result == RegionPlayerLook.Pending.WAIT_INHERITED) {
+          remainingChecks--;
+          running = null;
+          boolean inherited = result == RegionPlayerLook.Pending.WAIT_INHERITED;
+          if (dirty) wake(inherited);
+          else if (inherited) recheckInherited();
+          return;
+        }
+        // Finish can commit before the notice reaches this socket. Keep the snapshot,
+        // waiting only for committed predecessors, never a step waiting for its pace.
+        if (result instanceof RegionPlayerLook.View view && !deadline.isExpired()) {
+          var first = unanswered.firstEntry();
+          if (first != null
+              && first.getValue().command().getSessionSequence() <= view.finishedThrough()) {
+            awaitingNotice = view;
+            running = null;
+            return;
+          }
+        }
         reads.remove(this);
+        if (result == RegionPlayerLook.Pending.STOPPED) return;
+        if (!deadline.isExpired()
+            && result instanceof RegionPlayerLook.View view
+            && current(view)) {
+          if (!inventory && room != view.room()) {
+            room = view.room();
+            roomRevision++;
+            lastCorrectionRevision = roomRevision;
+          }
+          response = success(view.output());
+        } else response = underWay();
       }
       if (served()) reply.write(response);
     }

@@ -15,6 +15,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Lazy;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 
 /**
@@ -55,17 +56,22 @@ public class RedisRoleAutoConfiguration {
 
   /**
    * A role-importing service must not also expose an ambient factory. In particular, an explicit
-   * Spring Boot Redis host opts into Boot's legacy client; fail before instantiation if both were
-   * selected, rather than silently route an unqualified consumer to it.
+   * Spring Boot Redis host or URL opts into Boot's legacy client; fail before instantiation if both
+   * were selected, rather than silently route an unqualified consumer to it.
    */
   @Bean
   static BeanFactoryPostProcessor rejectAmbientRedisWithRoleClients() {
     return beans -> {
-      if ((beans.containsBeanDefinition("coordinationRedisConnectionFactory")
-              || beans.containsBeanDefinition("cacheRedisConnectionFactory"))
-          && beans.containsBeanDefinition("redisConnectionFactory")) {
-        throw new IllegalStateException(
-            "Named FireMUD Redis roles cannot share a context with an ambient Redis connection factory");
+      if (!beans.containsBeanDefinition("coordinationRedisConnectionFactory")
+          && !beans.containsBeanDefinition("cacheRedisConnectionFactory")) {
+        return;
+      }
+      for (String name : beans.getBeanNamesForType(RedisConnectionFactory.class, true, false)) {
+        if (!name.equals("coordinationRedisConnectionFactory")
+            && !name.equals("cacheRedisConnectionFactory")) {
+          throw new IllegalStateException(
+              "Named FireMUD Redis roles cannot share a context with an ambient Redis connection factory");
+        }
       }
     };
   }

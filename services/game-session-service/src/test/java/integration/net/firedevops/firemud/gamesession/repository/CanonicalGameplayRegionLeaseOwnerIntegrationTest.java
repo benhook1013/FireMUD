@@ -3651,6 +3651,36 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     }
   }
 
+  @Test
+  void recoveryReadTimeoutRetiresTheStalledConnectionAndReturnsTheWorker() throws Exception {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+    try (var pool = new HikariDataSource()) {
+      pool.setJdbcUrl(POSTGRES.getJdbcUrl());
+      pool.setUsername(POSTGRES.getUsername());
+      pool.setPassword(POSTGRES.getPassword());
+      pool.setMaximumPoolSize(1);
+      pool.setMinimumIdle(0);
+      pool.setConnectionTimeout(2000);
+      var recovery = new RegionalPlayConfiguration.RecoveryConnections(pool);
+      try (var loan = recovery.acquire()) {
+        assertThat(loan.getNetworkTimeout()).isEqualTo(5000);
+      }
+      try (var ordinary = pool.getConnection()) {
+        assertThat(ordinary.getNetworkTimeout()).isZero();
+      }
+      var cleanup =
+          RegionalPlayConfiguration.RecoveryConnections.forTeardown(
+              DSL.using(pool, SQLDialect.POSTGRES));
+      long started = System.nanoTime();
+      assertThatThrownBy(() -> cleanup.transaction(tx -> tx.dsl().execute("select pg_sleep(30)")))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasRootCauseInstanceOf(java.net.SocketTimeoutException.class);
+      assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(15));
+      assertThat(pool.getHikariPoolMXBean().getActiveConnections()).isZero();
+      assertThat(cleanup.fetchValue("select 1")).isEqualTo(1);
+    }
+  }
+
   private static HikariDataSource newCompositionPool(TestSchema schema) {
     var pool = new HikariDataSource();
     pool.setDataSource(schema.dataSource());

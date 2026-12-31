@@ -48,6 +48,20 @@ BEGIN
     INSERT INTO gs_command_session (tenant_id,game_instance_id,namespace_id,actor_id,session_id,
         subject_id,binding_generation,connection_server,front_end_generation,capacity)
     VALUES (tenant,instance,namespace,actor,connection,subject,1,'holder',1,1);
+    INSERT INTO gs_command_actor (tenant_id,game_instance_id,region_id,region_epoch,namespace_id,
+        actor_id,last_served_tick,last_step_tick,next_step_tick)
+    VALUES (tenant,instance,region,1,namespace,actor,10,10,14);
+    BEGIN
+        UPDATE gs_command_actor SET next_step_tick=10;
+        RAISE EXCEPTION 'same-tick step allowed';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        UPDATE gs_command_actor SET last_step_tick=NULL;
+        RAISE EXCEPTION 'pace survived a partial reset';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    UPDATE gs_command_actor SET last_served_tick=-1,last_step_tick=NULL,next_step_tick=NULL;
     IF NOT EXISTS (
         SELECT FROM pg_index WHERE indexrelid='gs_teardown_owed'::regclass
           AND indrelid='gs_command_session'::regclass

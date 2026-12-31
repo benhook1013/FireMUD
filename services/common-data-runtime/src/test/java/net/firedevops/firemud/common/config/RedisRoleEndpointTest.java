@@ -6,6 +6,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.util.Objects;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -32,7 +33,7 @@ class RedisRoleEndpointTest {
                 + "@cache.invalid:6379")
         .run(context -> {
           assertThat(context).hasFailed();
-          var failure = context.getStartupFailure();
+          var failure = Objects.requireNonNull(context.getStartupFailure());
           assertThat(failure)
               .hasRootCauseInstanceOf(IllegalArgumentException.class)
               .hasRootCauseMessage("A Redis role URL is malformed");

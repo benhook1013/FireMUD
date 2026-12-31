@@ -16,4 +16,6 @@ if action == 'RELEASE' then return redis.call('PEXPIRE', key, 0) end
 local remaining = redis.call('PTTL', key)
 if remaining <= 0 then return 0 end
 if action == 'READ' then return remaining end
+-- A transfer may have extended this token beyond the scheduler's own period. Never shorten it.
+if remaining >= tonumber(ttl) then return 1 end
 return redis.call('PEXPIRE', key, ttl)

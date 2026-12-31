@@ -100,7 +100,8 @@ BEGIN
     UPDATE gs_command_region SET last_finished_batch_id=open_batch_id,open_batch_id=NULL,
         last_tick=k,last_batch_tick=k,world_work_tick=k;
     UPDATE gs_command_session s SET places_used=0 FROM moves WHERE s.actor_id=moves.actor;
-    UPDATE gs_command_actor a SET last_served_tick=k,last_step_tick=k FROM moves WHERE a.actor_id=moves.actor;
+    UPDATE gs_command_actor a SET last_served_tick=k,last_step_tick=k,next_step_tick=k+4
+        FROM moves WHERE a.actor_id=moves.actor;
     INSERT INTO gs_tick_notice (notice_id,tenant_id,game_instance_id,region_id,region_epoch,
         tick_id,recipient_kind,recipient,payload)
     SELECT uuidv7(),tenant,instance,region,1,k,'CONNECTION','holder',decode(notice_hex,'hex') FROM headers;
