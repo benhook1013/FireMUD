@@ -1928,7 +1928,36 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
-  void sealedListenersHearALeavingSpeakerThroughANewCrowd() {
+  void anOlderNoticeCommittedBehindTheCursorIsStillDeliveredInOrder() {
+    var ash = player(OWNER, 4);
+    var bryn = player(OWNER, 4);
+    place(ash, "Ash", 101, 5);
+    place(bryn, "Bryn", 101, 5);
+    store.save(List.of(say(ash)));
+    var pick = pick(OWNER, 0);
+    store.finish(OWNER, store.seal(pick, mixed(pick)).orElseThrow(), Optional.empty());
+    var read = store.pending(10);
+    assertThat(read).hasSize(1);
+    var older = "00000000-0000-7000-8000-000000000001";
+    var newer = "ffffffff-ffff-7fff-bfff-ffffffffffff";
+    for (var id : List.of(older, newer))
+      db.execute(
+          """
+          insert into gs_tick_notice(notice_id,tenant_id,game_instance_id,region_id,region_epoch,tick_id,
+              recipient_kind,recipient,created_at,payload)
+          select ?::uuid,tenant_id,game_instance_id,region_id,region_epoch,tick_id,
+              recipient_kind,recipient,created_at,payload from gs_tick_notice where notice_id=?::uuid
+          """,
+          id,
+          read.iterator().next().id());
+
+    assertThat(store.pending(10).stream().map(notice -> notice.id()))
+        .containsExactly(older, read.iterator().next().id(), newer);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void sealedListenersHearALeavingSpeakerThroughANewCrowd(boolean crowdArrivesBeforeSeal) {
     var speaker = player(OWNER, 4);
     place(speaker, "Speaker", 101, 5);
     var listeners = new ArrayList<ForwardedCommand>();
@@ -1939,9 +1968,14 @@ class RegionCommandPostgresIntegrationTest {
     }
     store.save(List.of(say(speaker)));
     var pick = pick(OWNER, 0);
-    var sealed = store.seal(pick, mixed(pick)).orElseThrow();
     // Enough newcomers that the first 101 people by ID leave some of the listeners out.
-    for (int i = 0; i < 60; i++) place(player(OWNER, 4), "New" + i, 101, 5);
+    Runnable crowd =
+        () -> {
+          for (int i = 0; i < 60; i++) place(player(OWNER, 4), "New" + i, 101, 5);
+        };
+    if (crowdArrivesBeforeSeal) crowd.run();
+    var sealed = store.seal(pick, mixed(pick)).orElseThrow();
+    if (!crowdArrivesBeforeSeal) crowd.run();
     store.end(address(speaker), EndReason.DISCONNECTED);
     var gone = listeners.removeFirst();
     store.end(address(gone), EndReason.DISCONNECTED);

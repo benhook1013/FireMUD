@@ -561,8 +561,10 @@ public final class PostgresRegionCommands
                         limit,
                         limit)
                     .map(CommandCompletion::notice));
-    if (!results.isEmpty()) noticeCursor = results.getLast().id();
-    return results;
+    if (results.isEmpty()) return results;
+    noticeCursor = results.getLast().id();
+    // An older notice can commit after the cursor has passed it. Deliver a region's ticks in order.
+    return results.stream().sorted(java.util.Comparator.comparing(Notice::id)).toList();
   }
 
   @Override

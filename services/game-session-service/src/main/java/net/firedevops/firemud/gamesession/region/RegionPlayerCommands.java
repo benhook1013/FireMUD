@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -109,6 +110,7 @@ public final class RegionPlayerCommands {
   private static final long SPEECH_INTERVAL_NS = TimeUnit.SECONDS.toNanos(1);
   private static final int MAX_OUTSTANDING = 32;
   private static final int EARLY_LINES = 100;
+  private static final int RECENT_SOURCES = 256;
   private static final int SLOW_SECONDS = 3;
   private final Binding binding;
   private final BooleanSupplier served;
@@ -139,8 +141,8 @@ public final class RegionPlayerCommands {
   private boolean saving;
   // A TELL can come from any region of the world, and each counts its own ticks.
   private final Map<String, Source> lastHeard = new HashMap<>();
-  // Lines whose write failed. Their notice returns, but a newer one can be heard before it does.
-  private final Set<Source> unheard = new HashSet<>();
+  // Tells a repeated notice from an older one that arrives late, after a newer one was heard.
+  private final Set<Source> recentlyHeard = new LinkedHashSet<>();
   private boolean missed;
   private Answer observer;
   private BooleanSupplier backedUp = () -> false;
@@ -691,17 +693,21 @@ public final class RegionPlayerCommands {
         held = !results.isEmpty();
       }
       boolean newLines = !others.isEmpty() && source.after(lastHeard.get(source.region()));
-      boolean overtakes = newLines && unheard.stream().anyMatch(older -> overtakes(source, older));
+      if (!others.isEmpty() && !newLines && !recentlyHeard.contains(source)) {
+        // Too late to show in order. Say so once, however often this notice returns.
+        missed = true;
+        remember(source);
+      }
       if (newLines && reply == null) {
         // A later notice may arrive first, so never leave these for a retry.
-        if (overtakes) missed = true;
-        heardThrough(source);
+        lastHeard.put(source.region(), source);
+        remember(source);
         newLines = false;
         if (early.size() + others.size() <= EARLY_LINES) early.addAll(others);
         else missed = true;
       }
       boolean slow = backedUp.getAsBoolean();
-      if (!slow && (missed || overtakes) && reply != null)
+      if (!slow && missed && reply != null)
         output.add(PlayerOutput.notice(RegionalText.render(kind("MISSED"))));
       if (newLines && !slow) {
         for (var line : others) output.add(heard(line));
@@ -713,14 +719,12 @@ public final class RegionPlayerCommands {
         if (!served()
             || !(move != null && look.postMoveLookEnabled()
                 ? reply.prepare(() -> withDestination(move, response))
-                : reply.write(response))) {
-          if (newLines) unheard.add(source);
-          return false;
-        }
+                : reply.write(response))) return false;
         if (!slow) missed = false;
       }
       if (newLines) {
-        heardThrough(source);
+        lastHeard.put(source.region(), source);
+        remember(source);
         if (slow) missed = true;
       }
       if (!answered.isEmpty()) {
@@ -739,13 +743,10 @@ public final class RegionPlayerCommands {
     }
   }
 
-  private static boolean overtakes(Source source, Source older) {
-    return older.region().equals(source.region()) && source.after(older);
-  }
-
-  private void heardThrough(Source source) {
-    lastHeard.put(source.region(), source);
-    unheard.removeIf(older -> older.equals(source) || overtakes(source, older));
+  /** Lines expire after a few seconds, so only recent ones can return. */
+  private void remember(Source source) {
+    if (recentlyHeard.add(source) && recentlyHeard.size() > RECENT_SOURCES)
+      recentlyHeard.remove(recentlyHeard.iterator().next());
   }
 
   private TextCommandInterpretationResult refusal(Step step, String reason) {

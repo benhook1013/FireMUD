@@ -1153,9 +1153,25 @@ class RegionPlayerCommandsTest {
 
     var lines = written();
     assertThat(lines).hasSize(2);
-    assertThat(lines.getFirst())
-        .contains(overtaken ? "You missed some of what happened." : "First.");
-    assertThat(lines.getLast()).contains("Second.");
+    assertThat(lines.getFirst()).contains(overtaken ? "Second." : "First.");
+    assertThat(lines.getLast())
+        .contains(overtaken ? "You missed some of what happened." : "Second.");
+  }
+
+  @Test
+  void anOlderNoticeReadAfterANewerOneIsReportedAsMissedOnce() {
+    var player = open(FIRST_SOCKET, this::save);
+    player.observe(replies::add, () -> false);
+    var newer = tick(11, List.of(), "second");
+    var older = tick(10, List.of(), "first");
+
+    for (var notice : List.of(newer, older, older, newer))
+      assertThat(connections.deliver(notice)).isTrue();
+
+    var lines = written();
+    assertThat(lines).hasSize(2);
+    assertThat(lines.getFirst()).contains("Second.");
+    assertThat(lines.getLast()).contains("You missed some of what happened.");
   }
 
   @Test
