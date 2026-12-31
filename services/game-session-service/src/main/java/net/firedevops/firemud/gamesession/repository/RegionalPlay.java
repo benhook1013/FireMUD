@@ -178,7 +178,12 @@ public final class RegionalPlay {
               roster.address(
                   owner.get(),
                   binding.identity().sessionId(),
-                  binding.bindingGeneration().toString()))) return owner.get();
+                  binding.bindingGeneration().toString()))) {
+        // The lookup can wait for a connection or SQL. Neither limit may be missed because of it.
+        stillServed = served.getAsBoolean();
+        if (!stillServed || System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(3)) break;
+        return owner.get();
+      }
       try {
         Thread.sleep(100);
       } catch (InterruptedException interrupted) {
