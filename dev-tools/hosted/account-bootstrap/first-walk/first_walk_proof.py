@@ -19,6 +19,8 @@ LOCAL_ORIGIN = "http://localhost:8080"  # One of the overlay's allowed origins, 
 _COOKIE = "Firemud-Connect-Token"
 _COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 _LOOK = re.compile(r"^OK LOOK\n", re.MULTILINE)
+# After its first line the rest of such an answer is the world's own text, which may look like a failure.
+_AUTHORED = {"HELP": "OK HELP", "LOOK": "OK LOOK", "MOVE": "OK MOVE"}
 _ROOM_LINE = re.compile(r"Room: (.+?)(?: \(ID: [^)\n]*\))?$", re.MULTILINE)
 
 
@@ -96,7 +98,8 @@ def telnet_player(cluster, keys):
         responses = []
         try:
             yield Player("telnet", lambda line, expected, label, timeout: send_telnet_command_and_expect(
-                connection, responses, line, expected, label, timeout, retry_upstream_failure=False))
+                connection, responses, line, expected, label, timeout, retry_upstream_failure=False,
+                authored_after=_AUTHORED.get(label)))
         finally:
             connection.close()
 
@@ -112,7 +115,7 @@ class BrowserPlayer(Player):
     def _line(self, line, expected, label, timeout):
         return send_websocket_command_and_expect(
             self.socket, self._responses, line, expected, label, timeout, retry_upstream_failure=False,
-            monotonic_deadline=time.monotonic() + timeout)
+            monotonic_deadline=time.monotonic() + timeout, authored_after=_AUTHORED.get(label))
 
     def _account(self, label, path, body=None):
         """One Account call through Gateway's public port. Its answer is never printed: it can hold a token."""

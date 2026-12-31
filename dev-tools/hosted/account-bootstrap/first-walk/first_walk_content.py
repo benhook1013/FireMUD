@@ -9,7 +9,7 @@ import os
 import subprocess
 import tempfile
 import unicodedata
-from collections import namedtuple
+from collections import Counter, namedtuple
 from pathlib import Path
 
 from first_walk_wire import digest
@@ -112,17 +112,23 @@ def read(folder, retained):
 
 
 def route(raw):
-    """MOVE stays in one region. LOOK distinguishes the two rooms by name, also as Telnet shows it."""
+    """A way out of the starting room and straight back in one region, because MOVE stays in one.
+
+    LOOK tells the two rooms apart by name, also as Telnet shows it. A name that no other room has comes first,
+    so that another pair of rooms can't pass for these two.
+    """
     content = json.loads(raw)
     rooms = content["rooms"]
     start = rooms[content["start"]]
     regions = {zone: key for key, region in content.get("regions", {}).items() for zone in region["zones"]}
     origin = regions.get(start["zone"], "region")
-    for direction, target in sorted(start["exits"].items()):
-        far = rooms[target]
-        if (telnet_text(far["name"]) != telnet_text(start["name"]) and regions.get(far["zone"], "region") == origin
-                and far["exits"].get(_BACK[direction]) == content["start"]):
-            return Route(start["name"], direction.upper(), far["name"], _BACK[direction].upper())
+    used = Counter(telnet_text(str(room.get("name"))) for room in rooms.values())
+    ways = [(direction, rooms[target]["name"]) for direction, target in sorted(start["exits"].items())
+            if telnet_text(rooms[target]["name"]) != telnet_text(start["name"])
+            and regions.get(rooms[target]["zone"], "region") == origin
+            and rooms[target]["exits"].get(_BACK[direction]) == content["start"]]
+    for direction, far in sorted(ways, key=lambda way: used[telnet_text(way[1])] > 1):
+        return Route(start["name"], direction.upper(), far, _BACK[direction].upper())
     raise RuntimeError("The walking proof needs a return trip to a room with another name, also as Telnet shows it, in the same region")
 
 
