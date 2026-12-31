@@ -905,6 +905,23 @@ class RegionSchedulerTest {
   }
 
   @Test
+  void startupRefusesALeaseTooShortForALaterPlay() {
+    assertThatThrownBy(() -> RegionalSchedulingConfiguration.requireLeaseCoversPlay(lease(23_999)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("firemud.regions.lease-ms");
+    RegionalSchedulingConfiguration.requireLeaseCoversPlay(lease(24_000));
+    RegionalSchedulingConfiguration.requireLeaseCoversPlay(lease(60_000));
+    assertThatThrownBy(() ->
+            new RegionalSchedulingConfiguration()
+                .regionScheduler(null, recovery, null, null, null, null, lease(4_000)))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  private static RegionSettings lease(int millis) {
+    return new RegionSettings(250, 80, millis, 8, 2, 4, 4, 3, 256, 128, 8);
+  }
+
+  @Test
   void startupRefusesTwoEnginesAndAnInEpochCadenceChange() throws Exception {
     var beans = new DefaultListableBeanFactory();
     beans.registerSingleton("numeric", mock(TickScheduler.class));

@@ -1,6 +1,9 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -10,17 +13,24 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.math.BigInteger;
+import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.region.PostgresRegionCommands;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionConnections;
 import net.firedevops.firemud.gamesession.region.RegionPlayerLook;
 import net.firedevops.firemud.gamesession.region.RegionRoster;
 import net.firedevops.firemud.gamesession.region.RegionScheduler;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -83,6 +93,63 @@ class RegionalPlayTest {
     verify(workers, times(2))
         .scheduleWithFixedDelay(
             org.mockito.ArgumentMatchers.any(), eq(1L), eq(1L), eq(TimeUnit.SECONDS));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void anOwnerFoundTooLateOrAfterTheAdmissionEndedOpensNothing(boolean late) {
+    var roster = mock(RegionRoster.class);
+    var commands = mock(PostgresRegionCommands.class);
+    var connections = mock(RegionConnections.class);
+    var admissions = mock(AdmittedSessions.class);
+    var identity = mock(CanonicalGameplayBindingIdentity.class);
+    when(identity.accountId()).thenReturn(UUID.randomUUID());
+    when(identity.tenantId()).thenReturn(UUID.randomUUID());
+    when(identity.gameInstanceId()).thenReturn(UUID.randomUUID());
+    when(identity.playableStateNamespaceId()).thenReturn(UUID.randomUUID());
+    when(identity.playableStateScope()).thenReturn("scope");
+    when(identity.characterId()).thenReturn(UUID.randomUUID());
+    when(identity.regionId()).thenReturn(UUID.randomUUID());
+    when(identity.sessionId()).thenReturn(UUID.randomUUID().toString());
+    when(identity.regionEpoch()).thenReturn(BigInteger.ONE);
+    var binding = new AdmittedSessions.Binding(identity, BigInteger.ONE);
+    when(admissions.current(any()))
+        .thenReturn(new AdmittedSessions.Served(binding, Instant.now().plusSeconds(50)));
+    when(connections.current(any())).thenReturn(true);
+    var live = new AtomicBoolean(true);
+    when(roster.owner(any(), anyLong()))
+        .thenAnswer(call -> {
+          if (late) Thread.sleep(3_100);
+          else live.set(false);
+          return Optional.of(RegionOwner.getDefaultInstance());
+        });
+    var play =
+        new RegionalPlay(
+            roster,
+            commands,
+            mock(PostgresRegionCommands.class),
+            connections,
+            mock(ScheduledExecutorService.class),
+            mock(RegionScheduler.class),
+            admissions,
+            mock(RegionPlayerLook.class),
+            1000);
+    var opened = new AtomicBoolean();
+
+    assertThatThrownBy(() ->
+            play.open(
+                binding,
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                1,
+                live::get,
+                address -> opened.set(true)))
+        .isExactlyInstanceOf(
+            late
+                ? OrdinaryGameplayAdmissionOwner.RegionStartingException.class
+                : IllegalStateException.class);
+    assertThat(opened).isFalse();
+    verifyNoInteractions(commands);
   }
 
   @Test
