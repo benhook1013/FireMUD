@@ -162,8 +162,11 @@ public final class RegionPlayerCommands {
       if (early.isEmpty()) return;
       var lines = early.stream().map(RegionPlayerCommands::heard).toList();
       early.clear();
-      if (served())
-        socket.write(new TextCommandInterpretationResult(CommandEnqueueResult.success(), lines));
+      // Already acknowledged, so an unwritten line can't come back. Tell the player instead.
+      if (!served()
+          || !socket.write(
+              new TextCommandInterpretationResult(CommandEnqueueResult.success(), lines)))
+        missed = true;
     }
   }
 
