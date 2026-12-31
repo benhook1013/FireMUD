@@ -40,6 +40,7 @@ import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.postgresql.jdbc.PgStatement;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -115,14 +116,41 @@ class RegionPlayerLookIntegrationTest {
   }
 
   @Test
+  void finalSnapshotUsesOnlyTheRemainingMilliseconds() {
+    var budget = new java.util.concurrent.atomic.AtomicLong();
+    var bounded =
+        new RegionPlayerLook(
+            db.configuration()
+                .deriveAppending(
+                    ExecuteListener.onExecuteEnd(ctx -> {
+                      try {
+                        var statement = ctx.statement();
+                        if (statement == null) throw new AssertionError("Missing LOOK statement");
+                        budget.set(statement.unwrap(PgStatement.class).getQueryTimeoutMs());
+                      } catch (java.sql.SQLException failure) {
+                        throw new AssertionError(failure);
+                      }
+                    }))
+                .dsl(),
+            client);
+    assertThat(
+            bounded.attempt(
+                target(1), 101, "", Deadline.after(750, TimeUnit.MILLISECONDS), served::get))
+        .isEqualTo(Pending.WAIT);
+    assertThat(budget.get()).isBetween(1L, 750L);
+  }
+
+  @Test
   void northEastLookWaitsForTheFirstStepOnlyAndUsesOneSnapshotAndOneCall() {
     assertThat(attempt(2)).isEqualTo(Pending.WAIT);
     save(1, 10);
     assertThat(attempt(2)).isEqualTo(Pending.WAIT);
     save(2, 10);
     assertThat(attempt(2)).isEqualTo(Pending.WAIT);
+    int beforeExpiry = queries.get();
     assertThat(look.attempt(target(2), 101, "", Deadline.after(0, TimeUnit.SECONDS), served::get))
         .isEqualTo(Pending.STEP_UNDER_WAY);
+    assertThat(queries.get()).isEqualTo(beforeExpiry);
     verifyNoInteractions(client);
     // First step has finished. The next waits for pace until 14. A later command isn't a barrier.
     db.execute("DELETE FROM gs_region_command WHERE session_sequence = 1");

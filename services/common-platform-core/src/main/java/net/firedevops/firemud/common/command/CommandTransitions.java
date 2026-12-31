@@ -25,7 +25,7 @@ public final class CommandTransitions {
 
     public boolean permits(State next) {
       return switch (this) {
-        case WAITING -> next == IN_BATCH || next == NOT_APPLIED || next == LOST_BEFORE_STAGING;
+        case WAITING -> next == IN_BATCH || next == NOT_APPLIED;
         case IN_BATCH -> next == APPLIED || next == REFUSED || next == NEVER;
         default -> false;
       };
@@ -53,9 +53,7 @@ public final class CommandTransitions {
   public enum Disposition {
     KEEP,
     ASK_HOLDER,
-    WAIT,
-    DROP,
-    LOST
+    WAIT
   }
 
   private static final Duration HOLDER_TIMEOUT = Duration.ofSeconds(50);
@@ -74,16 +72,10 @@ public final class CommandTransitions {
     }
     return switch (evidence) {
       case NOT_SERVED -> Disposition.ASK_HOLDER;
-      case NO_REPLY -> elapsed.compareTo(HOLDER_TIMEOUT) >= 0 ? Disposition.DROP : Disposition.WAIT;
-      case GONE -> Disposition.DROP;
-      case SERVED, REPLACED -> Disposition.KEEP;
-      case CRASHED -> Disposition.LOST;
+      // A missing front end ends delivery, not the saved action (ADR 0133).
+      case NO_REPLY -> elapsed.compareTo(HOLDER_TIMEOUT) >= 0 ? Disposition.KEEP : Disposition.WAIT;
+      case GONE, CRASHED, SERVED, REPLACED -> Disposition.KEEP;
     };
-  }
-
-  public static boolean lostWithServer(
-      State state, long savedGeneration, long lostGeneration, boolean transferred) {
-    return state == State.WAITING && savedGeneration == lostGeneration && !transferred;
   }
 
   public enum NoticeRecipient {
@@ -156,11 +148,16 @@ public final class CommandTransitions {
     }
   }
 
-  public static State onEpochChange(State current) {
+  /** The caller must reconcile the old epoch and prove this player command was never claimed. */
+  public static State onEpochChange(State current, boolean provenUnclaimedPlayer) {
     return switch (current) {
       case IN_BATCH ->
           throw new IllegalStateException("Finish the open batch before changing epoch");
-      case WAITING -> State.LOST_BEFORE_STAGING;
+      case WAITING -> {
+        if (!provenUnclaimedPlayer)
+          throw new IllegalStateException("Unresolved command blocks epoch change");
+        yield State.NOT_APPLIED;
+      }
       default -> current;
     };
   }

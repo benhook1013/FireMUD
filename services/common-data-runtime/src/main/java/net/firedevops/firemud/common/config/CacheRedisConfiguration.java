@@ -47,9 +47,15 @@ public class CacheRedisConfiguration {
     return new StringRedisTemplate(factory);
   }
 
+  @Bean(defaultCandidate = false)
+  @CacheRedis
+  RedisRoleUpProbe cacheRedisUpProbe(@CacheRedis RedisConnectionFactory factory) {
+    return new RedisRoleUpProbe("cache", factory);
+  }
+
   @Bean
-  Gauge cacheRedisUpGauge(@CacheRedis RedisConnectionFactory factory, MeterRegistry registry) {
-    return RedisRoleClients.upGauge("cache", factory, registry);
+  Gauge cacheRedisUpGauge(@CacheRedis RedisRoleUpProbe probe, MeterRegistry registry) {
+    return RedisRoleClients.upGauge("cache", probe, registry);
   }
 
   @Bean

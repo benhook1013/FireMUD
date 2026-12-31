@@ -1,7 +1,9 @@
 package net.firedevops.firemud.accountservice.repository;
 
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -83,6 +85,8 @@ final class AccountOriginalNewLineageCheckRepository {
       SELECT admitted.operation_id, admitted.lease_id, admitted.lease_fence,
         admitted.original_lease_evidence_sha256, admitted.token_hash, admitted.token_generation,
         admitted.issuance_fence,
+        least(admitted.confirmed_continuity_expires_at_ms,
+              admitted.expires_at_epoch_second * 1000) AS until_ms,
         admitted.status <> 'COMMITTED'
           OR admitted.confirmation_readback_sha256 IS NULL
           OR admitted.caller_workload <> ?
@@ -168,6 +172,7 @@ final class AccountOriginalNewLineageCheckRepository {
     Set<OriginalNewLineage> active = new HashSet<>();
     Set<OriginalNewLineage> ended = new HashSet<>();
     Set<OriginalNewLineage> undecided = new HashSet<>();
+    Map<OriginalNewLineage, Long> expiresAtMillis = new HashMap<>();
     var rows =
         dsl.fetch(
             QUERY,
@@ -181,15 +186,15 @@ final class AccountOriginalNewLineageCheckRepository {
       OriginalNewLineage asked = remaining.remove(row.get("lease_id", UUID.class));
       if (Boolean.TRUE.equals(row.get("ended", Boolean.class)) || !asked.equals(stored(row))) {
         ended.add(asked);
-      } else if (Boolean.TRUE.equals(row.get("unchanged", Boolean.class))) {
-        active.add(asked);
-      } else {
-        undecided.add(asked);
+        continue;
       }
+      expiresAtMillis.put(asked, row.get("until_ms", Long.class));
+      if (Boolean.TRUE.equals(row.get("unchanged", Boolean.class))) active.add(asked);
+      else undecided.add(asked);
     }
     // Account never issued these, so no admission stands on them.
     ended.addAll(remaining.values());
-    return new Result(active, ended, undecided);
+    return new Result(active, ended, undecided, expiresAtMillis);
   }
 
   private static OriginalNewLineage stored(Record row) {
@@ -208,5 +213,6 @@ final class AccountOriginalNewLineageCheckRepository {
   record Result(
       Set<OriginalNewLineage> active,
       Set<OriginalNewLineage> ended,
-      Set<OriginalNewLineage> undecided) {}
+      Set<OriginalNewLineage> undecided,
+      Map<OriginalNewLineage, Long> expiresAtMillis) {}
 }

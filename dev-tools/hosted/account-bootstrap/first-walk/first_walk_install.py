@@ -25,6 +25,7 @@ from first_walk_cluster import (
     _container,
     create_kind_cluster,
     delete_own_cluster,
+    require_no_kind_cluster,
     require_owner_uid,
     start_own_node,
     wait_until,
@@ -44,7 +45,7 @@ from kind_smoke_images import install_smoke_image
 from run_installed_smoke import local_backing_image, pinned_postgres_source, runtime_image_tag
 
 _REPOSITORY = "docker.io/library/firemud-playable-dev"
-_SOURCE_LABEL = "net.firedevops.firemud.play.source"  # Written by play-proof.sh build.
+_SOURCE_LABEL = "net.firedevops.firemud.play.source"  # Checked against the clean checkout before import.
 # Account's sign-in limit script accepts exactly this Redis version. Coordination keeps its own.
 _CACHE_IMAGE = "redis:8.10-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3"
 _AUTHORING = (layout.ACCOUNT, layout.GAME_DESIGN)
@@ -137,6 +138,8 @@ class FirstWalkInstall:
             if self.journal.state(name) == "ATTEMPTED" and name in _ONCE:
                 receipt = self._recover(name)
             else:
+                # What fails here can simply be repeated: the once-only part has not begun.
+                getattr(self, "prepare_" + name.replace("-", "_"), lambda: None)()
                 self.journal.attempt(name)
                 receipt = step()
             self.journal.finish(name, receipt)
@@ -181,6 +184,9 @@ class FirstWalkInstall:
     def _content(self):
         return world_content.read(self.folder, self.journal.receipt("content"))
 
+    def prepare_cluster(self):
+        require_no_kind_cluster(self.options.kind, pinned_node_image(), runner=self.runner)
+
     def step_cluster(self):
         create_kind_cluster(self.folder, self.options.kind, pinned_node_image(),
                             self.journal.operation("cluster-marker"), runner=self.runner)
@@ -205,9 +211,9 @@ class FirstWalkInstall:
         """Import local images by digest. Nothing is pulled into the cluster."""
         return self.import_images()
 
-    def checkout(self):
+    def clean_checkout(self):
         head = self.runner(["git", "-C", str(layout.REPO), "rev-parse", "HEAD"], None).strip()
-        dirty = self.runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=no"], None)
+        dirty = self.runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=normal"], None)
         require(not dirty.strip(), "The checkout has uncommitted changes, so its images have no exact source")
         return head
 
@@ -215,11 +221,11 @@ class FirstWalkInstall:
         """This tool compares the installation with the scripts, manifests and counts of its own checkout."""
         if self.journal.state("images") == "DONE":
             installed = self.journal.receipt("images")["head"]
-            require(self.checkout() == installed,
+            require(self.clean_checkout() == installed,
                     f"This installation runs {installed}. Use the checkout of that commit, or update to another one")
 
     def import_images(self):
-        head = self.checkout()
+        head = self.clean_checkout()
         release = self.options.release and read_release(self.options.release)
         require(not release or release["commit"] == head, "The checkout is not on the commit that the release file names")
         if release:
@@ -301,9 +307,12 @@ class FirstWalkInstall:
             self.journal.receipt("images")["driver"], self.journal.operation)
         return receipt
 
-    def step_databases(self):
+    def prepare_databases(self):
+        """Starting PostgreSQL again changes no data."""
         self.cluster.start("postgres")
         migration.require_verified(self.cluster, self.journal.receipt("migration"))
+
+    def step_databases(self):
         migration.create_databases(self.cluster, self.keys)
         return {"databases": sorted(layout.DATABASES.values())}
 
@@ -534,11 +543,10 @@ SELECT json_build_object(
         if not self._finish_restart():
             self.open_browser()
             self.ensure_registered()
-        self._players_may_leave()
         with self.answering() as attestor:
-            keep_open(self.cluster, self.keys, attestor, out=self.out)
+            keep_open(self.cluster, self.keys, attestor, before_play=self._give_up_start_rooms, out=self.out)
 
-    def _players_may_leave(self):
+    def _give_up_start_rooms(self):
         """Whoever plays now may walk away, so a later proof can't expect the school any more."""
         for person in layout.PLAYERS:
             if self.journal.state(f"start-room-{person}") is None:
@@ -553,9 +561,9 @@ SELECT json_build_object(
         # Again, after looking: a service that restarted since the first time is either registered now, and then
         # differs from what was seen, or was seen. Without a restart this changes nothing.
         self.ensure_registered()
-        self._players_may_leave()
         with self.answering() as attestor:
             serve(self.cluster, attestor, telnet_port=self.options.telnet_port, gateway_port=self.options.gateway_port,
+                  before_play=self._give_up_start_rooms,
                   proxy_port=self.options.telnet_proxy_port if self.address.origin else None,
                   registered=registered, processes=lambda: processes(self.cluster), out=self.out)
 

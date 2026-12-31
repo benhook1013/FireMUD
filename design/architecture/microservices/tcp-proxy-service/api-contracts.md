@@ -6,28 +6,23 @@ After actual edge loss, the Telnet transport carries the owner-defined `WORLDS` 
 
 ## Implementation Status
 
-Current proxy routing and receiving-service behavior support an abbreviated returning-member `LOGIN` -> `PLAY` path when current membership and character gates pass. Current proxy routing still bootstraps a hidden default and does not enforce `WORLDS` as a prerequisite; Account emits lifecycle state and an independent membership-authority generation, and current text `PLAY` validates them after fresh entitlement evaluation and before later actor/binding checks; see [Game Session protocols](../game-session-service/protocols.md). The proxy does not classify membership lifecycle. `NotifyDisconnect` remains a best-effort, at-least-once advisory signal as described below. Its current Game Session receiver returns bounded acknowledgements after read-only metadata checks without suspending shared state or invoking presence effects; [Game Session runtime status](../game-session-service/runtime-and-data.md#reconnection-and-disconnect-handling) records that containment and its remaining binding-fence limits.
+Current proxy routing and receiving-service behavior support an abbreviated returning-member `LOGIN` -> `PLAY` path when current membership and character gates pass. Current proxy routing still bootstraps a hidden default and does not enforce `WORLDS` as a prerequisite; Account emits lifecycle state and an independent membership-authority generation, and current text `PLAY` validates them after fresh entitlement evaluation and before later actor/binding checks; see [Game Session protocols](../game-session-service/protocols.md). The proxy does not classify membership lifecycle. `NotifyDisconnect` remains a best-effort advisory signal; the current caller makes one bounded attempt, while the target contract tolerates late or repeated delivery. Its current Game Session receiver returns bounded acknowledgements after read-only metadata checks without suspending shared state or invoking presence effects; [Game Session runtime status](../game-session-service/runtime-and-data.md#reconnection-and-disconnect-handling) records that containment and its remaining binding-fence limits.
 
 ## Service Interactions
 
 The proxy does not expose a public client API. Instead it emits a gRPC event for internal coordination:
 
-- **NotifyDisconnect** – a best-effort, at-least-once advisory liveness hint keyed by `{proxyConnectionId, disconnectSequence}`. It can help correlate a Telnet socket closure but does not suspend or resume a gameplay session or resume command queues. The current Game Session receiver performs bounded, read-only metadata checks and acknowledges without shared suspension or presence effects.
+- **NotifyDisconnect** – a best-effort advisory liveness hint keyed by `{proxyConnectionId, disconnectSequence}`. It can help correlate a Telnet socket closure but does not suspend or resume a gameplay session or resume command queues. The current proxy caller rejects incomplete deduplication identity before the RPC. The Game Session receiver sequence-deduplicates only for complete identity (nonblank `proxyConnectionId` and positive `disconnectSequence`) and performs bounded, read-only metadata checks on the remaining path. It returns `UNAVAILABLE` if an attempted deduplication outcome cannot be established. Its compatibility acknowledgment when deduplication is skipped does not attest that deduplication occurred. It has no shared suspension or presence effects.
 
-Actual current cleanup follows the exact-owned WebSocket close path; when its established Proxy-to-Gateway bridge is lost, the TCP Proxy closes the corresponding Telnet socket. `NotifyDisconnect` neither substitutes for that closure nor authorizes replay of client input or prior outbound frames, bytes, or MCP traffic. The TCP Proxy never replays Telnet input, and connection-local buffers are cleared when the TCP socket closes. Namespace/controller fencing remains a proof gap under [ADR 0132](../../decisions/adr-0132-namespace-scoped-single-character-controller.md); the existing bounded retry limits below are unchanged.
+Actual current cleanup follows the exact-owned WebSocket close path; when its established Proxy-to-Gateway bridge is lost, the TCP Proxy closes the corresponding Telnet socket. `NotifyDisconnect` neither substitutes for that closure nor authorizes replay of client input or prior outbound frames, bytes, or MCP traffic. The TCP Proxy never replays Telnet input, and connection-local buffers are cleared when the TCP socket closes. Namespace/controller fencing remains a proof gap under [ADR 0132](../../decisions/adr-0132-namespace-scoped-single-character-controller.md); the current bounded single-attempt notification below remains independent of cleanup.
 
 The proxy is an edge component, not the owner of resumable gameplay state or external close translation. One live Telnet socket owns one established inbound TCP Proxy -> Gateway WebSocket bridge. Under [ADR 0013](../../decisions/adr-0013-bounded-invisible-non-edge-restart-recovery.md), Gateway may retain that inbound bridge while replacing or rebinding its distinct outbound Gateway -> Game Session connection; successful bounded rebind is invisible to the Telnet client. If the TCP Proxy -> Gateway bridge itself drops after establishment, the proxy closes the live Telnet socket and never opens a replacement bridge behind it. The proxy preserves no authoritative gameplay state for Gateway's upstream recovery. If safe backend recovery cannot complete within the configured positive `firemud.gateway.backendUnavailableGraceMs` grace window, capped at 30,000 ms, Gateway closes with `backend_unavailable` and the proxy surfaces the corresponding explicit Telnet disconnect rather than keeping an indefinitely stalled TCP session. No input, frame, byte, or MCP replay occurs. Gateway owns the top-level close taxonomy, and a close reason never proves whether a command committed.
 
-When a `NotifyDisconnect` call fails with a transport-level error, the proxy retries it with a short, bounded exponential backoff window:
+The current proxy schedules one asynchronous `NotifyDisconnect` RPC attempt for a connection with ready bootstrap context when its Telnet socket closes. The client applies a fixed 2,000 ms gRPC deadline. It does not retry transport failures or application errors, including `RESOURCE_EXHAUSTED` and `UNAVAILABLE`; ordinary WebSocket/Telnet cleanup and authoritative liveness detection remain independent. The target bounded retry contract is not implemented by this path.
 
-- `TCP_PROXY_NOTIFY_DISCONNECT_MAX_RETRY_MS` bounds the total retry window after Telnet socket close.
-- Within that window, the proxy applies exponential backoff between attempts and gives up permanently once the total elapsed time since Telnet socket close exceeds the configured window.
-- After the window elapses, the proxy relies entirely on Game Session’s own liveness detection and Redis-backed timeouts.
+The previously specified target uses `TCP_PROXY_NOTIFY_DISCONNECT_MAX_RETRY_MS` to bound total elapsed retry time after Telnet socket close, with a target default of 5,000 ms. The target uses bounded exponential backoff for transport failures and treats only `RESOURCE_EXHAUSTED` as retryable among application response codes. Beyond that window, independent Game Session liveness detection and Redis timeouts reconcile missing hints. This is the target timing used by the deduplication retention contract, not an active caller setting or a current retry guarantee.
 
-When the gRPC transport returns `OK` but the `NotifyDisconnectResponse.error` field is populated, the proxy treats most codes as permanent contract-level failures and does not retry. The exception is `RESOURCE_EXHAUSTED`, which is treated as temporary app-level overload and may be retried within `TCP_PROXY_NOTIFY_DISCONNECT_MAX_RETRY_MS`.
-
-The proxy must log all app errors, increment bounded app-error metrics, and avoid inventing arbitrary high-cardinality codes. More detailed context belongs in logs and traces rather than in the canonical error-code surface.
-`RESOURCE_EXHAUSTED` is the only retryable application-level code. Codes such as `INVALID_ARGUMENT`, `NOT_FOUND`, `PERMISSION_DENIED`, and `FAILED_PRECONDITION` remain permanent outcomes for that event.
+The proxy logs application failures and increments bounded app-error metrics, without inventing high-cardinality codes. More detailed context belongs in logs and traces rather than in the canonical error-code surface.
 
 ### `NotifyDisconnect` Error Codes
 
@@ -38,7 +33,8 @@ The proxy must log all app errors, increment bounded app-error metrics, and avoi
 | `NOT_FOUND` | Target session or game instance was not found or has already been cleaned up. | Permanent contract failure; do not retry. |
 | `PERMISSION_DENIED` | Caller identity is authenticated but not authorized for the target event sink/session scope. | Permanent contract failure; do not retry. |
 | `FAILED_PRECONDITION` | Event shape is valid but the target session state cannot accept it right now. | Permanent contract failure for that event; do not retry. |
-| `RESOURCE_EXHAUSTED` | Consumer-side capacity guardrail hit while processing disconnect hints. | Temporary overload; retry only within `TCP_PROXY_NOTIFY_DISCONNECT_MAX_RETRY_MS`. |
+| `RESOURCE_EXHAUSTED` | Consumer-side capacity guardrail hit while processing disconnect hints. | No retry in the current caller. |
+| `UNAVAILABLE` | The receiver could not establish the disconnect deduplication outcome; it stopped before metadata validation or any lifecycle effect. | No retry in the current caller. |
 
 Additional codes may be introduced later, but they must remain few in number and be added here when introduced.
 
@@ -61,7 +57,7 @@ Game Session must treat `NotifyDisconnect` as strictly advisory and idempotent:
 ## Failure Modes and Expectations
 
 - Loss or delay of `NotifyDisconnect` events must never leave players stuck logged in or unable to resume; Game Session is responsible for independently detecting liveness via WebSocket/TCP close and Redis-backed timeouts.
-- Retries and at-least-once delivery should only increase duplication of advisory events, not change observable gameplay behavior.
+- Late or repeated deliveries must remain harmless and must not change observable gameplay behavior; the current caller makes no retry.
 - In practice, losing events at this layer should only slow down session cleanup or metrics accuracy slightly, not introduce new correctness states.
 
 ## Logging and Correlation

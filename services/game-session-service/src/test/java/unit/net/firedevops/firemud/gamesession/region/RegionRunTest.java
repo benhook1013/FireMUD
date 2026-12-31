@@ -158,6 +158,7 @@ final class RegionRunTest {
         });
     when(calls.plan(any(), any()))
         .thenAnswer(i -> {
+          checkCallLimit(i.getArgument(1));
           checkOutage(Phase.PLAN);
           var response = plan(i.getArgument(0), refuse);
           crash(Stop.PLAN);
@@ -174,6 +175,7 @@ final class RegionRunTest {
         });
     when(calls.apply(any(), any(), anyBoolean()))
         .thenAnswer(i -> {
+          checkCallLimit(i.getArgument(1));
           ApplyMoveBatchRequest request = i.getArgument(0);
           var batch = request.getBatch();
           assertThat(batch).isEqualTo(open.world().orElseThrow());
@@ -181,7 +183,6 @@ final class RegionRunTest {
             applications++;
             stored = answers(batch, false);
           }
-          checkCallLimit(i.getArgument(1));
           crash(Stop.APPLY);
           checkOutage(Phase.APPLY);
           if (loseReply) throw new IllegalStateException("reply lost");
@@ -643,6 +644,7 @@ final class RegionRunTest {
   private void slowWorld(long millis) {
     doAnswer(
             call -> {
+              checkCallLimit(call.getArgument(1));
               time.addAndGet(TimeUnit.MILLISECONDS.toNanos(millis));
               return plan(call.getArgument(0), false);
             })
@@ -665,10 +667,9 @@ final class RegionRunTest {
       assertThat(applications).isEqualTo(2);
       assertThat(run.waiting()).isFalse();
       assertThat(counted(registry, "firemud.regions.slow")).isOne();
-      var limits = ArgumentCaptor.forClass(Deadline.class);
-      verify(calls, times(2)).plan(any(), limits.capture());
-      verify(calls, times(2)).apply(any(), limits.capture(), eq(false));
-      limits.getAllValues().forEach(RegionRunTest::checkCallLimit);
+      // The mock answers check the same deadline bounds at dispatch, before later tick work.
+      verify(calls, times(2)).plan(any(), any());
+      verify(calls, times(2)).apply(any(), any(), eq(false));
       verify(recovery, never()).reserveRetry(any(), anyString());
     } finally {
       Metrics.removeRegistry(registry);
@@ -1147,6 +1148,34 @@ final class RegionRunTest {
   }
 
   @Test
+  void anUnansweredHolderCannotDelayAnEpochChangeAfterSettlement() {
+    start(REGION);
+    var old = installed;
+    var recovering =
+        new RegionRun(new Target(REGION, 1, Optional.of(old), 250), services, time.get());
+    recovering.run();
+    assertThat(recovering.phase).isEqualTo(Phase.HOLDERS);
+    var holder =
+        new Address(
+            REGION,
+            "connection",
+            CommandHolder.newBuilder()
+                .setSessionId(NORTH.getPlayer().getSessionId())
+                .setBindingGeneration("1")
+                .setFrontEndGeneration(3)
+                .build());
+    when(recovery.waiting(installed)).thenReturn(List.of(holder));
+    when(sessions.probe(holder)).thenReturn(HolderEvidence.NO_REPLY);
+    doAnswer(i -> List.of(new Target(REGION, 2, Optional.of(installed), 250)))
+        .when(recovery)
+        .targets();
+    recovering.run();
+    assertThat(recovering.lost()).isTrue();
+    verify(recovery, never()).activate(eq(installed), any());
+    verify(lease, never()).activated(installed);
+  }
+
+  @Test
   void holdForFiftySecondsFromFirstQueryAndNeverTreatLocalMissAsDisconnect() {
     var holder =
         new Address(
@@ -1166,7 +1195,7 @@ final class RegionRunTest {
     verify(lease, never()).activated(any());
     time.set(TimeUnit.SECONDS.toNanos(50));
     run.run();
-    verify(recovery).activate(installed, java.util.Map.of(holder, Disposition.DROP));
+    verify(recovery).activate(installed, java.util.Map.of(holder, Disposition.KEEP));
     verify(lease).activated(installed);
     assertThat(run.phase).isEqualTo(Phase.DUE);
   }

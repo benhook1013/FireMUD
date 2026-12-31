@@ -19,7 +19,8 @@ NAME = "account-creator-terms"
 _TEXT = {"operatorLegalIdentity": 512, "publicationEvidenceReference": 512, "noticeEvidenceReference": 512,
          "effectiveAt": 64, "adultStatement": 4096, "adultStatementPolicyReference": 512}
 _NUMBERS = ("operatorIdentityVersion", "adultStatementPolicyVersion")
-_INSTANT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z")
+# Account stores exact microseconds; extra fractional digits must be zero.
+_INSTANT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6}0{0,3})?Z")
 _DOCUMENT_BYTES = 256 * 1024
 
 
@@ -50,7 +51,7 @@ def validate(raw, document):
         effective = None
     require(effective is not None
             and effective <= datetime.datetime.now(datetime.UTC),
-            "effectiveAt must be a past UTC time such as 2026-01-31T00:00:00Z")
+            "effectiveAt must be a past UTC time with exact microsecond precision or less, such as 2026-01-31T00:00:00Z")
     try:
         text = document.decode("utf-8")
     except UnicodeDecodeError:

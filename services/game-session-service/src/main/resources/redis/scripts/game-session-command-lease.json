@@ -1,7 +1,7 @@
 {
   "scriptId": "game-session.command-lease.v2",
   "resourcePath": "redis/lua/game-session-command-lease.lua",
-  "sha256": "cd6b0af71a33daffcb34f7fca66dc540ec0fa77242b42b08481da39021d38745",
+  "sha256": "562e22c4b74d617b4e11517e83ecf7e0bee300f5cfde22e43c40dba3904fda6e",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",
@@ -20,7 +20,7 @@
   ],
   "resetSensitivity": "REGION",
   "lossClass": "STAGED_EFFECT_OR_RETRY",
-  "tailLossBehavior": "An absent or changed token ends this owner attempt. A fresh acquisition must install a new durable owner and settle World before activation. Expiry never changes the command epoch or authorizes replay.",
+  "tailLossBehavior": "An absent or changed token ends this owner attempt. A fresh acquisition must install a new durable owner and settle World before activation. Renewal never shortens a longer remaining lifetime. Expiry never changes the command epoch or authorizes replay.",
   "compatibilityLevel": "COMPATIBLE",
   "supportedCoexistence": [{"callerVersion": "v2", "payloadVersion": "none"}],
   "legacyPayloadShape": null

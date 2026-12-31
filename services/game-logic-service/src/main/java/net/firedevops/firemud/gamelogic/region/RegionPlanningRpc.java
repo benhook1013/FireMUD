@@ -67,10 +67,10 @@ public final class RegionPlanningRpc
         throw Status.PERMISSION_DENIED.asRuntimeException();
       result = execute.get();
     } catch (StatusRuntimeException failure) {
-      observer.onError(failure.getStatus().getCode().toStatus().asRuntimeException());
+      observer.onError(RegionPlanningFailure.local(failure.getStatus().getCode()));
       return;
     } catch (RuntimeException failure) {
-      observer.onError(Status.INTERNAL.asRuntimeException());
+      observer.onError(RegionPlanningFailure.local(Status.Code.INTERNAL));
       return;
     }
     observer.onNext(result);

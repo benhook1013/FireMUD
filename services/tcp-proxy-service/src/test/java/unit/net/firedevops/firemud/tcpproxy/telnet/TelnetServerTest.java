@@ -41,6 +41,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.KeyStore;
+import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
@@ -49,7 +50,9 @@ import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import javax.net.ssl.SNIHostName;
@@ -57,7 +60,9 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.TlsCertificateWatcher;
 import net.firedevops.firemud.common.grpc.TlsServerCredentialCheck;
@@ -1122,6 +1127,111 @@ class TelnetServerTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void unhealthyEdgeTrustRefusesAnAlreadyAcceptedOpening(boolean failBeforeHeader)
+      throws Exception {
+    var files = EDGE_PKI.clientProperties(edgeFiles, EDGE_PKI.identity("telnet"));
+    Path ca = Path.of(files.getCaCert());
+    byte[] validCa = Files.readAllBytes(ca);
+    var registry = new SimpleMeterRegistry();
+    server = Mockito.spy(newServerWithEdgeListener(gatewayClient(), registry, files, EDGE_ID));
+    server.start();
+
+    try (SSLSocket established = (SSLSocket) connectEdge("203.0.113.7", "edge")) {
+      assertGuidance(established.getInputStream());
+      var accepted = new CountDownLatch(1);
+      // Observe the actual healthy acceptance check, not merely a completed TCP connect.
+      Mockito.doAnswer(
+              invocation -> {
+                boolean healthy = (boolean) invocation.callRealMethod();
+                if (healthy) accepted.countDown();
+                return healthy;
+              })
+          .when(server)
+          .isTlsMaterialHealthy();
+
+      long openingStarted = System.nanoTime();
+      try (Socket pending = connectEdgePort()) {
+        assertTrue(accepted.await(2, TimeUnit.SECONDS));
+        assertEquals(2, server.getActiveConnectionCount());
+        if (failBeforeHeader) {
+          failEdgeTrustReload(ca);
+          assertTrue(Duration.ofNanos(System.nanoTime() - openingStarted).toSeconds() < 3);
+          // Refuse the valid header promptly, rather than merely waiting for the five-second
+          // opening deadline or a subsequent bad TLS handshake.
+          pending.setSoTimeout(1_000);
+          send(pending, proxyHeader("203.0.113.8"));
+          assertClosed(pending);
+        } else {
+          var reloadFailed = new AtomicBoolean();
+          // Validate the genuine server certificate first, then fail the real CA reload while
+          // the client is still negotiating its own authenticated handshake.
+          var trust = (X509TrustManager) EDGE_PKI.trustManagerFactory().getTrustManagers()[0];
+          TrustManager[] duringHandshake = {
+            new X509TrustManager() {
+              @Override
+              public void checkClientTrusted(X509Certificate[] chain, String authType)
+                  throws CertificateException {
+                trust.checkClientTrusted(chain, authType);
+              }
+
+              @Override
+              public void checkServerTrusted(X509Certificate[] chain, String authType)
+                  throws CertificateException {
+                trust.checkServerTrusted(chain, authType);
+                try {
+                  failEdgeTrustReload(ca);
+                  assertTrue(Duration.ofNanos(System.nanoTime() - openingStarted).toSeconds() < 3);
+                  reloadFailed.set(true);
+                } catch (Exception failure) {
+                  throw new CertificateException(
+                      "Could not arrange the CA reload failure", failure);
+                }
+              }
+
+              @Override
+              public X509Certificate[] getAcceptedIssuers() {
+                return trust.getAcceptedIssuers();
+              }
+            }
+          };
+          send(pending, proxyHeader("203.0.113.8"));
+          try (Socket tls = overTls(pending, "edge", serverName("203.0.113.8"), duringHandshake)) {
+            assertClosed(tls);
+          } catch (SSLException refused) {
+            // The server can close before the client has received its handshake completion.
+          }
+          assertTrue(reloadFailed.get(), "the real TLS negotiation reached the reload failure");
+        }
+        assertTrue(
+            Duration.ofNanos(System.nanoTime() - openingStarted).toSeconds() < 5,
+            "the refusal must precede the opening deadline");
+      }
+
+      awaitActiveConnections(1);
+      assertEquals(1.0, proxyProtocolDiscards(registry));
+      assertEquals(1.0, server.getTotalConnections());
+      assertFalse(server.isTlsMaterialHealthy());
+      assertHelpRoundTrip(established);
+
+      Files.write(ca, validCa);
+      assertEquals("SUCCEEDED", invokeWatcherReload(server));
+      assertTrue(server.isTlsMaterialHealthy());
+      try (Socket recovered = connectEdge("203.0.113.9", "edge")) {
+        assertGuidance(recovered.getInputStream());
+      }
+      assertHelpRoundTrip(established);
+    }
+    awaitActiveConnections(0);
+  }
+
+  private void failEdgeTrustReload(Path ca) throws Exception {
+    Files.writeString(ca, "not a CA certificate");
+    assertEquals("FAILED", invokeWatcherReload(server));
+    assertFalse(server.isTlsMaterialHealthy());
+  }
+
   private GatewayGameplayReadinessProbe readyProbe() {
     GatewayGameplayReadinessProbe probe = Mockito.mock(GatewayGameplayReadinessProbe.class);
     Mockito.when(probe.isReady()).thenReturn(true);
@@ -1252,13 +1362,19 @@ class TelnetServerTest {
   }
 
   private static Socket overTls(Socket socket, String caller, String serverName) throws Exception {
+    return overTls(socket, caller, serverName, EDGE_PKI.trustManagerFactory().getTrustManagers());
+  }
+
+  private static Socket overTls(
+      Socket socket, String caller, String serverName, TrustManager[] trustManagers)
+      throws Exception {
     var context = SSLContext.getInstance("TLS");
     var signer = "stranger".equals(caller) ? STRANGER_PKI : EDGE_PKI;
     context.init(
         "nobody".equals(caller)
             ? null
             : signer.keyManagerFactory(signer.identity(caller)).getKeyManagers(),
-        EDGE_PKI.trustManagerFactory().getTrustManagers(),
+        trustManagers,
         null);
     var tls = (SSLSocket) context.getSocketFactory().createSocket(socket, "localhost", 0, true);
     SSLParameters parameters = tls.getSSLParameters();
