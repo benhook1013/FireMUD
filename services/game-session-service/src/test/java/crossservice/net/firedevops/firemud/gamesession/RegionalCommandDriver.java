@@ -356,7 +356,7 @@ final class RegionalCommandDriver implements CommandDriver {
       var east = new CompletableFuture<Boolean>();
       var look = new CompletableFuture<String>();
       var completionOrder = new ConcurrentLinkedQueue<TextCommandType>();
-      long before = queries.sum();
+      long queryCountBefore = queries.sum();
       assertTrue(
           player.receive(
               new TextCommand(TextCommandType.MOVE, List.of("north"), "north"),
@@ -382,7 +382,7 @@ final class RegionalCommandDriver implements CommandDriver {
       assertTrue(north.get(5, TimeUnit.SECONDS));
       assertEquals("R-10002", look.get(5, TimeUnit.SECONDS));
       assertTrue(
-          queries.sum() - before <= 8,
+          queries.sum() - queryCountBefore <= 8,
           "Session rechecks plus the two remote reads must fit ten queries");
       if (twoSteps) {
         assertTrue(east.get(5, TimeUnit.SECONDS));
