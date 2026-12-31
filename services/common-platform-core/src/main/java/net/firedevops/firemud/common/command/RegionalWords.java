@@ -42,6 +42,16 @@ public final class RegionalWords {
     return NAME.matcher(value).matches() ? value : "Someone";
   }
 
+  /**
+   * The rule that keeps character names apart: equal once each letter is in lower case. It must
+   * match PostgreSQL's {@code lower()} in the name lookup and in Entity's unique index.
+   */
+  public static boolean sameName(String name, String typed) {
+    return java.util.Arrays.equals(
+        name.codePoints().map(Character::toLowerCase).toArray(),
+        typed.codePoints().map(Character::toLowerCase).toArray());
+  }
+
   public static String join(List<String> values, String conjunction) {
     if (values.size() < 2) return String.join("", values);
     return String.join(", ", values.subList(0, values.size() - 1))

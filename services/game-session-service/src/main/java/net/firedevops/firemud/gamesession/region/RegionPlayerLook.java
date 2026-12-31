@@ -107,21 +107,23 @@ public final class RegionPlayerLook {
   public record View(long room, PlayerOutput output, long finishedThrough) implements Outcome {}
 
   boolean away(PlayerExecutionContext player, Address address, boolean value) {
-    return dsl.execute(
-            """
-            update gs_command_session set away=?
-            where (tenant_id,game_instance_id,namespace_id,actor_id,session_id,binding_generation,front_end_generation,
-              connection_server)=(?::uuid,?::uuid,?::uuid,?::uuid,?::uuid,?::numeric,?,?) and end_reason is null
-            """,
-            value,
-            player.getTenantId(),
-            player.getGameInstanceId(),
-            player.getPlayableStateNamespaceId(),
-            player.getCharacterId(),
-            player.getSessionId(),
-            address.holder().getBindingGeneration(),
-            address.holder().getFrontEndGeneration(),
-            address.server())
+    return dsl.query(
+                """
+                update gs_command_session set away=?
+                where (tenant_id,game_instance_id,namespace_id,actor_id,session_id,binding_generation,front_end_generation,
+                  connection_server)=(?::uuid,?::uuid,?::uuid,?::uuid,?::uuid,?::numeric,?,?) and end_reason is null
+                """,
+                value,
+                player.getTenantId(),
+                player.getGameInstanceId(),
+                player.getPlayableStateNamespaceId(),
+                player.getCharacterId(),
+                player.getSessionId(),
+                address.holder().getBindingGeneration(),
+                address.holder().getFrontEndGeneration(),
+                address.server())
+            .queryTimeout(1)
+            .execute()
         == 1;
   }
 
@@ -135,7 +137,7 @@ public final class RegionPlayerLook {
     try {
       acquire(server, deadline);
       try {
-        return resolve(target, room, locale, deadline, stillServed);
+        return resolve(target, room, false, locale, deadline, stillServed);
       } finally {
         server.release();
       }
@@ -155,7 +157,12 @@ public final class RegionPlayerLook {
   }
 
   private Outcome resolve(
-      Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
+      Target target,
+      long room,
+      boolean corrected,
+      String locale,
+      Deadline deadline,
+      BooleanSupplier stillServed) {
     if (!stillServed.getAsBoolean()) return Pending.STOPPED;
     var player = target.player();
     var holder = target.holder();
@@ -215,7 +222,7 @@ public final class RegionPlayerLook {
                   ) os
                   WHERE o.tenant_id = a.tenant_id AND o.game_instance_id = a.game_instance_id
                     AND o.region_id = a.region_id AND o.region_epoch = a.region_epoch
-                    AND o.room_instance_id = coalesce(a.room_instance_id, ?) AND o.actor_id <> a.actor_id
+                    AND o.room_instance_id = CASE WHEN ? THEN ? ELSE coalesce(a.room_instance_id, ?) END AND o.actor_id <> a.actor_id
                     AND o.display_name IS NOT NULL
                     AND o.open_binding_generation IS NOT NULL
                     AND o.open_binding_generation = os.binding_generation
@@ -227,6 +234,8 @@ public final class RegionPlayerLook {
                   AND s.connection_server = ? AND s.front_end_generation = ? AND s.end_reason IS NULL
                 """,
                 target.lastStepSequence(),
+                corrected,
+                room,
                 room,
                 UUID.fromString(player.getTenantId()),
                 UUID.fromString(player.getGameInstanceId()),
@@ -263,7 +272,7 @@ public final class RegionPlayerLook {
     if (decision == LookDecision.STEP_UNDER_WAY) return Pending.STEP_UNDER_WAY;
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
 
-    if (row.get("own_room") != null) room = row.get("own_room", Long.class);
+    if (!corrected && row.get("own_room") != null) room = row.get("own_room", Long.class);
     var floor =
         LookFloor.newBuilder()
             .setRegion(
@@ -293,7 +302,12 @@ public final class RegionPlayerLook {
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
     Long waiting = row.get("first_waiting", Long.class);
     long finished = waiting == null ? target.lastStepSequence() : waiting - 1;
-    return view(request, response, target.postMove(), finished);
+    var view = view(request, response, target.postMove(), finished);
+    if (view.room() == room) return view;
+    // World knows the player is elsewhere. The people named above belong to the wrong room, so
+    // read once more from the start with the right one.
+    if (corrected) throw Status.FAILED_PRECONDITION.asRuntimeException();
+    return resolve(target, view.room(), true, locale, deadline, stillServed);
   }
 
   private static LookWorkSpan span(long work, long tick) {

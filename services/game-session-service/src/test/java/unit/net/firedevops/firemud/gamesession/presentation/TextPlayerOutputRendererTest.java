@@ -144,6 +144,34 @@ class TextPlayerOutputRendererTest {
   }
 
   @Test
+  void theOtherPlayersShowInTheFullAndTheBriefView() {
+    var look =
+        net.firedevops.firemud.gamelogic.v1.LookResult.newBuilder()
+            .setRoomName("Mill Pond")
+            .setShortDescription("Still water.")
+            .setLongDescription("Reeds line the bank.")
+            .setPlayers("Bryn (away) is here.")
+            .build();
+    var renderer =
+        new TextPlayerOutputRenderer(
+            new PresentationProperties(
+                "en",
+                PresentationProperties.ColorMode.NONE,
+                false,
+                new PresentationProperties.Prompt(false, true, 150L)));
+    var full = renderer.render(PlayerOutput.view(LookViewOutput.from(look)));
+    var brief =
+        renderer.render(
+            PlayerOutput.view(
+                LookViewOutput.from(look, true, LookViewOutput.RefreshReason.MOVE_REFRESH)));
+
+    assertThat(full).contains("Long: Reeds line the bank.\nBryn (away) is here.\nExits:");
+    assertThat(brief)
+        .contains("Short: Still water.\nBryn (away) is here.\nExits:")
+        .doesNotContain("Reeds");
+  }
+
+  @Test
   void renderAllCoalescesMultiplePromptsToOneTrailingPrompt() {
     TextPlayerOutputRenderer renderer =
         new TextPlayerOutputRenderer(

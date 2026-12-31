@@ -15,8 +15,32 @@ public record LookViewOutput(
     RefreshReason refreshReason,
     BriefRenderingHint briefRenderingHint,
     List<LookViewExit> exits,
-    List<LookViewEntity> entities)
+    List<LookViewEntity> entities,
+    String players)
     implements PlayerOutputPayload {
+  public LookViewOutput(
+      String roomId,
+      String roomName,
+      String shortDescription,
+      String longDescription,
+      boolean includeLongDescription,
+      RefreshReason refreshReason,
+      BriefRenderingHint briefRenderingHint,
+      List<LookViewExit> exits,
+      List<LookViewEntity> entities) {
+    this(
+        roomId,
+        roomName,
+        shortDescription,
+        longDescription,
+        includeLongDescription,
+        refreshReason,
+        briefRenderingHint,
+        exits,
+        entities,
+        "");
+  }
+
   public LookViewOutput(
       String roomId,
       String roomName,
@@ -69,6 +93,7 @@ public record LookViewOutput(
     Objects.requireNonNull(briefRenderingHint, "briefRenderingHint must not be null");
     exits = List.copyOf(Objects.requireNonNull(exits, "exits must not be null"));
     entities = List.copyOf(Objects.requireNonNull(entities, "entities must not be null"));
+    Objects.requireNonNull(players, "players must not be null");
   }
 
   public static LookViewOutput from(LookResult result) {
@@ -118,7 +143,8 @@ public record LookViewOutput(
                     entity.getDisplayName(),
                     entity.getRole(),
                     entity.getStateFlagsList().stream().collect(Collectors.toList())))
-            .collect(Collectors.toList()));
+            .collect(Collectors.toList()),
+        result.getPlayers());
   }
 
   public static BriefRenderingHint defaultBriefRenderingHint(

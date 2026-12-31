@@ -41,6 +41,7 @@ import net.firedevops.firemud.common.command.CommandTransitions.Disposition;
 import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
+import net.firedevops.firemud.common.command.RegionalWords;
 import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
@@ -1891,6 +1892,61 @@ class RegionCommandPostgresIntegrationTest {
       assertThat(notice.observers())
           .singleElement()
           .satisfies(line -> assertThat(line.recipients()).containsExactly(address(bryn)));
+  }
+
+  @Test
+  void sealedListenersHearALeavingSpeakerThroughANewCrowd() {
+    var speaker = player(OWNER, 4);
+    place(speaker, "Speaker", 101, 5);
+    var listeners = new ArrayList<ForwardedCommand>();
+    for (int i = 0; i < 99; i++) {
+      var c = player(OWNER, 4);
+      place(c, "Local" + i, 101, 5);
+      listeners.add(c);
+    }
+    store.save(List.of(say(speaker)));
+    var pick = pick(OWNER, 0);
+    var sealed = store.seal(pick, mixed(pick)).orElseThrow();
+    // Enough newcomers that the first 101 people by ID leave some of the listeners out.
+    for (int i = 0; i < 60; i++) place(player(OWNER, 4), "New" + i, 101, 5);
+    store.end(address(speaker), EndReason.DISCONNECTED);
+    var gone = listeners.removeFirst();
+    store.end(address(gone), EndReason.DISCONNECTED);
+
+    store.finish(OWNER, sealed, Optional.empty());
+
+    var heard = store.pending(10).stream().flatMap(n -> n.observers().stream()).toList();
+    assertThat(heard)
+        .singleElement()
+        .satisfies(line -> {
+          assertThat(line.line().getActor()).isEqualTo("Speaker");
+          assertThat(line.line().getText()).isEqualTo("hello");
+          assertThat(line.recipients())
+              .containsExactlyInAnyOrderElementsOf(
+                  listeners.stream().map(c -> address(c)).toList());
+        });
+  }
+
+  /** The lookup for a TELL and the planner must agree on which spellings are one name. */
+  @ParameterizedTest
+  @CsvSource({"Iris,iRIS", "Iris,ırıs", "Iris,İris", "Éowyn,éOWYN", "Straße,STRASSE", "Kai,Kai"})
+  void theNameLookupAndThePlannerFoldNamesAlike(String name, String typed) {
+    var speaker = player(OWNER, 4);
+    place(speaker, "Speaker", 101, 5);
+    var far = player(OWNER, 4);
+    place(far, name, 900, 5);
+    store.save(
+        List.of(
+            action(
+                speaker,
+                PlayerAction.newBuilder()
+                    .setKind(PlayerAction.Kind.KIND_TELL)
+                    .setTarget(typed)
+                    .setText("hello")
+                    .build())));
+    boolean found =
+        pick(OWNER, 0).getActorsList().stream().anyMatch(actor -> actor.getName().equals(name));
+    assertThat(found).isEqualTo(RegionalWords.sameName(name, typed));
   }
 
   @ParameterizedTest

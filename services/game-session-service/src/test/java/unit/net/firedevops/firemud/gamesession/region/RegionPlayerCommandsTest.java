@@ -10,6 +10,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -645,8 +646,8 @@ class RegionPlayerCommandsTest {
 
   @Test
   void blockedLooksDoNotConsumeTheIntakeWorkers() throws Exception {
-    var started = new java.util.concurrent.CountDownLatch(3);
-    var release = new java.util.concurrent.CountDownLatch(1);
+    var started = new CountDownLatch(3);
+    var release = new CountDownLatch(1);
     when(look.attempt(any(), anyLong(), any(), any(), any()))
         .thenAnswer(call -> {
           started.countDown();
@@ -1031,6 +1032,120 @@ class RegionPlayerCommandsTest {
     assertThat(connections.deliver(slow)).isTrue();
     assertThat(replies).hasSize(1);
     assertThat(replies.remove().outputs()).hasSize(1);
+  }
+
+  private static Notice tick(long tick, List<Result> own, String... heard) {
+    var lines = new ArrayList<Observation>();
+    for (var text : heard)
+      lines.add(
+          new Observation(
+              tick,
+              lines.size(),
+              RegionalLine.newBuilder()
+                  .setActor("Bryn")
+                  .setKind("SAY")
+                  .setText(text)
+                  .setObserver(true)
+                  .build(),
+              List.of(FIRST_SOCKET)));
+    return new Notice(
+        "tick" + tick, RecipientKind.CONNECTION, "front", own, lines, new Source("one", 1, tick));
+  }
+
+  private List<String> written() {
+    var lines = new ArrayList<String>();
+    while (!replies.isEmpty())
+      replies.remove().outputs().forEach(output -> lines.add(output.payload().toString()));
+    return lines;
+  }
+
+  @Test
+  void aNoticeWithAGapAnswersWhatItCanAndTheRestInTypingOrder() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    for (var way : List.of("north", "east", "south")) player.receive(step(way), replies::add);
+    var north = applied(take(), 102);
+    var east = applied(take(), 103);
+    var south = applied(take(), 104);
+    var gap = tick(10, List.of(north, south));
+
+    assertThat(connections.deliver(gap)).isFalse();
+    assertThat(written()).singleElement().asString().contains("You move north.");
+    assertThat(connections.deliver(gap)).isFalse();
+    assertThat(replies).isEmpty();
+    assertThat(connections.deliver(tick(11, List.of(east)))).isTrue();
+    assertThat(connections.deliver(gap)).isTrue();
+    assertThat(connections.deliver(gap)).isTrue();
+
+    var rest = written();
+    assertThat(rest).hasSize(2);
+    assertThat(rest.getFirst()).contains("You move east.");
+    assertThat(rest.getLast()).contains("You move south.");
+  }
+
+  @Test
+  void aWaitingAnswerDoesNotLoseTheLinesThatCameWithIt() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    player.observe(replies::add, () -> false);
+    for (var way : List.of("north", "east")) player.receive(step(way), replies::add);
+    var north = applied(take(), 102);
+    var held = tick(10, List.of(applied(take(), 103)), "first");
+
+    assertThat(connections.deliver(held)).isFalse();
+    assertThat(connections.deliver(tick(11, List.of(), "second"))).isTrue();
+    assertThat(connections.deliver(tick(12, List.of(north)))).isTrue();
+    assertThat(connections.deliver(held)).isTrue();
+
+    var lines = written();
+    assertThat(lines).hasSize(4);
+    assertThat(lines.get(0)).contains("First.");
+    assertThat(lines.get(1)).contains("Second.");
+    assertThat(lines.get(2)).contains("You move north.");
+    assertThat(lines.get(3)).contains("You move east.");
+  }
+
+  @Test
+  void linesHeardBeforePlayHasAnsweredArriveOnceInOrder() {
+    var player = open(FIRST_SOCKET, this::save);
+    var first = tick(10, List.of(), "first");
+    assertThat(connections.deliver(first)).isTrue();
+    player.observe(replies::add, () -> false);
+    assertThat(connections.deliver(tick(11, List.of(), "second"))).isTrue();
+    assertThat(connections.deliver(first)).isTrue();
+
+    var lines = written();
+    assertThat(lines).hasSize(2);
+    assertThat(lines.getFirst()).contains("First.");
+    assertThat(lines.getLast()).contains("Second.");
+  }
+
+  @Test
+  void aBlockedAwayUpdateNeverDelaysTheNextCommand() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var release = new CountDownLatch(1);
+    var marks = new LinkedBlockingQueue<Boolean>();
+    when(look.away(any(), any(), org.mockito.ArgumentMatchers.anyBoolean()))
+        .thenAnswer(call -> {
+          boolean value = call.getArgument(2);
+          marks.add(value);
+          if (value) return true;
+          return release.await(10, TimeUnit.SECONDS);
+        });
+    player.receive(new TextCommand(TextCommandType.AFK, List.of(), "afk"), replies::add);
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS))).contains("You are marked as away.");
+    assertThat(marks.poll(3, TimeUnit.SECONDS)).isTrue();
+
+    // On this thread, as the socket's reader would. The clear is still blocked when both are saved.
+    player.receive(step("north"), replies::add);
+    player.receive(step("east"), replies::add);
+    take();
+    take();
+    assertThat(marks.poll(3, TimeUnit.SECONDS)).isFalse();
+    assertThat(release.getCount()).isOne();
+    release.countDown();
+    player.receive(new TextCommand(TextCommandType.AFK, List.of("OFF"), "afk off"), replies::add);
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS)))
+        .contains("You are no longer marked as away.");
+    assertThat(marks).isEmpty();
   }
 
   @Test

@@ -149,39 +149,33 @@ public final class RegionLookResolver {
             viewId);
     checkTime(deadline);
     return ResolveRegionLookResponse.newBuilder()
-        .setLook(
-            result.toBuilder()
-                .setLongDescription(
-                    describe(request, floor.getRoomInstanceId(), result.getLongDescription())))
+        .setLook(result.toBuilder().setPlayers(players(request, floor.getRoomInstanceId())))
         .setWorld(view.getProof())
         .setEntity(entities.getProof())
         .build();
   }
 
-  private static String describe(ResolveRegionLookRequest request, long room, String description) {
-    var lines = new ArrayList<String>();
-    if (!description.isEmpty()) lines.add(description);
+  private static String players(ResolveRegionLookRequest request, long room) {
     // The original connection snapshot must never follow a World correction into a different room.
-    if (room == request.getFloor().getRoomInstanceId()) {
-      var seen = new HashSet<String>();
-      var names = new ArrayList<String>();
-      long extra = request.getOthers();
-      seen.add(request.getPlayer().getCharacterId());
-      for (var actor : request.getActorsList()) {
-        if (actor.getRoomInstanceId() != room
-            || actor.getCharacterId().isEmpty()
-            || !seen.add(actor.getCharacterId())) continue;
-        if (names.size() < 20)
-          names.add(RegionalWords.playerName(actor.getName()) + (actor.getAway() ? " (away)" : ""));
-        else extra++;
-      }
-      if (extra > 0) names.add(extra + (extra == 1 ? " other" : " others"));
-      if (!names.isEmpty())
-        lines.add(
-            RegionalWords.join(names, "and")
-                + (names.size() == 1 && extra <= 1 ? " is here." : " are here."));
+    // Game Session repeats the read with the corrected room's own players.
+    if (room != request.getFloor().getRoomInstanceId()) return "";
+    var seen = new HashSet<String>();
+    var names = new ArrayList<String>();
+    long extra = request.getOthers();
+    seen.add(request.getPlayer().getCharacterId());
+    for (var actor : request.getActorsList()) {
+      if (actor.getRoomInstanceId() != room
+          || actor.getCharacterId().isEmpty()
+          || !seen.add(actor.getCharacterId())) continue;
+      if (names.size() < 20)
+        names.add(RegionalWords.playerName(actor.getName()) + (actor.getAway() ? " (away)" : ""));
+      else extra++;
     }
-    return String.join("\n", lines);
+    if (extra > 0) names.add(extra + (extra == 1 ? " other" : " others"));
+    return names.isEmpty()
+        ? ""
+        : RegionalWords.join(names, "and")
+            + (names.size() == 1 && extra <= 1 ? " is here." : " are here.");
   }
 
   private static void checkTime(Deadline deadline) {

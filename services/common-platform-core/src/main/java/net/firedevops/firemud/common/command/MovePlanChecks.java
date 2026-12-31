@@ -1,6 +1,7 @@
 package net.firedevops.firemud.common.command;
 
 import static net.firedevops.firemud.common.command.RegionalWords.commandName;
+import static net.firedevops.firemud.common.command.RegionalWords.sameName;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.MessageLite;
@@ -156,7 +157,7 @@ public final class MovePlanChecks {
           && (action.getKind() == PlayerAction.Kind.KIND_TELL
               || actor.getRoomInstanceId() == move.getPlace().getRoomInstanceId())
           && (action.getKind() == PlayerAction.Kind.KIND_SAY
-              || actor.getName().equalsIgnoreCase(action.getTarget()))) {
+              || sameName(actor.getName(), action.getTarget()))) {
         listeners.add(actor.getCharacterId());
       }
     }

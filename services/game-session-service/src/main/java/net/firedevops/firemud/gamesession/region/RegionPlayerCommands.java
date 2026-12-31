@@ -108,6 +108,7 @@ public final class RegionPlayerCommands {
   private static final int SPEECH_LINES = 5;
   private static final long SPEECH_INTERVAL_NS = TimeUnit.SECONDS.toNanos(1);
   private static final int MAX_OUTSTANDING = 32;
+  private static final int EARLY_LINES = 100;
   private static final int SLOW_SECONDS = 3;
   private final Binding binding;
   private final BooleanSupplier served;
@@ -141,7 +142,12 @@ public final class RegionPlayerCommands {
   private boolean missed;
   private Answer observer;
   private BooleanSupplier backedUp = () -> false;
+  // Null once a write fails, until another confirms the mark. Under awayWrites.
   private Boolean away = Boolean.FALSE;
+  private boolean writingAway;
+  private final ArrayDeque<AwayMark> awayWrites = new ArrayDeque<>();
+  // Lines heard before PLAY has answered. The socket gets them as soon as it can be written.
+  private final List<RegionalLine> early = new ArrayList<>();
   // When the speech allowance is full again. Each line moves it on by one interval.
   private long speechFull = System.nanoTime();
 
@@ -152,7 +158,16 @@ public final class RegionPlayerCommands {
     synchronized (delivery) {
       observer = socket;
       backedUp = congested;
+      if (early.isEmpty()) return;
+      var lines = early.stream().map(RegionPlayerCommands::heard).toList();
+      early.clear();
+      if (served())
+        socket.write(new TextCommandInterpretationResult(CommandEnqueueResult.success(), lines));
     }
+  }
+
+  private static PlayerOutput heard(RegionalLine line) {
+    return PlayerOutput.notice(RegionalText.render(line));
   }
 
   /** Called as the socket drains, even when nobody else speaks again. */
@@ -168,17 +183,60 @@ public final class RegionPlayerCommands {
     }
   }
 
-  private synchronized boolean markAway(boolean value) {
-    if (Boolean.valueOf(value).equals(away)) return true;
-    // A lost reply can follow a commit. Only a confirmed write restores the cache.
-    away = null;
-    try {
-      if (!look.away(binding.player(), address(), value)) return false;
-    } catch (RuntimeException unavailable) {
-      return false;
+  private record AwayMark(boolean value, Answer reply) {}
+
+  /** Written in typed order off the input reader, so a slow database never holds up a command. */
+  private boolean markAway(boolean value, Answer reply) {
+    synchronized (awayWrites) {
+      if (reply == null) {
+        var last = awayWrites.peekLast();
+        if (last == null ? !writingAway && Boolean.FALSE.equals(away) : !last.value()) return true;
+      } else if (awayWrites.size() >= MAX_OUTSTANDING) return false;
+      awayWrites.addLast(new AwayMark(value, reply));
+      if (writingAway) return true;
+      writingAway = true;
     }
-    away = value;
+    Thread.startVirtualThread(this::writeAway);
     return true;
+  }
+
+  private void writeAway() {
+    while (true) {
+      AwayMark mark;
+      boolean written;
+      synchronized (awayWrites) {
+        if (!served()) awayWrites.clear();
+        mark = awayWrites.pollFirst();
+        if (mark == null) {
+          writingAway = false;
+          return;
+        }
+        written = Boolean.valueOf(mark.value()).equals(away);
+        // A lost reply can follow a commit. Only a confirmed write restores the cache.
+        if (!written) away = null;
+      }
+      if (!written) {
+        try {
+          written = look.away(binding.player(), address(), mark.value());
+        } catch (RuntimeException unavailable) {
+          written = false;
+        }
+        if (written) {
+          synchronized (awayWrites) {
+            away = mark.value();
+          }
+        }
+      }
+      if (mark.reply() != null && served()) {
+        mark.reply()
+            .write(
+                written
+                    ? success(
+                        PlayerOutput.message(
+                            RegionalText.render(kind(mark.value() ? "AFK_ON" : "AFK_OFF"))))
+                    : failure("AWAY_UNAVAILABLE", RegionalText.UNAVAILABLE));
+      }
+    }
   }
 
   private static boolean isSpeech(TextCommandType type) {
@@ -267,14 +325,11 @@ public final class RegionPlayerCommands {
         return immediate(reply, failure("INVALID_ARGUMENT", "Usage: AFK [ON|OFF]"));
       boolean value =
           command.args().isEmpty() || !"OFF".equalsIgnoreCase(command.args().getFirst());
-      if (!markAway(value))
-        return immediate(reply, failure("AWAY_UNAVAILABLE", RegionalText.UNAVAILABLE));
-      return immediate(
-          reply,
-          success(PlayerOutput.message(RegionalText.render(kind(value ? "AFK_ON" : "AFK_OFF")))));
+      return markAway(value, reply)
+          || immediate(reply, failure("BUSY", "Too many commands waiting. Try again shortly."));
     }
     // A mark that can't be cleared yet never holds up the command. The next one tries again.
-    markAway(false);
+    markAway(false, null);
     synchronized (inputLock) {
       if (stopped) return false;
       switch (command.type()) {
@@ -573,6 +628,8 @@ public final class RegionPlayerCommands {
       var answered = new ArrayList<String>();
       var results = new HashMap<String, Result>();
       Destination arrival = null;
+      // An answer still waiting for an earlier command. Only the rest of this notice goes ahead.
+      boolean held;
       Answer reply = observer;
       CommandEnqueueResult status = CommandEnqueueResult.success();
       synchronized (inputLock) {
@@ -610,7 +667,7 @@ public final class RegionPlayerCommands {
           var step = typed.getValue();
           var result = results.remove(id);
           var refused = result == null ? refusals.get(id) : null;
-          if (result == null && refused == null) return false;
+          if (result == null && refused == null) break;
           if (result != null && result.state() == State.APPLIED && !step.direction().isEmpty())
             arrival = new Destination(step, result, output.size() + 1);
           var response = result == null ? refusal(step, refused) : response(step, result);
@@ -622,13 +679,21 @@ public final class RegionPlayerCommands {
           output.addAll(response.outputs());
           answered.add(id);
         }
+        held = !results.isEmpty();
       }
       boolean newLines = !others.isEmpty() && source.after(lastHeard.get(source.region()));
-      if (newLines && observer == null && answered.isEmpty()) return false;
+      if (newLines && reply == null) {
+        // A later notice may arrive first, so never leave these for a retry.
+        lastHeard.put(source.region(), source);
+        newLines = false;
+        if (early.size() + others.size() <= EARLY_LINES) early.addAll(others);
+        else missed = true;
+      }
       boolean slow = backedUp.getAsBoolean();
-      if (!slow && missed) output.add(PlayerOutput.notice(RegionalText.render(kind("MISSED"))));
+      if (!slow && missed && reply != null)
+        output.add(PlayerOutput.notice(RegionalText.render(kind("MISSED"))));
       if (newLines && !slow) {
-        for (var line : others) output.add(PlayerOutput.notice(RegionalText.render(line)));
+        for (var line : others) output.add(heard(line));
       }
       if (!output.isEmpty()) {
         if (!served() || reply == null) return false;
@@ -655,7 +720,7 @@ public final class RegionPlayerCommands {
         }
       }
       drainRefusals();
-      return true;
+      return !held;
     }
   }
 

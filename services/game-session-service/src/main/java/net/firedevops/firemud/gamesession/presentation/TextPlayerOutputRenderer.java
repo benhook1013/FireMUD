@@ -276,6 +276,7 @@ public class TextPlayerOutputRenderer {
           .append(result.longDescription())
           .append("\n");
     }
+    if (!result.players().isEmpty()) out.append(result.players()).append("\n");
     out.append(
         colorizeLabel(
             localizedLabel("label.exits", "Exits: ", localeTag), effectivePresentationProperties));

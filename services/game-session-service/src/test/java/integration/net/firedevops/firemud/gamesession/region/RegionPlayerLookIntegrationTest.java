@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -170,8 +171,9 @@ class RegionPlayerLookIntegrationTest {
           return answer(request);
         });
     var view = (View) attempt(2);
-    assertThat(queries.get()).isOne();
-    verify(client).look(any(), any());
+    // World corrects the hint from 101 to 102, so the read is made once more for that room.
+    assertThat(queries.get()).isEqualTo(2);
+    verify(client, times(2)).look(any(), any());
     assertThat(view.room()).isEqualTo(102);
     assertThat(view.finishedThrough()).isOne();
     assertThat(view.output())
@@ -333,8 +335,61 @@ class RegionPlayerLookIntegrationTest {
   }
 
   @Test
-  void oneStatementAlsoNamesTheConnectedPeopleInTheRoom() {
-    // Twenty-three people here, one next door and one here who has gone.
+  void aCorrectedRoomIsReadAgainWithItsOwnPeople() {
+    crowd();
+    db.execute(
+        "UPDATE gs_command_actor SET room_instance_id = 101, location_version = 1,"
+            + " lifecycle_epoch = 1 WHERE display_name IS NULL");
+    var asked = new java.util.ArrayList<ResolveRegionLookRequest>();
+    when(client.look(any(), any()))
+        .thenAnswer(call -> {
+          asked.add(call.getArgument(0));
+          return answer(call.getArgument(0));
+        });
+    assertThat(attempt(0))
+        .isInstanceOfSatisfying(View.class, view -> assertThat(view.room()).isEqualTo(102));
+    assertThat(asked).hasSize(2);
+    assertThat(asked.getLast().getFloor().getRoomInstanceId()).isEqualTo(102);
+    assertThat(asked.getLast().getActorsList())
+        .singleElement()
+        .satisfies(actor -> assertThat(actor.getName()).isEqualTo("Person24"));
+    assertThat(asked.getLast().getOthers()).isZero();
+  }
+
+  @Test
+  void aSecondCorrectionFailsTheReadInsteadOfShowingAnEmptyRoom() {
+    when(client.look(any(), any()))
+        .thenAnswer(call -> {
+          ResolveRegionLookRequest request = call.getArgument(0);
+          return answer(request, request.getFloor().getRoomInstanceId() + 1);
+        });
+    assertThatThrownBy(() -> attempt(0)).isInstanceOf(StatusRuntimeException.class);
+    verify(client, times(2)).look(any(), any());
+  }
+
+  @Test
+  void theAwayMarkGivesUpOnALockedSessionRow() throws Exception {
+    var target = target(0);
+    var address =
+        new RegionCommands.Address(LOOK.getFloor().getRegion(), target.server(), target.holder());
+    try (var blocker =
+        java.sql.DriverManager.getConnection(
+            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())) {
+      blocker.setAutoCommit(false);
+      try (var statement = blocker.createStatement()) {
+        statement.execute("SELECT 1 FROM " + schema + ".gs_command_session FOR UPDATE");
+        long start = System.nanoTime();
+        assertThatThrownBy(() -> look.away(target.player(), address, true))
+            .isInstanceOf(org.jooq.exception.DataAccessException.class);
+        assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(5));
+      }
+      blocker.rollback();
+    }
+    assertThat(look.away(target.player(), address, true)).isTrue();
+  }
+
+  /** Twenty-three people here, one next door and one here who has gone. */
+  private void crowd() {
     db.execute(
         """
         WITH people AS (SELECT n, gen_random_uuid() AS id FROM generate_series(1, 25) n), sessions AS (
@@ -349,6 +404,11 @@ class RegionPlayerLookIntegrationTest {
             'Person' || p.n, CASE WHEN p.n = 24 THEN 102 ELSE 101 END, 1, 1
         FROM gs_command_region r CROSS JOIN gs_command_actor a CROSS JOIN people p
         """);
+  }
+
+  @Test
+  void oneStatementAlsoNamesTheConnectedPeopleInTheRoom() {
+    crowd();
     when(client.look(any(), any()))
         .thenAnswer(call -> {
           ResolveRegionLookRequest request = call.getArgument(0);
@@ -358,7 +418,7 @@ class RegionPlayerLookIntegrationTest {
               .allMatch(actor -> actor.getAway() == actor.getName().equals("Person1"))
               .noneMatch(actor -> List.of("Person24", "Person25").contains(actor.getName()));
           assertThat(request.getOthers()).isEqualTo(3);
-          return answer(request);
+          return answer(request, 101);
         });
     assertThat(attempt(0)).isInstanceOf(View.class);
     assertThat(queries.get()).isOne();
@@ -410,7 +470,11 @@ class RegionPlayerLookIntegrationTest {
   }
 
   static ResolveRegionLookResponse answer(ResolveRegionLookRequest request) {
-    var floor = request.getFloor().toBuilder().setRoomInstanceId(102);
+    return answer(request, 102);
+  }
+
+  static ResolveRegionLookResponse answer(ResolveRegionLookRequest request, long room) {
+    var floor = request.getFloor().toBuilder().setRoomInstanceId(room);
     var read = LookRead.newBuilder().setFloor(floor).setPlayer(request.getPlayer());
     return ResolveRegionLookResponse.newBuilder()
         .setWorld(
@@ -436,7 +500,7 @@ class RegionPlayerLookIntegrationTest {
                     RoomInstanceRef.newBuilder()
                         .setTenantId(request.getPlayer().getTenantId())
                         .setGameInstanceId(request.getPlayer().getGameInstanceId())
-                        .setRoomInstanceId("R-102")))
+                        .setRoomInstanceId("R-" + room)))
         .build();
   }
 
@@ -455,7 +519,7 @@ class RegionPlayerLookIntegrationTest {
     db.execute("ALTER TABLE gs_command_actor SET (autovacuum_enabled=false)");
     db.execute(
         "UPDATE gs_command_actor SET display_name='Ash',room_instance_id=101,location_version=1,lifecycle_epoch=1");
-    when(client.look(any(), any())).thenAnswer(call -> answer(call.getArgument(0)));
+    when(client.look(any(), any())).thenAnswer(call -> answer(call.getArgument(0), 101));
     var owner =
         net.firedevops.firemud.common.command.RegionCommandExamples.TURN.getOwner().toBuilder()
             .setRegion(LOOK.getFloor().getRegion())
