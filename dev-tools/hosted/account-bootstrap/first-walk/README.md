@@ -56,7 +56,7 @@ Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root:
 
 **Time.** On a cloud machine the installation took about 20 minutes with the images already built. The image build took about 11 minutes on the PC. The running cluster used at most 5 GB of memory in the cloud, also during a restart of all services. The step `signer` alone takes about 6 minutes, of which 5 are a fixed wait. Don't stop the tool or the PC during `signer`: its plan works for only 5 minutes and is made once.
 
-**Stop and resume.** Ctrl+C is safe at any other time. Run the same command again: finished steps are skipped, and a restart of the services that was cut off is run again first. `--until STEP` stops earlier, for example `--until coordination`.
+**Stop and resume.** Do not interrupt `signer`, `keys`, `cluster` or `databases`; an interrupted step may not be resumable. See [When a step was cut off](#when-a-step-was-cut-off) for the exceptions and recovery restrictions before retrying. Where resumption is safe, finished steps are skipped, and a restart of the services that was cut off is run again first. `--until STEP` stops earlier, for example `--until coordination`.
 
 Once `images` finishes, use a clean checkout of that same commit to resume, walk, play, restart services or register again. The tool checks the commit, tracked files and untracked files before it resumes any work, including an interrupted restart.
 
