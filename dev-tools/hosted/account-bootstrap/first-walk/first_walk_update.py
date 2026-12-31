@@ -26,7 +26,7 @@ _READERS = {
     layout.ACCOUNT: ("Account", "enforces browser logout"),
     layout.GAME_SESSION: ("Game Session", "resumes ENTITY_DISPATCHED effects"),
 }
-# Kubernetes never lets these change, and the update never needs them to.
+# These hold the data, or outlive every version. Putting one back could mean making it again, so no update changes them.
 _FIXED = {"Namespace", "PersistentVolume", "PersistentVolumeClaim", "StorageClass"}
 _SERVER_FIELDS = ("creationTimestamp", "generation", "managedFields", "resourceVersion", "selfLink", "uid")
 _POSITIONS = ("SELECT coalesce(json_object_agg(character_id, runtime_room_instance_id), '{}'::json)"
@@ -213,9 +213,17 @@ def _require_same_world(tool, before, images, objects, replaced):
             tool.cluster.apply([row for row in objects if _name(row) not in replaced], only_try=True)
         except RuntimeError:
             reasons.append("Kubernetes refuses the new manifests on the installed objects")
+        else:
+            reasons += [f"{' '.join(_name(row))} would change, and an update can't put that back"
+                        for row in objects if row["kind"] in _FIXED and _changes(tool.cluster, row)]
     if reasons:
         raise NeedsNewWorld("This version can't keep the installed world. Nothing was changed.\n- "
                             + "\n- ".join(reasons))
+
+
+def _changes(cluster, row):
+    live = cluster.find(*_name(row))
+    return live is None or _appliable(cluster.would_become(row)) != _appliable(live)
 
 
 def write_before(tool, objects=(), replaced=()):
@@ -223,7 +231,7 @@ def write_before(tool, objects=(), replaced=()):
     kept, added = [], []
     for row in objects:
         if row["kind"] in _FIXED:
-            continue
+            continue  # ``_require_same_world`` has shown that they stay as they are.
         live = tool.cluster.find(*_name(row))
         if live is None:
             added.append(_name(row))

@@ -486,6 +486,29 @@ class PublicClockTest(unittest.TestCase):
                     self.assertEqual(self.clear()[0], 0)
                 self.assertEqual(self.wait(now), ([], []))
 
+    def test_a_clock_that_moved_back_after_a_crash_needs_a_person_too(self):
+        now = [10_000 * clocks._SECOND]
+        path = self.folder / "public-clock.json"
+        with patch.object(clocks.time, "time_ns", lambda: now[0]), clocks.watch_clock(self.cluster) as watch:
+            watch.check()
+            crashed = path.read_bytes()
+        for back, person in ((50, False), (51, True), (9000, True)):
+            with self.subTest(back=back):
+                path.write_bytes(crashed)
+                now[0] = (10_000 - back) * clocks._SECOND
+                if not person:
+                    self.wait(now)
+                    self.assertFalse(clocks.PublicClock(self.cluster).held)
+                    continue
+                with self.assertRaisesRegex(RuntimeError, "clear-clock-hold"):
+                    self.wait(now)
+                now[0] = 90_000 * clocks._SECOND  # Waiting, or a corrected clock, does not end it.
+                with self.assertRaisesRegex(RuntimeError, "clear-clock-hold"):
+                    self.wait(now)
+                with patch.object(clocks.time, "time_ns", lambda: now[0]):
+                    self.assertEqual(self.clear()[0], 0)
+                self.assertFalse(clocks.PublicClock(self.cluster).held)
+
     def test_a_start_never_guesses_when_the_last_login_is_unknown(self):
         clocks.PublicClock(self.cluster).save(True)
         self.cluster.sql.return_value = "missing"
@@ -612,6 +635,52 @@ class ServiceTest(unittest.TestCase):
                          signals=lambda: nullcontext(waiting))
         self.assertEqual((kept, self.said), (["Telnet"], ["play: closed"]))
 
+    def test_a_stop_while_the_ports_open_opens_nothing_more_and_never_plays(self):
+        started, stop = [], Event()
+
+        def pod_port(_cluster, _deployment, name, *_):
+            return SimpleNamespace(name=name, start=lambda: (started.append(name), stop.set()), keep=self.fail,
+                                   stop=lambda: started.append("stop " + name))
+
+        cluster = SimpleNamespace(folder=self.folder)
+        attestor = SimpleNamespace(keep_answering=lambda _: self.fail("answers"))
+        options = {"before_play": lambda: self.fail("plays"), "out": self.said.append, "signals": lambda: nullcontext(stop)}
+        with patch.object(opened, "pod_port", pod_port), patch.object(opened, "watch_clock", return_value=nullcontext()):
+            opened.serve(cluster, attestor, telnet_port=1, gateway_port=2, proxy_port=3, registered=["a"],
+                         processes=self.fail, **options)
+            self.assertEqual(started, ["Telnet", "stop Telnet for the proxy", "stop The Gateway", "stop Telnet"])
+            started.clear()
+            stop.clear()
+            opened.keep_open(cluster, None, attestor, page=lambda _: None, **options)
+        self.assertEqual(started, ["Telnet", "stop The Gateway", "stop Telnet"])
+        self.assertEqual([line.split()[0] for line in self.said], ["play:", "Closed."])
+        self.assertEqual([*self.folder.iterdir()], [])
+
+    def test_a_port_stops_waiting_for_its_program(self):
+        for during_lookup in (True, False):
+            with self.subTest(during_lookup=during_lookup):
+                stop, launched = Event(), []
+
+                def command(stop=stop, during_lookup=during_lookup):
+                    if during_lookup:
+                        stop.set()
+                    return ["sleep", "60"]
+
+                def launch(*args, stop=stop, launched=launched, **options):
+                    stop.set()
+                    launched.append(installer.subprocess.Popen(*args, **options))
+                    return launched[-1]
+
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", 0))
+                    number = probe.getsockname()[1]
+                port = opened.LocalPort("Telnet", number, command, self.folder / "log")
+                port.launch, port.stopping = launch, stop.is_set
+                with patch.object(opened.time, "sleep", side_effect=AssertionError("it still waits")):
+                    port.start()
+                port.stop()
+                self.assertEqual([process.poll() is not None for process in launched], [] if during_lookup else [True])
+
     def test_the_start_rooms_are_given_up_after_the_ports_open_and_before_any_answer(self):
         self.serve(lambda _stopped: self.ports.append("answering"), before_play=lambda: self.ports.append("given up"))
         self.assertEqual(self.ports[1:4], [("The Gateway", 8080, 2), "given up", "answering"])
@@ -669,6 +738,16 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(started, expected)
         with self.assertRaisesRegex(RuntimeError, "not the one"):
             clusters.start_own_node("other", container=lambda _n: {"Id": "n", "State": {"Running": False}})
+
+    def test_status_never_writes_a_journal(self):
+        """It takes no lock, so an installation can begin while it reads."""
+        with patch("builtins.print"):
+            self.assertEqual(installer.main(["status", "--folder", str(self.folder)]), 0)
+        self.assertEqual([*self.folder.iterdir()], [])
+        early = state.Journal(self.folder)
+        state.Journal(self.folder).finish("keys", {"complete": True})
+        self.assertIsNone(early.state("keys"))
+        self.assertEqual(state.Journal(self.folder).state("keys"), "DONE")
 
     def test_status_answers_while_the_game_is_open(self):
         with state.install_lock(self.folder), patch("builtins.print"):
@@ -797,6 +876,38 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(self.events, [f"stop {layout.WORLD}", "stop services", f"stop {' '.join(layout.BACKING)}",
                                        f"start {' '.join(layout.BACKING)}", "mark restored", "start services", "reregister"])
 
+    def test_discard_replaces_a_backup_whose_world_never_starts_again(self):
+        good = private_temporary(self)
+        backups.backup(self.tool, good)
+        self.data = b"cannot start"
+
+        def start():
+            if self.data == b"cannot start":
+                raise RuntimeError("failed to start")
+            self.events.append("start services")
+
+        self.tool.start_services, self.cluster.has_copy = start, lambda: self.copy is not None
+        self.tool.options = SimpleNamespace(source=good, to=private_temporary(self), discard_current=False)
+        with self.assertRaisesRegex(RuntimeError, "failed to start"):
+            self.tool.restore()
+        self.tool.journal = state.Journal(self.folder)
+        self.assertTrue(self.tool.journal.backup_attempted())
+        # Without the explicit word the present world is what counts, also while the replacement isn't ready.
+        self.tool.options = SimpleNamespace(source=good, to=None, discard_current=True)
+        self.whole = False
+        with self.assertRaisesRegex(RuntimeError, "misses a part"):
+            self.tool.restore()
+        with patch.object(updates, "put_back", side_effect=RuntimeError("starts it again")), \
+                self.assertRaisesRegex(RuntimeError, "starts it again"):
+            self.tool._finish_update()
+        self.whole = True
+        self.events.clear()
+        self.tool.restore()
+        self.assertEqual((self.data, self.events[-1]), (b"world", "reregister"))
+        journal = state.Journal(self.folder)
+        self.assertEqual((journal.state("update"), journal.state("restore")), ("DONE", "DONE"))
+        self.assertIsNone(self.copy)
+
     def test_incomplete_replacement_leaves_the_interrupted_restore_resumable(self):
         target = private_temporary(self)
         backups.backup(self.tool, target)
@@ -901,6 +1012,21 @@ class BackupTest(unittest.TestCase):
             undo()
             self.assertEqual((self.events, self.data), ([], b"world"))
 
+    def test_a_backup_from_before_the_new_realm_policy_only_returns_to_a_version_from_before_it(self):
+        older, newer = private_temporary(self), private_temporary(self)
+        backups.backup(self.tool, older)
+        self.packaged = {**ROWS, (1039,): ROWS[(1,)]}
+        with patch.object(backups, "applied_migrations", lambda *_: self.packaged):
+            backups.backup(self.tool, newer)
+        self.tool.journal.finish("images", {**self.tool.journal.receipt("images"), "head": "b"})
+        self.data = b"later"
+        self.events.clear()
+        with self.assertRaisesRegex(RuntimeError, f"{layout.GAME_DESIGN}'s migrations differ.*V1039"):
+            backups.restore(self.tool, older)
+        self.assertEqual((self.events, self.staged, self.data), ([], {}, b"later"))
+        backups.restore(self.tool, newer)
+        self.assertEqual(self.data, b"world")
+
     def lost(self):
         raise coordination.CoordinationLost("lost")
 
@@ -958,7 +1084,8 @@ class BackupTest(unittest.TestCase):
                 cluster.save_identity(root / "file")
             self.assertEqual(sorted(path.name for path in root.iterdir()), ["crictl", "file", "tar"])
             kept.touch()
-            cluster._run = lambda argv, _body, **_k: installer.subprocess.run(argv, check=True)
+            cluster._run = lambda argv, _body, **_k: installer.subprocess.run(
+                argv, check=True, capture_output=True, text=True).stdout
             with patch.object(clusters, "_COPY", str(root / "copy")):
                 cluster.forget_copy()
             self.assertFalse(kept.exists())
@@ -1023,7 +1150,7 @@ class CommandTest(unittest.TestCase):
                     redirect_stderr(io.StringIO()) as said:
                 self.assertEqual(installer.main(["restore", "--folder", str(folder), "--from", "/old", *extra]), 1)
             self.assertIn("--discard-current", said.getvalue())
-        self.assertEqual(json.loads((folder / "journal.json").read_bytes())["steps"], {})
+        self.assertFalse((folder / "journal.json").exists())
 
 
 if __name__ == "__main__":

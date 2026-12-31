@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import tempfile
+import unicodedata
 from collections import namedtuple
 from hashlib import sha256
 from pathlib import Path
@@ -26,6 +27,26 @@ _PARTS = ("start", "zones", "rooms", "topics")
 Route = namedtuple("Route", "start direction far back")
 _BACK = {"north": "south", "east": "west", "up": "down"}
 _BACK.update({there: here for here, there in tuple(_BACK.items())})
+
+
+_PLAIN = {
+    **dict.fromkeys("\u2018\u2019\u201a", "'"), **dict.fromkeys("\u201c\u201d\u201e", '"'),
+    **dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "-"), "\u2022": "*",
+    "\u0110": "D", "\u0111": "d", "\u0131": "i", "\u0141": "L", "\u0142": "l", "\u0152": "OE", "\u0153": "oe"}
+
+
+def telnet_text(text):
+    """How Telnet shows authored text: TCP Proxy's TelnetTextEncoder. The browser shows it unchanged."""
+    def shown(character):
+        if character < "\xff":
+            return character
+        if character in _PLAIN:
+            return _PLAIN[character]
+        letters = "".join(part for part in unicodedata.normalize("NFKD", character)
+                          if unicodedata.category(part) not in ("Mn", "Mc", "Me", "Cf"))
+        return letters if all(part < "\xff" for part in letters) else "?"
+
+    return "".join(map(shown, unicodedata.normalize("NFC", text)))
 
 
 def _file(path):
@@ -94,14 +115,14 @@ def read(folder, retained):
 
 
 def route(raw):
-    """The first way out of the starting room whose room has another name, because LOOK shows only names."""
+    """The first way out of the starting room whose room has another name, also as Telnet shows it: LOOK shows only names."""
     content = json.loads(raw)
     rooms = content["rooms"]
     start = rooms[content["start"]]
     for direction, target in sorted(start["exits"].items()):
-        if rooms[target]["name"] != start["name"]:
+        if telnet_text(rooms[target]["name"]) != telnet_text(start["name"]):
             return Route(start["name"], direction.upper(), rooms[target]["name"], _BACK[direction].upper())
-    raise RuntimeError("The starting room needs a way to a room with another name for the walking proof")
+    raise RuntimeError("The starting room needs a way to a room with another name, also as Telnet shows it, for the walking proof")
 
 
 def topics(raw):

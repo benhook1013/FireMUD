@@ -33,7 +33,7 @@ class LocalPort:
     def __init__(self, name, port, command, log, *, cwd=None):
         self.name, self.port, self._command, self._log, self._cwd = name, port, command, log, cwd
         self._process = self._ended = None
-        self.launch = subprocess.Popen
+        self.launch, self.stopping = subprocess.Popen, lambda: False
 
     def _answers(self):
         try:
@@ -43,18 +43,24 @@ class LocalPort:
             return False
 
     def start(self):
+        """Returns early, perhaps without a program, once the session is stopping."""
         with socket.socket() as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 probe.bind(("127.0.0.1", self.port))
             except OSError:
                 raise RuntimeError(f"Port {self.port} is in use; stop that program first ({self.name})") from None
+        command = self._command()  # This can take most of a minute.
+        if self.stopping():
+            return
         with open(os.open(self._log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as log:
             self._process = self.launch(
-                self._command(), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                 cwd=self._cwd, start_new_session=True)
         deadline = time.monotonic() + 30
         while not self._answers():
+            if self.stopping():
+                return
             require(self._process.poll() is None and time.monotonic() < deadline,
                     f"{self.name} did not open port {self.port}; see {self._log}")
             time.sleep(0.2)
@@ -177,7 +183,8 @@ def still_starting():
 
 
 @contextmanager
-def _open_ports(cluster, ports, *, public):
+def _open_ports(cluster, ports, stop, *, public):
+    """After a stop it opens nothing more, and the caller must look at ``stop`` before it goes on."""
     # HAProxy can use a forward as soon as kubectl binds it, even before READY=1.
     with watch_clock(cluster) if public else nullcontext() as watch:
         checked = time.monotonic()
@@ -194,8 +201,11 @@ def _open_ports(cluster, ports, *, public):
             for port in ports:
                 if watch:
                     port.launch = watch.launch
-                port.start()
-            check()
+                port.stopping = stop.is_set
+                if not stop.is_set():
+                    port.start()
+            if not stop.is_set():
+                check()
             yield check
         finally:
             for port in reversed(ports):
@@ -217,7 +227,7 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
 
     visible = sys.stdout  # The answers' own lines are hidden below, this function's are not.
 
-    with signals() as stop, _open_ports(cluster, ports, public=True) as check:
+    with signals() as stop, _open_ports(cluster, ports, stop, public=True) as check:
         def stopped(seconds):
             nonlocal looked, missed, ready
             # A forward's restart and the reads of Kubernetes can each take most of a minute. Past the service
@@ -254,9 +264,10 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
                         _tell_systemd("READY=1")
             return stop.wait(seconds)
 
-        before_play()
-        with open(os.devnull, "w", encoding="utf-8") as nowhere, redirect_stdout(nowhere):
-            attestor.keep_answering(stopped)
+        if not stop.is_set():
+            before_play()
+            with open(os.devnull, "w", encoding="utf-8") as nowhere, redirect_stdout(nowhere):
+                attestor.keep_answering(stopped)
         _tell_systemd("STOPPING=1")
     out("play: closed")
 
@@ -271,7 +282,7 @@ def keep_open(cluster, keys, attestor, *, before_play=lambda: None, out=print, s
     sign_ins = cluster.folder / _SIGN_INS
 
     public = PublicAddress(cluster.folder).origin is not None
-    with signals() as stop, _open_ports(cluster, ports, public=public) as check:
+    with signals() as stop, _open_ports(cluster, ports, stop, public=public) as check:
         def stopped(seconds):
             if stop.is_set():
                 return True
@@ -283,12 +294,13 @@ def keep_open(cluster, keys, attestor, *, before_play=lambda: None, out=print, s
             return stop.wait(seconds)
 
         try:
-            out(instructions(keys, write_sign_ins(cluster.folder, keys), web))
-            before_play()
-            # Every answer writes a line, which would soon push the instructions off the screen. Refusals still show.
-            log = os.open(cluster.folder / "play.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with open(log, "w", encoding="utf-8") as answers, redirect_stdout(answers):
-                attestor.keep_answering(stopped)
+            if not stop.is_set():
+                out(instructions(keys, write_sign_ins(cluster.folder, keys), web))
+                before_play()
+                # Every answer writes a line, which would soon push the instructions off the screen. Refusals still show.
+                log = os.open(cluster.folder / "play.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with open(log, "w", encoding="utf-8") as answers, redirect_stdout(answers):
+                    attestor.keep_answering(stopped)
         finally:
             with suppress(FileNotFoundError):
                 sign_ins.unlink()
