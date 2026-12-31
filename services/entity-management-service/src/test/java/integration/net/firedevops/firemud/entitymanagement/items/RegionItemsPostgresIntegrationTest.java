@@ -1043,6 +1043,10 @@ class RegionItemsPostgresIntegrationTest {
                   .build());
       assertThat(facts.getFacts(0).getUnreadable()).isTrue();
       assertThat(facts.getFacts(1).getUnreadable()).isFalse();
+      assertThatThrownBy(() -> carried(bad))
+          .isInstanceOf(StatusRuntimeException.class)
+          .hasMessageContaining("FAILED_PRECONDITION");
+      assertThat(carried(ash)).isNotEmpty();
     }
   }
 

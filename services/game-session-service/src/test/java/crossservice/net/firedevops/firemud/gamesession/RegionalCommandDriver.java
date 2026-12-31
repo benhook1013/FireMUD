@@ -157,7 +157,6 @@ final class RegionalCommandDriver implements CommandDriver {
       RegionalSpeedServices.lamps(entityPool, worlds);
       mixedWorlds = worlds;
     }
-    var entities = DSL.using(entityPool, SQLDialect.POSTGRES);
     var scope = new RegionRoster(reserve, SERVER, 250);
     var instances = new ArrayList<UUID>();
     for (var w : db.fetch("select * from worlds order by id")) {
@@ -170,7 +169,7 @@ final class RegionalCommandDriver implements CommandDriver {
       scope.assigned(region, 1);
       instances.add(w.get("instance", UUID.class));
     }
-    var services = new RegionalSpeedServices(scratch, worldPool, entities, instances);
+    var services = new RegionalSpeedServices(scratch, worldPool, entityPool, instances);
     cleanup.push(services);
     var commands = new PostgresRegionCommands(db, SERVER, scope::targets, Duration.ofSeconds(5));
     var recovery =
