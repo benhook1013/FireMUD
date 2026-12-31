@@ -3,7 +3,6 @@ package net.firedevops.firemud.entitymanagement.items;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.grpc.Status;
@@ -28,7 +27,8 @@ import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegion
 import net.firedevops.firemud.entitymanagement.v1.SetUpWorldItemsRequest;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
-import org.jooq.DSLContext;
+import org.jooq.SQLDialect;
+import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
 
 class RegionItemsRpcTest {
@@ -44,7 +44,8 @@ class RegionItemsRpcTest {
             new IdentitySpec("logic", NS + "game-logic-service", false),
             new IdentitySpec("other", "spiffe://firemud/ns/dev/sa/game-session-service", false));
     var repository = mock(RegionItemRepository.class);
-    var sql = mock(DSLContext.class);
+    // Without a connection. A statement would answer UNAVAILABLE, not one of the codes below.
+    var sql = DSL.using(SQLDialect.POSTGRES);
     var setup = mock(WorldItemSetup.class);
     var facts = ReadItemFactsRequest.getDefaultInstance();
     var carried = ReadCarriedRequest.getDefaultInstance();
@@ -113,7 +114,6 @@ class RegionItemsRpcTest {
           channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
         }
       }
-      verifyNoInteractions(sql);
     } finally {
       server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
     }

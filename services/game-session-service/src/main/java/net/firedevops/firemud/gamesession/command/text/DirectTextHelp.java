@@ -21,7 +21,10 @@ public final class DirectTextHelp {
 
   private enum Entry {
     WORLDS("WORLDS", "List the worlds.", Place.SIGNED_OUT, Place.LOBBY),
-    LOGIN("LOGIN <email> <password>", "Sign in.", Place.SIGNED_OUT),
+    LOGIN(
+        "LOGIN (browser) or LOGIN <email> <password> (Telnet)",
+        "Sign in. In the browser, use LOGIN without arguments.",
+        Place.SIGNED_OUT),
     REALMS("REALMS <world>", "Choose a world from WORLDS.", Place.LOBBY),
     JOIN("JOIN <world>", "Join the world you chose. You need this before PLAY.", Place.LOBBY),
     PLAY("PLAY <world>", "Enter the world you joined.", Place.LOBBY),
@@ -47,7 +50,7 @@ public final class DirectTextHelp {
         "AFK [ON|OFF]",
         "Mark yourself as away. AFK OFF or your next action clears it.",
         Place.WORLD),
-    LOGOUT("LOGOUT", "Leave and close the connection.", Place.LOBBY, Place.WORLD),
+    LOGOUT("LOGOUT", "Leave and close the connection.", Place.SIGNED_OUT, Place.LOBBY, Place.WORLD),
     HELP("HELP [topic]", "Show this list, or read one topic.", Place.values());
 
     private final String usage;

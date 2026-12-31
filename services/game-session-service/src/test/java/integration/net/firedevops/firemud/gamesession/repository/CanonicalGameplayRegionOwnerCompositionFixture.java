@@ -2712,7 +2712,12 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         && owner.equals(frames[0].getClassName())
         && "unavailable".equals(frames[0].getMethodName())
         && owner.equals(frames[1].getClassName())
-        && method.equals(frames[1].getMethodName());
+        && ("renew".equals(method)
+            ? frames.length >= 3
+                && "executeRenewal".equals(frames[1].getMethodName())
+                && owner.equals(frames[2].getClassName())
+                && method.equals(frames[2].getMethodName())
+            : method.equals(frames[1].getMethodName()));
   }
 
   private static RegionBridgeRedisState snapshotRegionBridgeRedisState(

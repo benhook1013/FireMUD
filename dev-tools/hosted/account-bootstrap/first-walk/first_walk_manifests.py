@@ -3,7 +3,7 @@
 import json
 
 import first_walk_layout as layout
-from first_walk_keys import config_map, require_private_custody
+from first_walk_keys import config_map, require_private_custody, secret_references
 from first_walk_wire import digest
 from kind_native_backing import require
 
@@ -17,6 +17,13 @@ _PROTECTED_FILES = "protected-files"  # Account's only helper: it copies trust f
 
 def deployments(objects):
     return {row["metadata"]["name"]: row for row in objects if row["kind"] == "Deployment"}
+
+
+def _helper_secrets(spec, helper):
+    """Every Secret that one helper container itself can read. A mount names a volume, and only that names a Secret."""
+    mounted = {mount["name"] for mount in helper.get("volumeMounts", ())}
+    volumes = [volume for volume in spec.get("volumes", ()) if volume["name"] in mounted]
+    return secret_references({"spec": {"template": {"spec": {"volumes": volumes, "containers": [helper]}}}})
 
 
 def pinned_overlay(objects, images, owner_uid):
@@ -42,8 +49,7 @@ def pinned_overlay(objects, images, owner_uid):
                 f"{name} must be one container that starts at zero replicas")
         helpers = spec.get("initContainers") or []
         require([helper["name"] for helper in helpers] == ([_PROTECTED_FILES] if name == layout.ACCOUNT else [])
-                and not any(mount["name"] == layout.SIGNER_SECRET for helper in helpers
-                            for mount in helper["volumeMounts"]),
+                and not any(layout.SIGNER_SECRET in _helper_secrets(spec, helper) for helper in helpers),
                 f"{name} has an unexpected helper container")
         for helper in helpers:
             helper.update(image=images[name], imagePullPolicy="Never")

@@ -81,7 +81,8 @@ public final class FirstWalkClusterNames extends InetAddressResolverProvider {
           throws UnknownHostException {
         if (!host.endsWith(DOMAIN)) return platform.lookupByName(host, policy);
         var own = HOSTS.get(host.substring(0, host.length() - DOMAIN.length()));
-        if (own == null) throw new UnknownHostException(host);
+        if (own == null || (policy.characteristics() & LookupPolicy.IPV4) == 0)
+          throw new UnknownHostException(host);
         return host.startsWith("redis-")
             ? Stream.of(at(host, own))
             : Stream.of(at(host, own), at(host, "127.0.0.1"));

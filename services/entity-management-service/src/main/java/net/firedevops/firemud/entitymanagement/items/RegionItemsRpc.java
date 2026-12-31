@@ -42,7 +42,7 @@ public final class RegionItemsRpc extends RegionItemsServiceGrpc.RegionItemsServ
       WorldItemSetup setup) {
     this.access = access;
     this.items = items;
-    this.dsl = dsl;
+    this.dsl = ItemReads.timed(dsl);
     this.setup = setup;
   }
 

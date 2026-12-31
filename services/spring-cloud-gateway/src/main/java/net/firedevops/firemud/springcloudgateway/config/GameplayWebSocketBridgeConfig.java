@@ -19,6 +19,7 @@ import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
 import org.springframework.core.type.AnnotatedTypeMetadata;
+import org.springframework.http.server.reactive.ServerHttpRequestDecorator;
 import org.springframework.util.StringUtils;
 import org.springframework.web.reactive.HandlerMapping;
 import org.springframework.web.reactive.handler.SimpleUrlHandlerMapping;
@@ -89,7 +90,11 @@ public class GameplayWebSocketBridgeConfig {
     WebHandler bridge =
         exchange ->
             upgrade.handleRequest(
-                exchange, VerifiedTcpProxyOrigin.bind(exchange, gameplayWebSocketBridgeHandler));
+                exchange,
+                VerifiedTcpProxyOrigin.bind(
+                    exchange,
+                    gameplayWebSocketBridgeHandler.onTransport(
+                        ServerHttpRequestDecorator.getNativeRequest(exchange.getRequest()))));
     mapping.setUrlMap(Map.of("/ws/game", bridge, "/ws/game/**", bridge));
     return mapping;
   }

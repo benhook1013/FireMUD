@@ -212,6 +212,7 @@ public final class GameSessionCanonicalGameplayRosterOwnerReadClient
 
     GetCanonicalGameplayRosterOwnerReadResponse response =
         currentStub
+            .withMaxInboundMessageSize(CanonicalGameplayRosterOwnerReadGrpcCodec.MAX_RESPONSE_BYTES)
             .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
             .getCanonicalGameplayRosterOwnerRead(
                 CanonicalGameplayRosterOwnerReadGrpcCodec.toRequest(request));

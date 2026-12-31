@@ -26,19 +26,25 @@ _REFERENCE = re.compile(r"[a-z0-9][a-z0-9.:/_-]*@sha256:[0-9a-f]{64}")
 _MIGRATION = re.compile(r"(?:.*/)?V([0-9]+(?:[._][0-9]+)*)__(.+)\.sql")
 _FOLDER = "db/migration/"
 _JAR = "/app/app.jar"
+_READER_LABELS = {
+    layout.ACCOUNT: ("net.firedevops.firemud.play.browser-logout", "bootstrap-and-login-v1"),
+    layout.GAME_SESSION: ("net.firedevops.firemud.play.tick-effects", "entity-dispatched-v1"),
+}
 
 
-def reads_browser_logout(ctr, reference, head):
-    """Read the Account image in the node, even if its original local tag is gone or has moved."""
-    if not isinstance(reference, str) or not _REFERENCE.fullmatch(reference):
+def reads_retained_state(ctr, service, reference, head):
+    """Check the pinned image in the node, even if its original local tag is gone or has moved."""
+    if (not isinstance(reference, str) or not _REFERENCE.fullmatch(reference)
+            or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)):
         return False
     _, _, digest = image_chain(ctr, reference.split("@")[1])
     raw = subprocess.check_output([*ctr, "content", "get", digest], timeout=12)
-    require("sha256:" + sha256(raw).hexdigest() == digest, "Account image configuration differs from its digest")
+    require("sha256:" + sha256(raw).hexdigest() == digest, f"{service} image configuration differs from its digest")
     config = json.loads(raw).get("config")
     labels = config.get("Labels") if isinstance(config, dict) else None
+    key, required = _READER_LABELS[service]
     return (isinstance(labels, dict) and labels.get("net.firedevops.firemud.play.source") == head
-            and labels.get("net.firedevops.firemud.play.browser-logout") == "bootstrap-and-login-v1")
+            and labels.get(key) == required)
 
 
 def read_release(path):

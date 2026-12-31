@@ -310,13 +310,16 @@ class ContainerInstanceLocationIntegrationTest {
     DropItemToRoomRequest request = stackDrop();
     var retry = request.toBuilder().setQuantity(quantity).build();
     record Deliveries(DropItemToRoomResponse first, Future<DropItemToRoomResponse> duplicate) {}
-    try (var executor = Executors.newSingleThreadExecutor()) {
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    var duplicateDelivery = new AtomicReference<Future<DropItemToRoomResponse>>();
+    try {
       var deliveries =
           new TransactionTemplate(transactionManager)
               .execute(status -> {
                 var first = drop(request);
                 assertThat(first.hasRoomGroundItem()).as(first.toString()).isTrue();
                 var duplicate = executor.submit(() -> drop(retry));
+                duplicateDelivery.set(duplicate);
                 // Keep the successful transaction uncommitted until PostgreSQL sees the contender.
                 awaitBlockedEffect();
                 return new Deliveries(first, duplicate);
@@ -328,6 +331,13 @@ class ContainerInstanceLocationIntegrationTest {
         assertThat(result.getError().getCode()).isEqualTo("INVALID_ARGUMENT");
         assertThat(result.hasRoomGroundItem()).isFalse();
       }
+    } finally {
+      var duplicate = duplicateDelivery.get();
+      if (duplicate != null && !duplicate.isDone()) {
+        duplicate.cancel(true);
+      }
+      executor.shutdownNow();
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
     }
     assertSingleDrop();
   }

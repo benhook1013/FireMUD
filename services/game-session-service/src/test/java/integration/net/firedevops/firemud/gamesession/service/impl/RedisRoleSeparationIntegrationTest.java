@@ -26,6 +26,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.config.RedisRoleAutoConfiguration;
@@ -46,6 +47,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -88,7 +90,11 @@ class RedisRoleSeparationIntegrationTest {
           context
               .getBean(TickQueueControlService.class)
               .enqueueCommand(42L, 9001L, "cmd-1", "look", false);
-          assertThat(context.getBean(SessionRateLimiterImpl.class).allow(7L)).isTrue();
+          var limiter = context.getBean(SessionRateLimiterImpl.class);
+          // The limiter counter expires in one second, so key absence alone is not proof of wiring.
+          assertThat(ReflectionTestUtils.getField(limiter, "redisTemplate"))
+              .isSameAs(context.getBean("cacheStringRedisTemplate", StringRedisTemplate.class));
+          assertThat(limiter.allow(7L)).isTrue();
           assertThat(context.getBean(IpConnectionLimiterImpl.class).tryRegister("192.0.2.1", 7L))
               .isTrue();
 
@@ -276,8 +282,13 @@ class RedisRoleSeparationIntegrationTest {
         var listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         var forwarding = Executors.newVirtualThreadPerTaskExecutor()) {
       replacement.start();
-      var server = new AtomicReference<GenericContainer<?>>(COORDINATION);
-      forwarding.execute(() -> acceptRedis(listener, forwarding, server::get));
+      // Only the startup check reaches the original server. The background gauge can
+      // open the shared client before the test callback runs, ahead of the first write.
+      var startup = new AtomicBoolean(true);
+      var server = new AtomicReference<GenericContainer<?>>(CACHE);
+      forwarding.execute(() ->
+          acceptRedis(
+              listener, forwarding, () -> startup.getAndSet(false) ? COORDINATION : server.get()));
       try {
         gameSession
             .withUserConfiguration(Consumers.class)
@@ -290,10 +301,11 @@ class RedisRoleSeparationIntegrationTest {
                   context.getBean("coordinationRedisHealthIndicator", HealthIndicator.class);
               var queue = context.getBean(TickQueueControlService.class);
 
-              // Startup has checked COORDINATION, but the client has not connected yet.
-              server.set(CACHE);
+              assertThat(startup).isFalse();
               assertThatThrownBy(() -> enqueue(queue, "before-the-first-write"))
                   .hasStackTraceContaining("may evict keys");
+              assertThat(redis(CACHE, "KEYS", "*")).isBlank();
+              assertThat(redis(COORDINATION, "KEYS", "*")).isBlank();
               assertThat(status(check)).isEqualTo(Status.DOWN);
 
               server.set(COORDINATION);
