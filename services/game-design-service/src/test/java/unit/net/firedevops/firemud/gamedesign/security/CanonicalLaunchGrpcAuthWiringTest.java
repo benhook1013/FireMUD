@@ -64,6 +64,8 @@ class CanonicalLaunchGrpcAuthWiringTest {
           "gamedesign.v1.TenantIdentityService/ResolveFreshTenantCreation",
           "game_design.v1.PublishedRealmEntryPolicyService/ResolvePublishedRealmEntryPolicy",
           "game_design.v1.PublishedRealmEntryPolicyService/ListPublishedRealmEntryPolicies",
+          "game_design.v1.PublishedRealmEntryPolicyService/ReadPublishedHelpTopics",
+          "game_design.v1.PublishedRealmEntryPolicyService/ReadPublishedThings",
           RESOLVE_LAUNCH_DESCRIPTOR_METHOD,
           GET_LAUNCH_DESCRIPTOR_METHOD,
           GET_COMPLETE_LAUNCH_BINDING_METHOD,
@@ -275,7 +277,8 @@ class CanonicalLaunchGrpcAuthWiringTest {
               "gamedesign.v1.GameDesignService/GetVersionState",
               "gamedesign.v1.GameDesignService/GetVersionAssetArtifactState");
     }
-    for (String method : ALLOWLISTED_METHODS.subList(6, 8)) {
+    for (String method :
+        ALLOWLISTED_METHODS.stream().filter(m -> m.contains(".AuthoredWorld")).toList()) {
       var result =
           dispatch(
               interceptor(),

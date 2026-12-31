@@ -1054,7 +1054,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
           public void start(Listener<R> listener, Metadata headers) {
             super.start(
                 new ForwardingClientCallListener.SimpleForwardingClientCallListener<>(listener) {
-                  private boolean drop = !staging;
+                  private volatile boolean drop = !staging;
 
                   @Override
                   public void onMessage(R message) {
