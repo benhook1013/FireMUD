@@ -877,6 +877,8 @@ class RegionSchedulerTest {
       // New work was still waiting throughout.
       assertThat(backlog).hasSizeGreaterThan(20);
       steady.release(1000);
+      // Closing interrupts what is left after two seconds, which a busy machine can need.
+      awaitTeardowns(scheduler);
     }
   }
 
