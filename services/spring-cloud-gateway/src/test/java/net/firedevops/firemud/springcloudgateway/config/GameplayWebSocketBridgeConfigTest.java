@@ -2,8 +2,10 @@ package net.firedevops.firemud.springcloudgateway.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -47,6 +49,7 @@ import org.springframework.web.reactive.socket.server.support.HandshakeWebSocket
 import org.springframework.web.reactive.socket.server.support.WebSocketHandlerAdapter;
 import org.springframework.web.server.WebHandler;
 import reactor.core.publisher.Mono;
+import reactor.netty.http.server.HttpServerRequest;
 
 class GameplayWebSocketBridgeConfigTest {
 
@@ -187,13 +190,17 @@ class GameplayWebSocketBridgeConfigTest {
     SslInfo peer = mock(SslInfo.class);
     when(peer.getPeerCertificates()).thenReturn(new X509Certificate[] {certificate});
     MockServerHttpRequest request =
-        MockServerHttpRequest.get("/ws/game")
-            .localAddress(new InetSocketAddress("127.0.0.1", 8443))
-            .remoteAddress(new InetSocketAddress("127.0.0.1", 50000))
-            .sslInfo(peer)
-            .header("X-Proxy-Client-IP", "203.0.113.99")
-            .header("X-Proxy-Connection-Id", "9fb38c88-2f1d-42aa-8e0b-7eb69caf8814")
-            .build();
+        spy(
+            MockServerHttpRequest.get("/ws/game")
+                .localAddress(new InetSocketAddress("127.0.0.1", 8443))
+                .remoteAddress(new InetSocketAddress("127.0.0.1", 50000))
+                .sslInfo(peer)
+                .header("X-Proxy-Client-IP", "203.0.113.99")
+                .header("X-Proxy-Connection-Id", "9fb38c88-2f1d-42aa-8e0b-7eb69caf8814")
+                .build());
+    HttpServerRequest transport = mock(HttpServerRequest.class);
+    doReturn(transport).when(request).getNativeRequest();
+    when(handler.onTransport(transport)).thenReturn(handler);
 
     try (MockedConstruction<HandshakeWebSocketService> upgrades =
         mockConstruction(
@@ -220,6 +227,7 @@ class GameplayWebSocketBridgeConfigTest {
       assertThat(VerifiedTcpProxyOrigin.from(session)).isNull();
       assertThat(upgrades.constructed()).hasSize(1);
       verify(upgrades.constructed().getFirst(), times(2)).handleRequest(any(), any());
+      verify(handler, times(2)).onTransport(transport);
       verify(handler, times(2)).handle(session);
     }
   }

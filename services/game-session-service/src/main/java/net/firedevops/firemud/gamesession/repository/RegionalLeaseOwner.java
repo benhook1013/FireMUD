@@ -134,7 +134,11 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
     if (releases.isShutdown()) throw unavailable();
     var scope = scope(tenant, instance, region);
     var grant = new Grant(scope, epoch, 1, token, false);
-    if (!grant.current() || pending.putIfAbsent(scope, grant) != null) throw unavailable();
+    if (!grant.current()) throw unavailable();
+    var previous = pending.putIfAbsent(scope, grant);
+    if (previous != null
+        && (previous.fresh || previous.epoch != epoch || !previous.token.equals(token)))
+      throw unavailable();
   }
 
   @Override
@@ -315,14 +319,15 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
 
     // A late READ cannot shorten a newer renewal. An uncertain call never adds time.
     private synchronized boolean proved(long started, long remaining) {
-      if (retired || remaining == 0 || (proven && expired())) {
+      long conservativeLifetime = RegionalLeaseValidity.conservativeNanos(remaining);
+      if (retired || conservativeLifetime == 0 || (proven && expired())) {
         retire();
         return false;
       }
       if (!proven || started - lastProof >= 0) {
         proven = true;
         lastProof = started;
-        validUntil = started + TimeUnit.MILLISECONDS.toNanos(remaining);
+        validUntil = started + conservativeLifetime;
       }
       if (expired()) retire();
       return !retired;

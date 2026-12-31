@@ -80,6 +80,7 @@ import net.firedevops.firemud.test.FiremudAuthTestProperties;
 import net.firedevops.firemud.test.FirstWalkTestInstall;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
+import org.awaitility.Awaitility;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -344,6 +345,15 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
         running.getBean(AccountTenantCreationAdmissionCoordinationQualification.class);
     var scope = AccountTenantCreationAdmissionRedisKeys.QUALIFICATION_SCOPE;
     var binding = AccountFirstWalkTestInstall.BINDING_ID;
+    // The installer observed a new primary but lost its SQL session before publishing the
+    // new file. The old file still names the old process, even after the lock disappears.
+    try (var installer = installerConnection()) {
+      assertThat(lock(installer)).isTrue();
+      assertThat(qualification.acquire(scope, binding)).isEmpty();
+    }
+    Awaitility.await()
+        .atMost(Duration.ofSeconds(5))
+        .until(OrdinaryFirstWalkApplicationIntegrationTest::installerCanReset);
     assertThatThrownBy(() -> qualification.acquire(scope, binding))
         .hasMessageContaining("Coordination primary is unavailable");
     install.write("coordination-binding/binding.json", "{}");
@@ -601,6 +611,13 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
     var response = exchange.getResponse();
     assertThat(Objects.requireNonNull(response.getStatusCode()).value()).isEqualTo(status);
     assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
+    var retryAfter = response.getHeaders().getFirst("Retry-After");
+    if (status == 429) {
+      assertThat(retryAfter).isNotNull();
+      assertThat(Long.parseLong(retryAfter)).isPositive();
+    } else {
+      assertThat(retryAfter).isNull();
+    }
     var body = mapper.readTree(response.getBodyAsString().block(Duration.ofSeconds(2)));
     if (status == 200) {
       assertThat(body.path("status").stringValue()).isEqualTo("SUCCESS");

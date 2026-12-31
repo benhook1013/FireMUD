@@ -26,16 +26,8 @@ final class RedisRoleClients {
     return template;
   }
 
-  static Gauge upGauge(String role, RedisConnectionFactory factory, MeterRegistry registry) {
-    return Gauge.builder(
-            "redis.up",
-            () -> {
-              try (var connection = factory.getConnection()) {
-                return "PONG".equalsIgnoreCase(connection.ping()) ? 1.0 : 0.0;
-              } catch (Exception e) {
-                return 0.0;
-              }
-            })
+  static Gauge upGauge(String role, RedisRoleUpProbe probe, MeterRegistry registry) {
+    return Gauge.builder("redis.up", probe, RedisRoleUpProbe::value)
         .tag("redis_role", role)
         .register(registry);
   }

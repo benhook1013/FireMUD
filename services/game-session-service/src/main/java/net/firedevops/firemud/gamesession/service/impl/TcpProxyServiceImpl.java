@@ -67,7 +67,8 @@ public final class TcpProxyServiceImpl extends TcpProxyServiceGrpc.TcpProxyServi
     try (GameplayLoggingContext ignored =
         GameplayLoggingContext.open(request.getTenantId(), gameInstanceIdText, null, null)) {
       logger.debug(
-          "NotifyDisconnect session={} gameInstanceId={} tenant={} proxyConnectionId={} disconnectSequence={}",
+          "NotifyDisconnect session={} gameInstanceId={} tenant={} proxyConnectionId={}"
+              + " disconnectSequence={}",
           request.getSessionId(),
           request.getGameInstanceId(),
           request.getTenantId(),
@@ -83,10 +84,19 @@ public final class TcpProxyServiceImpl extends TcpProxyServiceGrpc.TcpProxyServi
       NotifyDisconnectRequest request, String gameInstanceIdText) {
     if (StringUtils.hasText(request.getProxyConnectionId())
         && request.getDisconnectSequence() > 0) {
-      if (!disconnectDeduplicationService.shouldProcess(
-          request.getProxyConnectionId(), request.getDisconnectSequence())) {
-        meterRegistry.counter(DUPLICATE_DISCONNECT_METRIC).increment();
-        return GrpcAppErrors.ok("Duplicate disconnect ignored");
+      try {
+        if (!disconnectDeduplicationService.shouldProcess(
+            request.getProxyConnectionId(), request.getDisconnectSequence())) {
+          meterRegistry.counter(DUPLICATE_DISCONNECT_METRIC).increment();
+          return GrpcAppErrors.ok("Duplicate disconnect ignored");
+        }
+      } catch (DisconnectDeduplicationService.Unavailable unavailable) {
+        return GrpcAppErrors.error(
+            meterRegistry,
+            logger,
+            "NotifyDisconnect",
+            "UNAVAILABLE",
+            "Disconnect deduplication unavailable");
       }
     }
 

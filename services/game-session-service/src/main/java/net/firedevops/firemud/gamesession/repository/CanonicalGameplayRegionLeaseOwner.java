@@ -723,8 +723,10 @@ final class CanonicalGameplayRegionLeaseOwner {
           reusedStatus = verified.status();
           handoffRedisOwner.renew(grant, leaseTtl, clock, transferFreshness);
         } else if (pending != null && scheduler != null) {
-          if (!scheduler.isActive(grant)) throw unavailable();
-          handoffRedisOwner.renewForTransfer(grant, leaseTtl);
+          requireScheduledGrant(grant, installDeadline);
+          handoffRedisOwner
+              .withGrantDeadline(clock, installDeadline)
+              .renewForTransfer(grant, leaseTtl);
         } else {
           handoffRedisOwner.renew(grant, leaseTtl);
         }
@@ -797,7 +799,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                             handoffPreparation,
                             provisionalSource));
       }
-      if (pending != null && scheduler != null && !scheduler.isActive(grant)) throw unavailable();
+      if (pending != null && scheduler != null) requireScheduledGrant(grant, installDeadline);
       // A terminal (committed or aborted) source is topology only and carries no provisional
       // evidence into the installation.
       return verifyInstallation(
@@ -878,24 +880,49 @@ final class CanonicalGameplayRegionLeaseOwner {
       Clock clock,
       OperationDeadline limit,
       Supplier<Optional<CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant>> lookup) {
+    return schedulerRead(
+        clock,
+        limit,
+        () -> pollGrant(clock, limit, lookup),
+        OrdinaryGameplayAdmissionOwner.RegionStartingException::new);
+  }
+
+  private void requireScheduledGrant(
+      CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant grant, OperationDeadline limit) {
+    if (!schedulerRead(clock, limit, () -> scheduler.isActive(grant))) throw unavailable();
+  }
+
+  static <T> T schedulerRead(Clock clock, OperationDeadline limit, Supplier<T> read) {
+    return schedulerRead(clock, limit, read, CanonicalGameplayRegionLeaseOwner::unavailable);
+  }
+
+  private static <T> T schedulerRead(
+      Clock clock,
+      OperationDeadline limit,
+      Supplier<T> read,
+      Supplier<? extends RuntimeException> expired) {
     requireNoAmbientTransaction();
     var context = Context.current();
-    if (limit.isExpiredIncludingWallCutoff(clock) || context.isCancelled())
-      throw new OrdinaryGameplayAdmissionOwner.RegionStartingException();
+    if (limit.isExpiredIncludingWallCutoff(clock) || context.isCancelled()) throw expired.get();
     // The read-only probe can itself wait for a connection, SQL or Redis. Never join a late
     // provider after cancellation. Only this caller can use the returned grant.
-    var probe = new FutureTask<>(() -> pollGrant(clock, limit, lookup));
+    var probe =
+        new FutureTask<>(() -> {
+          if (limit.isExpiredIncludingWallCutoff(clock) || context.isCancelled())
+            throw expired.get();
+          return read.get();
+        });
     Context.CancellationListener cancel = ignored -> probe.cancel(true);
     context.addListener(cancel, Runnable::run);
     try {
       Thread.ofVirtual().name("regional-play-readiness").start(context.wrap(probe));
-      var grant =
+      var result =
           probe.get(
               limit.toGrpcDeadline(clock).timeRemaining(TimeUnit.NANOSECONDS),
               TimeUnit.NANOSECONDS);
-      if (!limit.isExpiredIncludingWallCutoff(clock) && !context.isCancelled()) return grant;
-    } catch (TimeoutException | CancellationException expired) {
-      // Same refusal as a scheduler that has not yet activated its grant.
+      if (!limit.isExpiredIncludingWallCutoff(clock) && !context.isCancelled()) return result;
+    } catch (TimeoutException | CancellationException cancelled) {
+      // Preserve the refusal for this phase of PLAY.
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       throw unavailable();
@@ -907,7 +934,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       context.removeListener(cancel);
       probe.cancel(true);
     }
-    throw new OrdinaryGameplayAdmissionOwner.RegionStartingException();
+    throw expired.get();
   }
 
   private static CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant pollGrant(
@@ -1010,9 +1037,10 @@ final class CanonicalGameplayRegionLeaseOwner {
 
   private Installation resumePendingTransfer(
       PendingTransfer pending, long absoluteDeadlineMillis, boolean frozenOnly) {
-    if (scheduler != null && !scheduler.isActive(pending.grant())) throw unavailable();
     var deadline = OperationDeadline.start(clock, absoluteDeadlineMillis);
-    if (Context.current().isCancelled() || deadline.isExpired()) throw unavailable();
+    if (Context.current().isCancelled() || deadline.isExpiredIncludingWallCutoff(clock))
+      throw unavailable();
+    if (scheduler != null) requireScheduledGrant(pending.grant(), deadline);
     CanonicalGameplayRegionLeaseRedisOwner handoffRedisOwner =
         redisOwner.forHandoffDeadline(clock, deadline);
     handoffRedisOwner.requireGrantScope(
@@ -1183,7 +1211,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       if (scheduler == null) {
         installRedisOwner.renew(grant, leaseTtl);
       } else {
-        if (!scheduler.isActive(grant)) throw unavailable();
+        requireScheduledGrant(grant, installDeadline);
         installRedisOwner.renewForTransfer(grant, leaseTtl);
       }
       requireSameSource(
