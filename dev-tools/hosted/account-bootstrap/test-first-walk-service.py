@@ -592,6 +592,26 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.ports, [("Telnet", 2323, 1), ("The Gateway", 8080, 2), "stop The Gateway", "stop Telnet"])
         self.assertEqual([path.name for path in self.folder.iterdir()], ["notify"])  # No password file.
 
+    def test_a_stop_starts_no_forward_again_and_reads_nothing(self):
+        kept, waiting = [], Event()
+
+        def pod_port(_cluster, _deployment, name, *_):
+            def keep():
+                kept.append(name)
+                waiting.set()  # The stop comes while the first forward is down.
+                return False
+            return SimpleNamespace(name=name, start=lambda: None, keep=keep, stop=lambda: None)
+
+        def answering(stopped):
+            self.assertTrue(stopped(5))
+            self.assertTrue(stopped(5))
+
+        with patch.object(opened, "pod_port", pod_port), patch.object(opened, "watch_clock", return_value=nullcontext()):
+            opened.serve(SimpleNamespace(folder=self.folder), SimpleNamespace(keep_answering=answering), telnet_port=1,
+                         gateway_port=2, registered=["a"], processes=self.fail, out=self.said.append,
+                         signals=lambda: nullcontext(waiting))
+        self.assertEqual((kept, self.said), (["Telnet"], ["play: closed"]))
+
     def test_the_start_rooms_are_given_up_after_the_ports_open_and_before_any_answer(self):
         self.serve(lambda _stopped: self.ports.append("answering"), before_play=lambda: self.ports.append("given up"))
         self.assertEqual(self.ports[1:4], [("The Gateway", 8080, 2), "given up", "answering"])
