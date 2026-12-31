@@ -598,7 +598,7 @@ SELECT json_build_object(
 
     def restore(self):
         self.bind()
-        self._finish_update(replace_restore=self.options.discard_current and self.options.to is None)
+        self._finish_update(discard=self.options.discard_current and self.options.to is None)
         backups.restore(self, self.options.source, keep=self.options.to)
 
     def restart_services(self):
@@ -637,13 +637,15 @@ SELECT json_build_object(
                 "Finish the restore first with `reregister` from the checkout of the installed version")
         return updates.update(self, read_release(self.options.release))
 
-    def _finish_update(self, *, replace_restore=False):
-        """Always undo an interrupted update. Only an explicit discard can replace a pending data restore."""
-        if self.journal.state(updates.STEP) == "ATTEMPTED":
-            self.out("update: was cut off, putting the version before it back")
+    def _finish_update(self, *, discard=False):
+        """Always undo an interrupted update. Only an explicit discard can replace a pending backup or data restore."""
+        backup = self.journal.backup_attempted()
+        if self.journal.state(updates.STEP) == "ATTEMPTED" and not (backup and discard):
+            self.out("backup: was cut off, starting the game again" if backup
+                     else "update: was cut off, putting the version before it back")
             self.bind()
             updates.put_back(self)
-        if self.journal.state("restore") == "ATTEMPTED" and not replace_restore:
+        if self.journal.state("restore") == "ATTEMPTED" and not discard:
             self.out("restore: finishing the interrupted restore")
             self.bind()
             backups.finish_restore(self)
@@ -715,7 +717,8 @@ SELECT json_build_object(
         if self.keys.complete:
             self.out(f"certificates between the services are valid until {self.keys.valid_until():%Y-%m-%d}")
         if self.journal.state(updates.STEP) == "ATTEMPTED":
-            self.out("update: was cut off; the next command puts the version before it back")
+            self.out("backup: was cut off; the next command starts the game again" if self.journal.backup_attempted()
+                     else "update: was cut off; the next command puts the version before it back")
         if self.journal.state("restore") == "ATTEMPTED":
             self.out("restore: incomplete. Resume it or use restore --from DIR --discard-current to replace it")
         known = self.journal.registration

@@ -58,7 +58,8 @@ class RegionalPlayConfiguration {
       }
     }
 
-    static DSLContext forTeardown(DSLContext source) {
+    /** Bounds each read on the main pool, so a silent network loss cannot hold its caller. */
+    static DSLContext bounded(DSLContext source) {
       var config = source.configuration();
       if (!(config.connectionProvider() instanceof DataSourceConnectionProvider provider))
         throw new IllegalStateException("Expected a pooled Game Session data source");
@@ -122,14 +123,21 @@ class RegionalPlayConfiguration {
   @Bean
   PostgresRegionCommands regionCommands(
       DSLContext db, RuntimeIdentity runtime, RegionRoster roster) {
-    return new PostgresRegionCommands(
-        db, runtime.serviceInstanceId(), roster::targets, FUTURE_ALLOWANCE);
+    // Saves share their workers with the retries of session ends. A lost connection must give
+    // the worker back, or an end that was never recorded could wait behind it for good.
+    return commands(RecoveryConnections.bounded(db), runtime, roster);
   }
 
   @Bean
   PostgresRegionCommands regionRecovery(
       RecoverySql sql, RuntimeIdentity runtime, RegionRoster roster) {
-    return regionCommands(sql.db, runtime, roster);
+    return commands(sql.db, runtime, roster);
+  }
+
+  private static PostgresRegionCommands commands(
+      DSLContext db, RuntimeIdentity runtime, RegionRoster roster) {
+    return new PostgresRegionCommands(
+        db, runtime.serviceInstanceId(), roster::targets, FUTURE_ALLOWANCE);
   }
 
   @Bean

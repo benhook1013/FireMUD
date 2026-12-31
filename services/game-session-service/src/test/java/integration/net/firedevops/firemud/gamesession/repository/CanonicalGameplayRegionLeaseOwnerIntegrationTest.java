@@ -3669,7 +3669,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         assertThat(ordinary.getNetworkTimeout()).isZero();
       }
       var cleanup =
-          RegionalPlayConfiguration.RecoveryConnections.forTeardown(
+          RegionalPlayConfiguration.RecoveryConnections.bounded(
               DSL.using(pool, SQLDialect.POSTGRES));
       long started = System.nanoTime();
       assertThatThrownBy(() -> cleanup.transaction(tx -> tx.dsl().execute("select pg_sleep(30)")))
