@@ -616,6 +616,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         }
         try (var returning = playing(cluster, first, world, null)) {
           assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
+          var onward = content.rooms().get("r-51");
+          assertThat(returning.type("MOVE SOUTH")).contains(onward.name());
+          assertThat(returning.type("LOOK")).contains(onward.name(), onward.description().strip());
         }
       }
     }
