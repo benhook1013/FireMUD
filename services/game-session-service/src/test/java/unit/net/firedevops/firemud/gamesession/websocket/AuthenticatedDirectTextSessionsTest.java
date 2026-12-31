@@ -1479,9 +1479,7 @@ class AuthenticatedDirectTextSessionsTest {
                 .receive(
                     socket,
                     command,
-                    () ->
-                        playing.receiveRegional(
-                            socket, command, "", result -> true, () -> true))
+                    () -> playing.receiveRegional(socket, command, "", result -> true, () -> true))
                 .orElseThrow()
                 .commandResult()
                 .accepted();
