@@ -151,7 +151,6 @@ class TextPlayerOutputRendererTest {
             .setShortDescription("Still water.")
             .setLongDescription("Reeds line the bank.")
             .setGround("On the ground: a brass lamp.")
-            .setPlayers("Bryn (away) is here.")
             .build();
     var renderer =
         new TextPlayerOutputRenderer(
@@ -160,11 +159,14 @@ class TextPlayerOutputRendererTest {
                 PresentationProperties.ColorMode.NONE,
                 false,
                 new PresentationProperties.Prompt(false, true, 150L)));
-    var full = renderer.render(PlayerOutput.view(LookViewOutput.from(look)));
+    var full =
+        renderer.render(
+            PlayerOutput.view(LookViewOutput.from(look).withPlayers("Bryn (away) is here.")));
     var brief =
         renderer.render(
             PlayerOutput.view(
-                LookViewOutput.from(look, true, LookViewOutput.RefreshReason.MOVE_REFRESH)));
+                LookViewOutput.from(look, true, LookViewOutput.RefreshReason.MOVE_REFRESH)
+                    .withPlayers("Bryn (away) is here.")));
 
     assertThat(full)
         .contains(

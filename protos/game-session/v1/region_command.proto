@@ -130,6 +130,7 @@ message ActorPlace {
 message ConnectedActor {
   string character_id = 1;
   string name = 2;
+  // Zero while World has yet to confirm where the player is. They match no room until then.
   int64 room_instance_id = 3;
   bool away = 4;
 }
