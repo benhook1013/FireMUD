@@ -1337,8 +1337,52 @@ final class RegionRunTest {
     run.installEntity();
     time.addAndGet(TimeUnit.SECONDS.toNanos(2));
     assertThat(run.needsEntity(time.get())).isTrue();
+    // Entity is still silent, so its earlier answer must not make items ready again.
+    org.mockito.Mockito.doThrow(Status.UNAVAILABLE.asRuntimeException())
+        .doReturn(
+            RegionItemsServiceSettleRegionResponse.newBuilder()
+                .setInstalledWithoutItems(Empty.getDefaultInstance())
+                .build())
+        .when(calls)
+        .settleItems(any(), any());
     run.installEntity();
+    verify(recovery).entityReady(any());
+    time.addAndGet(TimeUnit.SECONDS.toNanos(2));
+    assertThat(run.needsEntity(time.get())).isTrue();
+    run.installEntity();
+    verify(recovery, times(2)).entityReady(any());
     assertThat(run.needsEntity(time.get())).isFalse();
+  }
+
+  @Test
+  void aTakeoverRepeatsTheSettlementOfItsOpenItemsToCheckEntity() {
+    var turn = start(REGION).turn();
+    var items = RegionCommandExamples.ITEMS.toBuilder().setTurn(turn);
+    items.getMembersBuilder(0).setOrdinal(0);
+    items.setDigest(ItemBatchContract.digest(items.build()));
+    var answers = RegionCommandExamples.PICKED_UP.toBuilder().setDigest(items.getDigest());
+    answers.getAnswersBuilder(0).setOrdinal(0);
+    open =
+        new Sealed(
+            items.getBatchId(),
+            turn,
+            List.of(RegionCommandExamples.PICKUP),
+            Optional.empty(),
+            Optional.of(items.build()));
+    org.mockito.Mockito.doReturn(
+            RegionItemsServiceSettleRegionResponse.newBuilder().setSettled(answers).build())
+        .when(calls)
+        .settleItems(any(), any());
+    var successor = start(REGION);
+    assertThat(successor.phase).isEqualTo(Phase.DUE);
+    successor.installEntity();
+    var requests =
+        org.mockito.ArgumentCaptor.forClass(
+            net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest.class);
+    verify(calls, times(2)).settleItems(requests.capture(), any());
+    assertThat(requests.getAllValues().getFirst().getOpenBatch()).isEqualTo(items.build());
+    assertThat(requests.getAllValues().getLast()).isEqualTo(requests.getAllValues().getFirst());
+    verify(recovery).entityReady(installed);
   }
 
   @Test

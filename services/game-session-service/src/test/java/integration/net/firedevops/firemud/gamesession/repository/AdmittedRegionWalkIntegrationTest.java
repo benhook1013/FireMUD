@@ -89,7 +89,7 @@ class AdmittedRegionWalkIntegrationTest
       var projection = DSL.using(world, SQLDialect.POSTGRES);
       try (var services =
               new RegionalSpeedServices(
-                  directory, world, projection, List.of(identity.gameInstanceId()));
+                  directory, world, world, List.of(identity.gameInstanceId()));
           var workers = Executors.newScheduledThreadPool(4, Thread.ofVirtual().factory())) {
         repairAccountMember();
         bridge();

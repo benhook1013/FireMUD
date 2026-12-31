@@ -119,7 +119,7 @@ final class ItemPlanner {
   }
 
   private static String refusal(Kind kind, ItemFact item, List<ItemFact> facts, int amount) {
-    if (kind == Kind.KIND_REMOVE) return "";
+    if (kind == Kind.KIND_REMOVE) return amount == 1 ? "" : "NOT_ENOUGH";
     if (item.getUnusable()) return "OUT_OF_USE";
     var type = item.getKind();
     if (!type.getCanCarry()) return "NOT_PORTABLE";

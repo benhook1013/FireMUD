@@ -70,6 +70,8 @@ class TenantIdentityGrpcAuthWiringTest {
           FRESH_CREATION_METHOD,
           POLICY_RESOLVE_METHOD,
           POLICY_LIST_METHOD,
+          "game_design.v1.PublishedRealmEntryPolicyService/ReadPublishedHelpTopics",
+          "game_design.v1.PublishedRealmEntryPolicyService/ReadPublishedThings",
           RESOLVE_LAUNCH_DESCRIPTOR_METHOD,
           GET_LAUNCH_DESCRIPTOR_METHOD,
           GET_COMPLETE_LAUNCH_BINDING_METHOD,
