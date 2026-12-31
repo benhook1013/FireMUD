@@ -9,6 +9,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayLoginAccountClient;
@@ -101,7 +102,8 @@ public final class InitialGameplayLoginCleanupOwner {
     Optional<InitialGameplayLoginDisposalResult> retainedReceipt = Optional.empty();
     boolean recorded = false;
     try {
-      var abandoned = transaction.execute(status -> journal.abandon(coordinates));
+      var writer = sweep == null ? journal : sweep.writer;
+      var abandoned = transaction.execute(status -> writer.abandon(coordinates));
       requireSnapshot(coordinates, abandoned);
       var readback = committed(coordinates);
       retainedReceipt = readback.retainedReceipt();
@@ -142,16 +144,18 @@ public final class InitialGameplayLoginCleanupOwner {
         var budget = Context.current().withDeadlineAfter(5, TimeUnit.SECONDS, timer)) {
       var previous = budget.attach();
       try {
-        return drain(budget.getDeadline());
+        return drain(budget.getDeadline(), timer);
       } finally {
         budget.detach(previous);
       }
     }
   }
 
-  int drain(Deadline deadline) {
+  int drain(Deadline deadline, ScheduledExecutorService timer) {
     requireNoTransaction();
-    var sweep = new SweepRun(deadline);
+    var durableWriter =
+        journal.withDurableLockBudget(() -> deadline.timeRemaining(TimeUnit.MILLISECONDS));
+    var sweep = new SweepRun(deadline, durableWriter, false);
     // Rotate failed local writes without copying the entire backlog or starving the durable queue.
     List<InitialGameplayLoginAttemptCoordinates> local;
     synchronized (unrecorded) {
@@ -162,17 +166,38 @@ public final class InitialGameplayLoginCleanupOwner {
       }
     }
     int remaining = 0;
-    for (var coordinates : local) {
-      if (sweep.stopped()) return remaining;
-      if (neverReserved(coordinates)) {
-        unrecorded.remove(coordinates);
-        continue;
+    var attempted = new LinkedHashSet<InitialGameplayLoginAttemptCoordinates>();
+    if (!local.isEmpty() && !sweep.stopped()) {
+      // Local-only retries have no durable queue lease. Reserve most of the
+      // sweep for the durable queue rather than spending it on one local RPC
+      // or the ordinary five-second journal row lock wait.
+      long left = deadline.timeRemaining(TimeUnit.NANOSECONDS);
+      long slice = Math.min(TimeUnit.SECONDS.toNanos(1), Math.max(0, left / 4));
+      var localDeadline = deadline.offset(slice - left, TimeUnit.NANOSECONDS);
+      try (var localBudget = Context.current().withDeadline(localDeadline, timer)) {
+        var localWriter =
+            journal.withLocalLockBudget(() -> localDeadline.timeRemaining(TimeUnit.MILLISECONDS));
+        var localSweep = new SweepRun(localBudget.getDeadline(), localWriter, true);
+        var previous = localBudget.attach();
+        try {
+          for (var coordinates : local) {
+            if (localSweep.stopped()) break;
+            if (neverReserved(coordinates)) {
+              unrecorded.remove(coordinates);
+              continue;
+            }
+            if (localSweep.stopped()) break;
+            attempted.add(coordinates);
+            if (!terminal(abandonAndRetire(coordinates, localSweep))) remaining++;
+          }
+          sweep.accountUnavailable = localSweep.accountUnavailable;
+        } finally {
+          localBudget.detach(previous);
+        }
       }
-      if (sweep.stopped()) return remaining;
-      if (!terminal(abandonAndRetire(coordinates, sweep))) remaining++;
     }
 
-    int limit = PAGE - local.size();
+    int limit = PAGE - attempted.size();
     while (!sweep.stopped()) {
       var page = journal.claimDueAbandonments(limit);
       for (int i = 0; i < page.size(); i++) {
@@ -182,7 +207,7 @@ public final class InitialGameplayLoginCleanupOwner {
           return remaining;
         }
         var coordinates = page.get(i).coordinates();
-        if (!local.contains(coordinates) && !terminal(abandonAndRetire(coordinates, sweep))) {
+        if (!attempted.contains(coordinates) && !terminal(abandonAndRetire(coordinates, sweep))) {
           remaining++;
         }
       }
@@ -194,10 +219,17 @@ public final class InitialGameplayLoginCleanupOwner {
 
   private static final class SweepRun {
     private final Deadline deadline;
+    private final InitialGameplayLoginCoordinationJournalRepository writer;
+    private final boolean localSlice;
     private boolean accountUnavailable;
 
-    SweepRun(Deadline deadline) {
+    SweepRun(
+        Deadline deadline,
+        InitialGameplayLoginCoordinationJournalRepository writer,
+        boolean localSlice) {
       this.deadline = deadline;
+      this.writer = writer;
+      this.localSlice = localSlice;
     }
 
     boolean stopped() {
@@ -232,7 +264,9 @@ public final class InitialGameplayLoginCleanupOwner {
     if (acknowledged == null || !coordinates.equals(acknowledged.coordinates())) {
       throw new JournalConflictException();
     }
-    var frozen = transaction.execute(status -> journal.freezeRetirementRequest(coordinates));
+    if (sweep != null && sweep.localSlice && sweep.stopped()) return held(coordinates, previous);
+    var writer = sweep == null ? journal : sweep.writer;
+    var frozen = transaction.execute(status -> writer.freezeRetirementRequest(coordinates));
     requireSnapshot(coordinates, frozen);
     var readback = committed(coordinates);
     var request = readback.frozenRetirementRequest().orElseThrow(JournalUnavailableException::new);
@@ -247,13 +281,16 @@ public final class InitialGameplayLoginCleanupOwner {
     try {
       receipt = account.retireInitialGameplayLogin(request);
     } catch (RuntimeException unavailable) {
-      // A missing Redis context holds only that original. An unanswered RPC stops this run.
-      if (sweep != null) sweep.accountUnavailable = true;
+      // A genuine unanswered RPC stops the run, but exhaustion of the
+      // deliberately smaller local slice does not prove Account unavailable
+      // for unrelated durable work. A missing Redis context holds one original.
+      if (sweep != null && (!sweep.localSlice || !sweep.deadline.isExpired())) {
+        sweep.accountUnavailable = true;
+      }
       throw unavailable;
     }
     requireReceipt(coordinates, readback.retainedReceipt(), receipt);
-    var written =
-        transaction.execute(status -> journal.recordDisposalReceipt(coordinates, receipt));
+    var written = transaction.execute(status -> writer.recordDisposalReceipt(coordinates, receipt));
     requireSnapshot(coordinates, written);
     var retained = committed(coordinates);
     if (!retained.retainedReceipt().filter(receipt::equals).isPresent()) {

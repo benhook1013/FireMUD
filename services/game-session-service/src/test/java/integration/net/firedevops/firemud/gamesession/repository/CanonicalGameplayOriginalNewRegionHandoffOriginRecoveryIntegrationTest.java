@@ -218,6 +218,95 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
   }
 
   @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void aGrantThatExpiresJustBeforeCommitCannotInstallItsOwner(boolean resumed) throws Exception {
+    repairAccountMember();
+    bridge();
+    var original = regionBinding.installation();
+    byte[] leaseKey = ascii(original.grant.key());
+    var failFenceReceipt = new java.util.concurrent.atomic.AtomicBoolean(resumed);
+    var expiredBeforeCommit = new java.util.concurrent.atomic.AtomicBoolean();
+    var observer =
+        new org.jooq.impl.DefaultExecuteListener() {
+          @Override
+          public void executeStart(org.jooq.ExecuteContext context) {
+            String statement = context.sql();
+            if (statement != null
+                && statement.contains("UPDATE game_session_region_owner_transfer_item")
+                && statement.contains("SET fence_readback=?")
+                && failFenceReceipt.compareAndSet(true, false)) {
+              throw new IllegalStateException("Controlled failure after successor fence CAS");
+            }
+          }
+
+          @Override
+          public void executeEnd(org.jooq.ExecuteContext context) {
+            String statement = context.sql();
+            // The installation's last write has succeeded. Only its commit check is left.
+            if (statement != null
+                && statement.contains("UPDATE game_session_region_owner_transfer")
+                && statement.contains("SET state='COMPLETED'")) {
+              expiredBeforeCommit.set(Boolean.TRUE.equals(admin.pexpire(leaseKey, 0)));
+            }
+          }
+        };
+    var observedSql =
+        org.jooq.impl.DSL.using(fixture.dsl().configuration().deriveAppending(observer));
+    var repository = new CanonicalGameplayRegionOwnerTransferRepository(observedSql, CLOCK, tags);
+    var transfer =
+        new CanonicalGameplayRegionOwnerTransferCoordinator(
+            observedSql,
+            CLOCK,
+            repository,
+            capacityOwner(),
+            new CanonicalGameplayControlledRegionTransferObservationFixture()
+                .receiver(repository, tags));
+    var successor =
+        CanonicalGameplayRegionLeaseOwnerFactory.compose(
+            fixture.dsl(),
+            ownerClient,
+            ownerUri,
+            catalog,
+            scope -> original.incarnation,
+            sources.resolver,
+            new net.firedevops.firemud.common.runtime.RuntimeIdentity(
+                "game-session-service",
+                "expires-before-commit",
+                "localhost",
+                CLOCK.instant(),
+                "test",
+                "test",
+                "controlled-test-image"),
+            Duration.ofSeconds(30),
+            CLOCK);
+    admin.pexpire(leaseKey, 0);
+    org.assertj.core.api.ThrowableAssert.ThrowingCallable install =
+        () ->
+            successor.installForTransition(
+                null, original.transitionId, original.worldRequest, transfer, deadline());
+    if (resumed) {
+      var frozen =
+          org.junit.jupiter.api.Assertions.assertThrows(
+              CanonicalGameplayRegionLeaseOwner.FrozenTransferUnconfirmed.class, install::call);
+      install = () -> successor.resumeFrozenTransfer(frozen, deadline());
+    }
+
+    assertThatThrownBy(install)
+        .isInstanceOf(CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class);
+
+    assertThat(expiredBeforeCommit).isTrue();
+    assertThat(
+            new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl()).find(original.source))
+        .contains(original.status);
+    assertThat(
+            fixture
+                .dsl()
+                .fetchSingle("SELECT state FROM game_session_region_owner_transfer")
+                .get(0, String.class))
+        .isEqualTo("FROZEN");
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.EnumSource(HandoffAbortPhase.class)
   void sameGrantResumesFrozenAndCompletedHandoffOfDefinitivelyAbortedOriginal(
       HandoffAbortPhase abortPhase) throws Exception {

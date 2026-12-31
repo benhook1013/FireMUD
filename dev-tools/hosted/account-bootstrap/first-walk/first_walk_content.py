@@ -5,7 +5,10 @@ itself and answers with the broken rule and the entry's key.
 """
 
 import json
+import os
 import subprocess
+import tempfile
+import unicodedata
 from collections import namedtuple
 from pathlib import Path
 
@@ -21,6 +24,26 @@ _PARTS = ("start", "zones", "rooms", "topics")
 Route = namedtuple("Route", "start direction far back")
 _BACK = {"north": "south", "east": "west", "up": "down"}
 _BACK.update({there: here for here, there in tuple(_BACK.items())})
+
+
+_PLAIN = {
+    **dict.fromkeys("\u2018\u2019\u201a", "'"), **dict.fromkeys("\u201c\u201d\u201e", '"'),
+    **dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "-"), "\u2022": "*",
+    "\u0110": "D", "\u0111": "d", "\u0131": "i", "\u0141": "L", "\u0142": "l", "\u0152": "OE", "\u0153": "oe"}
+
+
+def telnet_text(text):
+    """How Telnet shows authored text: TCP Proxy's TelnetTextEncoder. The browser shows it unchanged."""
+    def shown(character):
+        if character < "\xff":
+            return character
+        if character in _PLAIN:
+            return _PLAIN[character]
+        letters = "".join(part for part in unicodedata.normalize("NFKD", character)
+                          if unicodedata.category(part) not in ("Mn", "Mc", "Me", "Cf"))
+        return letters if all(part < "\xff" for part in letters) else "?"
+
+    return "".join(map(shown, unicodedata.normalize("NFC", text)))
 
 
 def _file(path):
@@ -48,12 +71,16 @@ def retain(folder, path):
         route(raw)
     except (AttributeError, KeyError, TypeError):
         raise RuntimeError(f"{path} is not a built world content file: a room or its exits can't be read") from None
-    copy.unlink(missing_ok=True)
-    write_private(copy, raw)
-    return {"sha256": digest(raw), "commit": _commit(path), "file": str(path)}
+    # Keep the previous content available until the private replacement is complete.
+    # The existing writer still exclusively creates and flushes the staged file.
+    with tempfile.TemporaryDirectory(prefix=".world-content-", dir=folder) as staged:
+        replacement = Path(staged) / _COPY
+        write_private(replacement, raw)
+        os.replace(replacement, copy)
+    return {"sha256": digest(raw), "commit": _commit(path, raw), "file": str(path)}
 
 
-def _commit(path):
+def _commit(path, raw):
     """The commit that holds exactly these bytes, or None."""
     def git(*command):
         return subprocess.run(["git", "-C", str(path.parent), *command], capture_output=True, check=False)
@@ -63,7 +90,13 @@ def _commit(path):
         return None
     if git("status", "--porcelain", "--", path.name).stdout.strip():
         return None
-    return head.stdout.decode("ascii").strip()
+    revision = head.stdout.decode("ascii").strip()
+    # A clean Git status can still hide line-ending normalization. Compare
+    # the exact bytes captured by retain against the pinned commit's blob.
+    committed = git("cat-file", "blob", f"{revision}:./{path.name}")
+    if committed.returncode or committed.stdout != raw:
+        return None
+    return revision
 
 
 def require_retained(path, retained):
@@ -79,7 +112,7 @@ def read(folder, retained):
 
 
 def route(raw):
-    """MOVE stays in one region and LOOK distinguishes the two rooms by name."""
+    """MOVE stays in one region. LOOK distinguishes the two rooms by name, also as Telnet shows it."""
     content = json.loads(raw)
     rooms = content["rooms"]
     start = rooms[content["start"]]
@@ -87,10 +120,10 @@ def route(raw):
     origin = regions.get(start["zone"], "region")
     for direction, target in sorted(start["exits"].items()):
         far = rooms[target]
-        if (far["name"] != start["name"] and regions.get(far["zone"], "region") == origin
+        if (telnet_text(far["name"]) != telnet_text(start["name"]) and regions.get(far["zone"], "region") == origin
                 and far["exits"].get(_BACK[direction]) == content["start"]):
             return Route(start["name"], direction.upper(), far["name"], _BACK[direction].upper())
-    raise RuntimeError("The walking proof needs a return trip to a room with another name in the same region")
+    raise RuntimeError("The walking proof needs a return trip to a room with another name, also as Telnet shows it, in the same region")
 
 
 def topics(raw):

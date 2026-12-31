@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.repository;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
@@ -9,12 +10,15 @@ import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.gamesession.repository.AdmittedTeardownSweep.Duty;
+import org.jooq.Configuration;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
 import org.jooq.Record;
 import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.jspecify.annotations.Nullable;
+import org.postgresql.jdbc.PgStatement;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** Durable progress of ending one admitted original NEW binding. */
@@ -29,10 +33,40 @@ final class CanonicalGameplayAdmittedTeardownRepository {
           "game_session_canonical_binding_region_bridge_obligation");
   private static final String EFFECTS_UNSETTLED = "55006";
 
+  private static final long STATEMENT_LIMIT_MILLIS = 2_000L;
+
   private final DSLContext dsl;
 
   CanonicalGameplayAdmittedTeardownRepository(DSLContext dsl) {
     this.dsl = Objects.requireNonNull(dsl);
+  }
+
+  /**
+   * Limit just the direct reads and claims. jOOQ normally applies its whole-second setting before
+   * executeStart, which can overwrite a shorter driver timeout. Combine them on the actual
+   * statement instead, without changing the caller's settings or the pooled connection.
+   */
+  private static DSLContext boundedStatements(Configuration source) {
+    Integer seconds = source.settings().getQueryTimeout();
+    long limit =
+        seconds == null || seconds == 0
+            ? STATEMENT_LIMIT_MILLIS
+            : Math.min(STATEMENT_LIMIT_MILLIS, seconds * 1_000L);
+    return source
+        .deriveSettings(settings -> settings.withQueryTimeout(0))
+        .deriveAppending(
+            ExecuteListener.onExecuteStart(context -> {
+              try {
+                var statement =
+                    Objects.requireNonNull(context.statement()).unwrap(PgStatement.class);
+                long existing = statement.getQueryTimeoutMs();
+                if (existing == 0 || existing > limit) statement.setQueryTimeoutMs(limit);
+              } catch (SQLException failure) {
+                throw new DataAccessException(
+                    "Cannot bound the admission teardown statement", failure);
+              }
+            }))
+        .dsl();
   }
 
   enum State {
@@ -69,8 +103,9 @@ final class CanonicalGameplayAdmittedTeardownRepository {
   /** Returns null when the transition holds no admitted original NEW with its exact FINAL. */
   @Nullable Work read(UUID transitionId) {
     noAmbientTransaction();
+    var reader = boundedStatements(dsl.configuration());
     Record row =
-        dsl.fetchOne(
+        reader.fetchOne(
             """
             SELECT t.original_new_candidate_bytes, t.original_new_candidate_digest,
                    t.original_new_final_session_sha256, e.canonical_execution, e.execution_digest,
@@ -126,8 +161,9 @@ final class CanonicalGameplayAdmittedTeardownRepository {
    */
   @Nullable UnresolvedFinal readUnresolvedFinal(UUID transitionId) {
     noAmbientTransaction();
+    var reader = boundedStatements(dsl.configuration());
     Record row =
-        dsl.fetchOne(
+        reader.fetchOne(
             """
             SELECT t.original_new_candidate_bytes, e.canonical_execution, e.execution_digest,
                    e.status, e.ambiguous
@@ -251,7 +287,7 @@ final class CanonicalGameplayAdmittedTeardownRepository {
     args.add(seconds);
     return dsl.connectionResult(connection -> {
       if (!connection.getAutoCommit()) throw conflict();
-      return DSL.using(connection, SQLDialect.POSTGRES)
+      return boundedStatements(dsl.configuration().derive(connection).derive(SQLDialect.POSTGRES))
           .fetchOptional(sql, args.toArray())
           .map(row -> row.get("transition_id", UUID.class))
           .orElse(null);
@@ -357,9 +393,10 @@ final class CanonicalGameplayAdmittedTeardownRepository {
   FinalizedCapacityTerminalReceipt retainedReceipt(Work work) {
     noAmbientTransaction();
     var receipt = work.receipt();
+    var reader = boundedStatements(dsl.configuration());
     byte[] retained =
         (byte[])
-            dsl.fetchValue(
+            reader.fetchValue(
                 "SELECT canonical_receipt FROM game_session_original_new_admitted_teardown"
                     + " WHERE logout_id = ?",
                 work.logoutId());

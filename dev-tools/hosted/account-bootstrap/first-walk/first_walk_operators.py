@@ -231,13 +231,13 @@ class Operators:
         """Account binds each part it authorizes to the sign-in, so only a repeat of the same one continues a
         publication that stopped halfway. That is possible for about a minute. A later sign-in can still finish the last part.
         """
+        sign_in = self.journal.sign_in("draft-publish", self._clock(), _SAME_SIGN_IN_SECONDS)
         while True:
-            sign_in = self.journal.sign_in("draft-publish", self._clock(), _SAME_SIGN_IN_SECONDS)
             try:
                 return self._publish_once(receipt, sign_in)
             except OutcomeUnknown:
                 self._sleep(5)
-                if self.journal.sign_in("draft-publish", self._clock(), _SAME_SIGN_IN_SECONDS) != sign_in:
+                if self.journal.current_sign_in("draft-publish", self._clock(), _SAME_SIGN_IN_SECONDS) != sign_in:
                     raise
 
     def _publish_once(self, receipt, sign_in):

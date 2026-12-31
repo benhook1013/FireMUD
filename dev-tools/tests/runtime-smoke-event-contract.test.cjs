@@ -27,6 +27,14 @@ const event = (action, base, label, sameRepo = true, retarget = null) => ({
       head: { sha: 'head', repo: { full_name: sameRepo ? repo : 'example/fork' } } } },
 });
 
+test('every runtime image path list covers the helper sourced by the local image build', () => {
+  const helper = 'dev-tools/validation/source-images.sh';
+  assert.ok(read('dev-tools/build-local-smoke-images.sh').includes(helper));
+  const lists = [...workflow.matchAll(/const (?:fullRelevantFiles|runtimeFiles) = new Set\(\[([\s\S]*?)\]\);/g)];
+  assert.equal(lists.length, 3);
+  for (const [, files] of lists) assert.ok(files.includes(JSON.stringify(helper)));
+});
+
 test('only stacked priority and develop run-smoke labels open runtime build mode', () => {
   for (const [input, builds, requiredName] of [
     [event('labeled', 'stack', 'preview:priority'), true, false],

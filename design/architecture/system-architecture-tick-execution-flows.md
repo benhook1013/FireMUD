@@ -8,12 +8,16 @@ For the canonical, detailed design, see `design/architecture/system-architecture
 
 ## Implementation Notes
 
+The proposed [regional command contract](./system-architecture-ticks.md#proposed-regional-command-contract) uses PostgreSQL selection, seal and finish; its detailed rules remain pending [ADR 0191](./decisions/adr-0191-regional-command-execution.md) and do not establish current activation. The Redis queue ingress, volatile acceptance and loss-reconciliation rules, staging and cleanup phases on this page concern only the Redis staging executor. For regional ingress, the pending [saving a group contract](./system-architecture-ticks.md#saving-a-group) owns the durable PostgreSQL command queue; these Redis-specific rules do not establish a second queue or an activation requirement.
+
 This document describes the target execution model. The current live runtime is narrower:
 
 - the durable owner/status surface is currently `{tenantId, gameInstanceId}`-scoped rather than true region-scoped;
 - `GetGameplayCommandStatus` is the canonical command-status API, but its live fields and state vocabulary are narrower than the accepted lifecycle described below;
 - the live batch/effect substrate exists with the current gameplay-command selected-work manifest on `tick_batch`, but timer/retry/remote-follow-up source-claim manifests, the target-state empty-cadence watermark path, cross-region result-return plumbing, and some richer command-status fields are still target-state follow-through. The current-live `ScheduleRequest`, `RemoteCommandCoordinator`, `RemoteFollowup`, and `RemoteFollowupResult` models/migrations omit `targetPlayableStateNamespaceId`, so the complete target-scope and request-digest equality contract below is not live or proven. The current-live runtime has no dedicated target-state empty-cadence status transition or `StreamTickHeartbeats` path.
 - `createBatchForTick` calls `requireDurableCommandIdentifiers` before selection, and `commandSelections` repeats that guard before `effectKey` is called. The retained command-text-plus-slot `effectKey` branch is therefore an unreachable helper/legacy path, not a live gameplay-staging fallback. For work-bearing commands from non-empty plans, the target path is fail-closed: Game Session assigns the stable root `EffectId` before acknowledgement and rejects before acknowledgement when assignment fails. The work-bearing tick path also rejects any missing or blank root `EffectId` before staging, ledger, or domain writes; a no-ID bypass is permitted only for an explicitly non-tick/control-plane path. Status-only no-effect `SUCCESS` follows the Enqueue rule below and is outside root allocation and tick recovery. Separately, [ADR 0016](./decisions/adr-0016-canonical-gameplay-command-status-lifecycle.md) and the [transactions command/effect boundary](./system-architecture-transactions.md) permit command-scope `LOST_BEFORE_STAGING`/`NOT_APPLIED` only when an unbound `ACCEPTED_VOLATILE` command (ingress status `RECEIVED` or `ENQUEUED`, with no surviving `tickBatchId`) is proven lost before durable staging. This loss is not an EffectId-assignment failure: assignment failure is rejected before acknowledgement, and any root `EffectId` assigned before acknowledgement remains the same stable identity. Batch-bound or inconclusive work remains non-terminal/reconciliation-required and cannot become evidence-free `ABANDONED`. The current helper branch does not imply that the target root-identity contract is live.
+
+The separate [proposed regional command contract](./system-architecture-ticks.md#proposed-regional-command-contract) distinguishes acknowledgement of the stored command from later allocation of a work-bearing root `EffectId` at seal. That regional-only distinction remains pending explicit human review under [ADR 0191](./decisions/adr-0191-regional-command-execution.md), not an accepted exception to the allocation-before-acknowledgement rule above. It grants no activation authority.
 
 Naming convention: API, workflow, and EffectId prose uses `regionEpoch`. Snake-case forms such as `region_epoch`, `target_region_epoch`, and `due_tick_id` are reserved for explicitly identified SQL/storage fields, Redis payloads/keys, or schema examples.
 
@@ -43,7 +47,7 @@ Within a region’s tick, root actor commands and their effects proceed through 
 
 1. **Enqueue**
    - Game Session accepts commands from Telnet and WebSocket clients, AI, or automation.
-   - Work-bearing commands are enqueued into per-entity (or occasionally per-region) queues such as `tick:{tenantRegionTag}:queue:<entityId>`.
+   - For the Redis staging executor, work-bearing commands are enqueued into per-entity (or occasionally per-region) Redis queues such as `tick:{tenantRegionTag}:queue:<entityId>`.
    - If admission resolves to no gameplay effects, the same durable command-status transaction records the canonical terminal outcome (`ingressStatus=TERMINAL`, `executionOutcome=APPLIED`, and `gameplayResult=SUCCESS` under [ADR 0053](./decisions/adr-0053-command-atomicity-by-invariant-class.md) and [ADR 0016](./decisions/adr-0016-canonical-gameplay-command-status-lifecycle.md)). This status-only write allocates no root `EffectId`, creates no effect ledger row or `tick_batch`, advances no tick-domain state, and does not enqueue the command; an accepted no-effect command therefore cannot remain `ENQUEUED`, and retries return its stored terminal outcome. Command-plan ordinal and ID-generation/allocation mechanics are defined by accepted [ADR 0183](./decisions/adr-0183-deterministic-effect-id-allocation-and-replay-binding.md); implementation and proof remain incomplete.
 2. **Target Resolution (read-only)**
    - During the tick, the executor resolves targets from the pinned snapshot for that `<tenantId, gameInstanceId, regionId>`:
@@ -78,7 +82,7 @@ Every phase must use its phase-specific durable identity so replays after failur
 
 ### Command Ingress Acknowledgement Contract (Required)
 
-Because enqueueing uses reset-tolerant Redis coordination queues, command acceptance must distinguish between **ingress receipt** and **durable gameplay outcome**:
+Because the Redis staging executor uses reset-tolerant Redis coordination queues, command acceptance must distinguish between **ingress receipt** and **durable gameplay outcome**:
 
 - Every accepted command has a stable `commandId` before the first backend retry boundary and returns it to the caller. A capable client may generate it; for line-oriented or Telnet sessions, the first trusted Game Session/session-front-end ingress assigns and retains it before forwarding or retrying. Human players do not type or manage this identity.
 - For any path that must assign a stable root `EffectId` at admission, the normal target contract assigns it before acknowledgement; assignment failure before acknowledgement is rejected. The `ACCEPTED_VOLATILE` rule that follows is exceptional recovery for an acknowledgement that was already issued and never authorizes late `EffectId` assignment: such a command may use `LOST_BEFORE_STAGING` only while it remains `RECEIVED`/`ENQUEUED` with no surviving `tickBatchId`; batch-bound or inconclusive work remains non-terminal/reconciliation-required.
@@ -93,7 +97,7 @@ Because enqueueing uses reset-tolerant Redis coordination queues, command accept
 
 #### Command Outcome Convergence (Required)
 
-Ingress deduplication is not sufficient on its own: every accepted command must also converge to a terminal command outcome, even when the underlying Redis queue entry is lost before staging.
+For the Redis staging executor, ingress deduplication is not sufficient on its own: every accepted command must also converge to a terminal command outcome, even when the underlying Redis queue entry is lost before staging. The proposed regional executor instead retains saved work under the pending regional contract; loss of an optional Redis wake-up hint is not loss of a command.
 
 - Minimum command lifecycle:
   - `RECEIVED` – durable dedupe record exists.
@@ -277,7 +281,9 @@ If a new work source cannot declare a lane, phase, cost class, and stable persis
 
 ### Commit Point and Replay Semantics (Conceptual)
 
-The canonical commit model uses the same two boundaries defined in `system-architecture-ticks.md`:
+The proposed [regional scheduler](./system-architecture-ticks.md#in-flight-clearance-boundary-scheduler-behavior), pending ADR 0191, advances after durable finish or a fenced idle commit. It never waits for Redis cleanup. A replacement owner must settle an open batch first.
+
+The durable commit boundary is shared by the existing staging executor and proposed regional path; `coordination_cleared` and the Redis-specific phases and crash windows below apply only to the Redis staging executor.
 
 - `durable_committed` – the target-state `RegionStatus.lastCommittedTickId` commit-authority boundary exposed by `GetRegionTickStatus`; a truly empty cadence boundary reaches it through the fenced one-tick status transition described above, while a non-empty boundary reaches it after its batch ledger is terminal. In the current-live deployment, the equivalent authority is the committed tick state on the `RuntimeOwnershipStatus` row read through `GetRuntimeOwnershipStatus`, while `ObserveRuntimeTickProgress` is a progress observation rather than a separate commit authority.
 - `coordination_cleared` – the “no longer in flight” Redis cleanup boundary.
@@ -400,7 +406,7 @@ From the perspective of the `(regionEpoch, tickId)` timeline:
     - Recovery pauses the region, marks the batch inconsistent, and requires reconcile tooling before ticks resume. Silent “best effort” continuation is not allowed.
 - If a crash occurs after `durable_committed` but before `coordination_cleared`, recovery must finish cleanup before the next tick stages new work; this window does not regress the durable commit watermark.
 
-The **TickScheduler** in Game Session enforces a **single in-flight tick per runtime region** invariant and derives tick positions from durable state:
+For the Redis staging executor, **TickScheduler** in Game Session enforces a **single in-flight tick per runtime region** invariant and derives tick positions from durable state:
 
 - A region is considered busy while prior durable or coordination state has not reached `coordination_cleared`: this includes an existing non-terminal `tick_batch`, any `SCHEDULED` ledger rows, or `tick:{tenantRegionTag}:pending` for an in-flight `tickId`. Missing Redis `pending` does not make unfinished durable work idle.
 - The scheduler does not start a new tick for that `<tenantId, gameInstanceId, regionId>` until the previous tick is `coordination_cleared` as part of normal cleanup or explicitly handled during crash recovery. Every admitted work item must exact-match that active instance's bound `playableStateNamespaceId`; namespace is sealed execution evidence, not a second tick timeline or scheduler partition.

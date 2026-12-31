@@ -1,6 +1,8 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -12,8 +14,10 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -23,13 +27,26 @@ import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
 import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse.Kind;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.LineageCheck;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
+import net.firedevops.firemud.common.config.FiremudCommandHistoryProperties;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
+import net.firedevops.firemud.gamesession.config.AsyncConfig;
+import net.firedevops.firemud.gamesession.config.EffectiveCommandHistorySettingsResolver;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions.EndReason;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions.Ended;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions.Served;
+import net.firedevops.firemud.gamesession.service.PlayerCommandHistoryRetentionSweepJob;
+import net.firedevops.firemud.gamesession.service.PlayerCommandHistoryStorageService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.scheduling.TaskScheduler;
+import org.springframework.scheduling.annotation.EnableScheduling;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 final class AdmittedSessionsTest {
   private static final Instant NOW = Instant.parse("2026-12-26T00:00:00Z");
@@ -169,6 +186,46 @@ final class AdmittedSessionsTest {
   }
 
   @Test
+  void establishedStreamCompletionGroupsChecksWithoutRestartingOnFailedReconnects() {
+    var players = new ArrayList<Player>();
+    for (int i = 0; i < 20; i++) players.add(new Player());
+    sessions.recheck();
+    asked.clear();
+    var original = until(players.getFirst());
+    assertThat(sessions.recheckAfterStreamStop(false)).isTrue();
+    sessions.recheck();
+    assertThat(asked).isEmpty();
+    assertThat(sessions.recheckAfterStreamStop(true)).isTrue();
+    assertThat(until(players.getFirst())).isEqualTo(original);
+    pass(Duration.ofSeconds(1));
+    sessions.recheck();
+    assertThat(asked).hasSize(1);
+    assertThat(asked.getFirst()).hasSize(2);
+    for (int group = 1; group < 10; group++) {
+      assertThat(sessions.recheckAfterStreamStop(false)).isTrue();
+      pass(Duration.ofMillis(250));
+      sessions.recheck();
+    }
+    assertThat(asked).hasSize(10).allSatisfy(batch -> assertThat(batch).hasSize(2));
+    assertThat(asked.stream().flatMap(List::stream)).hasSize(20).doesNotHaveDuplicates();
+  }
+
+  @Test
+  void observedConfirmationExpiryRemainsTerminalThroughOrdinarySweep() throws Exception {
+    var player = new Player();
+    sessions.recheck();
+    pass(AdmittedSessions.UNCONFIRMED_LIMIT);
+    assertThat(sessions.current(player.session)).isEqualTo(new Ended(EndReason.UNCONFIRMED));
+    assertThat(sessions.current(player.session)).isEqualTo(new Ended(EndReason.UNCONFIRMED));
+    sessions.recheck();
+    assertThat(player.ended.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(player.reason).isEqualTo(EndReason.UNCONFIRMED);
+    sessions.recheck();
+    assertThat(sessions.current(player.session)).isEqualTo(new Ended(EndReason.NOT_SERVED));
+    assertThat(player.calls).hasValue(1);
+  }
+
+  @Test
   void anUnansweredNoticePreservesTheOriginalLimit() {
     var player = new Player();
     sessions.recheck();
@@ -262,10 +319,44 @@ final class AdmittedSessionsTest {
     other.assertServed();
     assertThat(banned.ended.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(banned.reason).isEqualTo(EndReason.ENDED_BY_ACCOUNT);
+    assertThat(banned.served.endingByCallback()).isTrue();
+    assertThat(other.served.endingByCallback()).isFalse();
     banned.served.close();
     sessions.recheck();
     assertThat(banned.calls).hasValue(1);
     assertThat(other.ended.getCount()).isOne();
+  }
+
+  @Test
+  void theCheckIntervalLeavesTimeToCloseTheConnection() {
+    AdmittedSessions.requireRecheckInterval("5000");
+    AdmittedSessions.requireRecheckInterval("1s");
+    for (String interval : List.of("0", "-1", "5001", "PT5.001S", "30s")) {
+      assertThatIllegalArgumentException()
+          .isThrownBy(() -> AdmittedSessions.requireRecheckInterval(interval))
+          .withMessageContaining("recheck-ms");
+    }
+  }
+
+  @Test
+  void omittedAnswersDoNotRenewTheLastConfirmation() throws Exception {
+    var player = new Player();
+    pass(AdmittedSessions.RECHECK_AFTER);
+    sessions.recheck();
+    assertThat(until(player)).isEqualTo(NOW.plus(AdmittedSessions.UNCONFIRMED_LIMIT));
+
+    answer = lineages -> new LineageCheck(Set.of(), Set.of());
+    pass(AdmittedSessions.RECHECK_AFTER);
+    sessions.recheck();
+    pass(Duration.ofSeconds(24));
+    sessions.recheck();
+    assertThat(asked).hasSize(3);
+    assertThat(until(player)).isEqualTo(NOW.plusSeconds(1));
+    pass(Duration.ofSeconds(1));
+    sessions.recheck();
+    assertThat(asked).hasSize(3);
+    assertThat(player.ended.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(player.reason).isEqualTo(EndReason.UNCONFIRMED);
   }
 
   @Test
@@ -376,6 +467,43 @@ final class AdmittedSessionsTest {
   }
 
   @Test
+  void waitingRetryGetsATurnBetweenSeparateFreshBatches() {
+    checkRetryTurn(false);
+  }
+
+  @Test
+  void failedRetryDoesNotSuspendRemainingFreshBatches() {
+    checkRetryTurn(true);
+  }
+
+  private void checkRetryTurn(boolean failRetry) {
+    var retry = new Player();
+    answer =
+        lineages -> {
+          throw new IllegalStateException("Controlled first check failure");
+        };
+    sessions.recheck();
+    assertThat(asked).containsExactly(List.of(retry.lineage));
+    asked.clear();
+
+    var fresh = new ArrayList<Player>();
+    for (int i = 0; i < 1_001; i++) fresh.add(new Player());
+    answer =
+        lineages -> {
+          if (failRetry && lineages.contains(retry.lineage)) {
+            throw new IllegalStateException("Controlled retry failure");
+          }
+          return new LineageCheck(new HashSet<>(lineages), Set.of());
+        };
+    sessions.recheck();
+
+    assertThat(asked).extracting(List::size).containsExactly(500, 500, 1, 1);
+    assertThat(asked.get(2)).containsExactly(retry.lineage);
+    assertThat(asked.stream().filter(batch -> !batch.contains(retry.lineage)).flatMap(List::stream))
+        .containsExactlyInAnyOrderElementsOf(fresh.stream().map(player -> player.lineage).toList());
+  }
+
+  @Test
   void repeatedFailureOfOnePeriodicBatchLeavesOtherChecksAndNoticesProgressing() {
     var players = new ArrayList<Player>();
     for (int i = 0; i < 502; i++) players.add(new Player());
@@ -462,15 +590,161 @@ final class AdmittedSessionsTest {
   }
 
   @Test
+  void observedContinuityExpirySurvivesClockRollbackAndEndsExactlyOnce() throws Exception {
+    var wall = new AtomicLong(NOW.toEpochMilli());
+    var clock = mock(Clock.class);
+    when(clock.millis()).thenAnswer(ignored -> wall.get());
+    var accountCalls = new AtomicInteger();
+    try (var registry =
+        new AdmittedSessions(
+            lineages -> {
+              accountCalls.incrementAndGet();
+              return new LineageCheck(new HashSet<>(lineages), Set.of());
+            },
+            clock,
+            nanos::get)) {
+      var session = UUID.randomUUID();
+      var identity = mock(CanonicalGameplayBindingIdentity.class);
+      when(identity.accountId()).thenReturn(UUID.randomUUID());
+      when(identity.tenantId()).thenReturn(UUID.randomUUID());
+      when(identity.issuerId()).thenReturn(GameSessionAccountDelegationProfile.ISSUER);
+      when(identity.sessionId()).thenReturn(session.toString());
+      var binding = new AdmittedSessions.Binding(identity, BigInteger.ONE);
+      var lineage =
+          new OriginalNewLineage(
+              UUID.randomUUID(), UUID.randomUUID(), 1, "a".repeat(64), "b".repeat(64), 1, 1);
+      var reasons = new ConcurrentLinkedQueue<EndReason>();
+      var ended = new CountDownLatch(1);
+      var served =
+          registry.serve(
+              binding,
+              lineage,
+              CONTINUITY,
+              reason -> {
+                reasons.add(reason);
+                ended.countDown();
+              });
+
+      assertThat(registry.current(session)).isInstanceOf(Served.class);
+      wall.set(CONTINUITY);
+      assertThat(registry.current(session)).isEqualTo(new Ended(EndReason.CONTINUITY_OVER));
+      // The wall clock rolls back before the periodic sweep; monotonic
+      // confirmation time has not advanced at all.
+      wall.set(NOW.toEpochMilli());
+      assertThat(registry.current(session)).isEqualTo(new Ended(EndReason.CONTINUITY_OVER));
+      assertThat(reasons).isEmpty();
+
+      registry.recheck();
+      assertThat(ended.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(registry.current(session)).isEqualTo(new Ended(EndReason.NOT_SERVED));
+      assertThat(registry.indexEmpty()).isTrue();
+      assertThat(accountCalls).hasValue(0);
+      served.close();
+      registry.recheck();
+      assertThat(reasons).containsExactly(EndReason.CONTINUITY_OVER);
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+  void anExpirySeenBeforeTheSweepIsNotLostToADisconnect(boolean unconfirmed, boolean asked)
+      throws Exception {
+    var player = new Player(unconfirmed ? CONTINUITY : NOW.toEpochMilli());
+    if (unconfirmed) pass(AdmittedSessions.UNCONFIRMED_LIMIT);
+    var expected = unconfirmed ? EndReason.UNCONFIRMED : EndReason.CONTINUITY_OVER;
+    assertThat(sessions.current(player.session)).isEqualTo(new Ended(expected));
+    if (asked) assertThat(player.served.endingByCallback()).isTrue();
+
+    player.served.close();
+
+    assertThat(player.ended.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(player.reason).isEqualTo(expected);
+    sessions.recheck();
+    assertThat(player.calls).hasValue(1);
+    assertThat(sessions.indexEmpty()).isTrue();
+  }
+
+  @Test
   void aClosedSessionIsNeitherServedNorEndedAgain() {
     var player = new Player();
     player.served.close();
+    assertThat(player.served.endingByCallback()).isFalse();
     assertThat(sessions.current(player.session)).isEqualTo(new Ended(EndReason.NOT_SERVED));
     pass(AdmittedSessions.UNCONFIRMED_LIMIT);
     sessions.recheck();
     assertThat(asked).isEmpty();
     assertThat(player.calls).hasValue(0);
   }
+
+  @Test
+  void periodicAdmissionExpiryRunsWhileTranscriptRetentionIsBlocked() throws Exception {
+    var retentionEntered = new CountDownLatch(1);
+    var releaseRetention = new CountDownLatch(1);
+    var repository = mock(PlayerCommandHistoryRepository.class);
+    var storage = mock(PlayerCommandHistoryStorageService.class);
+    var settings = mock(EffectiveCommandHistorySettingsResolver.class);
+    var scope = new PlayerCommandHistoryRepository.HistoryScope(1, 2, 3);
+    when(repository.tryLockRetentionSweep()).thenReturn(true);
+    when(repository.retentionSweepState())
+        .thenReturn(new PlayerCommandHistoryRepository.RetentionSweepState(null, 0));
+    when(repository.findDistinctScopesAfter(null, 500)).thenReturn(List.of(scope));
+    when(settings.commandHistory(1, 2)).thenReturn(new FiremudCommandHistoryProperties(10));
+    doAnswer(
+            invocation -> {
+              retentionEntered.countDown();
+              if (!releaseRetention.await(10, TimeUnit.SECONDS)) {
+                throw new AssertionError("Controlled transcript purge never released");
+              }
+              return null;
+            })
+        .when(storage)
+        .trimToMaxEntries(1, 2, 3, 10);
+
+    ThreadPoolTaskScheduler admissionTrigger;
+    try (var context = new AnnotationConfigApplicationContext()) {
+      context
+          .getEnvironment()
+          .getPropertySources()
+          .addFirst(
+              new MapPropertySource(
+                  "scheduler-test",
+                  Map.of(
+                      "firemud.game-session.admitted-sessions.recheck-ms", "10",
+                      "firemud.command-history.retention-sweep-ms", "60000")));
+      context.register(AsyncConfig.class, ScheduledMethods.class);
+      context.registerBean(AdmittedSessions.class, () -> sessions);
+      context.registerBean(
+          PlayerCommandHistoryRetentionSweepJob.class,
+          () -> new PlayerCommandHistoryRetentionSweepJob(repository, storage, settings));
+      context.refresh();
+      try {
+        assertThat(retentionEntered.await(5, TimeUnit.SECONDS)).isTrue();
+        // The new scheduler must not reroute other unqualified scheduled jobs.
+        assertThat(context.getBean(TaskScheduler.class))
+            .isSameAs(context.getBean("commandHistoryRetentionScheduler"));
+        var player = new Player();
+        player.assertServed();
+        // No authority notice or direct recheck: only the real scheduled
+        // admission trigger may notice this synthetic monotonic deadline.
+        pass(AdmittedSessions.UNCONFIRMED_LIMIT);
+        assertThat(player.ended.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(releaseRetention.getCount()).isOne();
+        assertThat(player.reason).isEqualTo(EndReason.UNCONFIRMED);
+        assertThat(player.calls).hasValue(1);
+        assertThat(sessions.current(player.session)).isEqualTo(new Ended(EndReason.NOT_SERVED));
+        admissionTrigger =
+            context.getBean("admittedSessionRecheckScheduler", ThreadPoolTaskScheduler.class);
+        assertThat(admissionTrigger.getScheduledThreadPoolExecutor().getCorePoolSize()).isOne();
+      } finally {
+        releaseRetention.countDown();
+      }
+    }
+    assertThat(admissionTrigger.getScheduledThreadPoolExecutor().isShutdown()).isTrue();
+  }
+
+  @TestConfiguration(proxyBeanMethods = false)
+  @EnableScheduling
+  static class ScheduledMethods {}
 
   private void pass(Duration time) {
     nanos.addAndGet(time.toNanos());
