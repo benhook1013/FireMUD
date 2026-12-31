@@ -1086,7 +1086,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         for (var answer : answers) assertThat(answer.get()).startsWith("OK");
       }
       // Those who walk a moment later may arrive before this answer.
-      for (var player : players) readsUntil(player, "LOOK", SECOND_ROOM);
+      for (var player : players) {
+        assertThat(readsUntil(player, "LOOK", "OK LOOK")).contains(SECOND_ROOM);
+      }
     } finally {
       for (var player : players) player.close();
     }
