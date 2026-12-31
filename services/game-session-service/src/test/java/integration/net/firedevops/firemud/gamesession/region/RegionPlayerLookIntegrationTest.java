@@ -539,13 +539,19 @@ class RegionPlayerLookIntegrationTest {
                 net.firedevops.firemud.common.command.RegionCommandExamples.TURN.toBuilder()
                     .setOwner(owner))
             .addMoves(
-                net.firedevops.firemud.common.command.RegionCommandExamples.GET_LAMP.toBuilder()
+                net.firedevops.firemud.common.command.RegionCommandExamples.OTHER.toBuilder()
                     .setPlayer(p)
+                    .clearDirection()
+                    .setAction(
+                        net.firedevops.firemud.gamesession.v1.PlayerAction.newBuilder()
+                            .setKind(
+                                net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.KIND_SAY)
+                            .setText("hello"))
                     .setPlace(
-                        net.firedevops.firemud.common.command.RegionCommandExamples.GET_LAMP
-                            .getPlace()
-                            .toBuilder()
-                            .setRoomInstanceId(101)))
+                        net.firedevops.firemud.gamesession.v1.ActorPlace.newBuilder()
+                            .setRoomInstanceId(101)
+                            .setLocationVersion(1)
+                            .setLifecycleEpoch(1)))
             .build();
     var cost = new long[3][2];
     int[] gone = {0, 2000, 18000};
