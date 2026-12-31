@@ -8,7 +8,7 @@ The manifests are in [`k8s/overlays/playable-dev`](../../../../k8s/overlays/play
 
 ## Run it
 
-Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root: Game Session runs as the owner of your install folder, because it must own its private part of it. You need Docker, `kubectl`, `kind-0.33.0` and Python 3.11 or newer with `grpcio`, `cryptography`, `PyYAML` and `websocket-client`. The Python used for the installed PLAY proof (`FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON`) works if it has all four; write its path wherever `python3` stands below. Running the first-walk test suite also requires the OpenSSL CLI (`openssl`).
+Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root: Game Session runs as the owner of your install folder, because it must own its private part of it. You need Docker, `kubectl`, `kind-0.33.0`, `setpriv` (part of util-linux, which Ubuntu always has) and Python 3.11 or newer with `grpcio`, `cryptography`, `PyYAML` and `websocket-client`. The Python used for the installed PLAY proof (`FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON`) works if it has all four; write its path wherever `python3` stands below. Running the first-walk test suite also requires the OpenSSL CLI (`openssl`).
 
 1. **Give WSL its memory.** In `%UserProfile%\.wslconfig` on Windows, then `wsl --shutdown` once:
 
