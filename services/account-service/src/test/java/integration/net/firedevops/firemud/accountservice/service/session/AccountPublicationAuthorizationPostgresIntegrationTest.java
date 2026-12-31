@@ -745,6 +745,54 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
                         receipt)))
             .satisfies(failure -> assertSqlState(failure, "23514"));
       }
+      // Only the affected-tuples digest differs, once in the selection and once in the inventory.
+      String affectedTuples = "(\"worldAffectedTuplesDigest\":\")[^\"]*\"";
+      String otherTuples = "$1sha256:" + "0".repeat(64) + "\"";
+      String selectionJson =
+          new String(proof.world().canonicalBytes(), java.nio.charset.StandardCharsets.UTF_8);
+      byte[] otherSelection =
+          selectionJson
+              .replaceAll(affectedTuples, otherTuples)
+              .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      byte[] otherInventory =
+          publicInventoryJson
+              .replaceAll(affectedTuples, otherTuples)
+              .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      assertThat(otherSelection).isNotEqualTo(proof.world().canonicalBytes());
+      assertThat(otherInventory).isNotEqualTo(operation.inventory().canonicalBytes());
+      for (byte[] substituted :
+          List.of(
+              rawOperation(
+                  GameDesignPublicationOperationBinding.SCHEMA,
+                  order.canonicalBytes(),
+                  otherSelection,
+                  operation.inventory().canonicalBytes(),
+                  DraftAuthorizationFenceBinding.digest(operation.inventory().canonicalBytes())),
+              rawOperation(
+                  GameDesignPublicationOperationBinding.SCHEMA,
+                  order.canonicalBytes(),
+                  proof.world().canonicalBytes(),
+                  otherInventory,
+                  DraftAuthorizationFenceBinding.digest(otherInventory)))) {
+        assertThatThrownBy(() ->
+                f.tx(() ->
+                    f.dsl.execute(
+                        insert,
+                        order.operationId(),
+                        order.fenceId(),
+                        order.canonicalBytes(),
+                        substituted,
+                        "NO_PUBLICATION",
+                        terminal.canonicalBytes(),
+                        "ABORTED",
+                        terminal.canonicalBytes(),
+                        receipt)))
+            .satisfies(failure ->
+                assertSqlFailure(
+                    failure,
+                    "23514",
+                    "Inventory differs from exact original selected Account, APPLIED graph or freeze"));
+      }
       assertThat(
               f.dsl.fetchCount(org.jooq.impl.DSL.table("account_selected_publication_settlements")))
           .isZero();

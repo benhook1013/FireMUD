@@ -139,6 +139,8 @@ public final class RegionPlayerCommands {
   private long lastCorrectionRevision;
   private long latestAppliedSequence;
   private long latestItemSequence;
+  // WEAR can finish before an earlier GET, so the latest sequence doesn't show every change.
+  private long itemRevision;
   private boolean saving;
   // A TELL can come from any region of the world, and each counts its own ticks.
   private final Map<String, Source> lastHeard = new HashMap<>();
@@ -681,8 +683,10 @@ public final class RegionPlayerCommands {
                   Math.max(latestAppliedSequence, step.command().getSessionSequence());
             }
           }
-          if (result.state() == State.APPLIED && changesItems(step))
+          if (result.state() == State.APPLIED && changesItems(step)) {
+            itemRevision++;
             latestItemSequence = Math.max(latestItemSequence, step.command().getSessionSequence());
+          }
           results.put(id, result);
         }
         if (!own.isEmpty() && results.isEmpty()) changed(0);
@@ -864,7 +868,7 @@ public final class RegionPlayerCommands {
     private boolean dirty;
     private RegionPlayerLook.View awaitingNotice;
     private long observedRevision;
-    private long observedItemSequence;
+    private long observedItemRevision;
 
     private final boolean inventory;
 
@@ -935,7 +939,7 @@ public final class RegionPlayerCommands {
         hint = room;
         if (awaitingNotice == null) {
           observedRevision = roomRevision;
-          observedItemSequence = latestItemSequence;
+          observedItemRevision = itemRevision;
         }
       }
       RegionPlayerLook.Outcome result;
@@ -975,10 +979,11 @@ public final class RegionPlayerCommands {
     }
 
     private boolean current(RegionPlayerLook.View view) {
-      // What a player carries doesn't depend on the room, but a later item command changes it.
-      if (inventory)
-        return observedItemSequence == latestItemSequence
-            || latestItemSequence <= view.finishedThrough();
+      // A later item command of this player changes what they carry and what lies in the room.
+      if (observedItemRevision != itemRevision && latestItemSequence > view.finishedThrough())
+        return false;
+      // What a player carries doesn't depend on the room.
+      if (inventory) return true;
       // A snapshot can cover delayed predecessor notices, but never a correction
       // by another LOOK or a later step that happens to end in the same room.
       return observedRevision == roomRevision

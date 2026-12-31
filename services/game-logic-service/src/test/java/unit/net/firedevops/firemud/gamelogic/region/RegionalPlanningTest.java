@@ -378,6 +378,8 @@ class RegionalPlanningTest {
     result.clearItems().clearProof();
     assertThatThrownBy(() -> planner.inventory(request))
         .hasMessageContaining("FAILED_PRECONDITION");
+    result.setProof(RegionLookEvidence.proof(read, 3, "items"));
+    assertThat(planner.inventory(request).getItemsList()).isEmpty();
     TransactionSynchronizationManager.setActualTransactionActive(true);
     try {
       assertThatThrownBy(() -> planner.inventory(request))
