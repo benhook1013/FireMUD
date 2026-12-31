@@ -48,6 +48,20 @@ BEGIN
     INSERT INTO gs_command_session (tenant_id,game_instance_id,namespace_id,actor_id,session_id,
         subject_id,binding_generation,connection_server,front_end_generation,capacity)
     VALUES (tenant,instance,namespace,actor,connection,subject,1,'holder',1,1);
+    INSERT INTO gs_command_actor (tenant_id,game_instance_id,region_id,region_epoch,namespace_id,
+        actor_id,last_served_tick,last_step_tick,next_step_tick)
+    VALUES (tenant,instance,region,1,namespace,actor,10,10,14);
+    BEGIN
+        UPDATE gs_command_actor SET next_step_tick=10;
+        RAISE EXCEPTION 'same-tick step allowed';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        UPDATE gs_command_actor SET last_step_tick=NULL;
+        RAISE EXCEPTION 'pace survived a partial reset';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    UPDATE gs_command_actor SET last_served_tick=-1,last_step_tick=NULL,next_step_tick=NULL;
     IF NOT EXISTS (
         SELECT FROM pg_index WHERE indexrelid='gs_teardown_owed'::regclass
           AND indrelid='gs_command_session'::regclass
@@ -254,15 +268,13 @@ END;
 $$;
 
 -- Participant checks in the stalled tick runbook, under the same row locks.
-CREATE FUNCTION reviewed_batch(wc integer, wd text, ec integer, ed text) RETURNS uuid
+CREATE FUNCTION reviewed_batch(wc integer, wd text) RETURNS uuid
 LANGUAGE sql AS $$
     SELECT b.batch_id FROM gs_command_region r
     JOIN gs_command_batch b USING (tenant_id,game_instance_id,region_id,region_epoch)
     WHERE r.state='STALLED' AND r.open_batch_id=b.batch_id AND b.retry_state='EXHAUSTED'
-      AND b.finished_at IS NULL AND (b.world_count>0 OR b.entity_count>0)
-      AND b.world_count=wc AND b.entity_count=ec
-      AND b.world_digest IS NOT DISTINCT FROM decode(nullif(wd,''),'hex')
-      AND b.entity_digest IS NOT DISTINCT FROM decode(nullif(ed,''),'hex')
+      AND b.finished_at IS NULL AND b.world_count>0 AND b.entity_count=0
+      AND b.world_count=wc AND b.world_digest=decode(wd,'hex')
       AND b.tick_id=r.last_tick+1
     FOR UPDATE OF r,b
 $$;
@@ -283,7 +295,7 @@ SELECT reject_retry($q$INSERT INTO gs_command_batch
 
 UPDATE gs_command_batch SET batch_id=uuidv7(),tick_id=2,world_manifest='sealed',
     world_digest=sha256('sealed'),sealed_at=now(),finished_at=NULL,attempts=1,last_attempt_at=now();
-UPDATE gs_command_region SET open_batch_id=(SELECT batch_id FROM gs_command_batch);
+UPDATE gs_command_region SET last_tick=1,open_batch_id=(SELECT batch_id FROM gs_command_batch);
 SELECT reject_retry($q$UPDATE gs_command_batch SET retry_state='EXHAUSTED'$q$, '23514');
 UPDATE gs_command_batch SET attempts=17284;
 UPDATE gs_command_batch SET retry_state='EXHAUSTED';
@@ -297,7 +309,15 @@ SELECT reject_retry($q$UPDATE gs_command_region SET state='SETTLING'$q$, '42501'
 SET LOCAL ROLE firemud_command_operator;
 SELECT reject_retry($q$UPDATE gs_command_region SET state='SETTLING'$q$, '42501');
 SELECT reject_retry($q$UPDATE gs_command_batch SET attempts=0$q$, '42501');
-SELECT 1 FROM gs_command_region WHERE state='STALLED' FOR UPDATE;
+DO $test$
+DECLARE wd text := encode(sha256('sealed'),'hex');
+BEGIN
+    IF reviewed_batch(1,wd) IS DISTINCT FROM (SELECT open_batch_id FROM gs_command_region)
+       OR reviewed_batch(2,wd) IS NOT NULL OR reviewed_batch(1,encode(sha256('next'),'hex')) IS NOT NULL THEN
+        RAISE EXCEPTION 'Wrong recovery evidence for a batch of moves';
+    END IF;
+END;
+$test$;
 UPDATE gs_command_batch SET retry_state='MANUAL' WHERE retry_state='EXHAUSTED';
 SELECT reject_retry($q$UPDATE gs_command_batch SET retry_state='MANUAL'$q$, '23514');
 UPDATE gs_command_region SET state='SETTLING';
@@ -328,7 +348,7 @@ UPDATE gs_command_batch SET retry_state='SENT',attempts=attempts+1;
 UPDATE gs_command_batch SET world_manifest=NULL,finished_at=now();
 UPDATE gs_command_region SET open_batch_id=NULL,state='ACTIVE';
 
--- Review an item-only batch with no World digest, then a mixed batch.
+-- The runbook never sends item changes again, alone or with moves. The states still allow an audited route.
 UPDATE gs_command_batch SET batch_id=uuidv7(),tick_id=3,world_count=0,world_digest=NULL,
     entity_count=1,entity_manifest='items',entity_digest=sha256('items'),attempts=17284,
     retry_state=NULL,finished_at=NULL;
@@ -336,12 +356,9 @@ UPDATE gs_command_region SET last_tick=2,open_batch_id=(SELECT batch_id FROM gs_
 UPDATE gs_command_batch SET retry_state='EXHAUSTED';
 SET LOCAL ROLE firemud_command_operator;
 DO $test$
-DECLARE ed text := encode(sha256('items'),'hex');
 BEGIN
-    IF reviewed_batch(0,'',1,ed) IS DISTINCT FROM (SELECT open_batch_id FROM gs_command_region)
-       OR reviewed_batch(0,ed,1,ed) IS NOT NULL OR reviewed_batch(0,'',1,'') IS NOT NULL
-       OR reviewed_batch(0,'',2,ed) IS NOT NULL THEN
-        RAISE EXCEPTION 'Wrong item-only recovery evidence';
+    IF reviewed_batch(0,'') IS NOT NULL OR reviewed_batch(0,NULL) IS NOT NULL THEN
+        RAISE EXCEPTION 'An item-only batch passed the review for moves';
     END IF;
 END;
 $test$;
@@ -361,12 +378,9 @@ UPDATE gs_command_region SET open_batch_id=(SELECT batch_id FROM gs_command_batc
 UPDATE gs_command_batch SET retry_state='EXHAUSTED';
 SET LOCAL ROLE firemud_command_operator;
 DO $test$
-DECLARE wd text := encode(sha256('next'),'hex'); ed text := encode(sha256('items'),'hex');
 BEGIN
-    IF reviewed_batch(1,wd,1,ed) IS DISTINCT FROM (SELECT open_batch_id FROM gs_command_region)
-       OR reviewed_batch(1,wd,0,'') IS NOT NULL OR reviewed_batch(1,wd,1,wd) IS NOT NULL
-       OR reviewed_batch(1,ed,1,ed) IS NOT NULL OR reviewed_batch(2,wd,1,ed) IS NOT NULL THEN
-        RAISE EXCEPTION 'Wrong mixed recovery evidence';
+    IF reviewed_batch(1,encode(sha256('next'),'hex')) IS NOT NULL THEN
+        RAISE EXCEPTION 'A mixed batch passed the review for moves';
     END IF;
 END;
 $test$;

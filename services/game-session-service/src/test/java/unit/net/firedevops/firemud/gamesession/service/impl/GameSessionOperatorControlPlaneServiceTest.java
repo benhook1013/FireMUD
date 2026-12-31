@@ -1265,6 +1265,35 @@ class GameSessionOperatorControlPlaneServiceTest {
   }
 
   @Test
+  void regionalWorldsRefuseBothControlsWithoutTouchingNumericTicks() {
+    var repository = mock(GameInstanceRepository.class);
+    var ticks = mock(TickService.class);
+    var control = service(repository, ticks);
+    control.regionalScheduler(
+        mock(net.firedevops.firemud.gamesession.region.RegionScheduler.class));
+    var pause =
+        control.pauseTicksForScope(
+            1L,
+            PauseTicksForScopeRequest.newBuilder()
+                .setGameInstanceId("7")
+                .setReason("maintenance")
+                .build());
+    var resume =
+        control.resumeTicksForScope(
+            1L,
+            ResumeTicksForScopeRequest.newBuilder()
+                .setGameInstanceId("7")
+                .setReason("maintenance complete")
+                .build());
+    assertThat(pause.getSuccess()).isFalse();
+    assertThat(resume.getSuccess()).isFalse();
+    assertThat(pause.getError().getCode()).isEqualTo("FAILED_PRECONDITION");
+    assertThat(pause.getError().getMessage()).contains("not supported for regional worlds yet");
+    assertThat(resume.getError()).isEqualTo(pause.getError());
+    verifyNoInteractions(repository, ticks);
+  }
+
+  @Test
   void rejectsBlankPauseTicksReasonBeforePersistence() {
     GameInstanceRepository gameInstanceRepository = mock(GameInstanceRepository.class);
     TickService tickService = mock(TickService.class);

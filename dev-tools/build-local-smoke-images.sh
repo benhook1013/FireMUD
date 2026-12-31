@@ -10,6 +10,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT_DIR/dev-tools/validation/heavy-job-runner.sh"
 firemud_maybe_queue_heavy_job bash "$ROOT_DIR/dev-tools/build-local-smoke-images.sh" "$@"
 IMAGE_TAG="$1"
+source "$ROOT_DIR/dev-tools/validation/source-images.sh"
+firemud_begin_images "$ROOT_DIR" "$IMAGE_TAG"
 BASE_IMAGE="ghcr.io/benhook1013/firemud-base:${IMAGE_TAG}"
 SERVICES=(
   account-service
@@ -26,6 +28,7 @@ SERVICES=(
 )
 
 bash "$ROOT_DIR/dev-tools/build-compose-service-jars.sh"
+firemud_check_image_source
 
 docker build \
   --file "$ROOT_DIR/docker/base.Dockerfile" \
@@ -33,15 +36,15 @@ docker build \
   "$ROOT_DIR"
 
 for service in "${SERVICES[@]}"; do
-  docker build \
+  firemud_stage_image "ghcr.io/benhook1013/${service}:${IMAGE_TAG}" \
     --build-context "repo_root=$ROOT_DIR" \
     --build-arg "BASE_IMAGE=$BASE_IMAGE" \
-    --label "net.firedevops.firemud.play.source=$IMAGE_TAG" \
     --file "$ROOT_DIR/services/$service/Dockerfile" \
-    --tag "ghcr.io/benhook1013/${service}:${IMAGE_TAG}" \
     "$ROOT_DIR/services/$service/build/libs"
 done
 
 if [[ "${FIREMUD_BUILD_INSTALL_TOOL_IMAGES:-false}" == true ]]; then
-  bash "$ROOT_DIR/dev-tools/hosted/account-bootstrap/first-walk/build-tool-images.sh" "$IMAGE_TAG" "$BASE_IMAGE"
+  source "$ROOT_DIR/dev-tools/hosted/account-bootstrap/first-walk/build-tool-images.sh"
+  firemud_stage_install_tools "$ROOT_DIR" "$IMAGE_TAG" "$BASE_IMAGE"
 fi
+firemud_publish_images

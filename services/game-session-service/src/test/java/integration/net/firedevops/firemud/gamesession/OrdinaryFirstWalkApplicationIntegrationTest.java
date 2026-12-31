@@ -1,25 +1,38 @@
 package net.firedevops.firemud.gamesession;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.grpc.BindableService;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPairGenerator;
 import java.security.interfaces.RSAPublicKey;
+import java.sql.Connection;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
+import javax.sql.DataSource;
 import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.common.security.GatewayConnectContextKeys;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.GatewayVerificationKeySource;
+import net.firedevops.firemud.gamesession.command.text.TextCommandInterpreter;
+import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
+import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.region.RegionScheduler;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
 import net.firedevops.firemud.gamesession.repository.RegionalPlay;
 import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextService;
+import net.firedevops.firemud.gamesession.service.GameplayCommandRecoveryService;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupSweep;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
+import net.firedevops.firemud.gamesession.service.TickService;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import net.firedevops.firemud.gamesession.service.impl.TickScheduler;
 import net.firedevops.firemud.test.FiremudAuthTestProperties;
@@ -38,6 +51,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -143,6 +157,62 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
           .isEqualTo(gatewayKey);
       assertThat(keys.publicKeyFor("another-key")).isNull();
       assertThat(context.getBean(FirstPartyConnectContextService.class).verify("guess")).isEmpty();
+    }
+
+    @Test
+    void legacyTextCannotStartASoloCommandOnTheInstalledService() {
+      var interpreter = context.getBean(TextCommandInterpreter.class);
+      var parser = context.getBean(TextCommandParser.class);
+      for (var line :
+          List.of(
+              "WEAR sword",
+              "REMOVE sword",
+              "BLOCK",
+              "PUT stone INTO bag",
+              "GET stone",
+              "TAKE stone FROM bag",
+              "MOVE north",
+              "LOOK")) {
+        var command = parser.parse(line);
+        assertThat(command.type()).as(line).isNotEqualTo(TextCommandType.UNKNOWN);
+        assertThat(interpreter.interpret("71", line, true).commandResult().errorCode())
+            .as(line)
+            .isEqualTo("FEATURE_UNAVAILABLE");
+        assertThat(interpreter.interpret("71", command, true).commandResult().errorCode())
+            .as(line)
+            .isEqualTo("FEATURE_UNAVAILABLE");
+      }
+    }
+
+    @Test
+    void neitherStartupNorDirectCallsCanResumeLegacyWork() {
+      assertThat(context.getBeansOfType(GameplayCommandRecoveryService.class)).isEmpty();
+      var ticks = context.getBean(TickService.class);
+      assertThatThrownBy(() -> ticks.enqueueCommand(1L, 2L, "command", "BLOCK", true))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Numeric ticks are disabled in first walk");
+      assertThatThrownBy(() -> ticks.processTick(1L, 2L))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Numeric ticks are disabled in first walk");
+    }
+
+    @Test
+    void endRecoveryAndShutdownWorkWhileCommandsHoldEveryPrimaryConnection() throws Exception {
+      var play = context.getBean(RegionalPlay.class);
+      var primary = context.getBean(DataSource.class).unwrap(HikariDataSource.class);
+      var held = new ArrayList<Connection>();
+      try {
+        for (int i = 0; i < primary.getMaximumPoolSize(); i++) held.add(primary.getConnection());
+        // Waiting for a primary connection would outlast this limit.
+        assertTimeoutPreemptively(
+            Duration.ofSeconds(10),
+            () -> {
+              ReflectionTestUtils.invokeMethod(play, "recoverEnds");
+              play.awaitTeardowns();
+            });
+      } finally {
+        for (var connection : held) connection.close();
+      }
     }
 
     @Test

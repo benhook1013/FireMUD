@@ -31,6 +31,7 @@ from kind_smoke_migration_driver import run_fenced_migration
 
 _REDIS_SECRET = "redis-coord-migration-tls"
 _PODS = ("postgres", PRIMARY_HOST)
+_READ_SECONDS = 50  # FirstWalkCluster.read's usual limit.
 
 # PostgreSQL refuses REASSIGN OWNED for its first superuser, so each object moves by itself.
 _TRANSFER = """
@@ -163,9 +164,13 @@ def migration_objects(deployments, keys, base_config, driver_image):
     ]
 
 
-def _pods(cluster):
+def _pods(cluster, *, cap_timeout=None):
     pins = {}
-    for pod in cluster.items("pods"):
+    if cap_timeout is None:
+        pods = cluster.items("pods")
+    else:
+        pods = json.loads(cluster.read("get", "pods", "-o", "json", timeout=cap_timeout(_READ_SECONDS)))["items"]
+    for pod in pods:
         metadata, status = pod["metadata"], pod["status"]
         containers = {
             row["name"]: (row["containerID"], row["imageID"], row["restartCount"])
@@ -181,10 +186,15 @@ def _pods(cluster):
     return pins
 
 
-def storage_pins(cluster):
+def storage_pins(cluster, *, cap_timeout=None):
+    def get(kind, name):
+        if cap_timeout is None:
+            return cluster.get(kind, name)
+        return json.loads(cluster.read("get", kind, name, "-o", "json", timeout=cap_timeout(_READ_SECONDS)))
+
     result = {}
     for name in layout.BACKING:
-        claim, volume = cluster.get("pvc", f"{name}-data"), cluster.get("pv", f"{layout.NAMESPACE}-{name}")
+        claim, volume = get("pvc", f"{name}-data"), get("pv", f"{layout.NAMESPACE}-{name}")
         require(
             claim["status"]["phase"] == volume["status"]["phase"] == "Bound"
             and claim["spec"]["volumeName"] == volume["metadata"]["name"]
@@ -223,7 +233,8 @@ def run_migration(cluster, deployments, keys, base_config, driver_image, operati
     }
 
     def require_fence(cap_timeout=None):
-        require(_pods(cluster) == pods and storage_pins(cluster) == volumes, "The migration cohort changed")
+        require(_pods(cluster, cap_timeout=cap_timeout) == pods
+                and storage_pins(cluster, cap_timeout=cap_timeout) == volumes, "The migration cohort changed")
 
     count = run_fenced_migration(
         cluster.scope, "pod/postgres",

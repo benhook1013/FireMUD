@@ -11,6 +11,7 @@ from pathlib import PurePosixPath
 
 import first_walk_layout as layout
 import first_walk_update as updates
+from first_walk_clock import preserve_clock_hold
 from first_walk_keys import lifecycle_objects
 from first_walk_release import applied_migrations, image_migrations
 from kind_native_backing import require, write_private
@@ -48,7 +49,7 @@ def backup(tool, target, *, before_restore=False):
     _save_installation(tool, target / _INSTALLATION)
     tool.cluster.save_identity(target / _IDENTITY)
     updates.write_before(tool)
-    tool.journal.attempt(updates.STEP)  # If this is cut off, the next command puts the untouched copy back.
+    tool.journal.attempt_backup()  # If this is cut off, the next command puts the untouched copy back.
     tool.out("backup: stopping the game to copy its data")
     tool.stop_services()
     tool.cluster.stop(*layout.BACKING)
@@ -107,6 +108,7 @@ def restore(tool, source, *, keep=None):
     if not tool.cluster.copy_is_whole(slot):
         tool.cluster.forget_restore(slot)
         raise RuntimeError("The backup misses a part of the data. Nothing was changed")
+    preserve_clock_hold(tool.cluster, tool.out)
     tool.journal.attempt_restore(slot)
     finish_restore(tool)
     tool.reregister()
@@ -129,6 +131,7 @@ def finish_restore(tool):
         tool.start_services()
     tool.journal.finish("restore", {})
     try:
+        tool.cluster.forget_copy()  # A backup that this replaced may have left one.
         for previous in (0, 1):
             tool.cluster.forget_restore(previous)
     except (RuntimeError, OSError, subprocess.SubprocessError):
