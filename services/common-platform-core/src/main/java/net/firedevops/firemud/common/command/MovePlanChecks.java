@@ -83,7 +83,7 @@ public final class MovePlanChecks {
       if (!actor.getUnknownFields().asMap().isEmpty()
           || !MoveBatchContract.uuid(actor.getCharacterId())
           || !seen.add(actor.getCharacterId())
-          || actor.getRoomInstanceId() <= 0
+          || actor.getRoomInstanceId() < 0
           || actor.getName().isBlank()) {
         return false;
       }

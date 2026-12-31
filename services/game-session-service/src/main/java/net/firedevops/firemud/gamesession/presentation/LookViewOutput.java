@@ -148,7 +148,23 @@ public record LookViewOutput(
                     entity.getStateFlagsList().stream().collect(Collectors.toList())))
             .collect(Collectors.toList()),
         result.getGround(),
-        result.getPlayers());
+        "");
+  }
+
+  /** One finished line, shown in the full and the brief view. Empty when nobody else is there. */
+  public LookViewOutput withPlayers(String players) {
+    return new LookViewOutput(
+        roomId,
+        roomName,
+        shortDescription,
+        longDescription,
+        includeLongDescription,
+        refreshReason,
+        briefRenderingHint,
+        exits,
+        entities,
+        ground,
+        players);
   }
 
   public static BriefRenderingHint defaultBriefRenderingHint(
