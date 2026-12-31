@@ -19,7 +19,9 @@ jobs:
   resolve:
     name: Resolve deferred metadata gate
     # Admit only attributable pull-request sources through the shared resolver.
-    if: ${{ github.event.workflow_run.event == 'pull_request' }}
+    # A cancelled source settles nothing, so it gets no runner: a barrier it
+    # leaves stays pending (never green) until a later completion settles it.
+    if: ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
