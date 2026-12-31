@@ -229,7 +229,12 @@ class GameSessionWebSocketHandlerTest {
         .thenReturn("OK LOGOUT");
     var entered = new CountDownLatch(1);
     var release = new CountDownLatch(1);
-    when(commands.receive(any(), any(), any(), any()))
+    // Every typed line is offered to the player's commands first. They leave LOGOUT alone.
+    when(commands.receive(
+            argThat(typed -> typed != null && typed.type() == TextCommandType.LOOK),
+            any(),
+            any(),
+            any()))
         .thenAnswer(call -> {
           RegionPlayerCommands.Answer answer = call.getArgument(2);
           return answer.prepare(() -> {
