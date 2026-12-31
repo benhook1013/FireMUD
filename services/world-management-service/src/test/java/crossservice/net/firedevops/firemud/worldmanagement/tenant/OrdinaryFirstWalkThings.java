@@ -336,8 +336,7 @@ final class OrdinaryFirstWalkThings {
       assertThat(System.nanoTime()).as("Still refused: %s", seen).isLessThan(end);
       if (!seen.isEmpty()) TimeUnit.SECONDS.sleep(1);
       cyd.type("LOOK");
-      seen =
-          cyd.read(line -> line.contains("Room: ") || line.startsWith("ERROR "), "the room", 60);
+      seen = cyd.read(line -> line.contains("Room: ") || line.startsWith("ERROR "), "the room", 60);
     }
     if (seen.contains("Room: Selected destination")) {
       cyd.type("MOVE WEST");
