@@ -182,7 +182,7 @@ class GameSessionWebSocketHandlerTest {
         .sendMessage(
             argThat(message -> {
               String payload = message.getPayload().toString();
-              return payload.contains("The world is slow. Your move is still waiting.")
+              return payload.contains("The world is slow. Your command is still waiting.")
                   && !payload.startsWith("OK")
                   && !payload.startsWith("ERROR")
                   && !payload.contains("command_response")
