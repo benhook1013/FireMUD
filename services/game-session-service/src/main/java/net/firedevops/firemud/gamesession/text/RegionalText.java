@@ -3,10 +3,13 @@ package net.firedevops.firemud.gamesession.text;
 import static net.firedevops.firemud.common.command.RegionalWords.playerName;
 import static net.firedevops.firemud.common.command.RegionalWords.singleLine;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import net.firedevops.firemud.common.command.RegionalWords;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.presentation.SpeechPresentationNormalizer;
+import net.firedevops.firemud.gamesession.v1.ConnectedActor;
 import net.firedevops.firemud.gamesession.v1.PlayerAction;
 import net.firedevops.firemud.gamesession.v1.RegionalLine;
 
@@ -73,6 +76,16 @@ public final class RegionalText {
             ? " " + target + " is away."
             : "";
     return who + verb + ", \"" + text + "\"" + away;
+  }
+
+  /** The other players a LOOK shows, by name, and how many more are there. */
+  public static String players(List<ConnectedActor> named, int more) {
+    var names = new ArrayList<String>();
+    for (var actor : named)
+      names.add(playerName(actor.getName()) + (actor.getAway() ? " (away)" : ""));
+    if (more > 0) names.add(more + (more == 1 ? " other" : " others"));
+    if (names.isEmpty()) return "";
+    return RegionalWords.join(names, "and") + (names.size() == 1 ? " is here." : " are here.");
   }
 
   static String refusal(String reason) {

@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.region;
 
 import static net.firedevops.firemud.gamesession.region.CommandSql.*;
 
+import com.google.protobuf.ByteString;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -13,6 +14,7 @@ import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Budget;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
+import net.firedevops.firemud.gamesession.v1.PlayerAction;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.exception.DataAccessException;
@@ -50,7 +52,7 @@ final class RegionSelection {
             join gs_command_region r using(tenant_id,game_instance_id,region_id,region_epoch)
             where c.state='WAITING' and (c.depends_on_place or c.first_tick<=d.tick)
           )
-          select h.*,a.deficit,a.last_served_tick,a.room_instance_id,a.location_version,a.lifecycle_epoch from heads h
+          select h.*,a.deficit,a.last_served_tick,a.room_instance_id,a.location_version,a.lifecycle_epoch,a.place_stale from heads h
             left join gs_command_actor a using(tenant_id,game_instance_id,region_id,region_epoch,namespace_id,actor_id)
           where h.position=1 and h.first_tick<=h.tick
           order by case when h.first_tick<=h.tick-8 then h.first_tick end nulls last,
@@ -132,7 +134,8 @@ final class RegionSelection {
     for (var r : tx.fetch(ELIGIBLE, json(locked.values().stream().map(Due::new).toList()))) {
       if ("PLAYER".equals(text(r, "source_kind"))
           && !r.get("is_step", Boolean.class)
-          && r.get("room_instance_id") == null) {
+          && (r.get("room_instance_id") == null
+              || r.get("place_stale", Boolean.class) && !isTell(r))) {
         dropped.add(
             CommandCompletion.End.drop(
                 r, CommandTransitions.State.NOT_APPLIED, "PLACE_UNCONFIRMED", 0));
@@ -192,6 +195,12 @@ final class RegionSelection {
                   json(idle))
               == idle.size());
     return Map.copyOf(result);
+  }
+
+  /** The only action that doesn't depend on the room. */
+  private static boolean isTell(Record command) {
+    var request = ByteString.copyFrom(command.get("normalized_request", byte[].class));
+    return RegionIntake.decode(request).getKind() == PlayerAction.Kind.KIND_TELL;
   }
 
   /** Intake can be changing the queue we just read. Leave a busy actor for the next tick. */

@@ -50,12 +50,12 @@ message ResolveRegionLookRequest {
   game_session.v1.LookWorkSpan world = 3;
   game_session.v1.LookWorkSpan entity = 4;
   string preferred_locale = 5;
-  repeated game_session.v1.ConnectedActor actors = 6;
-  int32 others = 7;
 }
 
+// Either the complete view or only the room where World says the player really is.
 message ResolveRegionLookResponse {
   LookResult look = 1;
   game_session.v1.LookProof world = 2;
   game_session.v1.LookProof entity = 3;
+  int64 corrected_room_instance_id = 4;
 }

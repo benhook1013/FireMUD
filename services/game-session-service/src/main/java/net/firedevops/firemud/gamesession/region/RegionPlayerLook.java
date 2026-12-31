@@ -20,10 +20,10 @@ import net.firedevops.firemud.common.command.RegionLookEvidence;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
 import net.firedevops.firemud.gamesession.client.RegionLookClient;
-import net.firedevops.firemud.gamesession.command.text.LookTextRenderer;
 import net.firedevops.firemud.gamesession.presentation.LookViewOutput;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
+import net.firedevops.firemud.gamesession.text.RegionalText;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.LookFloor;
@@ -42,7 +42,6 @@ public final class RegionPlayerLook {
   private final DSLContext dsl;
   private final RegionLookClient logic;
   private final boolean postMoveLookEnabled;
-  private final LookTextRenderer renderer = new LookTextRenderer();
 
   public RegionPlayerLook(DSLContext dsl, RegionLookClient logic) {
     this(dsl, logic, true);
@@ -213,7 +212,7 @@ public final class RegionPlayerLook {
                       OR c.front_end_generation <> s.front_end_generation OR c.session_sequence <= ?)
                 ) prior
                 LEFT JOIN LATERAL (
-                  SELECT o.actor_id, o.display_name, o.room_instance_id, os.away, count(*) OVER () AS total
+                  SELECT o.actor_id, o.display_name, o.room_instance_id, o.place_stale, os.away, count(*) OVER () AS total
                   FROM gs_command_actor o CROSS JOIN LATERAL (
                     SELECT * FROM gs_command_session
                     WHERE tenant_id = o.tenant_id AND game_instance_id = o.game_instance_id
@@ -223,7 +222,7 @@ public final class RegionPlayerLook {
                   WHERE o.tenant_id = a.tenant_id AND o.game_instance_id = a.game_instance_id
                     AND o.region_id = a.region_id AND o.region_epoch = a.region_epoch
                     AND o.room_instance_id = CASE WHEN ? THEN ? ELSE coalesce(a.room_instance_id, ?) END AND o.actor_id <> a.actor_id
-                    AND o.display_name IS NOT NULL
+                    AND o.display_name IS NOT NULL AND NOT o.place_stale
                     AND o.open_binding_generation IS NOT NULL
                     AND o.open_binding_generation = os.binding_generation
                   ORDER BY o.actor_id LIMIT 20
@@ -289,8 +288,6 @@ public final class RegionPlayerLook {
         rows.stream().filter(r -> r.get("actor_id") != null).map(RegionAudience::actor).toList();
     var request =
         ResolveRegionLookRequest.newBuilder()
-            .addAllActors(others)
-            .setOthers(others.isEmpty() ? 0 : row.get("total", Integer.class) - others.size())
             .setPlayer(player)
             .setFloor(floor)
             .setWorld(span(row.get("world_work_tick", Long.class), tick))
@@ -302,12 +299,17 @@ public final class RegionPlayerLook {
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
     Long waiting = row.get("first_waiting", Long.class);
     long finished = waiting == null ? target.lastStepSequence() : waiting - 1;
-    var view = view(request, response, target.postMove(), finished);
-    if (view.room() == room) return view;
-    // World knows the player is elsewhere. The people named above belong to the wrong room, so
+    long actual = response.getCorrectedRoomInstanceId();
+    if (actual == 0) {
+      int more = others.isEmpty() ? 0 : row.get("total", Integer.class) - others.size();
+      return view(
+          request, response, RegionalText.players(others, more), target.postMove(), finished);
+    }
+    // World knows the player is elsewhere. The people read above belong to the wrong room, so
     // read once more from the start with the right one.
-    if (corrected) throw Status.FAILED_PRECONDITION.asRuntimeException();
-    return resolve(target, view.room(), true, locale, deadline, stillServed);
+    if (corrected || actual < 0 || actual == room)
+      throw Status.FAILED_PRECONDITION.asRuntimeException();
+    return resolve(target, actual, true, locale, deadline, stillServed);
   }
 
   private static LookWorkSpan span(long work, long tick) {
@@ -317,14 +319,13 @@ public final class RegionPlayerLook {
   private View view(
       ResolveRegionLookRequest request,
       ResolveRegionLookResponse response,
+      String players,
       boolean postMove,
       long finished) {
     var look = response.getLook();
     var room = look.getRoomInstance();
-    // Game Logic may have followed one World correction. No other floor field may change.
-    long actual = response.getWorld().getFloor().getRoomInstanceId();
-    var corrected = request.getFloor().toBuilder().setRoomInstanceId(actual).build();
-    var read = LookRead.newBuilder().setFloor(corrected).setPlayer(request.getPlayer());
+    long actual = request.getFloor().getRoomInstanceId();
+    var read = LookRead.newBuilder().setFloor(request.getFloor()).setPlayer(request.getPlayer());
     RegionLookEvidence.requireProof(read.setWork(request.getWorld()).build(), response.getWorld());
     RegionLookEvidence.requireProof(
         read.setWork(request.getEntity()).build(), response.getEntity());
@@ -343,9 +344,14 @@ public final class RegionPlayerLook {
     }
     return new View(
         actual,
-        postMove
-            ? renderer.toPlayerOutput(look, true, LookViewOutput.RefreshReason.MOVE_REFRESH)
-            : renderer.toPlayerOutput(look),
+        PlayerOutput.view(
+            LookViewOutput.from(
+                    look,
+                    true,
+                    postMove
+                        ? LookViewOutput.RefreshReason.MOVE_REFRESH
+                        : LookViewOutput.RefreshReason.EXPLICIT_LOOK)
+                .withPlayers(players)),
         finished);
   }
 }

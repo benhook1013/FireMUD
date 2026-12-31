@@ -3,6 +3,9 @@ package net.firedevops.firemud.gamesession.text;
 import static net.firedevops.firemud.gamesession.text.RegionalText.render;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.Collections;
+import java.util.List;
+import net.firedevops.firemud.gamesession.v1.ConnectedActor;
 import net.firedevops.firemud.gamesession.v1.RegionalLine;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -71,5 +74,19 @@ class RegionalTextTest {
     assertThat(render(line.build())).isEqualTo("Someone whispers to you, \"Hello Bryn?\"");
     assertThat(render(line.setObserver(false).setTarget("Bryn\u001b").setAway(true).build()))
         .isEqualTo("You whisper to Someone, \"Hello Bryn?\" Someone is away.");
+  }
+
+  @Test
+  void aRoomNamesItsPlayersAndCountsTheRest() {
+    var ash = ConnectedActor.newBuilder().setName("Ash").setRoomInstanceId(101).build();
+    var away = ash.toBuilder().setName("Bryn").setAway(true).build();
+    assertThat(RegionalText.players(List.of(), 0)).isEmpty();
+    assertThat(RegionalText.players(List.of(ash), 0)).isEqualTo("Ash is here.");
+    assertThat(RegionalText.players(List.of(away), 0)).isEqualTo("Bryn (away) is here.");
+    assertThat(RegionalText.players(List.of(ash, away), 0))
+        .isEqualTo("Ash and Bryn (away) are here.");
+    assertThat(RegionalText.players(List.of(ash), 1)).isEqualTo("Ash and 1 other are here.");
+    assertThat(RegionalText.players(Collections.nCopies(20, ash), 12))
+        .isEqualTo("Ash" + ", Ash".repeat(19) + " and 12 others are here.");
   }
 }

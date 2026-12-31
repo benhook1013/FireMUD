@@ -1726,6 +1726,39 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
+  void aPlayerWithAStalePlaceNeitherSpeaksNorHearsInTheOldRoomButCanStillTell() {
+    var ash = player(OWNER, 4);
+    var bryn = player(OWNER, 4);
+    place(ash, "Ash", 101, 5);
+    place(bryn, "Bryn", 101, 5);
+    db.execute("update gs_command_actor set place_stale=true where display_name='Ash'");
+    store.save(List.of(say(ash), say(bryn)));
+    var pick = pick(OWNER, 0);
+    assertThat(pick.getMovesList())
+        .singleElement()
+        .satisfies(move -> assertThat(move.getCommandId()).isEqualTo(bryn.getCommandId()));
+    assertThat(pick.getActorsList())
+        .singleElement()
+        .satisfies(actor -> assertThat(actor.getName()).isEqualTo("Bryn"));
+    assertThat(scalar("select count(*) from gs_command_history where reason='PLACE_UNCONFIRMED'"))
+        .isOne();
+    var sealed = store.seal(pick, mixed(pick)).orElseThrow();
+    store.finish(OWNER, sealed, Optional.empty());
+    assertThat(store.pending(10).stream().flatMap(n -> n.observers().stream())).isEmpty();
+
+    var tell = PlayerAction.newBuilder().setKind(PlayerAction.Kind.KIND_TELL).setText("hello");
+    store.save(
+        List.of(
+            action(next(ash, 2), tell.setTarget("Bryn").build()),
+            action(next(bryn, 2), tell.setTarget("Ash").build())));
+    var tells = pick(OWNER, 1);
+    assertThat(tells.getMovesCount()).isEqualTo(2);
+    assertThat(tells.getActorsList())
+        .hasSize(2)
+        .allMatch(actor -> actor.getRoomInstanceId() == (actor.getName().equals("Ash") ? 0 : 101));
+  }
+
+  @Test
   void mixedBatchRecoversSpeechAndStepsAcrossMissingAnswersAndLostFinish() {
     var ash = player(OWNER, 4);
     var other = player(OWNER, 4);
