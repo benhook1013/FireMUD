@@ -34,7 +34,7 @@ public class RegionLookClient
     initOnce("Regional LOOK client is closed", UNAVAILABLE);
   }
 
-  /** One Game Logic call covering both read attempts and any room correction. */
+  /** One Game Logic call, covering one read of World and one of Entity. */
   public ResolveRegionLookResponse look(ResolveRegionLookRequest request, Deadline socketDeadline) {
     requireNoAmbientSql("Regional LOOK requires no ambient transaction");
     var deadline = socketDeadline.minimum(Deadline.after(2, TimeUnit.SECONDS));
