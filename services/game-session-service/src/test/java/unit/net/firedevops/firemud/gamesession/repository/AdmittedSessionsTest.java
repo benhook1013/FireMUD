@@ -39,6 +39,8 @@ import net.firedevops.firemud.gamesession.service.PlayerCommandHistoryRetentionS
 import net.firedevops.firemud.gamesession.service.PlayerCommandHistoryStorageService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.core.env.MapPropertySource;
@@ -641,6 +643,25 @@ final class AdmittedSessionsTest {
       registry.recheck();
       assertThat(reasons).containsExactly(EndReason.CONTINUITY_OVER);
     }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+  void anExpirySeenBeforeTheSweepIsNotLostToADisconnect(boolean unconfirmed, boolean asked)
+      throws Exception {
+    var player = new Player(unconfirmed ? CONTINUITY : NOW.toEpochMilli());
+    if (unconfirmed) pass(AdmittedSessions.UNCONFIRMED_LIMIT);
+    var expected = unconfirmed ? EndReason.UNCONFIRMED : EndReason.CONTINUITY_OVER;
+    assertThat(sessions.current(player.session)).isEqualTo(new Ended(expected));
+    if (asked) assertThat(player.served.endingByCallback()).isTrue();
+
+    player.served.close();
+
+    assertThat(player.ended.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(player.reason).isEqualTo(expected);
+    sessions.recheck();
+    assertThat(player.calls).hasValue(1);
+    assertThat(sessions.indexEmpty()).isTrue();
   }
 
   @Test
