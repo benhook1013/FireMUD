@@ -50,8 +50,7 @@ public final class DirectTextHelp {
         "AFK [ON|OFF]",
         "Mark yourself as away. AFK OFF or your next action clears it.",
         Place.WORLD),
-    LOGOUT(
-        "LOGOUT", "Leave and close the connection.", Place.SIGNED_OUT, Place.LOBBY, Place.WORLD),
+    LOGOUT("LOGOUT", "Leave and close the connection.", Place.SIGNED_OUT, Place.LOBBY, Place.WORLD),
     HELP("HELP [topic]", "Show this list, or read one topic.", Place.values());
 
     private final String usage;
