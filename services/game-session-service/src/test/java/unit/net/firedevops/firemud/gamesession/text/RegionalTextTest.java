@@ -44,6 +44,13 @@ class RegionalTextTest {
   }
 
   @Test
+  void departureUsesPersonalAndObserverWording() {
+    var line = RegionalLine.newBuilder().setKind("LEAVE").setActor("Ash").setDirection("NORTH");
+    assertThat(render(line.build())).isEqualTo("You leave north.");
+    assertThat(render(line.setObserver(true).build())).isEqualTo("Ash leaves north.");
+  }
+
+  @Test
   void personalNotices() {
     assertThat(render(RegionalLine.newBuilder().setKind("AFK_ON").build()))
         .isEqualTo("You are marked as away.");

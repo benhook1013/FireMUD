@@ -28,7 +28,10 @@ public final class RegionalText {
     return switch (line.getKind()) {
       case "SAY", "WHISPER", "TELL" -> speech(line, who);
       case "LEAVE" ->
-          who + " leaves " + singleLine(line.getDirection()).toLowerCase(Locale.ROOT) + ".";
+          who
+              + (observer ? " leaves " : " leave ")
+              + singleLine(line.getDirection()).toLowerCase(Locale.ROOT)
+              + ".";
       case "ARRIVE" -> who + arrival(line.getDirection());
       case "AFK_ON" -> observer ? "" : "You are marked as away.";
       case "AFK_OFF" -> observer ? "" : "You are no longer marked as away.";
