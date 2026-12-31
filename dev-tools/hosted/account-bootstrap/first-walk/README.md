@@ -181,7 +181,9 @@ A proxy can reach a forward before the service manager hears that the game is re
 
 The [LOGIN guard](../../../../design/architecture/system-architecture-jwt-and-token-contracts.md#initial-gameplay-login-disposal) leaves 50 seconds after the token lifetime and clock allowances. Small corrections are fine. Public play stops if the clock falls behind by more than that margin within a guard, loses synchronization, reports an error bound above five seconds or cannot be read. The tool stops its forwarding processes even if PLAY is busy. Interactive `play` with a public name uses the same checks. A private installation's interactive play and the `walk` command stay available.
 
-**Clearing a clock hold.** Automatic restarts cannot clear it. Stop the service, correct the host's time synchronization and run this from the installed checkout as the installation owner, with the cluster running:
+**After a power cut or a crash.** The tool could not close public play properly then, so the next start keeps it closed first. It waits until the clock is synchronized and at least 360 seconds have passed since the last possible LOGIN, and then opens by itself. That takes about six and a half minutes from the moment of the crash. The same happens after the machine lost its time synchronization or its clock could not be read. An orderly stop or restart needs no wait. `play` with a public name waits in the same way.
+
+**Clearing a clock hold.** If the clock moved back, the time was wrong before or is wrong now, and the tool can't know which. Automatic restarts cannot clear that hold, because somebody must look first. Stop the service, correct the host's time synchronization and run this from the installed checkout as the installation owner, with the cluster running:
 
 ```bash
 python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py clear-clock-hold --folder ~/.local/state/firemud-first-walk

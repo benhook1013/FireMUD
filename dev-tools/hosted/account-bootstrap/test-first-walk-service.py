@@ -411,6 +411,90 @@ class PublicClockTest(unittest.TestCase):
             self.assertEqual(self.clear()[0], 1)
         self.assertEqual(clocks.PublicClock(self.cluster).high, 5000 * clocks._SECOND)
 
+    def wait(self, now, **options):
+        """Runs the service's own wait with a clock that only its sleep moves. Returns what it slept and said."""
+        slept, said = [], []
+
+        def sleep(seconds):
+            self.assertTrue(clocks.PublicClock(self.cluster).held or self.state)
+            slept.append(seconds)
+            now[0] += int(seconds * clocks._SECOND)
+            options.get("later", lambda: None)()
+
+        with patch.object(clocks.time, "time_ns", lambda: now[0]):
+            clocks.wait_for_clock(self.cluster, said.append, waiting=lambda: slept.append("alive"), sleep=sleep)
+        return slept, said
+
+    def test_after_an_abrupt_end_the_next_start_waits_as_long_as_the_command_and_opens_by_itself(self):
+        now = [1000 * clocks._SECOND]
+        with patch.object(clocks.time, "time_ns", lambda: now[0]), clocks.watch_clock(self.cluster) as watch:
+            watch.check()
+            crashed = (self.folder / "public-clock.json").read_bytes()
+        (self.folder / "public-clock.json").write_bytes(crashed)
+        self.cluster.sql.return_value = "1100"  # The clock was ahead between two reads, and a LOGIN used that.
+        now[0] += 60 * clocks._SECOND
+        slept, said = self.wait(now)
+        self.assertEqual(now[0], (1100 + 360) * clocks._SECOND)
+        self.assertEqual(slept[0], "alive")
+        self.assertLessEqual(max(seconds for seconds in slept if seconds != "alive"), 30)
+        self.assertEqual(len(said), 2)
+        self.assertFalse(clocks.PublicClock(self.cluster).held)
+        self.assertEqual(self.wait(now), ([], []))  # After an orderly end nothing has to be waited for.
+
+    def test_a_start_waits_until_the_clock_is_synchronized(self):
+        for held in (False, True):
+            with self.subTest(held=held):
+                now = [5000 * clocks._SECOND]
+                clock = clocks.PublicClock(self.cluster)
+                clock.high = 1000 * clocks._SECOND
+                clock.save(held)
+                self.state = 5
+                slept, said = self.wait(now, later=lambda: setattr(self, "state", 0))
+                self.assertEqual(slept, ["alive", 10])
+                self.assertIn("unsynchronized", said[0])
+                self.assertFalse(clocks.PublicClock(self.cluster).held)
+
+    def test_only_a_clock_that_moved_back_needs_a_person(self):
+        for back in (False, True):
+            with self.subTest(back=back):
+                now = [10_000 * clocks._SECOND]
+
+                def answering(stopped, now=now, back=back):
+                    stopped(0)
+                    if back:
+                        now[0] -= 100 * clocks._SECOND
+                    else:
+                        self.state = 5
+                    stopped(0)
+
+                with (
+                    patch.object(opened.LocalPort, "start"), patch.object(opened.LocalPort, "keep", return_value=True),
+                    patch.object(clocks.time, "time_ns", lambda now=now: now[0]),
+                    self.assertRaisesRegex(RuntimeError, "clock"),
+                ):
+                    self.service(answering)
+                self.state = 0
+                if not back:
+                    self.wait(now)
+                    self.assertGreaterEqual(now[0], 10_360 * clocks._SECOND)
+                    (self.folder / "public-clock.json").unlink()
+                    continue
+                now[0] = 90_000 * clocks._SECOND  # However long ago it was.
+                with self.assertRaisesRegex(RuntimeError, "clear-clock-hold"):
+                    self.wait(now)
+                with patch.object(clocks.time, "time_ns", lambda now=now: now[0]):
+                    self.assertEqual(self.clear()[0], 0)
+                self.assertEqual(self.wait(now), ([], []))
+
+    def test_a_start_never_guesses_when_the_last_login_is_unknown(self):
+        clocks.PublicClock(self.cluster).save(True)
+        self.cluster.sql.return_value = "missing"
+        with self.assertRaisesRegex(RuntimeError, "cannot establish"):
+            self.wait([5000 * clocks._SECOND])
+        clocks._save(self.folder, True, None)
+        with self.assertRaisesRegex(RuntimeError, "cannot be cleared"):
+            self.wait([5000 * clocks._SECOND])
+
     def test_unreadable_clock_and_interrupted_final_write_cannot_reopen_the_game(self):
         with patch.object(clocks.time, "time_ns", side_effect=OSError()), self.assertRaises(OSError):
             self.service(self.fail)

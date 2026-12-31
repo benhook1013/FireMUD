@@ -20,7 +20,7 @@ import first_walk_operators as owners
 import first_walk_terms as creator_terms
 import first_walk_update as updates
 from first_walk_attestor import require_no_fixture_owner, serve_initial_account
-from first_walk_clock import clear_clock_hold
+from first_walk_clock import clear_clock_hold, wait_for_clock
 from first_walk_cluster import (
     FirstWalkCluster,
     _container,
@@ -32,7 +32,7 @@ from first_walk_cluster import (
     wait_until,
 )
 from first_walk_keys import InstallKeys, lifecycle_objects
-from first_walk_open import keep_open, serve
+from first_walk_open import keep_open, serve, still_starting
 from first_walk_proof import TELNET_PORT, WEBSOCKET_PORT, join_world, walking_proof
 from first_walk_public import PROXY_PORT, PublicAddress, require_origin
 from first_walk_registration import Registration, observe, processes
@@ -545,6 +545,8 @@ SELECT json_build_object(
         if not self._finish_restart():
             self.open_browser()
             self.ensure_registered()
+        if self.address.origin:
+            wait_for_clock(self.cluster, self.out)
         with self.answering() as attestor:
             keep_open(self.cluster, self.keys, attestor, before_play=self._give_up_start_rooms, out=self.out)
 
@@ -559,6 +561,7 @@ SELECT json_build_object(
         """Keep the game open for a service manager, also after the machine or a service restarted."""
         start_own_node(self.journal.receipt("cluster")["containerId"], runner=self.runner)
         self.reregister()
+        wait_for_clock(self.cluster, self.out, waiting=still_starting)  # It reads the database, so not any earlier.
         registered = processes(self.cluster)
         # Again, after looking: a service that restarted since the first time is either registered now, and then
         # differs from what was seen, or was seen. Without a restart this changes nothing.
