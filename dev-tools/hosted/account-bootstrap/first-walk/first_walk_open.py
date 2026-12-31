@@ -220,8 +220,19 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
     with signals() as stop, _open_ports(cluster, ports, public=True) as check:
         def stopped(seconds):
             nonlocal looked, missed, ready
+            # A forward's restart and the reads of Kubernetes can each take most of a minute. Past the service
+            # manager's patience it kills this process, and an abrupt end holds public play closed.
+            if stop.is_set():
+                return True
             check()
-            closed = [port.name for port in ports if not port.keep()]
+            closed = []
+            for port in ports:
+                if stop.is_set():
+                    return True
+                if not port.keep():
+                    closed.append(port.name)
+            if stop.is_set():
+                return True
             if clock() - looked >= _LOOK_SECONDS:
                 looked = clock()
                 try:
@@ -262,6 +273,8 @@ def keep_open(cluster, keys, attestor, *, before_play=lambda: None, out=print, s
     public = PublicAddress(cluster.folder).origin is not None
     with signals() as stop, _open_ports(cluster, ports, public=public) as check:
         def stopped(seconds):
+            if stop.is_set():
+                return True
             check()
             for port in ports:
                 if stop.is_set():
