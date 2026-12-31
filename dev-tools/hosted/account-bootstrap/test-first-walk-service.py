@@ -900,6 +900,41 @@ class BackupTest(unittest.TestCase):
             clocks.clear_clock_hold(self.cluster)
         self.cluster.sql.assert_not_called()
 
+    def test_replacing_an_interrupted_backup_or_restore_keeps_the_latest_login(self):
+        for command in ("restore", "backup"):
+            with self.subTest(command):
+                good, issued = private_temporary(self), 4_000_000_000
+                backups.backup(self.tool, good)
+                clocks.PublicClock(self.cluster).save(True)
+                self.cluster.sql = Mock(return_value=str(issued))
+                self.tool.stop_services = Mock(side_effect=RuntimeError("cut off"))
+                with self.assertRaisesRegex(RuntimeError, "cut off"):
+                    if command == "restore":
+                        backups.restore(self.tool, good)
+                    else:
+                        backups.backup(self.tool, private_temporary(self))
+                # PostgreSQL is stopped now.
+                self.cluster.sql = Mock(side_effect=RuntimeError("unavailable"))
+                self.tool.stop_services = lambda: None
+                self.tool.journal = state.Journal(self.folder)
+                self.tool.options = SimpleNamespace(source=good, to=None, discard_current=True)
+                self.tool.restore()
+                clock = clocks.PublicClock(self.cluster)
+                self.assertEqual((clock.held, clock.high), (True, issued * 1_000_000_000))
+                (self.folder / "public-clock.json").unlink()
+
+    def test_a_backup_during_a_hold_stops_nothing_if_the_latest_login_is_unknown(self):
+        clocks.PublicClock(self.cluster).save(True)
+        record = (self.folder / "public-clock.json").read_bytes()
+        self.cluster.sql = Mock(side_effect=RuntimeError("unavailable"))
+        with self.assertRaisesRegex(RuntimeError, "LOGIN issuance"):
+            backups.backup(self.tool, private_temporary(self))
+        self.assertEqual((self.events, self.tool.journal.backup_attempted()), ([], False))
+        self.assertEqual((self.folder / "public-clock.json").read_bytes(), record)
+        # A record that is already lost can't get worse, so it doesn't stand in a backup's way.
+        clocks._save(self.folder, True, None)
+        backups.backup(self.tool, private_temporary(self))
+
     def test_failed_start_can_be_replaced_by_the_world_saved_before_restore(self):
         broken, saved = private_temporary(self), private_temporary(self)
         self.data = b"cannot start"
