@@ -139,6 +139,8 @@ public final class RegionPlayerCommands {
   private boolean saving;
   // A TELL can come from any region of the world, and each counts its own ticks.
   private final Map<String, Source> lastHeard = new HashMap<>();
+  // Lines whose write failed. Their notice returns, but a newer one can be heard before it does.
+  private final Set<Source> unheard = new HashSet<>();
   private boolean missed;
   private Answer observer;
   private BooleanSupplier backedUp = () -> false;
@@ -231,13 +233,17 @@ public final class RegionPlayerCommands {
         }
       }
       if (mark.reply() != null && served()) {
-        mark.reply()
-            .write(
-                written
-                    ? success(
-                        PlayerOutput.message(
-                            RegionalText.render(kind(mark.value() ? "AFK_ON" : "AFK_OFF"))))
-                    : failure("AWAY_UNAVAILABLE", RegionalText.UNAVAILABLE));
+        try {
+          mark.reply()
+              .write(
+                  written
+                      ? success(
+                          PlayerOutput.message(
+                              RegionalText.render(kind(mark.value() ? "AFK_ON" : "AFK_OFF"))))
+                      : failure("AWAY_UNAVAILABLE", RegionalText.UNAVAILABLE));
+        } catch (RuntimeException unavailable) {
+          // A reply failure doesn't change the confirmed away mark or stop later marks.
+        }
       }
     }
   }
@@ -685,30 +691,36 @@ public final class RegionPlayerCommands {
         held = !results.isEmpty();
       }
       boolean newLines = !others.isEmpty() && source.after(lastHeard.get(source.region()));
+      boolean overtakes = newLines && unheard.stream().anyMatch(older -> overtakes(source, older));
       if (newLines && reply == null) {
         // A later notice may arrive first, so never leave these for a retry.
-        lastHeard.put(source.region(), source);
+        if (overtakes) missed = true;
+        heardThrough(source);
         newLines = false;
         if (early.size() + others.size() <= EARLY_LINES) early.addAll(others);
         else missed = true;
       }
       boolean slow = backedUp.getAsBoolean();
-      if (!slow && missed && reply != null)
+      if (!slow && (missed || overtakes) && reply != null)
         output.add(PlayerOutput.notice(RegionalText.render(kind("MISSED"))));
       if (newLines && !slow) {
         for (var line : others) output.add(heard(line));
       }
       if (!output.isEmpty()) {
-        if (!served() || reply == null) return false;
+        if (reply == null) return false;
         var response = new TextCommandInterpretationResult(status, output);
-        if (arrival != null && look.postMoveLookEnabled()) {
-          var move = arrival;
-          if (!reply.prepare(() -> withDestination(move, response))) return false;
-        } else if (!reply.write(response)) return false;
+        var move = arrival;
+        if (!served()
+            || !(move != null && look.postMoveLookEnabled()
+                ? reply.prepare(() -> withDestination(move, response))
+                : reply.write(response))) {
+          if (newLines) unheard.add(source);
+          return false;
+        }
         if (!slow) missed = false;
       }
       if (newLines) {
-        lastHeard.put(source.region(), source);
+        heardThrough(source);
         if (slow) missed = true;
       }
       if (!answered.isEmpty()) {
@@ -725,6 +737,15 @@ public final class RegionPlayerCommands {
       drainRefusals();
       return !held;
     }
+  }
+
+  private static boolean overtakes(Source source, Source older) {
+    return older.region().equals(source.region()) && source.after(older);
+  }
+
+  private void heardThrough(Source source) {
+    lastHeard.put(source.region(), source);
+    unheard.removeIf(older -> older.equals(source) || overtakes(source, older));
   }
 
   private TextCommandInterpretationResult refusal(Step step, String reason) {

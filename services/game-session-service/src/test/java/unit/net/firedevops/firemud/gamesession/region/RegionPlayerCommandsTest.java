@@ -1137,6 +1137,27 @@ class RegionPlayerCommandsTest {
     assertThat(written()).singleElement().asString().contains("You missed some of what happened.");
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void linesThatCouldNotBeWrittenArriveOnRetryOrAreReportedAsMissed(boolean overtaken) {
+    var player = open(FIRST_SOCKET, this::save);
+    var refuses = new AtomicBoolean(true);
+    player.observe(result -> !refuses.get() && replies.add(result), () -> false);
+    var first = tick(10, List.of(), "first");
+    assertThat(connections.deliver(first)).isFalse();
+    refuses.set(false);
+    var second = tick(11, List.of(), "second");
+
+    for (var notice : overtaken ? List.of(second, first) : List.of(first, second))
+      assertThat(connections.deliver(notice)).isTrue();
+
+    var lines = written();
+    assertThat(lines).hasSize(2);
+    assertThat(lines.getFirst())
+        .contains(overtaken ? "You missed some of what happened." : "First.");
+    assertThat(lines.getLast()).contains("Second.");
+  }
+
   @Test
   void aBlockedAwayUpdateNeverDelaysTheNextCommand() throws Exception {
     var player = open(FIRST_SOCKET, this::save);
@@ -1218,6 +1239,38 @@ class RegionPlayerCommandsTest {
     assertThat(text(replies.poll(3, TimeUnit.SECONDS)))
         .contains("You are no longer marked as away.");
     assertThat(committed).isFalse();
+  }
+
+  @Test
+  void aFailedAwayAnswerDoesNotStopLaterMarks() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var marks = new LinkedBlockingQueue<Boolean>();
+    var replyAttempted = new CountDownLatch(1);
+    when(look.away(any(), any(), org.mockito.ArgumentMatchers.anyBoolean()))
+        .thenAnswer(call -> {
+          marks.add(call.getArgument(2));
+          return true;
+        });
+    var on = new TextCommand(TextCommandType.AFK, List.of("ON"), "afk on");
+    var off = new TextCommand(TextCommandType.AFK, List.of("OFF"), "afk off");
+    assertThat(
+            player.receive(
+                on,
+                ignored -> {
+                  replyAttempted.countDown();
+                  throw new IllegalStateException("reply failed");
+                }))
+        .isTrue();
+    assertThat(replyAttempted.await(3, TimeUnit.SECONDS)).isTrue();
+    assertThat(marks.poll(3, TimeUnit.SECONDS)).isTrue();
+
+    assertThat(player.receive(on, replies::add)).isTrue();
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS))).contains("You are marked as away.");
+    assertThat(player.receive(off, replies::add)).isTrue();
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS)))
+        .contains("You are no longer marked as away.");
+    assertThat(marks.poll(3, TimeUnit.SECONDS)).isFalse();
+    assertThat(marks).isEmpty();
   }
 
   @Test
