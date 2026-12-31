@@ -1315,7 +1315,7 @@ class OpenForPlayersTest(unittest.TestCase):
         shown = self.open(answering)
         self.assertNotIn("secret-of", shown)
         self.assertIn("npm ci", shown)
-        self.assertEqual(self.ports, ["start Telnet", "start The Gateway", "stop The Gateway", "stop Telnet"])
+        self.assertEqual(self.ports, ["start Telnet", "start The Gateway", *["stop The Gateway", "stop Telnet"] * 2])
         self.assertFalse((self.folder / "sign-ins.txt").exists())
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
