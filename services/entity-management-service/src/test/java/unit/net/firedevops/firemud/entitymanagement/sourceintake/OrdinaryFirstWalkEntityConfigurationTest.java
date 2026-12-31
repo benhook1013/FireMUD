@@ -8,6 +8,8 @@ import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
 import net.firedevops.firemud.test.FirstWalkStartupContract;
 import net.firedevops.firemud.test.FirstWalkTestInstall;
 import org.jooq.DSLContext;
+import org.jooq.SQLDialect;
+import org.jooq.impl.DSL;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -24,7 +26,7 @@ class OrdinaryFirstWalkEntityConfigurationTest {
   private FirstWalkTestInstall install;
   private final ApplicationContextRunner runner =
       FirstWalkStartupContract.runner()
-          .withBean(DSLContext.class, () -> mock(DSLContext.class))
+          .withBean(DSLContext.class, () -> DSL.using(SQLDialect.POSTGRES))
           .withBean(CharacterRepository.class, () -> mock(CharacterRepository.class))
           .withBean(PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
           .withUserConfiguration(OrdinaryFirstWalkEntityConfiguration.class);

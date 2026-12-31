@@ -5,10 +5,18 @@ import static net.firedevops.firemud.common.command.RegionCommandExamples.SEVEN;
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.migration;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 import com.google.protobuf.Empty;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import io.grpc.Context;
+import io.grpc.Status;
+import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.UUID;
@@ -17,15 +25,19 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.common.command.MoveBatchContract;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatch;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
 import net.firedevops.firemud.gamesession.v1.PickedMove;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.worldmanagement.client.CanonicalMovementDispatchClient;
 import net.firedevops.firemud.worldmanagement.tenant.WorldPlayerMovementRepository.Actor;
 import net.firedevops.firemud.worldmanagement.tenant.WorldPlayerMovementRepository.Location;
 import net.firedevops.firemud.worldmanagement.tenant.WorldPlayerMovementRepository.Move;
 import net.firedevops.firemud.worldmanagement.tenant.WorldPlayerMovementRepository.Scope;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementReceipt;
 import net.firedevops.firemud.worldmanagement.v1.MoveBatch;
 import net.firedevops.firemud.worldmanagement.v1.MoveBatchAnswers;
 import net.firedevops.firemud.worldmanagement.v1.MoveRoute;
@@ -401,7 +413,7 @@ public final class RegionMovePostgresProof {
     var previous = batch(owner(103), 106, 43, 8, "NORTH");
     var epoch = owner(104).toBuilder().setRegionEpoch(2).build();
     assertThat(moves.settle(takeover(epoch, previous)).hasConflictingRequest()).isTrue();
-    assertThat(moves.settle(empty(epoch)).hasInstalledWithoutMoves()).isTrue();
+    settleDuringLegacyDispatch(epoch);
     assertThat(moves.settle(empty(owner(105))).hasConflictingRequest()).isTrue();
     assertThat(moves.apply(previous).hasNotOwner()).isTrue();
     var b = batch(epoch, 0, 43, 8, "NORTH");
@@ -500,19 +512,20 @@ public final class RegionMovePostgresProof {
             UUID.fromString(one.getEffectId()));
     assertThat(receipt.get(0, String.class)).isEqualTo(sealed.getDigest());
     assertThat(receipt.get(1, Long.class)).isEqualTo(104);
-    var old =
+    var exact =
         new Move(
-            new Actor(scope, UUID.fromString(players.get(51).getPlayer().getCharacterId())),
-            UUID.fromString(v7()),
-            oldDigest,
+            oldRequest.actor(),
+            oldRequest.effectId(),
+            sealed.getDigest(),
             region,
-            1,
-            7,
-            new Location(north.getFromRoomInstanceId(), 0),
-            north.getToRoomInstanceId());
-    assertThat(legacy.readReceipt(old)).isEmpty();
-    var committed = legacy.commit(old);
-    assertThat(legacy.readReceipt(old)).contains(committed);
+            2,
+            104,
+            oldRequest.from(),
+            oldRequest.destinationRoomInstanceId());
+    assertThatThrownBy(() -> legacy.commit(oldRequest)).isInstanceOf(IllegalStateException.class);
+    var original = legacy.readReceipt(exact).orElseThrow();
+    assertThat(legacy.commit(exact)).isEqualTo(original);
+    assertThat(legacy.read(exact.actor())).contains(original.destination());
 
     // A duplicate receipt aborts the whole transaction, including its otherwise valid peer.
     var retry = batch(epoch, 1, 52, 2, "NORTH");
@@ -521,10 +534,67 @@ public final class RegionMovePostgresProof {
             retry.toBuilder()
                 .setMembers(1, retry.getMembers(1).toBuilder().setEffectId(one.getEffectId())));
     assertThatThrownBy(() -> moves.apply(duplicate)).isInstanceOf(DataAccessException.class);
-    assertThat(receipts()).isEqualTo(before + 2);
+    assertThat(receipts()).isEqualTo(before + 1);
     assertThat(moves.apply(retry).getStored().getAnswersList())
         .hasSize(2)
         .allMatch(a -> a.getAppliedVersion() == 1);
+  }
+
+  private void settleDuringLegacyDispatch(RegionOwner epoch) {
+    var player = players.get(51).getPlayer();
+    var request =
+        CanonicalMovementDispatch.newBuilder()
+            .setSchemaVersion(1)
+            .setCommandId("delayed")
+            .setCanonicalTenantUuid(player.getTenantId())
+            .setCanonicalGameInstanceUuid(instance.toString())
+            .setPlayableStateNamespaceUuid(player.getPlayableStateNamespaceId())
+            .setPlayableStateScope(player.getPlayableStateScope())
+            .setCharacterUuid(player.getCharacterId())
+            .setOperationalRegionUuid(first.getRegion().getRegionId())
+            .setEffectUuid(v7())
+            .setRequestDigest("sha256:" + "7".repeat(64))
+            .setRegionEpoch(1)
+            .setExecutorFence(7)
+            .setFromRoomInstanceId(north.getFromRoomInstanceId())
+            .setFromLocationVersion(0)
+            .setToRoomInstanceId(north.getToRoomInstanceId())
+            .build();
+    var scope =
+        new Scope(
+            UUID.fromString(player.getTenantId()),
+            instance,
+            UUID.fromString(player.getPlayableStateNamespaceId()),
+            player.getPlayableStateScope());
+    var actor = new Actor(scope, UUID.fromString(player.getCharacterId()));
+    var source = new Location(north.getFromRoomInstanceId(), 0);
+    assertThat(legacy.read(actor)).contains(source);
+    long before = receipts();
+    var dispatch = mock(CanonicalMovementDispatchClient.class);
+    // Delay an affirmative answer from Game Session until the new owner has committed.
+    doAnswer(
+            invocation -> {
+              assertThat(moves.settle(empty(epoch)).hasInstalledWithoutMoves()).isTrue();
+              return null;
+            })
+        .when(dispatch)
+        .requirePendingDispatch(request);
+    var receiver =
+        new CanonicalPlayerMovementGrpcService(
+            "dev", legacy, mock(CanonicalInitialPlayerLocationService.class), dispatch);
+    var peer =
+        GrpcPeerIdentity.parseUri("spiffe://firemud/ns/dev/sa/game-session-service").orElseThrow();
+    StreamObserver<CanonicalWorldMovementReceipt> reply = mock();
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
+        .run(() -> receiver.commitMovement(request, reply));
+    verify(dispatch).requirePendingDispatch(request);
+    verify(reply)
+        .onError(
+            argThat(error -> Status.fromThrowable(error).getCode() == Status.Code.UNAVAILABLE));
+    verifyNoMoreInteractions(reply);
+    assertThat(legacy.read(actor)).contains(source);
+    assertThat(receipts()).isEqualTo(before);
   }
 
   private void measure() {

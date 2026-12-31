@@ -9,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.FrozenTransferUnconfirmed;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
@@ -115,6 +116,7 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
     var region = Region.of(identity);
     if (closed) throw unavailable("closed");
     var slot = slots.computeIfAbsent(region, ignored -> new Slot());
+    var limit = OperationDeadline.start(clock, absoluteDeadlineMillis);
     lockWithin(slot, absoluteDeadlineMillis);
     try {
       if (closed || slot.released) throw unavailable("closed");
@@ -123,7 +125,9 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
       if (held != null && owner.scheduler() != null) {
         // A first PLAY can still be between provisional installation and FINAL.
         // Once handed off, never reuse a stale installation, even on this server.
-        boolean active = owner.scheduler().isActive(held.grant);
+        boolean active =
+            CanonicalGameplayRegionLeaseOwner.schedulerRead(
+                clock, limit, () -> owner.scheduler().isActive(held.grant));
         if (active) {
           slot.handedOff = held.grant;
           slot.lostGrant = null;
@@ -167,24 +171,73 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
   /** Called only after FINAL. Two concurrent admissions can reference the same grant. */
   void admitted(Installation installed) {
     var source = installed.source;
-    handoff(new Region(source.tenantId(), source.gameInstanceId(), source.regionId()), installed);
+    var region = new Region(source.tenantId(), source.gameInstanceId(), source.regionId());
+    report(region, installed, true);
   }
 
+  /** A direct grant handoff always requires the exact installation's grant. */
   void handoff(Region region, Installation installed) {
+    report(region, installed, false);
+  }
+
+  private void report(Region region, Installation installed, boolean verifiedFinal) {
     var slot = slots.get(region);
     if (closed || slot == null) throw unavailable("closed");
-    lockWithin(slot, clock.millis() + 1000);
+    long deadline = clock.millis() + 1000;
+    var limit = OperationDeadline.start(clock, deadline);
+    lockWithin(slot, deadline);
     try {
-      var serving = slot.serving().orElseThrow(() -> unavailable("lost"));
-      if (closed || slot.released || serving.grant != installed.grant)
-        throw unavailable("replaced");
+      var serving = slot.installation;
+      if (closed || slot.released || serving == null) throw unavailable("replaced");
+      if (serving.grant != installed.grant) {
+        if (!verifiedFinal || slot.interrupted != null || slot.lostGrant == serving.grant)
+          throw unavailable("replaced");
+        requireActiveSuccessor(installed, serving, limit);
+        return;
+      }
       var scheduler = Objects.requireNonNull(owner.scheduler());
       if (slot.handedOff == serving.grant) return;
-      if (!scheduler.isActive(serving.grant)) serving.grant.handoffTo(scheduler);
-      slot.handedOff = serving.grant;
+      if (slot.lostGrant != serving.grant) {
+        try {
+          // The grant pins its recipient before the read, so a handoff that finishes late is
+          // still this exact handoff, and the next PLAY finds it.
+          CanonicalGameplayRegionLeaseOwner.schedulerRead(
+              clock,
+              limit,
+              () -> {
+                if (!scheduler.isActive(serving.grant)) serving.grant.handoffTo(scheduler);
+                return true;
+              });
+          slot.handedOff = serving.grant;
+          return;
+        } catch (RuntimeException refused) {
+          if (!provedLost(slot, serving, refused, deadline)) throw refused;
+        }
+      }
+      // FINAL already belongs to this player. As on restart, only discovery may acquire
+      // a fresh grant. RegionalPlay still requires an active owner in the original epoch.
+      scheduler.requestTransfer(serving.source, serving.status.regionEpoch());
     } finally {
       slot.lock.unlock();
     }
+  }
+
+  /**
+   * A verified FINAL can outlive its first grant. If the scheduler already owns the replacement,
+   * the notification has no handoff left to perform. RegionalPlay still opens the original binding
+   * against the active owner in its original epoch.
+   */
+  private void requireActiveSuccessor(
+      Installation original, Installation successor, OperationDeadline limit) {
+    if (successor.status.regionEpoch() != original.status.regionEpoch()
+        || successor.status.executorFence().compareTo(original.status.executorFence()) <= 0
+        || !CanonicalGameplayRegionRuntimeStatusRepository.sameRegionSource(
+            original.source, successor.source)
+        || !original.incarnation.equals(successor.incarnation)
+        || owner.isRegionGrantLive(original, limit.toEpochCutoff(clock))
+        || !CanonicalGameplayRegionLeaseOwner.schedulerRead(
+            clock, limit, () -> owner.scheduler().isActive(successor.grant))
+        || closed) throw unavailable("replaced");
   }
 
   /** Drops only PLAY's reference. Scheduler lease lifetime is independent. */

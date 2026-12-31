@@ -57,6 +57,7 @@ class FirstOpenOwnerMigrationBindingTest(unittest.TestCase):
         for invalid in (
             {**receipt, "ownerMigrations": {**versions, "game-session-service": "1074"}},
             {**receipt, "ownerMigrations": {**versions, "game-session-service": "1075"}},
+            {**receipt, "ownerMigrations": {**versions, "game-session-service": "1094"}},
             {**receipt, "ownerMigrations": {**versions, "world-management-service": "1076"}},
             {**receipt, "ownerMigrations": {"game-session-service": "1095"}},
             {**receipt, "ownerMigrations": {**versions, "unexpected-service": "1"}},

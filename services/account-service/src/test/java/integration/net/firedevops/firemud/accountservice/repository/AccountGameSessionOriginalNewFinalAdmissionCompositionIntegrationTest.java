@@ -1326,6 +1326,153 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
+  void restrictedCompletionWritersSettleOnlyTheirOwnRetry() throws Exception {
+    try (Session session = new Session(CLOCK, 2, 4, true)) {
+      UUID id = session.complete().transitionId();
+      session
+          .gs
+          .teardown(
+              receipt -> {
+                throw new IllegalStateException("Hold the terminal receipt for delivery");
+              },
+              CLOCK,
+              true)
+          .end(id);
+      assertThat(session.teardownState(id)).isEqualTo("TERMINAL");
+      session
+          .gs
+          .dsl()
+          .connection(connection -> {
+            connection.setAutoCommit(false);
+            try {
+              var sql = DSL.using(connection, SQLDialect.POSTGRES);
+              var schema =
+                  DSL.name(sql.fetchSingle("SELECT current_schema()").get(0, String.class));
+              var admission = DSL.name("final_admission_" + UUID.randomUUID());
+              var delivery = DSL.name("receipt_delivery_" + UUID.randomUUID());
+              for (var role : List.of(admission, delivery)) {
+                sql.execute("CREATE ROLE {0} NOLOGIN", role);
+                sql.execute("GRANT USAGE ON SCHEMA {0} TO {1}", schema, role);
+              }
+              // Relevant grants from kind_installed_final_admission_storage.py, including
+              // ENDED_ATTEMPT_SELECT. The installed PLAY role cannot retire a receipt.
+              sql.execute(
+                  """
+                  GRANT SELECT ON game_session_original_new_capacity_execution,
+                    game_session_canonical_binding_transition,
+                    game_session_canonical_gameplay_binding_inventory TO {0}
+                  """,
+                  admission);
+              sql.execute(
+                  "GRANT UPDATE(status,terminal_readback) ON game_session_original_new_capacity_execution TO {0}",
+                  admission);
+              sql.execute(
+                  "GRANT UPDATE(inventory_revision,lifecycle,issuer_index_state) ON game_session_canonical_gameplay_binding_inventory TO {0}",
+                  admission);
+              sql.execute(
+                  "GRANT SELECT(logout_id,transition_id) ON game_session_original_new_admitted_logout_intent TO {0}",
+                  admission);
+              sql.execute(
+                  "GRANT SELECT(logout_id,transition_id,state) ON game_session_original_new_admitted_teardown TO {0}",
+                  admission);
+              sql.execute(
+                  "GRANT SELECT(transition_id,settlement_id,account_settled_at) ON game_session_expired_admission_settlement TO {0}",
+                  admission);
+              // The separate teardown writer checks the V1091 terminal evidence and
+              // acknowledges the receipt. It has no access to the retry table either.
+              sql.execute(
+                  """
+                  GRANT SELECT ON game_session_canonical_binding_transition,
+                    game_session_canonical_issuer_partition_reservation,
+                    game_session_canonical_issuer_binding_local_retirement TO {0}
+                  """,
+                  delivery);
+              sql.execute(
+                  "GRANT SELECT(logout_id,state), UPDATE(state) ON game_session_original_new_admitted_teardown TO {0}",
+                  delivery);
+
+              // Rewind just the two completed transitions under fixture ownership. All actual
+              // transitions below run with the migrated guards and triggers enabled.
+              var readback =
+                  sql.fetchSingle(
+                          "SELECT terminal_readback FROM game_session_original_new_capacity_execution WHERE transition_id=?",
+                          id)
+                      .get(0, byte[].class);
+              sql.execute("SET LOCAL session_replication_role = replica");
+              sql.execute(
+                  "UPDATE game_session_original_new_capacity_execution SET status='AUTHORIZED',terminal_readback=NULL WHERE transition_id=?",
+                  id);
+              sql.execute(
+                  "UPDATE game_session_canonical_gameplay_binding_inventory SET lifecycle='TERMINAL_UNRESOLVED' WHERE transition_id=?",
+                  id);
+              sql.execute(
+                  "DELETE FROM game_session_admitted_teardown_retry WHERE transition_id=?", id);
+              sql.execute("SET LOCAL session_replication_role = origin");
+              String commit =
+                  "UPDATE game_session_original_new_capacity_execution SET status='COMMITTED',terminal_readback=? WHERE transition_id=?";
+              var before = connection.setSavepoint();
+              sql.execute("SET LOCAL ROLE {0}", admission);
+              assertNoDirectRetryAccess(sql);
+              assertThat(sql.execute(commit, readback, id)).isOne();
+              connection.rollback(before);
+
+              sql.execute(
+                  """
+                  INSERT INTO game_session_admitted_teardown_retry(transition_id,duty,attempts,next_try_at)
+                  SELECT ?,duty,1,now() FROM unnest(ARRAY['FINAL','RELEASE','RECEIPT']) duty
+                  """,
+                  id);
+              sql.execute("SET LOCAL ROLE {0}", admission);
+              assertThat(sql.execute(commit, readback, id)).isOne();
+              sql.execute("RESET ROLE");
+              String pending =
+                  "SELECT duty FROM game_session_admitted_teardown_retry WHERE transition_id=?";
+              assertThat(sql.fetch(pending, id).getValues(0, String.class))
+                  .containsExactlyInAnyOrder("RELEASE", "RECEIPT");
+              sql.execute("SET LOCAL ROLE {0}", admission);
+              assertThat(
+                      sql.execute(
+                          "UPDATE game_session_canonical_gameplay_binding_inventory SET lifecycle='TERMINAL' WHERE transition_id=?",
+                          id))
+                  .isOne();
+              sql.execute("RESET ROLE");
+              assertThat(sql.fetch(pending, id).getValues(0, String.class))
+                  .containsExactly("RECEIPT");
+              var logout =
+                  sql.fetchSingle(
+                          "SELECT logout_id FROM game_session_original_new_admitted_teardown WHERE transition_id=?",
+                          id)
+                      .get(0, UUID.class);
+              sql.execute("SET LOCAL ROLE {0}", delivery);
+              assertNoDirectRetryAccess(sql);
+              assertThat(
+                      sql.execute(
+                          "UPDATE game_session_original_new_admitted_teardown SET state='RETIRED' WHERE logout_id=? AND state='TERMINAL'",
+                          logout))
+                  .isOne();
+              sql.execute("RESET ROLE");
+              assertThat(sql.fetch(pending, id)).isEmpty();
+            } finally {
+              connection.rollback();
+              connection.setAutoCommit(true);
+            }
+          });
+    }
+  }
+
+  private static void assertNoDirectRetryAccess(DSLContext sql) {
+    assertThat(
+            sql.fetchSingle(
+                    """
+                    SELECT has_any_column_privilege('game_session_admitted_teardown_retry','SELECT'),
+                           has_table_privilege('game_session_admitted_teardown_retry','DELETE'),
+                           has_function_privilege('gs_finish_admitted_retry()','EXECUTE')
+                    """)
+                .intoArray())
+        .containsExactly(false, false, false);
+  }
+
+  @Test
   void lostLogoutCallerWithFiveThousandOutstandingFinals() throws Exception {
     for (boolean bounded : List.of(false, true)) {
       try (Session session = new Session(CLOCK, 2, 4, true)) {

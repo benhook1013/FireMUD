@@ -35,7 +35,7 @@ public final class RegionItemsRpc extends RegionItemsServiceGrpc.RegionItemsServ
   private RegionItemsRpc(PrivateMethodAccess access, RegionItemRepository items, DSLContext dsl) {
     this.access = access;
     this.items = items;
-    this.dsl = dsl;
+    this.dsl = ItemReads.timed(dsl);
   }
 
   public static List<ServerServiceDefinition> bind(DSLContext dsl, RegionItemRepository items) {

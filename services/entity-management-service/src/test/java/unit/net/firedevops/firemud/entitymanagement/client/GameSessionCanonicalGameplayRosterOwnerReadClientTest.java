@@ -83,6 +83,8 @@ class GameSessionCanonicalGameplayRosterOwnerReadClientTest {
 
       ArgumentCaptor<GetCanonicalGameplayRosterOwnerReadRequest> captor =
           ArgumentCaptor.forClass(GetCanonicalGameplayRosterOwnerReadRequest.class);
+      verify(stub)
+          .withMaxInboundMessageSize(CanonicalGameplayRosterOwnerReadGrpcCodec.MAX_RESPONSE_BYTES);
       verify(stub).withDeadlineAfter(5L, TimeUnit.SECONDS);
       verify(stub).getCanonicalGameplayRosterOwnerRead(captor.capture());
       var wire = captor.getValue();
@@ -585,6 +587,9 @@ class GameSessionCanonicalGameplayRosterOwnerReadClientTest {
     when(stub.withDeadlineAfter(10L, TimeUnit.SECONDS)).thenReturn(stub);
     when(stub.withMaxInboundMessageSize(
             CanonicalGameplayRosterReferenceEvidence.MAX_PLAYER_CREATED_RESPONSE_BYTES))
+        .thenReturn(stub);
+    when(stub.withMaxInboundMessageSize(
+            CanonicalGameplayRosterOwnerReadGrpcCodec.MAX_RESPONSE_BYTES))
         .thenReturn(stub);
     return stub;
   }
