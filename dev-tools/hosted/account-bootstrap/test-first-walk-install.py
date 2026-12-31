@@ -2204,6 +2204,21 @@ class InstallRefusalTest(unittest.TestCase):
         self.assertRaisesRegex(RuntimeError, "can't be read", world_content.retain, folder, source)
         self.assertRaisesRegex(RuntimeError, "--world-content", world_content.retain, folder, None)
 
+    def test_the_walk_needs_a_room_whose_name_differs_as_telnet_shows_it(self):
+        for text, shown in (
+            ("Plain caf\xe9\n", "Plain caf\xe9\n"), ("cafe\u0301", "caf\xe9"), ("\u201cIt\u2019s\u201d \u2014 wait\u2026", '"It\'s" - wait...'),
+            ("\u0141\xf3d\u017a, C\u0153ur, \u0150r", "L\xf3dz, Coeur, Or"), ("\xff", "y"), ("a\u200bb\ufe0f", "ab"),
+            ("\u6e21\u3057 \U0001f98a", "?? ?"),
+        ):
+            self.assertEqual(world_content.telnet_text(text), shown)
+        world = example_world()
+        world["rooms"]["schoolroom"].update(name="\u6e21", exits={"east": "forest-clearing", "north": "attic"})
+        world["rooms"]["forest-clearing"]["name"] = "\u5ddd"
+        self.assertRaisesRegex(RuntimeError, "as Telnet shows it", world_content.route,
+                               json.dumps({**world, "rooms": {**world["rooms"], "attic": {"name": "\u5c71"}}}).encode())
+        self.assertEqual(world_content.route(json.dumps({**world, "rooms": {**world["rooms"], "attic": {"name": "\u5c71\u5c71"}}}).encode()),
+                         ("\u6e21", "NORTH", "\u5c71\u5c71", "SOUTH"))
+
     def test_a_content_file_in_git_is_named_by_its_commit_only_while_unchanged(self):
         checkout = private_temporary(self)
 
@@ -3149,10 +3164,17 @@ class OverlayAgainstSourcesTest(unittest.TestCase):
 ROUTE = world_content.route(world_content.EXAMPLE.read_bytes())
 
 
+def proof_route(start, far):
+    world = example_world()
+    world["rooms"]["schoolroom"]["name"], world["rooms"]["forest-clearing"]["name"] = start, far
+    return world_content.route(json.dumps(world).encode())
+
+
 class ScriptedWorld:
     """Members and positions of each account, as typed over one connection per player."""
 
-    def __init__(self, room=ROUTE.start):
+    def __init__(self, room=None, route=ROUTE, title="The clearing"):
+        self.route, self.title, room = route, title, room or route.start
         self.rooms = dict.fromkeys(layout.PLAYERS, room)
         self.lines, self.stuck, self.members, self.together = [], False, set(), 0
         self.playing, self.brackets = set(), 0
@@ -3160,6 +3182,7 @@ class ScriptedWorld:
     @contextmanager
     def player(self, name, person=None):
         who = [person]
+        shown = world_content.telnet_text if name == "telnet" else str
 
         def send(line, expected, _label, _timeout):
             verb = line.split()[0]
@@ -3176,12 +3199,12 @@ class ScriptedWorld:
                 self.playing.discard(who[0])
                 assert expected == ["OK LOGOUT", *(["DISCONNECT logout"] if name == "telnet" else [])]
             elif verb == "MOVE" and not self.stuck:
-                self.rooms[who[0]] = ROUTE.far if line.endswith("EAST") else ROUTE.start
+                self.rooms[who[0]] = self.route.far if line.endswith("EAST") else self.route.start
             elif verb == "HELP":
-                topic = "HELP CLEARING" if line == "HELP" else "The clearing"
+                topic = "HELP CLEARING" if line == "HELP" else shown(self.title)
                 assert topic in expected
-            return (f"{expected[0]}\n\x1b[1mRoom: {self.rooms.get(who[0])} (ID: 7)\x1b[0m\r\n"
-                    f"Long: Between the {ROUTE.start} and the {ROUTE.far}.\r\nRoom: Pantry\r\n")
+            return (f"{expected[0]}\n\x1b[1mRoom: {shown(self.rooms.get(who[0], ''))} (ID: 7)\x1b[0m\r\n"
+                    f"Long: Between the {self.route.start} and the {self.route.far}.\r\nRoom: Pantry\r\n")
 
         yield proof.Player(name, send)
 
@@ -3202,7 +3225,8 @@ class WalkingProofTest(unittest.TestCase):
     def test_a_room_in_the_description_cannot_replace_a_wrong_or_missing_header(self):
         for header in ("Room: Elsewhere (ID: 9)", "Short: A door"):
             with self.assertRaisesRegex(RuntimeError, "LOOK"):
-                proof.shown_room(f"OK LOOK\n{header}\nLong: A sign\nOK LOOK\nRoom: {ROUTE.start}\n", ROUTE)
+                answer = f"OK LOOK\n{header}\nLong: A sign\nOK LOOK\nRoom: {ROUTE.start}\n"
+                proof.Player("telnet", lambda *_: answer).look(ROUTE)
 
     def walk(self, world, restart=lambda: None, unchecked=layout.PLAYERS):
         @contextmanager
@@ -3212,7 +3236,7 @@ class WalkingProofTest(unittest.TestCase):
             self.assertEqual(len(world.playing), before + 1)
             world.brackets += 1
 
-        return proof.walking_proof(None, self.keys, restart, unchecked=unchecked, route=ROUTE, topics={"clearing": "The clearing"},
+        return proof.walking_proof(None, self.keys, restart, unchecked=unchecked, route=world.route, topics={"clearing": world.title},
                                    checked=lambda person: world.lines.append(f"{person}: CHECKED"),
                                    telnet=world.telnet, browser=world.browser, websocket=world.websocket, playing=playing)
 
@@ -3277,6 +3301,14 @@ class WalkingProofTest(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "did not show a room"):
             check(without_a_room)
+
+    def test_names_and_titles_may_hold_characters_that_telnet_shows_in_another_form(self):
+        route = proof_route("The Heron\u2019s Ford", "\u0141\xf3d\u017a \u2014 Quay \u6e21")
+        world = ScriptedWorld(route=route, title="\u201cThe clearing\u201d")
+        sessions = self.walk(world)
+        self.assertEqual({row["transport"] for row in sessions[:3]}, {"telnet", "websocket"})
+        for row in sessions[:3]:
+            self.assertLessEqual(set(row["rooms"]), {route.start, route.far})
 
     def test_smoke_walks_once_on_each_connection_and_never_restarts(self):
         world = ScriptedWorld()

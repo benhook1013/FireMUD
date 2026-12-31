@@ -821,6 +821,11 @@ public final class AuthenticatedDirectTextCommandReceiver {
       TextCommand command,
       OrdinaryGameplayAdmissionOwner owner) {
     if (command.args().size() > 1) return failure("INVALID_ARGUMENT", "Usage: HELP [topic]");
+    if (!command.args().isEmpty()) {
+      // A topic can never hide a command, so a command's help needs no read of the world's own.
+      var builtIn = DirectTextHelp.read(command.args().getFirst(), Map.of());
+      if (builtIn.isPresent()) return help(builtIn.orElseThrow());
+    }
     var place = connection.isLoggedIn() ? Place.LOBBY : Place.SIGNED_OUT;
     Map<String, Topic> topics = Map.of();
     boolean topicsMissing = false;

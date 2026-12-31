@@ -33,8 +33,7 @@ public final class DirectTextHelp {
         "MOVE <direction>",
         "Walk north, south, east, west, up or down. The direction alone works too, such as NORTH or N.",
         Place.WORLD),
-    LOGOUT(
-        "LOGOUT", "Leave and close the connection.", Place.SIGNED_OUT, Place.LOBBY, Place.WORLD),
+    LOGOUT("LOGOUT", "Leave and close the connection.", Place.SIGNED_OUT, Place.LOBBY, Place.WORLD),
     HELP("HELP [topic]", "Show this list, or read one topic.", Place.values());
 
     private final String usage;

@@ -662,6 +662,8 @@ class AuthenticatedDirectTextCommandReceiverTest {
     when(scope.publicTarget()).thenReturn(target);
     connection.joinedOrdinary =
         new AuthenticatedDirectTextSessions.JoinedOrdinary(scope, UUID.randomUUID());
+    assertThat(help(receiver, socket, "look")).contains("ways out");
+    verifyNoInteractions(published);
     when(published.read(target)).thenReturn(WorldContentFixture.twoRooms().topics());
     assertThat(help(receiver, socket))
         .startsWith("OK HELP\nCommands:\n")

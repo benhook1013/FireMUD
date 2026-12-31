@@ -21,7 +21,6 @@ import io.netty.handler.codec.haproxy.HAProxyMessage;
 import io.netty.handler.codec.haproxy.HAProxyMessageDecoder;
 import io.netty.handler.codec.haproxy.HAProxyProxiedProtocol;
 import io.netty.handler.codec.string.StringDecoder;
-import io.netty.handler.codec.string.StringEncoder;
 import io.netty.handler.ssl.ClientAuth;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
@@ -797,7 +796,7 @@ public final class TelnetServer {
     ch.pipeline()
         .addLast(new LineBasedFrameDecoder(maxLineBytes, false, true))
         .addLast(new StringDecoder(StandardCharsets.ISO_8859_1))
-        .addLast(new StringEncoder(StandardCharsets.ISO_8859_1))
+        .addLast(new TelnetTextEncoder())
         .addLast(
             new TelnetServerHandler(
                     gatewayWsUrl,
