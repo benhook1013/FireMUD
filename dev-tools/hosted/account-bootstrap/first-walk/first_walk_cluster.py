@@ -7,6 +7,7 @@ import select
 import subprocess
 import time
 from contextlib import contextmanager, suppress
+from ipaddress import IPv4Address
 from threading import Timer
 from uuid import uuid4
 
@@ -22,6 +23,7 @@ _PSQL = 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql "$@"'
 _COPY = layout.NODE_DATA + "-before-update"
 _IDENTITY = "/var/lib/etcd/firemud-backup.db"  # Etcd's own Pod can write only there.
 _MARKER = "cluster-marker"  # Written before the cluster exists, in the folder only its node mounts.
+_API_POLICY = "playable-dev-kubernetes-api"
 _SESSION_SECONDS = 30  # How long an open database session may take to answer or to end.
 
 
@@ -92,10 +94,11 @@ def delete_own_cluster(folder, kind, marker, *, created=None, runner=run, contai
 class FirstWalkCluster:
     """Reads are free. Every change goes through ``change``, which first calls ``before_change``."""
 
-    def __init__(self, folder, scope, cluster_uid, *, runner=run, before_change, administrator=None):
+    def __init__(self, folder, scope, cluster_uid, *, runner=run, before_change, administrator=None, address=None):
         self.administrator = administrator
         self.folder = folder
         self.scope = scope
+        self.address = address
         self.cluster_uid = uid(cluster_uid)
         self.namespace_uid = uid(scope.namespace_uid)
         self._run = runner
@@ -119,7 +122,7 @@ class FirstWalkCluster:
             folder / "kubeconfig", layout.NAMESPACE,
         )
         cluster = cls(folder, scope, pinned["clusterUid"], runner=runner, before_change=before_change,
-                      administrator=administrator)
+                      administrator=administrator, address=_address_of(node))
         require(cluster.identities() == {key: pinned[key] for key in ("clusterUid", "namespaceUid", "nodeUid")},
                 "The cluster, namespace or node was replaced")
         return cluster
@@ -415,12 +418,36 @@ class FirstWalkCluster:
         }))
         self.read("wait", "--for=delete", f"pod/{name}", "--timeout=60s", timeout=75)
 
+    def follow_node_address(self):
+        """Docker may give a restarted node another address. Account can't call the Kubernetes API until this ran."""
+        live = self.find("networkpolicy", _API_POLICY)
+        if live is not None and _api_peers(live) != self._api_peers():
+            self.change("patch", "networkpolicy", _API_POLICY, "--type=json", "--patch-file=/dev/stdin", body=json.dumps(
+                [{"op": "replace", "path": "/spec/egress/0/to", "value": self._api_peers()}]))
+
+    def _api_peers(self):
+        return [{"ipBlock": {"cidr": f"{self.address}/32"}}]
+
     def render_overlay(self):
         """The checked-in overlay as objects. Nothing is applied and nothing in it has replicas."""
         import yaml
 
         raw = self._run(["kubectl", "kustomize", str(layout.OVERLAY)], None, timeout=60)
-        return [row for row in yaml.safe_load_all(raw) if row]
+        rows = [row for row in yaml.safe_load_all(raw) if row]
+        (policy,) = (row for row in rows if row["kind"] == "NetworkPolicy" and row["metadata"]["name"] == _API_POLICY)
+        policy["spec"]["egress"][0]["to"] = self._api_peers()
+        return rows
+
+
+def _address_of(node):
+    """Where the node's Kubernetes API listens. Docker knows it first after a restart."""
+    (network,) = node["NetworkSettings"]["Networks"].values()
+    return str(IPv4Address(network["IPAddress"]))
+
+
+def _api_peers(policy):
+    (rule,) = policy["spec"]["egress"]
+    return rule["to"]
 
 
 def _one_read(database, statement):

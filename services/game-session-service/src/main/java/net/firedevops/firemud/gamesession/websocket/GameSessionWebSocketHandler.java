@@ -234,6 +234,9 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
               },
               () -> reportMoveWait(session))) return;
       var interpretation = authenticatedReceiver.receive(session, command);
+      // Only an accepted LOGOUT stops earlier output. A refused one waits behind it.
+      boolean loggedOut =
+          command.type() == TextCommandType.LOGOUT && interpretation.commandResult().accepted();
       try {
         var text =
             outputProjector.projectCommandResponse(
@@ -244,14 +247,13 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
                 resolveLocaleTag(session),
                 settingsResolver.presentation(null),
                 null);
-        if (command.type() == TextCommandType.LOGOUT
+        if (loggedOut
             || !StringUtils.hasText(text)
             || !authenticatedSessions.queueBehindRegional(session, text)) {
           sendProtocolMessage(session, text);
         }
       } finally {
-        if (command.type() == TextCommandType.LOGOUT && interpretation.commandResult().accepted())
-          authenticatedSessions.close(session, new CloseStatus(1000, "logout"));
+        if (loggedOut) authenticatedSessions.close(session, new CloseStatus(1000, "logout"));
       }
       return;
     }
