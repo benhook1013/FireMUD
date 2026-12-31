@@ -58,7 +58,7 @@ Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root:
 
 **Time.** On a cloud machine the installation took about 20 minutes with the images already built. The image build took about 11 minutes on the PC. The running cluster used at most 5 GB of memory in the cloud, also during a restart of all services. The step `signer` alone takes about 6 minutes, of which 5 are a fixed wait. Don't stop the tool or the PC during `signer`: its plan works for only 5 minutes and is made once.
 
-**Stop and resume.** Ctrl+C is safe at any other time. Run the same command again: finished steps are skipped, and a restart of the services that was cut off is run again first. `--until STEP` stops earlier, for example `--until coordination`.
+**Stop and resume.** Do not interrupt `signer`, `keys`, `cluster` or `databases`; an interrupted step may not be resumable. See [When a step was cut off](#when-a-step-was-cut-off) for the exceptions and recovery restrictions before retrying. Where resumption is safe, finished steps are skipped, and a restart of the services that was cut off is run again first. `--until STEP` stops earlier, for example `--until coordination`.
 
 Once `images` finishes, use a clean checkout of that same commit to resume, walk, play, restart services or register again. The tool checks the commit, tracked files and untracked files before it resumes any work, including an interrupted restart.
 
@@ -113,13 +113,13 @@ First it checks everything that can be known beforehand and changes nothing. The
 
 Before changing any manifests, the tool syncs the finished copy under its final name and records in the installation journal that recovery needs it. If that copy is missing, recovery keeps the services stopped. An interruption before copying starts can still restart the unchanged version.
 
-Use Account images built with the [browser logout checks](../../../../design/architecture/infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) on both sides of the update. A missing or incorrect logout label on either image stops the update with exit 10. If recovery cannot verify the saved or deployed Account image, it keeps services stopped with exit 30. Keep the folder and the node, recover the exact pinned image and retry recovery before opening play. Never relabel an old image to make it pass.
+Use the [required Account and Game Session images](../../../../design/architecture/infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) on both sides of the update. Account must enforce browser logout and Game Session must resume pending item and action dispatches. Use a checkout with both checks, including for a downgrade. A missing or incorrect capability label stops the update with exit 10. If recovery cannot verify a saved or deployed image, it keeps services stopped with exit 30. Keep the folder, node and copy intact. Recover the exact pinned image and retry recovery before opening play. If that image lacks the required behavior, keep the services stopped for owner reconciliation. Never relabel an old image to make it pass.
 
 Data that was put back is marked before Game Session starts, so that it keeps every old command record ([retention and recovery](../../../../design/architecture/system-architecture-ticks.md#command-retention-and-recovery)). The next registration removes the mark once no command from that data is open.
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | The new version runs, or it was already installed. |
+| 0 | The new version runs, or exactly these images were already installed. Other images of the installed commit count as a new version. |
 | 1 | It stopped before it changed anything, for a reason that can be fixed: a missing image, a wrong checkout, too little disk space. |
 | 10 | This version can't keep the installed world. Nothing was changed and the old version still runs. |
 | 20 | The new version failed. The old version is back on its old data. |
@@ -172,6 +172,26 @@ All services restart once, and later versions keep the name. From then on Gatewa
 - Browsers: send only `/ws/game` and the `/api/account/auth` paths that `/play` uses to Gateway, and replace `X-Forwarded-For` with the real address. Gateway believes that header from 127.0.0.1.
 
 **Certificates between the services** are valid for one year, and nothing renews them. `status` shows until when. An installation that should live longer needs that work first.
+
+### Clock for public play
+
+Use a synchronized 64-bit Linux host with glibc. Before opening any forward, `play --service` checks that the one Kind node has the recorded identity and this host's boot ID. All the services and stores, including Account, Game Session and PostgreSQL, must run on that node. The tool rechecks placement while serving. Several machines would need a separate bound on their clock differences throughout each credential's lifetime.
+
+A proxy can reach a forward before the service manager hears that the game is ready. The tool checks time before each launch and listens for clock steps while sampling synchronization every half second. It reads the kernel's time and error estimates without setting the clock. The host needs a reliable time source. The kernel report cannot independently verify that source.
+
+The [LOGIN guard](../../../../design/architecture/system-architecture-jwt-and-token-contracts.md#initial-gameplay-login-disposal) leaves 50 seconds after the token lifetime and clock allowances. Small corrections are fine. Public play stops if the clock falls behind by more than that margin within a guard, loses synchronization, reports an error bound above five seconds or cannot be read. The tool stops its forwarding processes even if PLAY is busy. Interactive `play` with a public name uses the same checks. A private installation's interactive play and the `walk` command stay available.
+
+**Clearing a clock hold.** Automatic restarts cannot clear it. Stop the service, correct the host's time synchronization and run this from the installed checkout as the installation owner, with the cluster running:
+
+```bash
+python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py clear-clock-hold --folder ~/.local/state/firemud-first-walk
+```
+
+The command opens no ports. It requires synchronization and at least 360 seconds past both the highest observed wall time and the latest [retained LOGIN issuance](../../../../design/architecture/microservices/account-service/runtime-and-data.md#login-and-play-attempt-retention) on the Account primary. That includes a token issued during a jump ahead and back between samples. An abrupt exit leaves the hold armed with up to 30 seconds of extra time. If more time is needed, the command reports the remaining seconds. Try the same command later. Start the service only after success. There is no override for a clock that was far ahead.
+
+The local hold in `public-clock.json` stays outside world backups. Before replacing data during a hold, the tool preserves the latest issuance time from the outgoing world. If it cannot establish that time, the data restore can finish but the hold cannot be cleared. Never delete or edit the record.
+
+This check protects access through the tool. Closing a forward gives no proof that an existing connection has ended or that a token has been revoked. Game Session can still retry LOGIN cleanup in the background. An `EXPIRED` receipt only records elapsed time.
 
 ## Backup
 

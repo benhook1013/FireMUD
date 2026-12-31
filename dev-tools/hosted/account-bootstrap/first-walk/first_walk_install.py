@@ -20,6 +20,7 @@ import first_walk_operators as owners
 import first_walk_terms as creator_terms
 import first_walk_update as updates
 from first_walk_attestor import require_no_fixture_owner, serve_initial_account
+from first_walk_clock import clear_clock_hold
 from first_walk_cluster import (
     FirstWalkCluster,
     _container,
@@ -130,6 +131,7 @@ class FirstWalkInstall:
         for name in STEPS[:STEPS.index(last) + 1]:
             if name not in _LOCAL and self.cluster is None:
                 self.bind()
+                self.cluster.follow_node_address()
             if self.journal.state(name) == "DONE" and name != "walk":
                 self.out(f"{name}: already done")
                 continue
@@ -252,8 +254,8 @@ class FirstWalkInstall:
             for name, reference in local.items()
         }
         redis = pinned.pop("redis")
-        return {"head": head, "local": services, "driver": pinned.pop(DRIVER),
-                "materializer": pinned.pop(layout.MATERIALIZER),
+        return {"head": head, "release": release["images"] if release else None, "local": services,
+                "driver": pinned.pop(DRIVER), "materializer": pinned.pop(layout.MATERIALIZER),
                 "workloads": {**dict.fromkeys(layout.REDIS, redis), **pinned}}
 
     def postgres_major(self):
@@ -615,6 +617,7 @@ SELECT json_build_object(
         self.cluster.stop(layout.GAME_SESSION, *_TARGET_OWNERS, *_AUTHORING)
 
     def start_services(self):
+        self.cluster.follow_node_address()
         self.refresh_coordination()
         self.cluster.start(*_AUTHORING)
         self._require_listeners(layout.ACCOUNT)
@@ -677,6 +680,7 @@ SELECT json_build_object(
             return self._finish_restart()
         # The refresh changes Account, and before any change World revokes the old registration.
         ready((*layout.BACKING, layout.WORLD))
+        self.cluster.follow_node_address()
         self.refresh_coordination()
         ready(layout.DATABASES)
         self._require_listeners(layout.ACCOUNT)
@@ -740,7 +744,7 @@ def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=(
         "install", "walk", "play", "restart-services", "reregister", "update", "public", "backup", "restore",
-        "status", "discard"))
+        "status", "discard", "clear-clock-hold"))
     parser.add_argument("--folder", type=Path, required=True, help="owner-only folder outside every checkout")
     parser.add_argument("--kind", type=Path, help="absolute path of the kind program (first run, discard)")
     parser.add_argument("--creator-terms", type=Path, help="your creator terms facts, a JSON file (first run)")
@@ -785,6 +789,11 @@ def main(argv=None):
             elif options.command == "play":
                 require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
                 tool.play()
+            elif options.command == "clear-clock-hold":
+                require(all(tool.journal.state(step) != "ATTEMPTED" for step in (updates.STEP, "restore")),
+                        "Finish the interrupted update or restore before clearing the public clock hold")
+                clear_clock_hold(tool.bind())
+                tool.out("Public clock hold cleared. No ports opened")
             elif options.command == "restart-services":
                 require(tool.journal.state("ingress") == "DONE", "Finish the installation first")
                 tool.restart_services()

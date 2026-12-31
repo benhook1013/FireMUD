@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -62,6 +63,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
@@ -286,21 +288,23 @@ class GameSessionWebSocketHandlerTest {
     Mockito.verifyNoInteractions(interpreter);
   }
 
-  @Test
-  void refusedAuthenticatedLogoutDoesNotCloseCustody() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void refusedAuthenticatedLogoutKeepsCustodyAndWaitsBehindEarlierOutput(boolean writing)
+      throws Exception {
     var authenticatedSessions =
         authenticatedLogoutReceiving(
             CommandEnqueueResult.failure(
                 "LOGOUT_UNAVAILABLE", "Canonical gameplay logout requires its actual owner"),
             "ERROR LOGOUT_UNAVAILABLE Canonical gameplay logout requires its actual owner");
+    var reply = "ERROR LOGOUT_UNAVAILABLE Canonical gameplay logout requires its actual owner";
+    when(authenticatedSessions.queueBehindRegional(session, reply)).thenReturn(writing);
 
     handler.handleMessage(session, new TextMessage("LOGOUT"));
 
-    verify(session)
-        .sendMessage(
-            argThat(message ->
-                "ERROR LOGOUT_UNAVAILABLE Canonical gameplay logout requires its actual owner"
-                    .equals(message.getPayload())));
+    verify(authenticatedSessions).queueBehindRegional(session, reply);
+    verify(session, times(writing ? 0 : 1))
+        .sendMessage(argThat(message -> reply.equals(message.getPayload())));
     verify(authenticatedSessions, never()).close(any(), any());
     verify(session, never()).close(any());
     Mockito.verifyNoInteractions(interpreter);
