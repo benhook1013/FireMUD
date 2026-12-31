@@ -186,11 +186,32 @@ final class RegionAudience {
   }
 
   static Map<String, Address> atSeal(DSLContext tx, RegionOwner owner, List<MovePlan> plans) {
-    var speakers = plans.stream().filter(MovePlan::hasSpeech).map(MovePlan::getMove).toList();
-    if (speakers.isEmpty()) return Map.of();
+    // Look up exactly the planned listeners. Newcomers can push them out of the room's sample.
+    var planned = new HashSet<Map<String, String>>();
+    for (var plan : plans) {
+      var namespace = plan.getMove().getPlayer().getPlayableStateNamespaceId();
+      for (var id : plan.getSpeech().getListenersList())
+        planned.add(Map.of("namespace", namespace, "id", id));
+    }
+    if (planned.isEmpty()) return Map.of();
+    var region = owner.getRegion();
     var listeners = new HashMap<String, Address>();
-    members(tx, owner, speakers, Map.of())
-        .forEach((id, member) -> listeners.put(id, member.address()));
+    for (var row :
+        tx.fetch(
+            """
+            select found.* from jsonb_to_recordset(?::jsonb) k(namespace uuid,id uuid)
+            cross join lateral (
+            """
+                + CONNECTED
+                + """
+                  and a.namespace_id=k.namespace and a.actor_id=k.id limit 1
+                ) found
+                """,
+            json(planned),
+            region.getTenantId(),
+            region.getGameInstanceId())) {
+      listeners.put(text(row, "actor_id"), address(row));
+    }
     return listeners;
   }
 
