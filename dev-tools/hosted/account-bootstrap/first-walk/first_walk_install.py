@@ -112,6 +112,7 @@ class FirstWalkInstall:
         for name in STEPS[:STEPS.index(last) + 1]:
             if name not in _LOCAL and self.cluster is None:
                 self.bind()
+                self.cluster.follow_node_address()
             if self.journal.state(name) == "DONE" and name != "walk":
                 self.out(f"{name}: already done")
                 continue
@@ -531,6 +532,7 @@ SELECT json_build_object(
         self.cluster.stop(layout.GAME_SESSION, *_TARGET_OWNERS, *_AUTHORING)
 
     def start_services(self):
+        self.cluster.follow_node_address()
         self.refresh_coordination()
         self.cluster.start(*_AUTHORING)
         self._require_listeners(layout.ACCOUNT)
@@ -587,6 +589,7 @@ SELECT json_build_object(
             return self._finish_restart()
         # The refresh changes Account, and before any change World revokes the old registration.
         ready((*layout.BACKING, layout.WORLD))
+        self.cluster.follow_node_address()
         self.refresh_coordination()
         ready(layout.DATABASES)
         self._require_listeners(layout.ACCOUNT)
