@@ -2221,6 +2221,50 @@ class InstallRefusalTest(unittest.TestCase):
         source.write_bytes(source.read_bytes() + b"\n")
         self.assertIsNone(world_content.retain(private_temporary(self), source)["commit"])
 
+    def test_clean_git_content_with_normalized_line_endings_has_no_exact_commit(self):
+        checkout = private_temporary(self)
+
+        def git(*command):
+            return subprocess.run(["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                   "-c", "commit.gpgsign=false", *command], check=True, capture_output=True, text=True).stdout.strip()
+
+        git("init", "--quiet")
+        git("config", "core.autocrlf", "false")
+        (checkout / ".gitattributes").write_text("*.json text eol=crlf\n", encoding="utf-8")
+        source = checkout / "worlds" / "world.json"
+        source.parent.mkdir()
+        committed = world_content.EXAMPLE.read_bytes().replace(b"\r\n", b"\n")
+        source.write_bytes(committed)
+        git("add", ".gitattributes", "worlds/world.json")
+        git("commit", "--quiet", "-m", "world")
+        raw = committed.replace(b"\n", b"\r\n")
+        self.assertNotEqual(raw, committed)
+        source.unlink()
+        git("checkout", "--", "worlds/world.json")
+        self.assertEqual(source.read_bytes(), raw)
+        self.assertEqual(git("status", "--porcelain", "--", "worlds/world.json"), "")
+        folder = private_temporary(self)
+        retained = world_content.retain(folder, source)
+        self.assertIsNone(retained["commit"])
+        self.assertEqual(retained["sha256"], wire.digest(raw))
+        self.assertEqual(world_content.read(folder, retained), raw)
+
+    def test_interrupted_content_replacement_keeps_the_original_copy(self):
+        folder = private_temporary(self)
+        raw = world_content.EXAMPLE.read_bytes()
+        source = private_temporary(self) / "world.json"
+        source.write_bytes(raw)
+        retained = world_content.retain(folder, source)
+        copy = folder / "world-content.json"
+        with patch.object(world_content, "write_private", side_effect=OSError("write interrupted")):
+            self.assertRaisesRegex(OSError, "write interrupted", world_content.retain, folder, copy)
+        self.assertEqual(world_content.read(folder, retained), raw)
+        self.assertEqual(list(folder.iterdir()), [copy])
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(world_content.read(folder, world_content.retain(folder, copy)), raw)
+        self.assertEqual(list(folder.iterdir()), [copy])
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+
     def test_first_run_needs_its_tools(self):
         folder = private_temporary(self)
         with patch("sys.stderr", io.StringIO()) as errors:
