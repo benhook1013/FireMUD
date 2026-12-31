@@ -64,7 +64,7 @@ Once `images` finishes, use a clean checkout of that same commit to resume, walk
 
 | Command | Use |
 | --- | --- |
-| `status` | Shows the installed version, each step and World's registration, also while the game is open. |
+| `status` | Shows the installed version, each step and the registration last recorded in the local journal, also while the game is open. It does not query World's current registration. |
 | `walk` | Repeats the walking proof. |
 | `play` | Keeps the game open so that you can log in and walk by hand; see below. |
 | `update` | Moves the installation to another version and keeps the world; see [Update](#update). |
