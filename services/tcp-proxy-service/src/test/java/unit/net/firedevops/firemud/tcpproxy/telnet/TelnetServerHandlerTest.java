@@ -504,7 +504,7 @@ class TelnetServerHandlerTest {
     handler.channelRead0(ctx, "WORLDS\n");
     handler.channelRead0(ctx, request);
 
-    verify(socket).sendText(request, true);
+    verify(socket).sendText(request.replace("\r\n", "\n"), true);
     verify(ctx, never()).writeAndFlush(any());
   }
 
