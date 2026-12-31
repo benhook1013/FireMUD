@@ -587,6 +587,13 @@ class AuthenticatedDirectTextCommandReceiverTest {
         .contains("Now playing Production");
     assertThat(connection.ordinaryAttempt).isSameAs(attempt);
     assertThat(connection.admittedOrdinary).isSameAs(admitted);
+    // A LOGOUT that stopped partway leaves the admission in place. PLAY must not resume it.
+    when(connection.isLogoutUnfinished()).thenReturn(true);
+    var leaving = receiver.receive(socket, command).commandResult();
+    assertThat(leaving.accepted()).isFalse();
+    assertThat(leaving.errorCode()).isEqualTo("UNAVAILABLE");
+    assertThat(leaving.errorMessage()).contains("Try LOGOUT again");
+    when(connection.isLogoutUnfinished()).thenReturn(false);
     // Even after a successful PLAY, a command the regional path did not take must
     // never fall through to the fixture or the numeric interpreter.
     for (var unhandled :
