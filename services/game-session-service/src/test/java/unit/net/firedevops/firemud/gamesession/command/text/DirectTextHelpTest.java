@@ -17,18 +17,20 @@ class DirectTextHelpTest {
       assertTrue(help.contains("LOGIN <email> <password> (Telnet)"));
       assertTrue(help.contains("In the browser, use LOGIN without arguments."));
     }
-    assertFalse(DirectTextHelp.list(DirectTextHelp.Place.LOBBY, Map.of()).contains("LOGIN (browser)"));
-    assertFalse(DirectTextHelp.list(DirectTextHelp.Place.WORLD, Map.of()).contains("LOGIN (browser)"));
+    assertFalse(
+        DirectTextHelp.list(DirectTextHelp.Place.LOBBY, Map.of()).contains("LOGIN (browser)"));
+    assertFalse(
+        DirectTextHelp.list(DirectTextHelp.Place.WORLD, Map.of()).contains("LOGIN (browser)"));
   }
 
   @Test
   void listsTheCloseCommandInEveryPlaceAndRecognizesQuitAsAnAlias() {
     for (DirectTextHelp.Place place : DirectTextHelp.Place.values()) {
       assertTrue(
-          DirectTextHelp.list(place, Map.of()).contains("- LOGOUT: Leave and close the connection."));
+          DirectTextHelp.list(place, Map.of())
+              .contains("- LOGOUT: Leave and close the connection."));
     }
-    assertEquals(
-        DirectTextHelp.read("LOGOUT", Map.of()), DirectTextHelp.read("QUIT", Map.of()));
+    assertEquals(DirectTextHelp.read("LOGOUT", Map.of()), DirectTextHelp.read("QUIT", Map.of()));
     assertTrue(DirectTextHelp.read("QUIT", Map.of()).isPresent());
   }
 }
