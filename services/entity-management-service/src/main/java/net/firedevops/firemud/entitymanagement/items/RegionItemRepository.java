@@ -34,6 +34,7 @@ public final class RegionItemRepository {
   private final TransactionTemplate read;
   private final TransactionTemplate write;
   private final ItemStore store;
+  private final ItemStore reads;
 
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
@@ -42,6 +43,7 @@ public final class RegionItemRepository {
       DSLContext dsl, PlatformTransactionManager transactions, int carryLimit, int groundLimit) {
     this.dsl = dsl;
     store = new ItemStore(dsl, carryLimit, groundLimit);
+    reads = new ItemStore(ItemReads.timed(dsl), carryLimit, groundLimit);
     read = new TransactionTemplate(transactions);
     read.setReadOnly(true);
     read.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
@@ -58,7 +60,7 @@ public final class RegionItemRepository {
   }
 
   ReadItemFactsResponse facts(ReadItemFactsRequest request) {
-    return run(read, () -> store.facts(request));
+    return run(read, () -> reads.facts(request));
   }
 
   ApplyItemBatchResponse apply(ItemBatch batch) {
