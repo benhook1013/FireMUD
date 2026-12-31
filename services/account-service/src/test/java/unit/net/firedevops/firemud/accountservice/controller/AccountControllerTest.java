@@ -134,12 +134,12 @@ class AccountControllerTest {
   }
 
   @Test
-  void publicRegistrationDoesNotReachTheServiceWhileAnotherRegistrationIsAdmitted() {
+  void publicRegistrationDoesNotReachTheServiceWhileAnonymousPasswordWorkIsAdmitted() {
     var limits = AccountPlayerSignInLimits.concurrencyOnly();
     var controller = new AccountController(accountService, limits, new MockEnvironment());
     var request = new CreateAccountRequest("demo", "demo@example.com", "password");
 
-    limits.boundedRegistration(() -> {
+    limits.boundedAnonymousPasswordWork(() -> {
       assertThatThrownBy(() -> controller.createAccount(request))
           .isInstanceOfSatisfying(
               AuthenticationException.class,

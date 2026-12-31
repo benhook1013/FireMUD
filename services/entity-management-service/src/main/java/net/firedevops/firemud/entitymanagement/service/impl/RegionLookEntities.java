@@ -1,6 +1,5 @@
 package net.firedevops.firemud.entitymanagement.service.impl;
 
-import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Status;
 import java.util.Objects;
 import net.firedevops.firemud.entitymanagement.items.ItemReads;
@@ -12,11 +11,8 @@ import org.jooq.DSLContext;
 public final class RegionLookEntities {
   private final DSLContext dsl;
 
-  @SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification = "The injected DSLContext is a shared service dependency")
   public RegionLookEntities(DSLContext dsl) {
-    this.dsl = Objects.requireNonNull(dsl);
+    this.dsl = ItemReads.timed(Objects.requireNonNull(dsl));
   }
 
   public ReadLookEntitiesResponse read(ReadLookEntitiesRequest request) {

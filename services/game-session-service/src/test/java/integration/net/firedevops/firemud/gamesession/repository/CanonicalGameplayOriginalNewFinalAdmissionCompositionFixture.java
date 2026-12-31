@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -787,18 +788,31 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       var claims = new CanonicalGameplayAdmittedTeardownRepository(selection);
       long start = System.nanoTime();
       if (bounded) {
+        var completed = new CompletableFuture<Void>();
         new AdmittedTeardownSweep(
                 duty ->
-                    released.get() == 0
+                    duty == AdmittedTeardownSweep.Duty.RELEASE
+                            && released.get() == 0
+                            && !completed.isDone()
                         ? claims.claim(duty, CLOCK.millis(), java.util.Set.of())
                         : null,
                 (duty, selected) -> {
-                  if (!selected.equals(id))
-                    throw new AssertionError("Expected the admitted logout");
-                  return owner.end(selected) == AdmittedGameplayTeardown.Outcome.ENDED;
+                  try {
+                    if (!selected.equals(id))
+                      throw new AssertionError("Expected the admitted logout");
+                    boolean ended = owner.end(selected) == AdmittedGameplayTeardown.Outcome.ENDED;
+                    completed.complete(null);
+                    return ended;
+                  } catch (RuntimeException | Error failure) {
+                    completed.completeExceptionally(failure);
+                    throw failure;
+                  }
                 },
                 Duration.ofSeconds(4))
             .run();
+        // A timed-out duty may still be finishing its real owner attempt. Keep the fixture open
+        // and propagate its failure before observing the release timestamp.
+        completed.get(15, TimeUnit.SECONDS);
       } else {
         // Previous order: recover every FINAL in pages of 50 before visiting retained intents.
         UUID after = new UUID(0, 0);
@@ -914,12 +928,29 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             .addPlans(RegionCommandExamples.ROUTE.toBuilder().setMove(picked.getMoves(0)))
             .build();
     var batch = store.seal(picked, plan).orElseThrow();
-    if (disconnect) store.end(address, EndReason.DISCONNECTED);
+    var waitingId = UUID.fromString(command.getCommandId());
+    if (disconnect) {
+      store.end(address, EndReason.DISCONNECTED);
+      var closed = dsl().fetchSingle("select end_reason,places_used from gs_command_session");
+      assertThat(closed.get("end_reason", String.class)).isEqualTo("DISCONNECTED");
+      assertThat(closed.get("places_used", Integer.class)).isEqualTo(2);
+      assertThat(
+              dsl()
+                  .fetchSingle("select state from gs_region_command where command_id=?", waitingId)
+                  .get(0, String.class))
+          .isEqualTo("WAITING");
+    }
     return () -> {
+      // Expiry independently ends the admission, even if the connection went away first.
       var session = dsl().fetchSingle("select end_reason,places_used from gs_command_session");
-      assertThat(session.get("end_reason", String.class))
-          .isEqualTo(disconnect ? "DISCONNECTED" : "CONTINUITY_OVER");
+      assertThat(session.get("end_reason", String.class)).isEqualTo("CONTINUITY_OVER");
       assertThat(session.get("places_used", Integer.class)).isOne();
+      var cancelled =
+          dsl()
+              .fetchSingle(
+                  "select state,reason from gs_command_history where command_id=?", waitingId);
+      assertThat(cancelled.get("state", String.class)).isEqualTo("NOT_APPLIED");
+      assertThat(cancelled.get("reason", String.class)).isEqualTo("CONTINUITY_OVER");
       // Even a caller that skips the sweep's preflight cannot start settlement yet.
       assertThatThrownBy(() ->
               dsl()

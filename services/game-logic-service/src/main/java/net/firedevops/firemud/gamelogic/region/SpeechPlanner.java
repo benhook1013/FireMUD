@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamelogic.region;
 
 import static net.firedevops.firemud.common.command.RegionalWords.playerName;
+import static net.firedevops.firemud.common.command.RegionalWords.sameName;
 
 import java.util.List;
 import net.firedevops.firemud.gamelogic.v1.MovePlan;
@@ -31,7 +32,7 @@ final class SpeechPlanner {
     for (var actor : actors) {
       if (kind != Kind.KIND_TELL
           && actor.getRoomInstanceId() != move.getPlace().getRoomInstanceId()) continue;
-      if (kind != Kind.KIND_SAY && !actor.getName().equalsIgnoreCase(action.getTarget())) continue;
+      if (kind != Kind.KIND_SAY && !sameName(actor.getName(), action.getTarget())) continue;
       if (actor.getCharacterId().equals(move.getPlayer().getCharacterId())) {
         if (kind == Kind.KIND_SAY) continue;
         plan.setRefusalReason("MUTTER");

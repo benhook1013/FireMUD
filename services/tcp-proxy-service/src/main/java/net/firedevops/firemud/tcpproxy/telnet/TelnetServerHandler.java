@@ -55,8 +55,10 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
   /** How long a client may leave its answers unread before the connection is closed. */
   static final Duration UNREAD_OUTPUT_TIMEOUT = Duration.ofSeconds(10);
 
-  /** Bound the final response even if the output queue remains below its watermark. */
-  static final Duration DISCONNECT_WRITE_TIMEOUT = UNREAD_OUTPUT_TIMEOUT;
+  // A pending game write withholds the next WebSocket request, including a terminal close.
+  // Bound both waits inside the time left after Game Session's final authority sweep.
+  static final Duration GAME_WRITE_TIMEOUT = Duration.ofSeconds(1);
+  static final Duration DISCONNECT_WRITE_TIMEOUT = Duration.ofSeconds(1);
 
   /** How long a client may stay without sending anything for the game. */
   static final Duration FIRST_COMMAND_TIMEOUT = Duration.ofMinutes(2);
@@ -648,20 +650,22 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
       closeUnreadOutput(ctx);
       return;
     }
-    writePlayerOutput(ctx, message, () -> {});
+    writePlayerOutput(ctx, message, UNREAD_OUTPUT_TIMEOUT, () -> {});
   }
 
   private void writeGatewayLine(ChannelHandlerContext ctx, WebSocket socket, String line) {
     writePlayerOutput(
         ctx,
         line + "\n",
+        GAME_WRITE_TIMEOUT,
         () -> {
           if (webSocket.get() == socket) socket.request(1);
         });
   }
 
   /** Writability is a byte watermark, not proof that any player-facing write will finish. */
-  private void writePlayerOutput(ChannelHandlerContext ctx, Object message, Runnable onSuccess) {
+  private void writePlayerOutput(
+      ChannelHandlerContext ctx, Object message, Duration timeout, Runnable onSuccess) {
     if (closing) {
       ReferenceCountUtil.release(message);
       return;
@@ -684,7 +688,7 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
                   () -> {
                     if (!written.isDone()) closeUnreadOutput(ctx);
                   },
-                  UNREAD_OUTPUT_TIMEOUT.toMillis(),
+                  timeout.toMillis(),
                   TimeUnit.MILLISECONDS);
       if (deadline == null) {
         closePlayerOutput(ctx, false);

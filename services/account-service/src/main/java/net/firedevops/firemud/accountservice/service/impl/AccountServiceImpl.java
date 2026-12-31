@@ -2409,7 +2409,7 @@ public class AccountServiceImpl implements AccountService {
               throw new AuthenticationException(
                   AuthenticationErrorCodes.RETRY_LATER, "Authentication must be retried later");
         };
-    signInLimits.bounded(() -> {
+    signInLimits.boundedAnonymousPasswordWork(() -> {
       // A retry verifies the retained password under the owner lock. Never mint a replacement.
       String candidate = needsNewHash ? hashPassword(request.newPassword()) : null;
       finishPasswordReset(request, tokenHash, candidate, true);

@@ -11,6 +11,7 @@ from pathlib import PurePosixPath
 
 import first_walk_layout as layout
 import first_walk_update as updates
+from first_walk_clock import keep_issuance, preserve_clock_hold
 from first_walk_keys import lifecycle_objects
 from first_walk_release import applied_migrations, image_migrations
 from kind_native_backing import require, write_private
@@ -34,6 +35,9 @@ def backup(tool, target, *, before_restore=False):
     if not before_restore:
         tool.require_whole_coordination()
     require(target.is_absolute() and target.resolve() == target, "Give the backup folder as an absolute path, not a link")
+    # The names of new folders are kept in the folders above them, up to the first that was there before.
+    above = list(target.parents)
+    named = above[:next(place for place, folder in enumerate(above) if folder.is_dir()) + 1]
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(not target.stat().st_mode & 0o077 and not any(target.iterdir()), "The backup folder must be empty and private")
     tool.cluster.forget_copy()  # An older copy must never be taken for the one this makes.
@@ -47,8 +51,9 @@ def backup(tool, target, *, before_restore=False):
     }
     _save_installation(tool, target / _INSTALLATION)
     tool.cluster.save_identity(target / _IDENTITY)
+    keep_issuance(tool.cluster)  # A restore may take the place of a backup that was cut off and left Account's store stopped.
     updates.write_before(tool)
-    tool.journal.attempt(updates.STEP)  # If this is cut off, the next command puts the untouched copy back.
+    tool.journal.attempt_backup()  # If this is cut off, the next command puts the untouched copy back.
     tool.out("backup: stopping the game to copy its data")
     tool.stop_services()
     tool.cluster.stop(*layout.BACKING)
@@ -61,11 +66,15 @@ def backup(tool, target, *, before_restore=False):
         require(tool.cluster.copy_is_whole(), "The copy misses a part of the data, so there is no backup")
         tool.cluster.save_copy(target / _DATA)
     finally:
-        tool.cluster.forget_copy()
+        try:
+            tool.cluster.forget_copy()
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            # The file is what counts, and the next backup or update removes the copy first.
+            tool.out("backup: the copy inside the node could not be removed and still takes up space")
     # Written last: a folder without it is not a backup.
     write_private(target / _FACTS, json.dumps({
         **facts, **{key: _digest(target / name) for name, key in _DIGESTS.items()}}, indent=2) + "\n")
-    for folder in (target, target.parent):
+    for folder in (target, *named):
         _keep_names(folder)
     if not before_restore:
         tool.open_browser()
@@ -107,6 +116,9 @@ def restore(tool, source, *, keep=None):
     if not tool.cluster.copy_is_whole(slot):
         tool.cluster.forget_restore(slot)
         raise RuntimeError("The backup misses a part of the data. Nothing was changed")
+    if tool.journal.restore_slot() is None and not tool.journal.backup_attempted():
+        # What this one replaces kept the time already, and may have left Account's store stopped.
+        preserve_clock_hold(tool.cluster, tool.out)
     tool.journal.attempt_restore(slot)
     finish_restore(tool)
     tool.reregister()
@@ -129,6 +141,7 @@ def finish_restore(tool):
         tool.start_services()
     tool.journal.finish("restore", {})
     try:
+        tool.cluster.forget_copy()  # A backup that this replaced may have left one.
         for previous in (0, 1):
             tool.cluster.forget_restore(previous)
     except (RuntimeError, OSError, subprocess.SubprocessError):

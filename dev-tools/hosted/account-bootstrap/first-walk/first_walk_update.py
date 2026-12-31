@@ -15,13 +15,18 @@ from first_walk_manifests import deployments
 from first_walk_migration import create_command_operator
 from first_walk_proof import still_there
 from first_walk_registration import installed_scripts
-from first_walk_release import applied_migrations, conflicts, image_migrations, pending, reads_browser_logout
+from first_walk_release import applied_migrations, conflicts, image_migrations, pending, reads_retained_state
 from kind_native_backing import require, write_private
 
 STEP = "update"
 _BEFORE = "update-before.json"
 _STORES = {f"{name}-tls" for name in layout.REDIS if name != "redis-cache"}
-# Kubernetes never lets these change, and the update never needs them to.
+# A migration match alone says nothing about how these services interpret unfinished work.
+_READERS = {
+    layout.ACCOUNT: ("Account", "enforces browser logout"),
+    layout.GAME_SESSION: ("Game Session", "resumes ENTITY_DISPATCHED effects"),
+}
+# These hold the data, or outlive every version. Putting one back could mean making it again, so no update changes them.
 _FIXED = {"Namespace", "PersistentVolume", "PersistentVolumeClaim", "StorageClass"}
 _SERVER_FIELDS = ("creationTimestamp", "generation", "managedFields", "resourceVersion", "selfLink", "uid")
 _POSITIONS = ("SELECT coalesce(json_object_agg(character_id, runtime_room_instance_id), '{}'::json)"
@@ -54,7 +59,8 @@ def update(tool, release):
     if tool.journal.state(STEP) == "ATTEMPTED":
         put_back(tool)
         raise PutBack("An earlier update was cut off. The version before it runs again; start this update once more")
-    if release["commit"] == before["head"]:
+    # The same commit can be built again, for example on a repaired base image.
+    if release["commit"] == before["head"] and release["images"] == before.get("release"):
         tool.out(f"update: {before['head']} is already installed")
         return False
     if tool.journal.state("characters") != "DONE":
@@ -89,7 +95,7 @@ def update(tool, release):
         tool.out("update: starting the new version")
         delete(tool.cluster, replaced)
         tool.apply_objects(objects, force=True)  # Also over a setting that somebody changed by hand.
-        _check_account(tool.cluster, images)
+        _check_stopped_readers(tool.cluster, images)
         tool.cluster.start(*layout.BACKING)
         tool.start_services()
         create_command_operator(tool.cluster)
@@ -110,17 +116,21 @@ def update(tool, release):
     return True
 
 
-def _logout_reader(cluster, images, deployment):
-    """A retained logout table is no protection if the reader ignores it."""
-    image = images["workloads"].get(layout.ACCOUNT)
+def _reader(cluster, images, service, deployment):
+    image = images["workloads"].get(service)
     containers = (deployment or {}).get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
-    return (len(containers) == 1 and containers[0].get("name") == layout.ACCOUNT
-            and containers[0].get("image") == image and reads_browser_logout(cluster.ctr, image, images["head"]))
+    return (len(containers) == 1 and containers[0].get("name") == service and containers[0].get("image") == image
+            and reads_retained_state(cluster.ctr, service, image, images["head"]))
 
 
-def _check_account(cluster, images):
-    require(_logout_reader(cluster, images, cluster.find("deployment", layout.ACCOUNT)),
-            "Cannot prove the deployed Account image enforces browser logout. Keep the services stopped")
+def _check_stopped_readers(cluster, images, saved=None):
+    source = "saved" if saved is not None else "deployed"
+    for service, (name, behavior) in _READERS.items():
+        deployment = saved.get(service) if saved is not None else cluster.find("deployment", service)
+        require(_reader(cluster, images, service, deployment),
+                f"Cannot prove the {source} {name} image {behavior}. Keep the services stopped")
+        require(deployment["spec"].get("replicas") == 0,
+                f"The {source} {name} Deployment must have zero replicas. Keep the services stopped")
 
 
 def _store_settings(cluster, objects):
@@ -177,10 +187,12 @@ def world_conflicts(service, applied, packaged):
 def _require_same_world(tool, before, images, objects, replaced):
     """Everything that would make the new version refuse, or lose, what is installed here."""
     reasons = []
-    if not _logout_reader(tool.cluster, before, tool.cluster.find("deployment", layout.ACCOUNT)):
-        reasons.append("The installed Account image cannot prove browser logout on rollback")
-    if not _logout_reader(tool.cluster, images, deployments(objects).get(layout.ACCOUNT)):
-        reasons.append("The new Account image cannot prove browser logout")
+    proposed = deployments(objects)
+    for service, (name, behavior) in _READERS.items():
+        if not _reader(tool.cluster, before, service, tool.cluster.find("deployment", service)):
+            reasons.append(f"Cannot prove the installed {name} image {behavior} on rollback")
+        if not _reader(tool.cluster, images, service, proposed.get(service)):
+            reasons.append(f"Cannot prove the new {name} image {behavior}")
     for service, database in layout.DATABASES.items():
         applied = applied_migrations(tool.cluster, database)
         packaged = image_migrations(images["local"][service], tool.runner)
@@ -206,9 +218,17 @@ def _require_same_world(tool, before, images, objects, replaced):
             tool.cluster.apply([row for row in objects if _name(row) not in replaced], only_try=True)
         except RuntimeError:
             reasons.append("Kubernetes refuses the new manifests on the installed objects")
+        else:
+            reasons += [f"{' '.join(_name(row))} would change, and an update can't put that back"
+                        for row in objects if row["kind"] in _FIXED and _changes(tool.cluster, row)]
     if reasons:
         raise NeedsNewWorld("This version can't keep the installed world. Nothing was changed.\n- "
                             + "\n- ".join(reasons))
+
+
+def _changes(cluster, row):
+    live = cluster.find(*_name(row))
+    return live is None or _appliable(cluster.would_become(row)) != _appliable(live)
 
 
 def write_before(tool, objects=(), replaced=()):
@@ -216,7 +236,7 @@ def write_before(tool, objects=(), replaced=()):
     kept, added = [], []
     for row in objects:
         if row["kind"] in _FIXED:
-            continue
+            continue  # ``_require_same_world`` has shown that they stay as they are.
         live = tool.cluster.find(*_name(row))
         if live is None:
             added.append(_name(row))
@@ -256,15 +276,13 @@ def put_back(tool):
         if copied:
             before = json.loads((tool.folder / _BEFORE).read_bytes())
             if before["objects"] or tool.journal.update_copy_required():
-                account = deployments(before["objects"]).get(layout.ACCOUNT)
-                require(_logout_reader(tool.cluster, installed, account) and account["spec"].get("replicas") == 0,
-                        "Cannot prove the saved Account image enforces browser logout. Keep the services stopped")
+                _check_stopped_readers(tool.cluster, installed, deployments(before["objects"]))
             tool.cluster.copy_back()
             delete(tool.cluster, [*before["added"], *before["replaced"]])
             tool.cluster.apply(before["objects"], force=True)
             # The copy was made after the revocation, so the old database says revoked too.
             tool.journal.registration = None
-        _check_account(tool.cluster, installed)
+        _check_stopped_readers(tool.cluster, installed)
         tool.cluster.start(*layout.BACKING)
         if copied:
             mark_restored(tool.cluster)

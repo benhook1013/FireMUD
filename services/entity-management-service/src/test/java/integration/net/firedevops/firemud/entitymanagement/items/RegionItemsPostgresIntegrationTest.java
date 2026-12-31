@@ -847,13 +847,19 @@ class RegionItemsPostgresIntegrationTest {
   @Test
   void anItemFromAnotherVersionDoesNotStopSomeoneElsesPlan() {
     brynCarriesAnItemFromTheNextVersion();
+    var groundLamp = find(ground(), lamp);
+    var ashMove = move(ash, KIND_GET, groundLamp, 1);
     var request =
         ReadItemFactsRequest.newBuilder()
             .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick.get()))
-            .addMoves(move(ash, KIND_GET, find(ground(), lamp), 1).getMove())
+            .addMoves(ashMove.getMove())
             .addMoves(move(bryn, KIND_GET, find(ground(), coins), 1).getMove())
             .build();
-    assertThat(items.facts(request).getFactsCount()).isEqualTo(2);
+    var facts = items.facts(request);
+    assertThat(facts.getFactsCount()).isEqualTo(2);
+    assertThat(facts.getFacts(0).getCommandId()).isEqualTo(ashMove.getMove().getCommandId());
+    assertThat(facts.getFacts(0).getUnreadable()).isFalse();
+    assertThat(facts.getFacts(0).getItemsList()).contains(groundLamp);
   }
 
   @Test
@@ -861,6 +867,8 @@ class RegionItemsPostgresIntegrationTest {
     brynCarriesAnItemFromTheNextVersion();
     var answers = apply(create(ash, coins, 1), create(bryn, coins, 1));
     assertThat(answers).hasSize(2);
+    assertThat(answers.getFirst().hasApplied()).isTrue();
+    assertThat(find(carried(ash), coins).getQuantity()).isEqualTo(1);
   }
 
   @Test

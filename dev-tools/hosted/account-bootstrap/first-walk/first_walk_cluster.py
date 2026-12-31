@@ -7,6 +7,7 @@ import select
 import subprocess
 import time
 from contextlib import contextmanager, suppress
+from ipaddress import IPv4Address
 from threading import Timer
 from uuid import uuid4
 
@@ -22,6 +23,7 @@ _PSQL = 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql "$@"'
 _COPY = layout.NODE_DATA + "-before-update"
 _IDENTITY = "/var/lib/etcd/firemud-backup.db"  # Etcd's own Pod can write only there.
 _MARKER = "cluster-marker"  # Written before the cluster exists, in the folder only its node mounts.
+_API_POLICY = "playable-dev-kubernetes-api"
 _SESSION_SECONDS = 30  # How long an open database session may take to answer or to end.
 
 
@@ -30,11 +32,15 @@ def _restore_path(slot):
     return f"{_COPY}.restore-{slot}"
 
 
-def create_kind_cluster(folder, kind, node_image, marker, *, runner=run):
-    """Create the one dedicated cluster. An existing cluster of this name is never adopted here."""
+def require_no_kind_cluster(kind, node_image, *, runner=run):
+    """What must hold before the cluster is created. It changes nothing, so it can be repeated."""
     require(_PINNED_NODE_IMAGE.fullmatch(node_image) is not None, "A pinned kindest/node image is required")
     require(layout.CLUSTER not in runner([*_KIND_ENVIRONMENT, str(kind), "get", "clusters"]).split(),
             "The cluster already exists but this folder did not finish creating it; see the README")
+
+
+def create_kind_cluster(folder, kind, node_image, marker, *, runner=run):
+    """Create the one dedicated cluster. Kind refuses a name that exists, so no other cluster is ever adopted."""
     owner = folder / "owner"
     for path in (owner, owner / "initial-account"):
         path.mkdir(mode=0o700, exist_ok=True)
@@ -88,10 +94,11 @@ def delete_own_cluster(folder, kind, marker, *, created=None, runner=run, contai
 class FirstWalkCluster:
     """Reads are free. Every change goes through ``change``, which first calls ``before_change``."""
 
-    def __init__(self, folder, scope, cluster_uid, *, runner=run, before_change, administrator=None):
+    def __init__(self, folder, scope, cluster_uid, *, runner=run, before_change, administrator=None, address=None):
         self.administrator = administrator
         self.folder = folder
         self.scope = scope
+        self.address = address
         self.cluster_uid = uid(cluster_uid)
         self.namespace_uid = uid(scope.namespace_uid)
         self._run = runner
@@ -115,7 +122,7 @@ class FirstWalkCluster:
             folder / "kubeconfig", layout.NAMESPACE,
         )
         cluster = cls(folder, scope, pinned["clusterUid"], runner=runner, before_change=before_change,
-                      administrator=administrator)
+                      administrator=administrator, address=_address_of(node))
         require(cluster.identities() == {key: pinned[key] for key in ("clusterUid", "namespaceUid", "nodeUid")},
                 "The cluster, namespace or node was replaced")
         return cluster
@@ -146,7 +153,13 @@ class FirstWalkCluster:
     def pod_of(self, deployment):
         """The one running, ready Pod of a Deployment's present template, proven through its ReplicaSet."""
         live = self.get("deployment", deployment)
-        pods = [pod for pod in self.items("pods", f"app={deployment}") if not pod["metadata"].get("deletionTimestamp")]
+        pods = self.items("pods", f"app={deployment}")
+        if deployment == layout.GAME_SESSION:
+            # A terminating process can still be finishing its work.
+            require(not any(pod["metadata"].get("deletionTimestamp") for pod in pods),
+                    "Game Session is still stopping")
+        else:
+            pods = [pod for pod in pods if not pod["metadata"].get("deletionTimestamp")]
         require(len(pods) == 1, f"Expected exactly one {deployment} Pod")
         (pod,) = pods
         (replica_set,) = pod["metadata"]["ownerReferences"]
@@ -224,15 +237,25 @@ class FirstWalkCluster:
         session = self._open_session(database)
         try:
             require(re.fullmatch(r"[A-Za-z0-9:/_-]+", lock) is not None, "Invalid lock name")
-            session.stdin.write(f"{self.administrator()}\nSET lock_timeout='{seconds}s';\n"
-                                f"SELECT pg_advisory_lock(hashtextextended('{lock}', 0));\nSELECT 'held';\n")
-            session.stdin.flush()
+            try:
+                session.stdin.write(f"{self.administrator()}\nSET lock_timeout='{seconds}s';\n"
+                                    f"SELECT pg_advisory_lock(hashtextextended('{lock}', 0));\nSELECT 'held';\n")
+                session.stdin.flush()
+            except OSError:
+                raise RuntimeError(
+                    "The database session ended before the change was finished; run the same command again"
+                ) from None
             require(_answers(session, "held", seconds + _SESSION_SECONDS),
                     "Account is still using Coordination Redis for a tenant, or the database does not answer; "
                     "run the same command again")
             yield
-            session.stdin.write("SELECT 'still held';\n")
-            session.stdin.flush()
+            try:
+                session.stdin.write("SELECT 'still held';\n")
+                session.stdin.flush()
+            except OSError:
+                raise RuntimeError(
+                    "The database session ended before the change was finished; run the same command again"
+                ) from None
             require(_answers(session, "still held", _SESSION_SECONDS),
                     "The database session ended before the change was finished; run the same command again")
         finally:
@@ -272,9 +295,25 @@ class FirstWalkCluster:
 
     def change_node(self, *command, timeout=50):
         self._before_change()
-        return self._run([*self.dock, *command], None, timeout=timeout)
+        return self._run(self._only_writer(*command), None, timeout=timeout)
 
-    def apply(self, objects, *, force=False, only_try=False):
+    def _only_writer(self, *command):
+        """One writer of the data or its copy at a time. The writer holds the lock itself, because it goes on in the
+        node when the ``docker`` that started it is killed. It never queues for the lock: it could then still run
+        after this tool has given up on it."""
+        self.wait_for_writer()
+        return [*self.dock, "flock", "--nonblock", _COPY + ".lock", *command]
+
+    def wait_for_writer(self, seconds=600):
+        """Until a writer that an interrupted command left in the node has ended."""
+        deadline = time.monotonic() + seconds
+        while self._run([*self.dock, "sh", "-c", f"flock --nonblock {_COPY}.lock true && echo free || echo busy"],
+                        None).strip() != "free":
+            require(time.monotonic() < deadline, "An interrupted command still writes data inside the node. "
+                                                 "Wait for it to end and run the same command again")
+            time.sleep(1)
+
+    def apply(self, objects, *, force=False, only_try=False, output="name"):
         """Server-side apply through standard input, so no Secret reaches argv or an annotation.
 
         ``only_try`` asks Kubernetes whether it would accept the objects and changes nothing.
@@ -283,10 +322,22 @@ class FirstWalkCluster:
             return
         options = [*(["--force-conflicts"] if force or only_try else []), *(["--dry-run=server"] if only_try else [])]
         send = self.read if only_try else self.change
-        send("apply", "--server-side", "--field-manager=firemud-first-walk-install", *options, "-f", "-", "-o", "name",
-             body="".join("---\n" + json.dumps(row, sort_keys=True) + "\n" for row in objects), timeout=120)
+        return send("apply", "--server-side", "--field-manager=firemud-first-walk-install", *options, "-f", "-",
+                    "-o", output, body="".join("---\n" + json.dumps(row, sort_keys=True) + "\n" for row in objects),
+                    timeout=120)
+
+    def would_become(self, row):
+        """The object that applying this would leave, as Kubernetes itself works it out. Nothing changes."""
+        return json.loads(self.apply([row], only_try=True, output="json"))
 
     def start(self, *deployments, timeout=360):
+        if layout.GAME_SESSION in deployments:
+            live = self.get("deployment", layout.GAME_SESSION)
+            pods = self.items("pods", f"app={layout.GAME_SESSION}")
+            # Allow a repeat of an interrupted start, never restart across an unfinished stop.
+            require(live["spec"]["replicas"] in (0, 1) and len(pods) <= live["spec"]["replicas"]
+                    and not any(pod["metadata"].get("deletionTimestamp") for pod in pods),
+                    "Wait for the previous Game Session Pod to stop before starting it again")
         for name in deployments:
             self.change("scale", f"deployment/{name}", "--replicas=1")
         for name in deployments:
@@ -318,6 +369,8 @@ class FirstWalkCluster:
             timeout=600)
 
     def has_copy(self):
+        """Whether a complete copy exists, also after one was cut off: only then can the stores start."""
+        self.wait_for_writer()
         return self._run([*self.dock, "sh", "-c", f"test -d {_COPY} && echo yes || echo no"], None).strip() == "yes"
 
     def copy_is_whole(self, slot=None):
@@ -364,15 +417,16 @@ class FirstWalkCluster:
         self.forget_restore(slot)
         target = _restore_path(slot)
         with open(path, "rb") as source:
-            subprocess.run([*self.dock, "sh", "-ceu", f"mkdir {target}; tar -C {target} -xzpf -; sync"],
+            subprocess.run(self._only_writer("sh", "-ceu", f"mkdir {target}; tar -C {target} -xzpf -; sync"),
                            stdin=source, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=1800)
 
     def forget_restore(self, slot):
-        self._run([*self.dock, "sh", "-ceu", f"rm -rf {_restore_path(slot)}; sync"], None, timeout=300)
+        self._run(self._only_writer("sh", "-ceu", f"rm -rf {_restore_path(slot)}; sync"), None, timeout=300)
 
     def forget_copy(self):
         """No revocation first: the copy is not part of what World registered. A power cut can't bring it back."""
-        self._run([*self.dock, "sh", "-ceu", f"rm -rf {_COPY} {_COPY}.pending {_IDENTITY} {_IDENTITY}.part; sync"], None, timeout=300)
+        self._run(self._only_writer("sh", "-ceu", (
+            f"rm -rf {_COPY} {_COPY}.pending {_IDENTITY} {_IDENTITY}.part; sync")), None, timeout=300)
 
     def forget_images(self, kept):
         """Remove this installation's images that neither the running nor the previous version uses."""
@@ -388,12 +442,36 @@ class FirstWalkCluster:
         }))
         self.read("wait", "--for=delete", f"pod/{name}", "--timeout=60s", timeout=75)
 
+    def follow_node_address(self):
+        """Docker may give a restarted node another address. Account can't call the Kubernetes API until this ran."""
+        live = self.find("networkpolicy", _API_POLICY)
+        if live is not None and _api_peers(live) != self._api_peers():
+            self.change("patch", "networkpolicy", _API_POLICY, "--type=json", "--patch-file=/dev/stdin", body=json.dumps(
+                [{"op": "replace", "path": "/spec/egress/0/to", "value": self._api_peers()}]))
+
+    def _api_peers(self):
+        return [{"ipBlock": {"cidr": f"{self.address}/32"}}]
+
     def render_overlay(self):
         """The checked-in overlay as objects. Nothing is applied and nothing in it has replicas."""
         import yaml
 
         raw = self._run(["kubectl", "kustomize", str(layout.OVERLAY)], None, timeout=60)
-        return [row for row in yaml.safe_load_all(raw) if row]
+        rows = [row for row in yaml.safe_load_all(raw) if row]
+        (policy,) = (row for row in rows if row["kind"] == "NetworkPolicy" and row["metadata"]["name"] == _API_POLICY)
+        policy["spec"]["egress"][0]["to"] = self._api_peers()
+        return rows
+
+
+def _address_of(node):
+    """Where the node's Kubernetes API listens. Docker knows it first after a restart."""
+    (network,) = node["NetworkSettings"]["Networks"].values()
+    return str(IPv4Address(network["IPAddress"]))
+
+
+def _api_peers(policy):
+    (rule,) = policy["spec"]["egress"]
+    return rule["to"]
 
 
 def _one_read(database, statement):

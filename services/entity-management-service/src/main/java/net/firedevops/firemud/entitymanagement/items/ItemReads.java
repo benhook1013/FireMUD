@@ -1,6 +1,8 @@
 package net.firedevops.firemud.entitymanagement.items;
 
+import io.grpc.Context;
 import io.grpc.Status;
+import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
@@ -14,7 +16,9 @@ import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesResponse;
 import net.firedevops.firemud.gamesession.v1.LookRead;
 import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
 import org.jooq.Record;
+import org.postgresql.jdbc.PgStatement;
 import tools.jackson.databind.node.JsonNodeFactory;
 import tools.jackson.databind.node.ObjectNode;
 
@@ -131,6 +135,24 @@ public final class ItemReads {
 
   private ItemReads() {}
 
+  /** Bounds every statement by its caller's remaining time, after pool checkout. */
+  public static DSLContext timed(DSLContext dsl) {
+    return dsl.configuration()
+        .deriveAppending(
+            ExecuteListener.onExecuteStart(ctx -> {
+              try {
+                var jdbc = ctx.statement();
+                if (jdbc == null) throw Status.UNAVAILABLE.asRuntimeException();
+                jdbc.unwrap(PgStatement.class)
+                    .setQueryTimeoutMs(
+                        RegionLookEvidence.statementTimeoutMillis(Context.current().getDeadline()));
+              } catch (SQLException failure) {
+                throw Status.UNAVAILABLE.withCause(failure).asRuntimeException();
+              }
+            }))
+        .dsl();
+  }
+
   static void player(ObjectNode q, PlayerExecutionContext player) {
     q.put("tenant", player.getTenantId())
         .put("world", player.getGameInstanceId())
@@ -167,7 +189,6 @@ public final class ItemReads {
                 players.toString(),
                 UUID.fromString(floor.getRegion().getRegionId()),
                 floor.getRegionEpoch())
-            .queryTimeout(1)
             .fetch();
     if (rows.isEmpty() || rows.size() > 200) throw Status.FAILED_PRECONDITION.asRuntimeException();
     var first = rows.getFirst();

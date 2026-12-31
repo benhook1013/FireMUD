@@ -2,13 +2,23 @@ package net.firedevops.firemud.common.command;
 
 import static net.firedevops.firemud.common.command.MoveBatchContract.uuid;
 
+import io.grpc.Deadline;
 import io.grpc.Status;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.gamesession.v1.LookProof;
 import net.firedevops.firemud.gamesession.v1.LookRead;
 
 /** Validation at each boundary of an admitted player's regional presentation read. */
 public final class RegionLookEvidence {
   private RegionLookEvidence() {}
+
+  /** Bound the statement after pool checkout and preparation. Zero would disable the timeout. */
+  public static long statementTimeoutMillis(Deadline deadline) {
+    if (deadline == null) return 1000;
+    long remaining = deadline.timeRemaining(TimeUnit.MILLISECONDS);
+    if (remaining <= 0) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    return Math.min(1000, remaining);
+  }
 
   public static void requireRead(LookRead read) {
     var player = read.getPlayer();

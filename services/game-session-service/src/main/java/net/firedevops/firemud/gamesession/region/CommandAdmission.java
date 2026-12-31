@@ -201,14 +201,9 @@ final class CommandAdmission {
         long next = number(region, "last_tick") + 1;
         boolean step = input.kind() == Kind.STEP;
         long due = Math.max(next, input.dueTick());
-        long first =
-            step
-                ? CommandTransitions.firstStepTick(
-                    due,
-                    Optional.ofNullable(actor.get("last_step_tick", Long.class)),
-                    input.stepDelayMs(),
-                    region.get("tick_interval_ms", Integer.class))
-                : due;
+        // Only the previous successful plan can set the actor's pace.
+        Long nextStep = actor.get("next_step_tick", Long.class);
+        long first = step && nextStep != null ? Math.max(due, nextStep) : due;
         var request = c.getNormalizedRequest();
         inserts.add(
             new Insert(
@@ -529,17 +524,19 @@ final class CommandAdmission {
 
   /** This read cannot settle a lost group. Only the locked sequence can prove a refusal. */
   static RegionIntake.Status status(DSLContext tx, ForwardedCommand c, Duration allowance) {
+    if (!CommandIntake.validLookup(c))
+      return new RegionIntake.Status(Optional.empty(), "REFUSED_ID");
     var window = window(tx, allowance);
-    if (!window.pastCutoff(c.getCommandId()) && !window.accepts(c.getCommandId())
-        || c.getNormalizedRequest().isEmpty()
-        || !c.getContentFingerprint().equals(CommandIntake.fingerprint(c.getNormalizedRequest())))
-      return new RegionIntake.Status(Optional.empty(), "REFUSED_ID");
     var existing = known(tx, json(List.of(new Key(c)))).get(new Id(c));
-    if (existing == null)
-      return new RegionIntake.Status(
-          Optional.empty(), window.pastCutoff(c.getCommandId()) ? "EXPIRED_UNKNOWN" : "UNKNOWN");
-    if (!existing.binding().equals(Binding.of(c)))
-      return new RegionIntake.Status(Optional.empty(), "REFUSED_ID");
-    return new RegionIntake.Status(Optional.of(existing.outcome()), "");
+    if (existing != null) {
+      // A clock rollback can put a saved ID beyond the current future allowance.
+      if (!existing.binding().equals(Binding.of(c)))
+        return new RegionIntake.Status(Optional.empty(), "REFUSED_ID");
+      return new RegionIntake.Status(Optional.of(existing.outcome()), "");
+    }
+    if (window.pastCutoff(c.getCommandId()))
+      return new RegionIntake.Status(Optional.empty(), "EXPIRED_UNKNOWN");
+    return new RegionIntake.Status(
+        Optional.empty(), window.accepts(c.getCommandId()) ? "UNKNOWN" : "REFUSED_ID");
   }
 }

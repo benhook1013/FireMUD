@@ -151,6 +151,7 @@ class AdmittedRegionWalkIntegrationTest
               new RegionalPlay(
                   roster,
                   commands,
+                  commands,
                   connections,
                   workers,
                   scheduler,

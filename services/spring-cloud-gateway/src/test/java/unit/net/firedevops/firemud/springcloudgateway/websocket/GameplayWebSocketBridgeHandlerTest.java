@@ -241,6 +241,47 @@ class GameplayWebSocketBridgeHandlerTest {
     verify(client).execute(any(URI.class), any(HttpHeaders.class), any(WebSocketHandler.class));
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void tcpCanRetrySetupButCannotReplaceALostAdmissionWithAnEmptyLogin(boolean streamError) {
+    var origin = mock(VerifiedTcpProxyOrigin.class);
+    when(origin.clientAddress()).thenReturn("127.0.0.1");
+    when(origin.proxyConnectionId()).thenReturn(UUID.randomUUID());
+    var downstream = mock(WebSocketSession.class);
+    var handshake = mock(HandshakeInfo.class);
+    when(downstream.getId()).thenReturn("tcp");
+    when(downstream.getAttributes())
+        .thenReturn(Map.of(VerifiedTcpProxyOrigin.class.getName(), origin));
+    when(downstream.getHandshakeInfo()).thenReturn(handshake);
+    when(handshake.getHeaders()).thenReturn(new HttpHeaders());
+    var closed = Sinks.<Void>empty();
+    when(downstream.send(any())).thenReturn(Mono.empty());
+    when(downstream.receive()).thenReturn(closed.asMono().thenMany(Flux.empty()));
+    when(downstream.close(any())).thenReturn(Mono.fromRunnable(closed::tryEmitEmpty));
+    var upstream = mock(WebSocketSession.class);
+    when(upstream.send(any())).thenReturn(Mono.never());
+    when(upstream.receive())
+        .thenReturn(
+            streamError ? Flux.error(new java.io.IOException("transport lost")) : Flux.empty());
+    when(upstream.closeStatus()).thenReturn(Mono.empty());
+    var authenticated = mock(AuthenticatedGameplayWebSocketClient.class);
+    when(authenticated.execute(any(), any()))
+        .thenReturn(Mono.error(new java.io.IOException("setup refused")))
+        .thenAnswer(call -> call.<WebSocketHandler>getArgument(1).handle(upstream));
+    var handler =
+        new GameplayWebSocketBridgeHandler(
+            mock(ReactorNettyWebSocketClient.class),
+            new GameplayWebSocketBridgeProperties(null, 40, 1L, 16),
+            new RuntimeIdentity(
+                "spring-cloud-gateway", "gateway-test", null, Instant.EPOCH, null, null, null),
+            GameplayWebSocketObservability.disabled(),
+            authenticated);
+
+    StepVerifier.create(handler.handle(downstream)).expectComplete().verify(Duration.ofSeconds(5));
+    verify(authenticated, times(2)).execute(any(), any());
+    verify(downstream).close(new CloseStatus(1013, "backend_unavailable"));
+  }
+
   @Test
   void verifiedTcpOriginSelectsAuthenticatedClientAndRelaysOnlyVerifiedOrigin() {
     ReactorNettyWebSocketClient client = mock(ReactorNettyWebSocketClient.class);

@@ -21,7 +21,7 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "first-walk"))
@@ -208,8 +208,15 @@ class KeysTest(unittest.TestCase):
     def test_private_authority_never_enters_the_cluster(self):
         keys = shared_keys()
         rows = [*keys.secrets(base_config()), *keys.public_config()]
-        values = {base64.b64decode(value) for row in rows for value in {**row.get("data", {}), **row.get("binaryData", {})}
-                  .values() if row["kind"] == "Secret"}
+        values = set()
+        for row in rows:
+            data = row.get("data", {}).values()
+            if row["kind"] == "Secret":
+                values.update(base64.b64decode(value, validate=True) for value in data)
+            else:
+                self.assertEqual(row["kind"], "ConfigMap")
+                values.update(value.encode() for value in data)
+                values.update(base64.b64decode(value, validate=True) for value in row.get("binaryData", {}).values())
         for name in ("workload-ca/ca.key", "operator-ca/ca.key", "operator/tls.key", "harness/tls.key",
                      "attestor/private.pem"):
             self.assertNotIn(keys.read(name), values)
@@ -442,6 +449,23 @@ class OverlayTest(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(RuntimeError, message):
                 manifests.pinned_overlay(objects, self.images, 1001)
 
+    def test_the_helper_can_reach_the_signing_key_in_no_way(self):
+        signer = layout.SIGNER_SECRET
+        mounted = [{"name": "signer", "mountPath": "/x"}]
+        for volume, access in (
+            ({"name": "signer", "secret": {"secretName": signer}}, {"volumeMounts": mounted}),
+            ({"name": "signer", "projected": {"sources": [{"secret": {"name": signer}}]}}, {"volumeMounts": mounted}),
+            (None, {"envFrom": [{"secretRef": {"name": signer}}]}),
+        ):
+            objects = json.loads(json.dumps(self.objects))
+            spec = manifests.deployments(objects)[layout.ACCOUNT]["spec"]["template"]["spec"]
+            spec["volumes"] += [volume] if volume else []
+            (helper,) = spec["initContainers"]
+            for name, rows in access.items():
+                helper[name] = [*helper.get(name, ()), *rows]
+            with self.subTest(volume=volume), self.assertRaisesRegex(RuntimeError, "unexpected helper"):
+                manifests.pinned_overlay(objects, self.images, 1001)
+
     def test_only_game_session_runs_as_the_folder_owner(self):
         rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images, 1001))
         users = {name: row["spec"]["template"]["spec"]["containers"][0].get("securityContext", {}).get("runAsUser")
@@ -501,6 +525,91 @@ class ClusterCommandTest(unittest.TestCase):
             "kubectl", "--kubeconfig", "/x/kubeconfig", "--context", "kind-firemud-playable-dev", "--namespace",
             "playable-dev", "get", "pods"])
 
+    def test_the_kubernetes_api_is_allowed_only_at_the_nodes_own_address(self):
+        overlay = "kind: NetworkPolicy\nmetadata: {name: playable-dev-kubernetes-api}\n" \
+                  "spec: {egress: [{to: [{ipBlock: {cidr: 192.0.2.1/32}}], ports: [{protocol: TCP, port: 6443}]}]}\n"
+        self.cluster.address = "172.18.0.2"
+        self.cluster._run = lambda *_a, **_k: overlay
+        (policy,) = self.cluster.render_overlay()
+        self.assertEqual(policy["spec"]["egress"], [{
+            "to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 6443}]}])
+
+        changes = []
+        self.cluster.change = lambda *args, body: changes.append((args[:3], json.loads(body)))
+        for live in (None, policy):
+            self.cluster.find = lambda *_names, live=live: live
+            self.cluster.follow_node_address()
+        self.assertEqual(changes, [])
+        self.cluster.address = "172.18.0.3"
+        self.cluster.follow_node_address()
+        self.assertEqual(changes, [(("patch", "networkpolicy", "playable-dev-kubernetes-api"), [
+            {"op": "replace", "path": "/spec/egress/0/to", "value": [{"ipBlock": {"cidr": "172.18.0.3/32"}}]}])])
+
+    def test_the_node_address_is_the_one_docker_gives_it(self):
+        def node(**networks):
+            return {"NetworkSettings": {"Networks": {name: {"IPAddress": value} for name, value in networks.items()}}}
+
+        self.assertEqual(clusters._address_of(node(kind="172.18.0.2")), "172.18.0.2")
+        for unclear in (node(), node(kind=""), node(kind="172.18.0.2", other="10.0.0.2")):
+            with self.assertRaises(ValueError):
+                clusters._address_of(unclear)
+
+    def test_migration_fence_rechecks_the_deadline_before_each_kubernetes_read(self):
+        storage = ObservedCluster(None)
+        pods = [
+            {"metadata": {"name": name, "uid": name}, "spec": {"nodeName": layout.NODE, "containers": [{}]},
+             "status": {"phase": "Running", "containerStatuses": [
+                 {"name": name, "containerID": name, "imageID": SHA, "restartCount": 0,
+                  "ready": True, "state": {"running": {"startedAt": "then"}}}]}}
+            for name in ("postgres", "redis-coord")
+        ]
+        requests = [("pods",)]
+        for name in layout.BACKING:
+            requests.extend([("pvc", f"{name}-data"), ("pv", f"{layout.NAMESPACE}-{name}")])
+        reads = []
+        now = 0
+
+        def run(argv, _body, *, timeout):
+            nonlocal now
+            self.assertEqual(argv[:len(self.cluster.kube)], self.cluster.kube)
+            command = argv[len(self.cluster.kube):]
+            if command[0] in ("apply", "wait"):
+                return ""
+            self.assertEqual((command[0], command[-2:]), ("get", ["-o", "json"]))
+            resource = tuple(command[1:-2])
+            reads.append((resource, timeout))
+            now += 1  # Each read uses one second, starting with the empty inventory before apply.
+            if resource == ("pods",):
+                return json.dumps({"items": [] if now == 1 else pods})
+            return json.dumps(storage.get(*resource))
+
+        def driver(*_args, require_fence, **_kwargs):
+            def remaining(limit):
+                if now >= deadline:
+                    raise TimeoutError("migration deadline")
+                return min(limit, deadline - now)
+
+            self.assertEqual(reads, [(resource, 50) for resource in [("pods",), *requests]])
+            reads.clear()
+            deadline = now + 50.5
+            require_fence(remaining)
+            self.assertEqual(reads, [(resource, min(50, 50.5 - i)) for i, resource in enumerate(requests)])
+            reads.clear()
+            deadline = now + 2
+            require_fence(remaining)  # Expire between the first claim and its volume.
+
+        with (
+            patch.object(self.cluster, "_run", run),
+            patch.object(self.cluster, "node_empty", return_value=True),
+            patch.object(migration, "migration_objects", return_value=({"ca.crt": b"fixture"}, [])),
+            patch.object(migration, "_postgres_observation", return_value={"systemIdentifier": "1", "databaseOid": "2"}),
+            patch.object(migration, "_redis_observation", return_value={"runId": "3"}),
+            patch.object(migration, "run_fenced_migration", driver),
+            self.assertRaisesRegex(TimeoutError, "migration deadline"),
+        ):
+            migration.run_migration(self.cluster, {}, SimpleNamespace(password=lambda _: None), None, None, str)
+        self.assertEqual(reads, [(("pods",), 2), (("pvc", "postgres-data"), 1)])
+
     def test_changes_revoke_first_and_reads_do_not(self):
         self.cluster.read("get", "pods")
         self.assertEqual(self.cluster.sql("game_session_service", "SELECT 7;"), "7")
@@ -547,6 +656,26 @@ class ClusterCommandTest(unittest.TestCase):
             for changed in ({"observedGeneration": 1, "updatedReplicas": 1}, {"observedGeneration": 2}):
                 deployment["status"] = changed
                 self.assertRaisesRegex(RuntimeError, "not the ready one", self.cluster.pod_of, "tcp-proxy-service")
+
+    def test_an_interrupted_stop_cannot_start_or_confirm_a_second_game_session(self):
+        live = {"spec": {"replicas": 0}}
+        old = {"metadata": {}}
+        pods = [old]
+        with (
+            patch.object(self.cluster, "get", return_value=live),
+            patch.object(self.cluster, "items", return_value=pods),
+        ):
+            self.assertRaisesRegex(RuntimeError, "previous Game Session", self.cluster.start, layout.GAME_SESSION)
+            live["spec"]["replicas"] = 1
+            old["metadata"]["deletionTimestamp"] = "now"
+            self.assertRaisesRegex(RuntimeError, "previous Game Session", self.cluster.start, layout.GAME_SESSION)
+            pods.append({"metadata": {}})
+            self.assertRaisesRegex(RuntimeError, "still stopping", self.cluster.pod_of, layout.GAME_SESSION)
+            self.assertEqual(self.calls, [])
+            pods.clear()
+            with patch.object(self.cluster, "pod_of"):
+                self.cluster.start(layout.GAME_SESSION)
+            self.assertEqual(self.calls[0][0][7:10], ["scale", "deployment/game-session-service", "--replicas=1"])
 
     def test_secrets_travel_only_through_standard_input(self):
         keys = shared_keys()
@@ -1158,7 +1287,19 @@ class OpenForPlayersTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "did not open port"):
             broken.start()
 
-    def open(self, answering, page=lambda _folder: None):
+    def test_the_start_rooms_are_given_up_after_the_ports_open_and_before_any_answer(self):
+        self.open(lambda _stopped: self.ports.append("answering"), before_play=lambda: self.ports.append("given up"))
+        self.assertEqual(self.ports[:4], ["start Telnet", "start The Gateway", "given up", "answering"])
+        self.ports.clear()
+
+        def taken(_folder):
+            return SimpleNamespace(port=5173, start=Mock(side_effect=RuntimeError("in use")), stop=lambda: None)
+
+        with patch.object(opened, "instructions", lambda *_: ""), self.assertRaisesRegex(RuntimeError, "in use"):
+            self.open(lambda _stopped: None, taken, before_play=lambda: self.ports.append("given up"))
+        self.assertNotIn("given up", self.ports)
+
+    def open(self, answering, page=lambda _folder: None, **options):
         shown = []
 
         def pod_port(_cluster, _deployment, name, _port):
@@ -1168,7 +1309,7 @@ class OpenForPlayersTest(unittest.TestCase):
 
         with patch.object(opened, "pod_port", pod_port):
             opened.keep_open(self.cluster, self.keys, SimpleNamespace(keep_answering=answering),
-                             out=shown.append, page=page)
+                             out=shown.append, page=page, **options)
         return "\n".join(shown)
 
     def test_the_screen_never_shows_a_password_and_ctrl_c_closes_everything(self):
@@ -1184,7 +1325,7 @@ class OpenForPlayersTest(unittest.TestCase):
         shown = self.open(answering)
         self.assertNotIn("secret-of", shown)
         self.assertIn("npm ci", shown)
-        self.assertEqual(self.ports, ["start Telnet", "start The Gateway", "stop The Gateway", "stop Telnet"])
+        self.assertEqual(self.ports, ["start Telnet", "start The Gateway", *["stop The Gateway", "stop Telnet"] * 2])
         self.assertFalse((self.folder / "sign-ins.txt").exists())
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
@@ -1248,7 +1389,7 @@ class FakeInstallCluster:
         self.folder, self.events, self._before = folder, events, before_change
         self.target, self.attempted, self.databases, self.lost = None, set(), False, set()
         self.ended, self.world_active = set(), False
-        self.scope = None
+        self.scope, self.moved = None, False
 
     def apply(self, objects, *, force=False):
         self._before()
@@ -1263,6 +1404,11 @@ class FakeInstallCluster:
 
     def read(self, *_args, **_kwargs):
         return ""
+
+    def follow_node_address(self):
+        if self.moved:
+            self.moved = False
+            self.change("follow the node")
 
     def render_overlay(self):
         return [{"kind": "Overlay", "metadata": {"name": "overlay"}}]
@@ -1431,6 +1577,7 @@ class InstallOrderTest(unittest.TestCase):
         for target, name, value in (
             (installer.FirstWalkInstall, "bind", self.bind),
             (installer.FirstWalkInstall, "step_keys", fake_keys),
+            (installer.FirstWalkInstall, "prepare_cluster", lambda _t: self.maybe_fail("look for a cluster")),
             (installer.FirstWalkInstall, "step_cluster", lambda _t: events.append("create cluster") or {}),
             (installer.FirstWalkInstall, "step_images", lambda _t: events.append("images") or {
                 "head": self.git["rev-parse"], "driver": "d", "materializer": "m", "workloads": {}}),
@@ -1550,6 +1697,22 @@ class InstallOrderTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Nothing was changed"):
             self.run_tool(world_content=world_content.EXAMPLE)
         self.assertEqual(self.events, [])
+
+    def test_a_lost_prepare_or_commit_reply_keeps_the_content_it_was_for(self):
+        self.run_tool(last="deliver")
+        other = self.folder / "other.json"
+        other.write_bytes(world_content.EXAMPLE.read_bytes() + b"\n")
+        operation = self.tool.journal.operation("draft-commit")
+        for lost in ("prepare", "commit"):
+            self.operators.fail_after = lost
+            self.assertRaises(state.OutcomeUnknown, self.run_tool)
+            self.events.clear()
+            with self.assertRaisesRegex(RuntimeError, "Nothing was changed"):
+                self.run_tool(world_content=other)
+            self.assertEqual(self.events, [])
+        self.run_tool()
+        self.assertEqual(self.operators.prepared, world_content.EXAMPLE.read_bytes())
+        self.assertEqual(self.tool.journal.operation("draft-commit"), operation)
 
     def test_a_different_room_key_stops_before_commit_even_if_the_display_is_unchanged(self):
         self.run_tool(last="deliver")
@@ -1687,6 +1850,17 @@ class InstallOrderTest(unittest.TestCase):
         with patch.object(migration, "start_over", lambda _cluster: self.events.append("empty storage")):
             self.run_tool()
         self.assertEqual(self.events, ["empty storage", *FULL_ORDER[FULL_ORDER.index("migrate"):]])
+
+    def test_a_check_that_fails_before_a_once_only_step_can_be_repeated(self):
+        self.failing = "look for a cluster"
+        self.assertRaises(state.OutcomeUnknown, self.run_tool)
+        self.assertIsNone(self.tool.journal.state("cluster"))
+        with patch.object(FakeInstallCluster, "start", side_effect=RuntimeError("timed out")):
+            self.assertRaisesRegex(RuntimeError, "timed out", self.run_tool)
+        self.assertIsNone(self.tool.journal.state("databases"))
+        self.assertNotIn("create databases", self.events)
+        self.run_tool()
+        self.assertEqual([self.events.count(name) for name in ("create cluster", "migrate", "create databases")], [1, 1, 1])
 
     def test_databases_are_accepted_only_when_exact(self):
         self.failing = "create databases"
@@ -1841,7 +2015,10 @@ class InstallOrderTest(unittest.TestCase):
     def test_after_playing_by_hand_the_first_room_is_no_longer_expected(self):
         self.failing = "walk before the first look"
         self.assertRaises(state.OutcomeUnknown, self.run_tool)
-        with patch.object(installer, "keep_open", lambda *_a, **_k: None):
+        with patch.object(installer, "keep_open", side_effect=RuntimeError("Port 5173 is in use")):
+            self.assertRaises(RuntimeError, self.tool.play)
+        self.assertIsNone(self.tool.journal.state("start-room-player"))
+        with patch.object(installer, "keep_open", lambda *_a, before_play, **_k: before_play()):
             self.tool.play()
         self.run_tool()
         self.assertEqual(self.tool.journal.receipt("walk"), {"sessions": []})
@@ -1859,6 +2036,19 @@ class InstallOrderTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Another target"):
             self.run_tool()
         self.assertNotIn(f"start {layout.WORLD}", self.events)
+
+    def test_a_restarted_node_with_another_address_can_be_called_before_account_is_needed(self):
+        self.run_tool()
+        self.cluster.pod_of = lambda name: self.events.append("ready " + name) or True
+        self.cluster.exec = lambda *_: ""
+        for resume, needed in ((self.tool.reregister, "ready " + layout.ACCOUNT),
+                               (self.tool.restart_services, "start " + layout.ACCOUNT), (self.run_tool, "walk")):
+            self.cluster.moved = True
+            self.events.clear()
+            with self.subTest(needed=needed):
+                resume()
+                self.assertLess(self.events.index("follow the node"), self.events.index(needed))
+                self.assertLess(self.events.index("revoke"), self.events.index("follow the node"))
 
     def test_restart_revokes_first_and_registers_last(self):
         self.run_tool()
@@ -1993,6 +2183,34 @@ class InstallRefusalTest(unittest.TestCase):
         self.assertRaisesRegex(RuntimeError, "can't be read", world_content.retain, folder, source)
         self.assertRaisesRegex(RuntimeError, "--world-content", world_content.retain, folder, None)
 
+    def test_the_walk_needs_a_room_whose_name_differs_as_telnet_shows_it(self):
+        for text, shown in (
+            ("Plain caf\xe9\n", "Plain caf\xe9\n"), ("cafe\u0301", "caf\xe9"), ("\u201cIt\u2019s\u201d \u2014 wait\u2026", '"It\'s" - wait...'),
+            ("\u0141\xf3d\u017a, C\u0153ur, \u0150r", "L\xf3dz, Coeur, Or"), ("\xff", "y"), ("a\u200bb\ufe0f", "ab"),
+            ("\u6e21\u3057 \U0001f98a", "?? ?"),
+        ):
+            self.assertEqual(world_content.telnet_text(text), shown)
+        world = example_world()
+        world["rooms"]["schoolroom"].update(name="\u6e21", exits={"east": "forest-clearing", "north": "attic"})
+        world["rooms"]["forest-clearing"]["name"] = "\u5ddd"
+        attic = world["rooms"]["attic"] = {**world["rooms"]["forest-clearing"], "name": "\u5c71", "exits": {"south": "schoolroom"}}
+        self.assertRaisesRegex(RuntimeError, "as Telnet shows it", world_content.route, json.dumps(world).encode())
+        attic["name"] = "\u5c71\u5c71"
+        self.assertEqual(world_content.route(json.dumps(world).encode()), ("\u6e21", "NORTH", "\u5c71\u5c71", "SOUTH"))
+
+    def test_the_walk_prefers_a_room_whose_name_no_other_room_has(self):
+        world = example_world()
+        rooms = world["rooms"]
+        rooms["schoolroom"]["exits"] = {"east": "forest-clearing", "north": "attic"}
+        zone = rooms["schoolroom"]["zone"]
+        rooms["attic"] = {"name": "Attic", "zone": zone, "exits": {"south": "schoolroom"}}
+        # Another pair with the same names and directions: a player there would seem to walk the first one.
+        rooms["old-school"] = {"name": "Schoolroom", "zone": zone, "exits": {"east": "old-forest"}}
+        rooms["old-forest"] = {"name": "Forest Clearing", "zone": zone, "exits": {"west": "old-school"}}
+        self.assertEqual(world_content.route(json.dumps(world).encode()), ("Schoolroom", "NORTH", "Attic", "SOUTH"))
+        rooms["loft"] = {"name": "Attic", "zone": zone, "exits": {}}  # Names may repeat, so a world without such a room is still accepted.
+        self.assertEqual(world_content.route(json.dumps(world).encode()), ("Schoolroom", "EAST", "Forest Clearing", "WEST"))
+
     def test_a_content_file_in_git_is_named_by_its_commit_only_while_unchanged(self):
         checkout = private_temporary(self)
 
@@ -2010,6 +2228,50 @@ class InstallRefusalTest(unittest.TestCase):
         source.write_bytes(source.read_bytes() + b"\n")
         self.assertIsNone(world_content.retain(private_temporary(self), source)["commit"])
 
+    def test_clean_git_content_with_normalized_line_endings_has_no_exact_commit(self):
+        checkout = private_temporary(self)
+
+        def git(*command):
+            return subprocess.run(["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                   "-c", "commit.gpgsign=false", *command], check=True, capture_output=True, text=True).stdout.strip()
+
+        git("init", "--quiet")
+        git("config", "core.autocrlf", "false")
+        (checkout / ".gitattributes").write_text("*.json text eol=crlf\n", encoding="utf-8")
+        source = checkout / "worlds" / "world.json"
+        source.parent.mkdir()
+        committed = world_content.EXAMPLE.read_bytes().replace(b"\r\n", b"\n")
+        source.write_bytes(committed)
+        git("add", ".gitattributes", "worlds/world.json")
+        git("commit", "--quiet", "-m", "world")
+        raw = committed.replace(b"\n", b"\r\n")
+        self.assertNotEqual(raw, committed)
+        source.unlink()
+        git("checkout", "--", "worlds/world.json")
+        self.assertEqual(source.read_bytes(), raw)
+        self.assertEqual(git("status", "--porcelain", "--", "worlds/world.json"), "")
+        folder = private_temporary(self)
+        retained = world_content.retain(folder, source)
+        self.assertIsNone(retained["commit"])
+        self.assertEqual(retained["sha256"], wire.digest(raw))
+        self.assertEqual(world_content.read(folder, retained), raw)
+
+    def test_interrupted_content_replacement_keeps_the_original_copy(self):
+        folder = private_temporary(self)
+        raw = world_content.EXAMPLE.read_bytes()
+        source = private_temporary(self) / "world.json"
+        source.write_bytes(raw)
+        retained = world_content.retain(folder, source)
+        copy = folder / "world-content.json"
+        with patch.object(world_content, "write_private", side_effect=OSError("write interrupted")):
+            self.assertRaisesRegex(OSError, "write interrupted", world_content.retain, folder, copy)
+        self.assertEqual(world_content.read(folder, retained), raw)
+        self.assertEqual(list(folder.iterdir()), [copy])
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(world_content.read(folder, world_content.retain(folder, copy)), raw)
+        self.assertEqual(list(folder.iterdir()), [copy])
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+
     def test_first_run_needs_its_tools(self):
         folder = private_temporary(self)
         with patch("sys.stderr", io.StringIO()) as errors:
@@ -2024,7 +2286,6 @@ class InstallRefusalTest(unittest.TestCase):
             clusters.FirstWalkCluster.bind(Path("/x"), {"containerId": "1" * 64}, before_change=None, container=lambda _n: node)
 
     def test_existing_cluster_and_unpinned_node_are_refused(self):
-        folder = private_temporary(self)
         pinned = installer.pinned_node_image()
         calls = []
 
@@ -2033,9 +2294,9 @@ class InstallRefusalTest(unittest.TestCase):
             return layout.CLUSTER + "\n"
 
         with self.assertRaisesRegex(RuntimeError, "already exists"):
-            clusters.create_kind_cluster(folder, "/kind", pinned, A, runner=runner)
+            clusters.require_no_kind_cluster("/kind", pinned, runner=runner)
         with self.assertRaisesRegex(RuntimeError, "pinned"):
-            clusters.create_kind_cluster(folder, "/kind", "kindest/node:latest", A, runner=runner)
+            clusters.require_no_kind_cluster("/kind", "kindest/node:latest", runner=runner)
         self.assertEqual(calls, [[*clusters._KIND_ENVIRONMENT, "/kind", "get", "clusters"]])
 
     def test_only_this_folders_own_cluster_is_deleted(self):
@@ -2070,6 +2331,20 @@ class InstallRefusalTest(unittest.TestCase):
         self.assertEqual(calls[-1], [*clusters._KIND_ENVIRONMENT, "/kind", "delete", "cluster", "--name", layout.CLUSTER, "--kubeconfig",
                                      str(folder / "kubeconfig")])
 
+    def test_untracked_source_refuses_import_even_when_git_hides_it(self):
+        checkout = private_temporary(self)
+        git = ["git", "-C", str(checkout)]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "--allow-empty", "--no-gpg-sign", "-qm", "fixture"], check=True)
+        subprocess.run([*git, "config", "status.showUntrackedFiles", "no"], check=True)
+        tool = installer.FirstWalkInstall(private_temporary(self), None)
+        with patch.object(layout, "REPO", checkout):
+            self.assertEqual(tool.clean_checkout(), subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip())
+            (checkout / "Extra.java").write_text("class Extra {}")
+            with self.assertRaisesRegex(RuntimeError, "uncommitted"):
+                tool.clean_checkout()
+
     def test_images_must_come_from_this_clean_checkout(self):
         head, answers = "f" * 40, {}
         tool = installer.FirstWalkInstall(
@@ -2097,7 +2372,9 @@ class InstallRefusalTest(unittest.TestCase):
                 tool.options.release.write_text(json.dumps(
                     {"schema": releases.SCHEMA, "commit": commit, "images": named}), encoding="utf-8")
                 with stops:
-                    self.assertEqual(tool.import_images()["local"][layout.WORLD], f"firemud-playable-dev-{layout.WORLD}:{head}")
+                    imported = tool.import_images()
+                    self.assertEqual(imported["local"][layout.WORLD], f"firemud-playable-dev-{layout.WORLD}:{head}")
+                    self.assertEqual(imported["release"], named)
             tool.options.release = None
             answers["status"] = " M file"
             with self.assertRaisesRegex(RuntimeError, "uncommitted"):
@@ -2317,6 +2594,16 @@ class SignerTest(unittest.TestCase):
         self.assertRaisesRegex(RuntimeError, "expired unused.*discard", self.establish)
         self.assertEqual(len(self.sent), 1)
 
+    def test_an_unreadable_validator_list_can_be_retried_but_a_missing_validator_stops(self):
+        self.assertRaises(state.OutcomeUnknown, self.establish, "refused")
+        with patch.object(self.cluster, "exec", side_effect=RuntimeError("internal command output")), \
+                self.assertRaises(RuntimeError) as failure:
+            self.establish()
+        self.assertEqual(str(failure.exception), "Could not read Account's validator list. Run the same command again.")
+        with patch.object(self.cluster, "exec", return_value='{"validators": []}'):
+            self.assertRaisesRegex(RuntimeError, "lost its validators.*discard", self.establish)
+        self.assertEqual(len(self.sent), 1)
+
     def test_a_restarted_validator_stops_before_delivery(self):
         self.assertRaises(state.OutcomeUnknown, self.establish, "refused")
         self.cluster.pod_uids[layout.GAME_SESSION] = A
@@ -2528,6 +2815,17 @@ class CreatorTermsTest(unittest.TestCase):
             creator_terms.validate(json.dumps(TERMS).encode(), b" ")
 
 
+    def test_terms_effective_at_preserves_account_microsecond_precision(self):
+        for fraction in ("", ".1", ".123456", ".1234560", ".12345600", ".123456000", ".000000000"):
+            with self.subTest(fraction=fraction):
+                effective_at = f"2020-01-31T00:00:00{fraction}Z"
+                validated = creator_terms.validate(json.dumps({**TERMS, "effectiveAt": effective_at}).encode(), b"x")
+                self.assertEqual(validated["effectiveAt"], effective_at)
+        for fraction in (".1234567", ".12345601", ".123456001", ".000000001", ".1234560000"):
+            with self.subTest(fraction=fraction), self.assertRaisesRegex(RuntimeError, "past UTC"):
+                creator_terms.validate(json.dumps({**TERMS, "effectiveAt": f"2020-01-31T00:00:00{fraction}Z"}).encode(), b"x")
+
+
 class OperatorCallsTest(unittest.TestCase):
     def setUp(self):
         self.journal, self.replies, self.calls = state.Journal(private_temporary(self)), [], []
@@ -2579,11 +2877,31 @@ class OperatorCallsTest(unittest.TestCase):
         self.assertEqual(self.operators.publish(b"receipt"), name)
         self.assertEqual((len(self.calls), len(set(self.sign_ins()))), (4, 1))
 
+    def test_clock_rollback_stops_publication_without_replacing_the_saved_sign_in(self):
+        publish = self.journal.operation("draft-publish")
+        original = self.journal.sign_in("draft-publish", self.now, owners._SAME_SIGN_IN_SECONDS)
+        before = self.journal._path.read_bytes()
+        self.replies = [wire.message((1, 1), (2, publish), (3, "PUBLISHED"), (4, "name"))]
+        self.now -= 1
+        with self.assertRaisesRegex(RuntimeError, "clock"):
+            self.operators.publish(b"receipt")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.journal._path.read_bytes(), before)
+
+        self.now += 1
+        self.operators.journal = state.Journal(self.journal._path.parent)
+        self.assertEqual(self.operators.publish(b"receipt"), "name")
+        self.assertEqual(self.sign_ins(), [original])
+
     def test_a_publication_is_not_repeated_after_its_sign_in_and_later_uses_a_new_one(self):
         publish = self.journal.operation("draft-publish")
+        self.journal.operation("draft-commit")
+        self.journal.sign_in("draft-publish", self.now, owners._SAME_SIGN_IN_SECONDS)
+        before = self.journal._path.read_bytes()
         self.replies = [state.OutcomeUnknown("lost")] * 100
         started = self.now
         self.assertRaises(state.OutcomeUnknown, self.operators.publish, b"receipt")
+        self.assertEqual(self.journal._path.read_bytes(), before)
         self.assertEqual((self.now - started, len(set(self.sign_ins()))), (owners._SAME_SIGN_IN_SECONDS, 1))
         self.replies = [wire.message((1, 1), (2, publish), (3, "PUBLISHED"), (4, "name"))]
         self.operators.publish(b"receipt")
@@ -2838,10 +3156,17 @@ class OverlayAgainstSourcesTest(unittest.TestCase):
 ROUTE = world_content.route(world_content.EXAMPLE.read_bytes())
 
 
+def proof_route(start, far):
+    world = example_world()
+    world["rooms"]["schoolroom"]["name"], world["rooms"]["forest-clearing"]["name"] = start, far
+    return world_content.route(json.dumps(world).encode())
+
+
 class ScriptedWorld:
     """Members and positions of each account, as typed over one connection per player."""
 
-    def __init__(self, room=ROUTE.start):
+    def __init__(self, room=None, route=ROUTE, title="The clearing"):
+        self.route, self.title, room = route, title, room or route.start
         self.rooms = dict.fromkeys(layout.PLAYERS, room)
         self.lines, self.stuck, self.members, self.together = [], False, set(), 0
         self.playing, self.brackets = set(), 0
@@ -2849,6 +3174,7 @@ class ScriptedWorld:
     @contextmanager
     def player(self, name, person=None):
         who = [person]
+        shown = world_content.telnet_text if name == "telnet" else str
 
         def send(line, expected, _label, _timeout):
             verb = line.split()[0]
@@ -2865,12 +3191,12 @@ class ScriptedWorld:
                 self.playing.discard(who[0])
                 assert expected == ["OK LOGOUT", *(["DISCONNECT logout"] if name == "telnet" else [])]
             elif verb == "MOVE" and not self.stuck:
-                self.rooms[who[0]] = ROUTE.far if line.endswith("EAST") else ROUTE.start
+                self.rooms[who[0]] = self.route.far if line.endswith("EAST") else self.route.start
             elif verb == "HELP":
-                topic = "HELP CLEARING" if line == "HELP" else "The clearing"
+                topic = "HELP CLEARING" if line == "HELP" else shown(self.title)
                 assert topic in expected
-            return (f"{expected[0]}\n\x1b[1mRoom: {self.rooms.get(who[0])} (ID: 7)\x1b[0m\r\n"
-                    f"Long: Between the {ROUTE.start} and the {ROUTE.far}.\r\nRoom: Pantry\r\n")
+            return (f"{expected[0]}\n\x1b[1mRoom: {shown(self.rooms.get(who[0], ''))} (ID: 7)\x1b[0m\r\n"
+                    f"Long: Between the {self.route.start} and the {self.route.far}.\r\nRoom: Pantry\r\n")
 
         yield proof.Player(name, send)
 
@@ -2891,7 +3217,8 @@ class WalkingProofTest(unittest.TestCase):
     def test_a_room_in_the_description_cannot_replace_a_wrong_or_missing_header(self):
         for header in ("Room: Elsewhere (ID: 9)", "Short: A door"):
             with self.assertRaisesRegex(RuntimeError, "LOOK"):
-                proof.shown_room(f"OK LOOK\n{header}\nLong: A sign\nOK LOOK\nRoom: {ROUTE.start}\n", ROUTE)
+                answer = f"OK LOOK\n{header}\nLong: A sign\nOK LOOK\nRoom: {ROUTE.start}\n"
+                proof.Player("telnet", lambda *_, answer=answer: answer).look(ROUTE)
 
     def walk(self, world, restart=lambda: None, unchecked=layout.PLAYERS):
         @contextmanager
@@ -2901,7 +3228,7 @@ class WalkingProofTest(unittest.TestCase):
             self.assertEqual(len(world.playing), before + 1)
             world.brackets += 1
 
-        return proof.walking_proof(None, self.keys, restart, unchecked=unchecked, route=ROUTE, topics={"clearing": "The clearing"},
+        return proof.walking_proof(None, self.keys, restart, unchecked=unchecked, route=world.route, topics={"clearing": world.title},
                                    checked=lambda person: world.lines.append(f"{person}: CHECKED"),
                                    telnet=world.telnet, browser=world.browser, websocket=world.websocket, playing=playing)
 
@@ -2923,8 +3250,12 @@ class WalkingProofTest(unittest.TestCase):
         self.assertEqual(sessions[2]["rooms"], [ROUTE.far, ROUTE.start, ROUTE.far])
         self.assertEqual((world.together, world.playing, world.brackets), (2, set(), 5))
         self.assertEqual(sum(line.endswith("LOGIN") for line in world.lines), 5)
-        # Where the first player stands: four times itself, after each of the other's three moves, and twice at the end.
-        self.assertEqual(world.lines.count("player: LOOK"), 9)
+        # Each MOVE by the second player, including both browser moves, must be observed before the next one.
+        moves = [i for i, line in enumerate(world.lines) if line.startswith("second-player: MOVE ")]
+        self.assertEqual(len(moves), 5)
+        for index in moves:
+            self.assertEqual(world.lines[index + 1:index + 3], ["second-player: LOOK", "player: LOOK"])
+        self.assertEqual(world.lines.count("player: LOOK"), 11)
         self.assertEqual(world.lines[restarts[0]:][:1], ["player: LOGIN"])
         self.assertEqual([line for line in world.lines if line.startswith("player: ")][:11], [f"player: {line}" for line in (
             "LOGIN", "WORLDS", "REALMS first-walk/school-and-forest", "JOIN first-walk/school-and-forest", "PLAY first-walk/school-and-forest", "HELP",
@@ -2947,6 +3278,30 @@ class WalkingProofTest(unittest.TestCase):
             self.assertEqual([line for line in world.lines if line.endswith("LOOK")], [f"{p}: LOOK" for p in layout.PLAYERS])
             self.assertFalse(any("MOVE" in line or "CHECKED" in line for line in world.lines))
 
+    def test_a_version_is_accepted_only_when_every_player_sees_a_room(self):
+        def check(telnet):
+            proof.still_there(None, self.keys, lambda: nullcontext(SimpleNamespace(play=nullcontext)), out=lambda _: None,
+                              telnet=telnet, tries=1)
+
+        world = ScriptedWorld("Pantry")  # Whoever played may have left the two rooms of the walk.
+        check(world.telnet)
+        self.assertEqual([line for line in world.lines if line.endswith("LOOK")], [f"{p}: LOOK" for p in layout.PLAYERS])
+
+        @contextmanager
+        def without_a_room(*_args):
+            yield proof.Player("telnet", lambda _line, expected, _label, _timeout: f"{expected[0]}\nLong: Fog.\r\n")
+
+        with self.assertRaisesRegex(RuntimeError, "did not show a room"):
+            check(without_a_room)
+
+    def test_names_and_titles_may_hold_characters_that_telnet_shows_in_another_form(self):
+        route = proof_route("The Heron\u2019s Ford", "\u0141\xf3d\u017a \u2014 Quay \u6e21")
+        world = ScriptedWorld(route=route, title="\u201cThe clearing\u201d")
+        sessions = self.walk(world)
+        self.assertEqual({row["transport"] for row in sessions[:3]}, {"telnet", "websocket"})
+        for row in sessions[:3]:
+            self.assertLessEqual(set(row["rooms"]), {route.start, route.far})
+
     def test_smoke_walks_once_on_each_connection_and_never_restarts(self):
         world = ScriptedWorld()
 
@@ -2961,6 +3316,70 @@ class WalkingProofTest(unittest.TestCase):
             self.assertEqual(world.lines.count(f"{person}: MOVE EAST"), 1)
         with self.assertRaisesRegex(RuntimeError, "started in Forest"):
             prove()
+
+    @staticmethod
+    @contextmanager
+    def connected(transport, answers):
+        """The real reader of each connection, with a server that sends these answers."""
+        ours, theirs = socket.socketpair()
+        with ours, theirs, patch("builtins.print"):
+            if transport == "telnet":
+                def serve():
+                    for answer in answers:
+                        theirs.recv(4096)
+                        theirs.sendall(answer.replace("\n", "\r\n").encode("iso-8859-1"))
+
+                thread = threading.Thread(target=serve, daemon=True)
+                thread.start()
+                cluster = SimpleNamespace(forward=lambda *_: nullcontext(SimpleNamespace(port=0)))
+                with (patch.object(proof, "open_telnet_socket", return_value=ours),
+                      proof.telnet_player(cluster, SimpleNamespace(root=Path("/none"))) as player):
+                    yield player
+                thread.join(5)
+            else:
+                left, waiting = iter(answers), []
+
+                def receive():
+                    if waiting:
+                        return waiting.pop()
+                    raise TimeoutError
+
+                player = proof.BrowserPlayer(0)
+                player.socket = SimpleNamespace(
+                    sock=ours, settimeout=lambda _seconds: None, recv=receive, send=lambda _line: waiting.append(next(left)))
+                yield player
+
+    def test_authored_text_that_looks_like_a_failure_is_only_text(self):
+        body = "ERROR 7 is on the brass plate.\nDISCONNECT the lamp first."
+        for transport in ("telnet", "websocket"):
+            with self.subTest(transport), self.connected(transport, (
+                "OK HELP\nCommands:\n- LOOK: See.\nTopics:\n- HELP LAMP: The lamp\n\n",
+                f"OK HELP\nThe lamp\n\n{body}\n\n",
+                f"OK LOOK\nRoom: {ROUTE.start} (ID: R-7)\nShort: {body}\nLong: {body}\n\n",
+                f"OK MOVE\nYou move east.\nRoom: {ROUTE.far} (ID: R-8)\nShort: {body}\nLong: {body}\n\n",
+                f"OK LOOK\nRoom: {ROUTE.far} (ID: R-8)\nShort: {body}\nLong: {body}\n\n",
+            )) as player:
+                player.help({"lamp": "The lamp"})
+                self.assertEqual(player.look(ROUTE), ROUTE.start)
+                self.assertEqual(player.walk(ROUTE.start, ROUTE), ROUTE.far)
+            for failure in ("ERROR UNAVAILABLE Try again.\n", "DISCONNECT idle\n", f"ERROR UNAVAILABLE\nOK LOOK\nRoom: {ROUTE.start}\n"):
+                with (self.subTest(transport, failure=failure), self.connected(transport, (failure,)) as player,
+                      self.assertRaisesRegex(RuntimeError, "failed explicitly")):
+                    player.look(ROUTE)
+            # The other commands' answers hold no authored text.
+            with (self.subTest(transport, line="REALMS"), self.connected(transport, ("OK REALMS\nERROR UNAVAILABLE\n",)) as player,
+                  self.assertRaisesRegex(RuntimeError, "failed explicitly")):
+                player.say("REALMS x", "OK REALMS", "REALMS")
+
+    def test_a_browser_command_sets_one_deadline_across_control_frames(self):
+        player = proof.BrowserPlayer(0)
+        with (
+            patch.object(proof, "time", SimpleNamespace(monotonic=lambda: 100)),
+            patch.object(proof, "send_websocket_command_and_expect") as send,
+        ):
+            player.say("LOOK", "OK LOOK", "LOOK", 20)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.kwargs["monotonic_deadline"], 120)
 
     def test_a_browser_signs_in_through_gateway_and_never_shows_its_token(self):
         seen = []

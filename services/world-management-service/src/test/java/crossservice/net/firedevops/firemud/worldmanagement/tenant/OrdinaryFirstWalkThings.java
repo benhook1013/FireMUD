@@ -330,7 +330,15 @@ final class OrdinaryFirstWalkThings {
     }
     ash.type("DROP LAMP");
     ash.reads("You drop a brass lamp.");
-    if (cyd.look().contains("Room: Selected destination")) {
+    // LOOK reaches Entity over Game Logic's own connection, which may come back later.
+    String seen = "";
+    while (!seen.contains("Room: ")) {
+      assertThat(System.nanoTime()).as("Still refused: %s", seen).isLessThan(end);
+      if (!seen.isEmpty()) TimeUnit.SECONDS.sleep(1);
+      cyd.type("LOOK");
+      seen = cyd.read(line -> line.contains("Room: ") || line.startsWith("ERROR "), "the room", 60);
+    }
+    if (seen.contains("Room: Selected destination")) {
       cyd.type("MOVE WEST");
       cyd.reads("You move west.");
     }

@@ -7,20 +7,90 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.grpc.Deadline;
+import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisURI;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.gamesession.OperationDeadline;
+import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class CanonicalGameplayRegionLeaseInstallDeadlineTest {
+  @Test
+  void interruptedWaiterDoesNotReleaseAStillRunningRenewal() throws Exception {
+    var redis = mock(RedisClient.class);
+    var catalog = mock(RedisScriptCatalog.class);
+    var owner = new CanonicalGameplayRegionLeaseRedisOwner(redis, mock(RedisURI.class), catalog);
+    var grant = mock(CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant.class);
+    var entered = new CountDownLatch(1);
+    var finish = new CompletableFuture<Void>();
+    // Block local descriptor loading, before any connection or server operation.
+    when(catalog.require(CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID))
+        .thenAnswer(call -> {
+          entered.countDown();
+          finish.join();
+          throw new IllegalStateException("Descriptor unavailable");
+        });
+    var failed = new CompletableFuture<RuntimeException>();
+    var caller =
+        Thread.startVirtualThread(() -> {
+          try {
+            owner
+                .forHandoffDeadline(Clock.systemUTC(), Long.MAX_VALUE)
+                .renew(grant, Duration.ofSeconds(1));
+          } catch (RuntimeException failure) {
+            failed.complete(failure);
+          }
+        });
+    try {
+      assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+      caller.interrupt();
+      assertThat(caller.join(Duration.ofSeconds(2))).isTrue();
+      assertThat(failed.getNow(null))
+          .isInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      assertThat(renewals(grant)).isOne();
+    } finally {
+      finish.complete(null);
+      org.awaitility.Awaitility.await()
+          .atMost(3, TimeUnit.SECONDS)
+          .until(() -> renewals(grant) == 0);
+    }
+    verifyNoInteractions(redis);
+  }
+
+  @Test
+  void expiredRenewalLeavesNoWorkerCount() {
+    var redis = mock(RedisClient.class);
+    var catalog = mock(RedisScriptCatalog.class);
+    var owner = new CanonicalGameplayRegionLeaseRedisOwner(redis, mock(RedisURI.class), catalog);
+    var grant = mock(CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant.class);
+    assertThatThrownBy(() ->
+            owner.forHandoffDeadline(Clock.systemUTC(), 1L).renew(grant, Duration.ofSeconds(1)))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(renewals(grant)).isZero();
+    verifyNoInteractions(redis, catalog);
+  }
+
+  private static int renewals(CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant grant) {
+    synchronized (grant) {
+      return (int) Objects.requireNonNull(ReflectionTestUtils.getField(grant, "renewing"));
+    }
+  }
+
   @Test
   void shortGrantBoundsInstallBeforeLongerHandoffBudget() {
     var leaseOwner = leaseOwner(Duration.ofMillis(100));

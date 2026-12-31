@@ -830,7 +830,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
 
     // Drive the monotonic clock independently of physical AOF and PostgreSQL latency.
     var ticker = mock(Deadline.Ticker.class);
-    assertThat(cleanup.drain(Deadline.after(5, TimeUnit.SECONDS, ticker))).isEqualTo(65);
+    assertThat(drain(cleanup, Deadline.after(5, TimeUnit.SECONDS, ticker))).isEqualTo(65);
     assertThat(calls.get()).isEqualTo(65);
     assertThat(journal.claimDueAbandonments(64)).hasSize(1);
   }
@@ -845,7 +845,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
     var deadline = Deadline.after(5, TimeUnit.SECONDS, ticker);
     provider.afterAck = () -> when(ticker.nanoTime()).thenReturn(TimeUnit.SECONDS.toNanos(5));
 
-    assertThat(cleanup.drain(deadline)).isOne();
+    assertThat(drain(cleanup, deadline)).isOne();
     assertThat(deadline.isExpired()).isTrue();
     assertThat(provider.traces).hasSize(2);
     verify(account, never()).retireInitialGameplayLogin(any());
@@ -902,7 +902,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
         });
 
     var ticker = mock(Deadline.Ticker.class);
-    assertThat(cleanup.drain(Deadline.after(5, TimeUnit.SECONDS, ticker))).isOne();
+    assertThat(drain(cleanup, Deadline.after(5, TimeUnit.SECONDS, ticker))).isOne();
     assertThat(calls).containsExactly(failing);
     assertThat(
             dsl.fetch("SELECT request_id FROM " + table + " WHERE next_try_at <= now()")
@@ -914,7 +914,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
             dsl.execute(
                 "UPDATE " + table + " SET next_try_at = next_try_at - interval '2 minutes'"))
         .isEqualTo(2);
-    assertThat(cleanup.drain(Deadline.after(5, TimeUnit.SECONDS, ticker))).isOne();
+    assertThat(drain(cleanup, Deadline.after(5, TimeUnit.SECONDS, ticker))).isOne();
     assertThat(calls).containsExactly(failing, healthy, failing);
     assertThat(
             dsl.fetch(
@@ -922,6 +922,12 @@ class InitialGameplayLoginContextRedisIntegrationTest {
                 .getValues(0, UUID.class))
         .containsExactly(healthy);
     assertThat(journal.claimDueAbandonments(64)).isEmpty();
+  }
+
+  private static int drain(InitialGameplayLoginCleanupOwner cleanup, Deadline deadline) {
+    try (var timer = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().factory())) {
+      return cleanup.drain(deadline, timer);
+    }
   }
 
   private static InitialGameplayLoginContextRedisClient sweepContexts(TracedProvider provider) {
