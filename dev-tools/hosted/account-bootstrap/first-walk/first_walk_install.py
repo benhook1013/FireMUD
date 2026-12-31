@@ -545,7 +545,9 @@ SELECT json_build_object(
         self.bind()
         require(self.journal.state("restart") != "ATTEMPTED",
                 "A restart was cut off. First run `reregister` from the checkout of the installed version")
-        return updates.update(self, read_release(self.options.release))
+        # Undoing an update that was cut off needs only what it left behind, not the new version's file.
+        cut_off = self.journal.state(updates.STEP) == "ATTEMPTED"
+        return updates.update(self, None if cut_off else read_release(self.options.release))
 
     def _finish_update(self):
         """An update that was cut off left the data half changed. Put the version before it back."""
@@ -724,7 +726,8 @@ def main(argv=None):
                 require(tool.journal.state("ingress") == "DONE", "Finish the installation first")
                 tool.restart_services()
             elif options.command == "update":
-                require(options.release, "Name the version with --release")
+                require(options.release or tool.journal.state(updates.STEP) == "ATTEMPTED",
+                        "Name the version with --release")
                 require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
                 tool.update()
             elif options.command == "discard":
