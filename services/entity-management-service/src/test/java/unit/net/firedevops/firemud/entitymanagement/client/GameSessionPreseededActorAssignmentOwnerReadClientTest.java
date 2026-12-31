@@ -139,6 +139,9 @@ class GameSessionPreseededActorAssignmentOwnerReadClientTest {
 
       ArgumentCaptor<GetPreseededActorAssignmentOwnerReadRequest> captor =
           ArgumentCaptor.forClass(GetPreseededActorAssignmentOwnerReadRequest.class);
+      // The published policies grow with the world, past gRPC's own 4 MiB default.
+      verify(stub)
+          .withMaxInboundMessageSize(PreseededActorAssignmentOwnerReadGrpcCodec.MAX_RESPONSE_BYTES);
       verify(stub).withDeadlineAfter(5L, TimeUnit.SECONDS);
       verify(stub).getPreseededActorAssignmentOwnerRead(captor.capture());
       var wire = captor.getValue();
@@ -383,6 +386,9 @@ class GameSessionPreseededActorAssignmentOwnerReadClientTest {
             CanonicalGameplayRosterOwnerReadServiceGrpc
                 .CanonicalGameplayRosterOwnerReadServiceBlockingStub.class);
     when(stub.withDeadlineAfter(5L, TimeUnit.SECONDS)).thenReturn(stub);
+    when(stub.withMaxInboundMessageSize(
+            PreseededActorAssignmentOwnerReadGrpcCodec.MAX_RESPONSE_BYTES))
+        .thenReturn(stub);
     return stub;
   }
 
