@@ -40,6 +40,7 @@ import net.firedevops.firemud.common.command.MoveBatchContract;
 import net.firedevops.firemud.common.command.RegionCommandExamples;
 import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchResponse;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionResponse;
+import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
@@ -50,6 +51,7 @@ import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.gamesession.v1.RegionalLine;
 import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchRequest;
 import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchResponse;
 import net.firedevops.firemud.worldmanagement.v1.MoveAnswer;
@@ -1290,6 +1292,71 @@ final class RegionRunTest {
     assertThat(run.needsEntity(time.get())).isTrue();
     run.installEntity();
     verify(recovery).entityReady(any());
+    assertThat(run.needsEntity(time.get())).isFalse();
+  }
+
+  @Test
+  void itemsWithdrawnWhileReadinessIsStillBeingReportedAreInstalledAgain() {
+    var run = start(REGION);
+    when(calls.settleItems(any(), any()))
+        .thenReturn(
+            RegionItemsServiceSettleRegionResponse.newBuilder()
+                .setInstalledWithoutItems(Empty.getDefaultInstance())
+                .build());
+    doAnswer(
+            call -> {
+              // The stored readiness is visible: a whole tick finds Entity gone before we return.
+              var pick =
+                  PlanMovesRequest.newBuilder()
+                      .setTurn(run.turn())
+                      .addMoves(RegionCommandExamples.GET_LAMP)
+                      .build();
+              org.mockito.Mockito.doReturn(java.util.Map.of(run.turn(), pick))
+                  .when(db)
+                  .pickOrAdvance(any(), any());
+              org.mockito.Mockito.doReturn(
+                      PlanMovesResponse.newBuilder()
+                          .setTurn(run.turn())
+                          .addPlans(
+                              MovePlan.newBuilder()
+                                  .setMove(RegionCommandExamples.GET_LAMP)
+                                  .setCost(1)
+                                  .setPresentation(RegionalLine.newBuilder().setKind("GET"))
+                                  .setRefusalReason("ITEM_UNAVAILABLE"))
+                          .build())
+                  .when(calls)
+                  .plan(any(), any());
+              org.mockito.Mockito.doReturn(Optional.empty()).when(db).seal(any(), any());
+              tick(run);
+              verify(db).seal(any(), any());
+              return null;
+            })
+        .doNothing()
+        .when(recovery)
+        .entityReady(any());
+    run.installEntity();
+    time.addAndGet(TimeUnit.SECONDS.toNanos(2));
+    assertThat(run.needsEntity(time.get())).isTrue();
+    run.installEntity();
+    assertThat(run.needsEntity(time.get())).isFalse();
+  }
+
+  @Test
+  void anUnansweredReadinessReportIsRepeated() {
+    var run = start(REGION);
+    when(calls.settleItems(any(), any()))
+        .thenReturn(
+            RegionItemsServiceSettleRegionResponse.newBuilder()
+                .setInstalledWithoutItems(Empty.getDefaultInstance())
+                .build());
+    org.mockito.Mockito.doThrow(new IllegalStateException("no answer"))
+        .doNothing()
+        .when(recovery)
+        .entityReady(any());
+    run.installEntity();
+    time.addAndGet(TimeUnit.SECONDS.toNanos(2));
+    assertThat(run.needsEntity(time.get())).isTrue();
+    run.installEntity();
     assertThat(run.needsEntity(time.get())).isFalse();
   }
 }

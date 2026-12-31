@@ -790,6 +790,46 @@ class RegionPlayerCommandsTest {
     else assertThat(result.commandResult().errorCode()).isEqualTo("STEP_UNDER_WAY");
   }
 
+  /** WEAR can finish before an earlier GET, which then changes what a held read has seen. */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void aHeldReadNeverHidesAnEarlierItemCommandThatFinishesLater(boolean inventory)
+      throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var snapshot = PlayerOutput.message("Before the lamp.", "message.gameplay.received");
+    org.mockito.stubbing.Answer<RegionPlayerLook.Outcome> held =
+        call -> {
+          started.countDown();
+          assertThat(release.await(4, TimeUnit.SECONDS)).isTrue();
+          return new RegionPlayerLook.View(101, snapshot, 0);
+        };
+    when(look.inventory(any(), anyLong(), any(), any())).thenAnswer(held);
+    when(look.attempt(any(), anyLong(), any(), any(), any())).thenAnswer(held);
+    player.receive(new TextCommand(TextCommandType.GET, List.of("lamp"), "get lamp"), replies::add);
+    var get = take();
+    player.receive(
+        new TextCommand(TextCommandType.WEAR, List.of("cloak"), "wear cloak"), replies::add);
+    var wear = take();
+    connections.deliver(notice(applied(wear, 101)));
+    var answer = new CompletableFuture<TextCommandInterpretationResult>();
+    player.receive(
+        inventory
+            ? new TextCommand(TextCommandType.INVENTORY, List.of(), "inventory")
+            : new TextCommand(TextCommandType.LOOK, List.of(), "look"),
+        answer::complete);
+    try {
+      assertThat(started.await(1, TimeUnit.SECONDS)).isTrue();
+      assertThat(connections.deliver(notice(applied(get, 101), applied(wear, 101)))).isTrue();
+    } finally {
+      release.countDown();
+    }
+    var result = answer.get(1, TimeUnit.SECONDS);
+    assertThat(result.commandResult().errorCode()).isEqualTo("STEP_UNDER_WAY");
+    assertThat(result.outputs()).doesNotContain(snapshot);
+  }
+
   @Test
   void anotherLooksCorrectionIsNeverCoveredByTheStepSequence() throws Exception {
     var player = open(FIRST_SOCKET, this::save);
