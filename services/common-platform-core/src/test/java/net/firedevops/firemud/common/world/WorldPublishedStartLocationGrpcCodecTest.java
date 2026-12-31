@@ -144,6 +144,18 @@ class WorldPublishedStartLocationGrpcCodecTest {
     assertThat(roundTrip).isEqualTo(carrierRequest);
     assertThat(roundTrip.digestSchemaVersion()).isEqualTo(4);
 
+    var nextEpochTuple =
+        new WorldPublishedStartLocationEvidence.OwnedAffectedTuple(
+            tuple.owner(),
+            tuple.aggregateType(),
+            tuple.aggregateId(),
+            tuple.scopeType(),
+            tuple.scopeId(),
+            LARGE_EPOCH.substring(0, LARGE_EPOCH.length() - 1) + "1");
+    assertThat(
+            WorldPublishedStartLocationEvidence.OwnedAffectedTuple.digest(List.of(nextEpochTuple)))
+        .isNotEqualTo(carrierRequest.worldAffectedTuplesDigest());
+
     assertInvalidExpectedEpoch(tuple, null);
     assertInvalidExpectedEpoch(tuple, "-1");
     assertInvalidExpectedEpoch(tuple, "01");
