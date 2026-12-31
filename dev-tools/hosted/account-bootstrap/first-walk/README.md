@@ -191,7 +191,7 @@ python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py clea
 
 The command opens no ports. It requires synchronization and at least 360 seconds past both the highest observed wall time and the latest [retained LOGIN issuance](../../../../design/architecture/microservices/account-service/runtime-and-data.md#login-and-play-attempt-retention) on the Account primary. That includes a token issued during a jump ahead and back between samples. An abrupt exit leaves the hold armed with up to 30 seconds of extra time. If more time is needed, the command reports the remaining seconds. Try the same command later. Start the service only after success. There is no override for a clock that was far ahead.
 
-The local hold in `public-clock.json` stays outside world backups. Before replacing data during a hold, the tool preserves the latest issuance time from the outgoing world. If it cannot establish that time, the data restore can finish but the hold cannot be cleared. Never delete or edit the record.
+The local hold in `public-clock.json` stays outside world backups. Before replacing data during a hold, the tool preserves the latest issuance time from the outgoing world. If it cannot establish that time, the data restore can finish but the hold cannot be cleared. A backup during a hold records the time before it stops the game, and is refused if it can't. A restore that replaces an interrupted backup or restore keeps the time that one recorded. Never delete or edit the record.
 
 This check protects access through the tool. Closing a forward gives no proof that an existing connection has ended or that a token has been revoked. Game Session can still retry LOGIN cleanup in the background. An `EXPIRED` receipt only records elapsed time.
 
