@@ -181,6 +181,17 @@ FROM account_gameplay_delegation_issuance_operations;""", timeout=5)
             self.save(True, reserve=_RESERVE)
 
 
+def keep_issuance(cluster):
+    """During a hold, record the latest LOGIN while Account can still be asked. Refuses if it can't be."""
+    try:
+        clock = PublicClock(cluster)
+    except (OSError, ValueError, RuntimeError):
+        return  # A lost or damaged record already keeps public play closed.
+    if clock.held:
+        clock.include_issuance()
+        clock.save(True)
+
+
 def preserve_clock_hold(cluster, out):
     """Before the restore can be resumed, retain evidence that the incoming world may lack."""
     try:
