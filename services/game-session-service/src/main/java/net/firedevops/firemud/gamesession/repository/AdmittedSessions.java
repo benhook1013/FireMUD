@@ -486,14 +486,24 @@ public final class AdmittedSessions implements AutoCloseable {
       return new Served(binding, until.isBefore(continuityEnds) ? until : continuityEnds);
     }
 
-    /** This registration has committed to its end callback, even before the callback runs. */
+    /**
+     * This registration has committed to its end callback, even before the callback runs. An expiry
+     * found here commits it at once, so losing the connection before the next sweep cannot turn it
+     * into a plain disconnect.
+     */
     public boolean endingByCallback() {
+      if (current() instanceof Ended(var seen) && seen != EndReason.NOT_SERVED) end(seen);
       var reason = over.get();
       return reason != null && reason != EndReason.NOT_SERVED;
     }
 
-    /** The player left; whoever closes the session also ends its durable admission. */
+    /**
+     * The player left; whoever closes the session also ends its durable admission. An expiry that
+     * was already observed keeps its own reason and callback.
+     */
     public void close() {
+      if (continuityOver.get()) end(EndReason.CONTINUITY_OVER);
+      else if (unconfirmedOver.get()) end(EndReason.UNCONFIRMED);
       over.compareAndSet(null, EndReason.NOT_SERVED);
       remove(this);
     }
