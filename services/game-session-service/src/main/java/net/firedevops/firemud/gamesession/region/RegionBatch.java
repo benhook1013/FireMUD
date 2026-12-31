@@ -358,6 +358,7 @@ final class RegionBatch {
       if (row.get("is_step", Boolean.class)) {
         require(state != State.APPLIED || version != null);
         if (state != State.APPLIED) broken = number(row, "path_number");
+        boolean stale = plan.hasRoute() && "STALE_ROUTE".equals(reason);
         long next =
             state == State.APPLIED
                 ? CommandTransitions.firstStepTick(
@@ -373,9 +374,9 @@ final class RegionBatch {
                 broken,
                 next,
                 room,
-                version,
-                version == null ? null : plan.getRoute().getLifecycleEpoch(),
-                "STALE_ROUTE".equals(reason)));
+                stale ? Long.valueOf(plan.getRoute().getFromLocationVersion()) : version,
+                stale || version != null ? plan.getRoute().getLifecycleEpoch() : null,
+                stale));
       }
       var command = plan.getMove().getCommandId();
       ends.add(
@@ -416,6 +417,7 @@ final class RegionBatch {
     return List.copyOf(outcomes);
   }
 
+  /** The version and epoch belong to the new place, or to the refused route when stale. */
   private record Step(
       String namespace_id,
       String actor_id,
@@ -439,7 +441,10 @@ final class RegionBatch {
               update gs_command_actor a set broken_path=greatest(a.broken_path,s.broken),
                 last_step_tick=case when s.broken=0 then ? else a.last_step_tick end,
                 next_step_tick=case when s.broken=0 then s.next_tick else a.next_step_tick end,
-                place_stale=case when s.stale then true when s.room is not null then false else a.place_stale end,
+                -- PLAY can confirm a newer place while a batch is open. A late refusal says nothing about it.
+                place_stale=case when s.stale then a.place_stale or a.room_instance_id is null
+                    or (s.epoch,s.version)>=(a.lifecycle_epoch,a.location_version)
+                  when s.room is not null then false else a.place_stale end,
                 (room_instance_id,location_version,lifecycle_epoch)=(
                   select s.room,s.version,s.epoch where s.room is not null and
                     (a.room_instance_id is null or (s.epoch,s.version)>(a.lifecycle_epoch,a.location_version))
