@@ -47,6 +47,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class RegionPlayerCommandsTest {
   private static final Address FIRST_SOCKET = new Address(REGION, "front", HOLDER_A);
@@ -1116,6 +1117,24 @@ class RegionPlayerCommandsTest {
     assertThat(lines).hasSize(2);
     assertThat(lines.getFirst()).contains("First.");
     assertThat(lines.getLast()).contains("Second.");
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void linesHeardBeforePlayThatCannotBeWrittenAreReportedAsMissed(boolean socketRefuses) {
+    var player = open(FIRST_SOCKET, this::save);
+    assertThat(connections.deliver(tick(10, List.of(), "first"))).isTrue();
+    var refuses = new AtomicBoolean(socketRefuses);
+    served.set(socketRefuses);
+    player.observe(result -> !refuses.get() && replies.add(result), () -> false);
+    assertThat(replies).isEmpty();
+    refuses.set(false);
+    served.set(true);
+
+    player.outputAvailable();
+    player.outputAvailable();
+
+    assertThat(written()).singleElement().asString().contains("You missed some of what happened.");
   }
 
   @Test
