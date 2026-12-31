@@ -1316,7 +1316,7 @@ class OpenForPlayersTest(unittest.TestCase):
         shown = self.open(answering)
         self.assertNotIn("secret-of", shown)
         self.assertIn("npm ci", shown)
-        self.assertEqual(self.ports, ["start Telnet", "start The Gateway", "stop The Gateway", "stop Telnet"])
+        self.assertEqual(self.ports, ["start Telnet", "start The Gateway", *["stop The Gateway", "stop Telnet"] * 2])
         self.assertFalse((self.folder / "sign-ins.txt").exists())
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
@@ -1712,6 +1712,22 @@ class InstallOrderTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Nothing was changed"):
             self.run_tool(world_content=world_content.EXAMPLE)
         self.assertEqual(self.events, [])
+
+    def test_a_lost_prepare_or_commit_reply_keeps_the_content_it_was_for(self):
+        self.run_tool(last="deliver")
+        other = self.folder / "other.json"
+        other.write_bytes(world_content.EXAMPLE.read_bytes() + b"\n")
+        operation = self.tool.journal.operation("draft-commit")
+        for lost in ("prepare", "commit"):
+            self.operators.fail_after = lost
+            self.assertRaises(state.OutcomeUnknown, self.run_tool)
+            self.events.clear()
+            with self.assertRaisesRegex(RuntimeError, "Nothing was changed"):
+                self.run_tool(world_content=other)
+            self.assertEqual(self.events, [])
+        self.run_tool()
+        self.assertEqual(self.operators.prepared, world_content.EXAMPLE.read_bytes())
+        self.assertEqual(self.tool.journal.operation("draft-commit"), operation)
 
     def test_a_different_room_key_stops_before_commit_even_if_the_display_is_unchanged(self):
         self.run_tool(last="deliver")
@@ -2218,6 +2234,18 @@ class InstallRefusalTest(unittest.TestCase):
                                json.dumps({**world, "rooms": {**world["rooms"], "attic": {"name": "\u5c71"}}}).encode())
         self.assertEqual(world_content.route(json.dumps({**world, "rooms": {**world["rooms"], "attic": {"name": "\u5c71\u5c71"}}}).encode()),
                          ("\u6e21", "NORTH", "\u5c71\u5c71", "SOUTH"))
+
+    def test_the_walk_prefers_a_room_whose_name_no_other_room_has(self):
+        world = example_world()
+        rooms = world["rooms"]
+        rooms["schoolroom"]["exits"] = {"east": "forest-clearing", "north": "attic"}
+        rooms["attic"] = {"name": "Attic"}
+        # Another pair with the same names and directions: a player there would seem to walk the first one.
+        rooms["old-school"] = {"name": "Schoolroom", "exits": {"east": "old-forest"}}
+        rooms["old-forest"] = {"name": "Forest Clearing"}
+        self.assertEqual(world_content.route(json.dumps(world).encode()), ("Schoolroom", "NORTH", "Attic", "SOUTH"))
+        rooms["loft"] = {"name": "Attic"}  # Names may repeat, so a world without such a room is still accepted.
+        self.assertEqual(world_content.route(json.dumps(world).encode()), ("Schoolroom", "EAST", "Forest Clearing", "WEST"))
 
     def test_a_content_file_in_git_is_named_by_its_commit_only_while_unchanged(self):
         checkout = private_temporary(self)
@@ -3324,6 +3352,60 @@ class WalkingProofTest(unittest.TestCase):
             self.assertEqual(world.lines.count(f"{person}: MOVE EAST"), 1)
         with self.assertRaisesRegex(RuntimeError, "started in Forest"):
             prove()
+
+    @staticmethod
+    @contextmanager
+    def connected(transport, answers):
+        """The real reader of each connection, with a server that sends these answers."""
+        ours, theirs = socket.socketpair()
+        with ours, theirs, patch("builtins.print"):
+            if transport == "telnet":
+                def serve():
+                    for answer in answers:
+                        theirs.recv(4096)
+                        theirs.sendall(answer.replace("\n", "\r\n").encode("iso-8859-1"))
+
+                thread = threading.Thread(target=serve, daemon=True)
+                thread.start()
+                cluster = SimpleNamespace(forward=lambda *_: nullcontext(SimpleNamespace(port=0)))
+                with (patch.object(proof, "open_telnet_socket", return_value=ours),
+                      proof.telnet_player(cluster, SimpleNamespace(root=Path("/none"))) as player):
+                    yield player
+                thread.join(5)
+            else:
+                left, waiting = iter(answers), []
+
+                def receive():
+                    if waiting:
+                        return waiting.pop()
+                    raise TimeoutError
+
+                player = proof.BrowserPlayer(0)
+                player.socket = SimpleNamespace(
+                    sock=ours, settimeout=lambda _seconds: None, recv=receive, send=lambda _line: waiting.append(next(left)))
+                yield player
+
+    def test_authored_text_that_looks_like_a_failure_is_only_text(self):
+        body = "ERROR 7 is on the brass plate.\nDISCONNECT the lamp first."
+        for transport in ("telnet", "websocket"):
+            with self.subTest(transport), self.connected(transport, (
+                "OK HELP\nCommands:\n- LOOK: See.\nTopics:\n- HELP LAMP: The lamp\n\n",
+                f"OK HELP\nThe lamp\n\n{body}\n\n",
+                f"OK LOOK\nRoom: {ROUTE.start} (ID: R-7)\nShort: {body}\nLong: {body}\n\n",
+                f"OK MOVE\nYou move east.\nRoom: {ROUTE.far} (ID: R-8)\nShort: {body}\nLong: {body}\n\n",
+                f"OK LOOK\nRoom: {ROUTE.far} (ID: R-8)\nShort: {body}\nLong: {body}\n\n",
+            )) as player:
+                player.help({"lamp": "The lamp"})
+                self.assertEqual(player.look(ROUTE), ROUTE.start)
+                self.assertEqual(player.walk(ROUTE.start, ROUTE), ROUTE.far)
+            for failure in ("ERROR UNAVAILABLE Try again.\n", "DISCONNECT idle\n", f"ERROR UNAVAILABLE\nOK LOOK\nRoom: {ROUTE.start}\n"):
+                with (self.subTest(transport, failure=failure), self.connected(transport, (failure,)) as player,
+                      self.assertRaisesRegex(RuntimeError, "failed explicitly")):
+                    player.look(ROUTE)
+            # The other commands' answers hold no authored text.
+            with (self.subTest(transport, line="REALMS"), self.connected(transport, ("OK REALMS\nERROR UNAVAILABLE\n",)) as player,
+                  self.assertRaisesRegex(RuntimeError, "failed explicitly")):
+                player.say("REALMS x", "OK REALMS", "REALMS")
 
     def test_a_browser_command_sets_one_deadline_across_control_frames(self):
         player = proof.BrowserPlayer(0)

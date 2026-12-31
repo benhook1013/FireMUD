@@ -59,7 +59,10 @@ public final class RegionalText {
       case "WEAR" -> who + (observer ? " puts on " : " put on ") + thing + ".";
       case "REMOVE" -> who + (observer ? " takes off " : " take off ") + thing + ".";
       case "LEAVE" ->
-          who + " leaves " + singleLine(line.getDirection()).toLowerCase(Locale.ROOT) + ".";
+          who
+              + (observer ? " leaves " : " leave ")
+              + singleLine(line.getDirection()).toLowerCase(Locale.ROOT)
+              + ".";
       case "ARRIVE" -> who + arrival(line.getDirection());
       case "AFK_ON" -> observer ? "" : "You are marked as away.";
       case "AFK_OFF" -> observer ? "" : "You are no longer marked as away.";
