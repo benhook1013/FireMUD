@@ -49,6 +49,34 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
+    AuthenticationRetryLater:
+      description: >-
+        Too many wrong passwords or simultaneous password checks; retry no sooner than
+        Retry-After. The hint does not guarantee the next attempt succeeds.
+      headers:
+        Retry-After:
+          description: >-
+            Owner-provided retry interval rounded up to whole seconds, or one second
+            when no interval is supplied.
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [status, error]
+            properties:
+              status: {type: string, enum: [ERROR]}
+              data: {type: object, nullable: true, enum: [null]}
+              error:
+                type: object
+                required: [code, message]
+                properties:
+                  code: {type: string, enum: [AUTH_RETRY_LATER]}
+                  message: {type: string}
     RetryableAuthenticationUnavailable:
       description: Retryable authority outage; error code is AUTH_UNAVAILABLE or ENTITLEMENT_UNAVAILABLE
       content:
@@ -937,7 +965,7 @@ paths:
         '400':
           description: Invalid credentials
         '429':
-          description: Too many wrong passwords or simultaneous checks; try again later
+          $ref: '#/components/responses/AuthenticationRetryLater'
         '503':
           description: Sign-in is unavailable
         '404':
@@ -970,7 +998,7 @@ paths:
         '400':
           description: Invalid credentials
         '429':
-          description: Too many wrong passwords or simultaneous checks; try again later
+          $ref: '#/components/responses/AuthenticationRetryLater'
         '503':
           description: Sign-in is unavailable
   /auth/bootstrap/worlds:
@@ -1192,7 +1220,7 @@ paths:
         '400':
           description: Invalid token
         '429':
-          description: Too many simultaneous password checks; try again later
+          $ref: '#/components/responses/AuthenticationRetryLater'
         '503':
           description: Password hashing is unavailable
   /auth/request-email-verification:
@@ -1286,7 +1314,7 @@ paths:
                   error:
                     $ref: '#/components/schemas/ErrorDetail'
         '429':
-          description: Too many simultaneous password checks; try again later
+          $ref: '#/components/responses/AuthenticationRetryLater'
         '503':
           description: Password hashing is unavailable
   /accounts/{accountId}/export:

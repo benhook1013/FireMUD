@@ -21,7 +21,6 @@ import io.netty.handler.codec.haproxy.HAProxyMessage;
 import io.netty.handler.codec.haproxy.HAProxyMessageDecoder;
 import io.netty.handler.codec.haproxy.HAProxyProxiedProtocol;
 import io.netty.handler.codec.string.StringDecoder;
-import io.netty.handler.codec.string.StringEncoder;
 import io.netty.handler.ssl.ClientAuth;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
@@ -679,6 +678,12 @@ public final class TelnetServer {
         refuse(ctx, "invalid client address");
         return;
       }
+      // The socket may have spent part of its opening budget waiting for this header.
+      // Do not begin a new handshake with retained material after a failed reload.
+      if (!isTlsMaterialHealthy()) {
+        refuse(ctx, "TLS material is unhealthy");
+        return;
+      }
       ctx.pipeline().addBefore(ctx.name(), null, edgeSslContext.newHandler(ctx.alloc()));
     }
 
@@ -699,6 +704,12 @@ public final class TelnetServer {
       }
       if (!namesClient(session, clientIp)) {
         refuse(ctx, "its TLS names another client address");
+        return;
+      }
+      // Reload can also fail while TLS is negotiating. This is still a new opening,
+      // not an established Telnet session.
+      if (!isTlsMaterialHealthy()) {
+        refuse(ctx, "TLS material is unhealthy");
         return;
       }
       // Capacity rejection is not a PROXY protocol failure once the edge is authenticated.
@@ -785,7 +796,7 @@ public final class TelnetServer {
     ch.pipeline()
         .addLast(new LineBasedFrameDecoder(maxLineBytes, false, true))
         .addLast(new StringDecoder(StandardCharsets.ISO_8859_1))
-        .addLast(new StringEncoder(StandardCharsets.ISO_8859_1))
+        .addLast(new TelnetTextEncoder())
         .addLast(
             new TelnetServerHandler(
                     gatewayWsUrl,

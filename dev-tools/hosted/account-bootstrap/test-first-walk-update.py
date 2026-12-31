@@ -117,9 +117,16 @@ SCRIPTS = {"installedScript": {"scriptSha256": "1"}}
 ROW = {(1,): {"description": "one", "checksum": 1}}
 LOGOUT_LABEL = "net.firedevops.firemud.play.browser-logout"
 LOGOUT_READER = "bootstrap-and-login-v1"
+EFFECT_LABEL = "net.firedevops.firemud.play.tick-effects"
+EFFECT_READER = "entity-dispatched-v1"
 
 
-def account_image(blobs, head, reader=LOGOUT_READER):
+def pending_item():
+    return {"tick_batch": "DRAINED", "tick_effect": "ENTITY_DISPATCHED", "effect_id": "take-1",
+            "gameplay_command": "DRAINED", "gameplay_result": "PENDING"}
+
+
+def reader_image(blobs, head, label, reader):
     """The node's content store, including the config selected by the pinned manifest."""
     def store(body):
         data = json.dumps(body).encode()
@@ -129,16 +136,16 @@ def account_image(blobs, head, reader=LOGOUT_READER):
 
     labels = {"net.firedevops.firemud.play.source": head}
     if reader is not None:
-        labels[LOGOUT_LABEL] = reader
+        labels[label] = reader
     config = store({"config": {"Labels": labels}})
     manifest = store({"schemaVersion": 2, "config": {"digest": config}})
     return f"docker.io/library/firemud-playable-dev@{manifest}"
 
 
-def account_deployment(image):
-    container = {"name": layout.ACCOUNT, "image": image}
-    return {"kind": "Deployment", "metadata": {"name": layout.ACCOUNT},
-            "spec": {"replicas": 1, "template": {"spec": {"containers": [container]}}}}
+def reader_deployment(service, image, replicas=0):
+    container = {"name": service, "image": image}
+    return {"kind": "Deployment", "metadata": {"name": service},
+            "spec": {"replicas": replicas, "template": {"spec": {"containers": [container]}}}}
 
 
 def redis_files(users):
@@ -153,10 +160,11 @@ class FakeCluster:
         self.events = events
         self.ctr = ["test-node", "ctr"]
         self.blobs = {}
-        self.account = {head: account_image(self.blobs, head) for head in (OLD, NEW)}
+        self.account = {head: reader_image(self.blobs, head, LOGOUT_LABEL, LOGOUT_READER) for head in (OLD, NEW)}
+        self.session = {head: reader_image(self.blobs, head, EFFECT_LABEL, EFFECT_READER) for head in (OLD, NEW)}
         self.running, self.data, self.copy, self.version = True, "old data", None, OLD
         self.where, self.refuse, self.room_left = {"c1": 1}, False, True
-        self.kept = None
+        self.kept, self.fixed = None, {}
 
     def sql(self, _database, _statement):
         return json.dumps(self.where)
@@ -173,8 +181,9 @@ class FakeCluster:
         return "19\n"
 
     def find(self, kind, name):
-        if kind == "deployment" and name == layout.ACCOUNT:
-            return account_deployment(self.account[self.version])
+        if kind == "deployment" and name in (layout.ACCOUNT, layout.GAME_SESSION):
+            images = self.account if name == layout.ACCOUNT else self.session
+            return reader_deployment(name, images[self.version], int(self.running))
         if name == "new":
             return None
         if name == "redis-coord-tls":
@@ -198,6 +207,9 @@ class FakeCluster:
         (deployment,) = (row for row in objects if row["metadata"]["name"] == layout.WORLD)
         assert deployment["spec"]["replicas"] == 0
         self.version = deployment["spec"]["version"]
+
+    def would_become(self, row):
+        return {**self.find(row["kind"].lower(), row["metadata"]["name"]), **self.fixed}
 
     def change(self, verb, *args):
         self.events.append(" ".join((verb, *args[:2])))
@@ -234,6 +246,7 @@ class FakeCluster:
 
 class FakeTool:
     postgres = "19"
+    update = installer.FirstWalkInstall.update
 
     def __init__(self, folder):
         self.folder, self.events, self.said = folder, [], []
@@ -249,10 +262,14 @@ class FakeTool:
     def out(self, line):
         self.said.append(line)
 
+    def bind(self):
+        return self.cluster
+
     def images(self, head):
-        return {"head": head, "local": {name: name for name in layout.SERVICES}, "driver": f"d@{head}",
+        return {"head": head, "release": release()["images"], "local": {name: name for name in layout.SERVICES}, "driver": f"d@{head}",
                 "materializer": f"m@{head}", "workloads": {"redis-coord": "redis@1", layout.WORLD: f"w@{head}",
-                                                         layout.ACCOUNT: self.cluster.account[head]}}
+                                                         layout.ACCOUNT: self.cluster.account[head],
+                                                         layout.GAME_SESSION: self.cluster.session[head]}}
 
     def import_images(self):
         images = self.images(NEW)
@@ -269,7 +286,8 @@ class FakeTool:
         users = f"user coord_ops_ro {self.observer}\nuser gamesession_coord_app {NEW}\n"
         secrets.append({"kind": "Secret", "metadata": {"name": "redis-coord-tls"}, "immutable": True,
                         "data": redis_files(users)})
-        return [*secrets, account_deployment(self.cluster.account[NEW]),
+        return [*secrets, reader_deployment(layout.ACCOUNT, self.cluster.account[NEW]),
+                reader_deployment(layout.GAME_SESSION, self.cluster.session[NEW]),
                 *({"kind": kind, "metadata": {"name": name}} for kind, name in (
             ("PersistentVolume", "v"), ("Deployment", layout.WORLD), ("ConfigMap", "new")))]
 
@@ -284,7 +302,7 @@ class FakeTool:
 
     def apply_objects(self, _objects, *, force):
         assert force
-        assert not self.cluster.running and self.cluster.copy == "old data"
+        assert not self.cluster.running and self.cluster.copy == self.cluster.data
         assert state.Journal(self.folder).update_copy_required()
         assert [line for line in self.events if "delete" in line] == [
             "delete secret changed", "delete secret redis-coord-tls"]
@@ -336,11 +354,13 @@ class UpdateTest(unittest.TestCase):
     def head(self):
         return self.tool.journal.receipt("images")["head"]
 
-    def run_update(self):
-        self.tool.update = lambda: updates.update(self.tool, release())
+    def run_update(self, commit=NEW):
+        path = self.tool.folder / "release.json"
+        path.write_text(json.dumps(release(commit=commit)), encoding="utf-8")
+        self.tool.options = SimpleNamespace(release=path)
         errors = io.StringIO()
         with patch.object(installer, "FirstWalkInstall", return_value=self.tool), redirect_stderr(errors):
-            code = installer.main(["update", "--folder", str(self.tool.folder), "--release", "release.json"])
+            code = installer.main(["update", "--folder", str(self.tool.folder), "--release", str(path)])
         return code, errors.getvalue()
 
     def test_the_old_realm_policy_needs_a_new_world_before_shutdown(self):
@@ -367,12 +387,19 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual((self.head(), cluster.version, cluster.data, cluster.copy), (NEW, NEW, "new data", None))
         self.assertEqual(self.tool.journal.state("update"), "DONE")
         self.assertEqual(cluster.kept, {f"{name}@{head}" for name in "dmw" for head in (OLD, NEW)}
-                         | {"redis@1", *cluster.account.values()})
+                         | {"redis@1", *cluster.account.values(), *cluster.session.values()})
         self.assertFalse((self.tool.folder / "update-before.json").exists())
         self.assertIn(f"update: {layout.WORLD} brings V2", self.tool.said)
         self.tool.events.clear()
         self.assertFalse(updates.update(self.tool, release()))
         self.assertEqual(self.tool.events, [])
+
+    def test_other_images_of_the_installed_commit_are_a_new_version(self):
+        rebuilt = {**release()["images"], layout.WORLD: f"ghcr.io/x/{layout.WORLD}@sha256:{'e' * 64}"}
+        self.assertFalse(updates.update(self.tool, release(commit=OLD)))
+        self.assertEqual(self.tool.events, [])
+        self.assertTrue(updates.update(self.tool, release(commit=OLD, images=rebuilt)))
+        self.assertEqual(self.tool.cluster.data, "new data")
 
     def test_a_move_before_the_services_stopped_counts(self):
         stop = self.tool.stop_services
@@ -443,7 +470,7 @@ class UpdateTest(unittest.TestCase):
                 with self.subTest(head=head, reader=reader):
                     self.tool = FakeTool(private_temporary(self))
                     cluster = self.tool.cluster
-                    cluster.account[head] = account_image(cluster.blobs, head, reader)
+                    cluster.account[head] = reader_image(cluster.blobs, head, LOGOUT_LABEL, reader)
                     self.tool.journal.finish("images", self.tool.images(OLD))
                     self.tool.journal.finish("assignment", {})
                     code, error = self.run_update()
@@ -457,9 +484,103 @@ class UpdateTest(unittest.TestCase):
         final_stage = dockerfile.rsplit("FROM ", 1)[1].splitlines()
         self.assertIn(f'LABEL {LOGOUT_LABEL}="{LOGOUT_READER}"', final_stage)
 
+    def test_game_session_runtime_stage_declares_dispatch_recovery(self):
+        dockerfile = (layout.REPO / "services/game-session-service/Dockerfile").read_text()
+        self.assertIn(f'LABEL {EFFECT_LABEL}="{EFFECT_READER}"', dockerfile.rsplit("FROM ", 1)[1].splitlines())
+
+    def test_identical_migrations_do_not_qualify_an_older_executor_on_either_side(self):
+        for head in (OLD, NEW):
+            for reader in (None, "drained-only", "other source"):
+                with self.subTest(head=head, reader=reader):
+                    self.tool = FakeTool(private_temporary(self))
+                    cluster = self.tool.cluster
+                    cluster.data, cluster.copy = pending_item(), "previous copy"
+                    if reader == "other source":
+                        cluster.session[head] = cluster.session[NEW if head == OLD else OLD]
+                    else:
+                        cluster.session[head] = reader_image(cluster.blobs, head, EFFECT_LABEL, reader)
+                    self.tool.journal.finish("images", self.tool.images(OLD))
+                    self.tool.journal.finish("assignment", {})
+                    code, error = self.run_update()
+                    self.assertEqual(code, 10)
+                    self.assertIn("ENTITY_DISPATCHED", error)
+                    self.assertEqual((self.tool.events, self.head(), self.tool.journal.state("update")), ([], OLD, None))
+                    self.assertEqual((cluster.running, cluster.data, cluster.copy), (True, pending_item(), "previous copy"))
+                    self.assertFalse((self.tool.folder / "update-before.json").exists())
+
+    def test_a_substituted_executor_after_apply_cannot_start_on_an_unresolved_dispatch(self):
+        cluster = self.tool.cluster
+        cluster.data = pending_item()
+        apply = self.tool.apply_objects
+
+        def different_image(*args, **kwargs):
+            apply(*args, **kwargs)
+            cluster.session[NEW] = cluster.session[OLD]
+
+        self.tool.apply_objects = different_image
+        with self.assertRaisesRegex(updates.PutBack, "deployed Game Session"):
+            updates.update(self.tool, release())
+        self.assertNotIn("start b on new data", self.tool.events)
+        self.assertEqual((cluster.version, cluster.running, cluster.data), (OLD, True, pending_item()))
+        self.assertIn("mark restored", self.tool.events)
+
+    def test_rollback_rechecks_the_live_executor_before_starting_on_the_restored_copy(self):
+        cluster = self.tool.cluster
+        cluster.data = pending_item()
+        apply = cluster.apply
+
+        def different_image(*args, **kwargs):
+            apply(*args, **kwargs)
+            if kwargs.get("force"):
+                cluster.session[OLD] = cluster.session[NEW]
+
+        self.tool.fails = "registration"
+        with patch.object(cluster, "apply", different_image), self.assertRaisesRegex(RuntimeError, "deployed Game Session"):
+            updates.update(self.tool, release())
+        self.assertFalse(cluster.running)
+        self.assertNotIn("mark restored", self.tool.events)
+        self.assertEqual((cluster.data, cluster.copy), (pending_item(), pending_item()))
+        self.assertEqual(self.tool.journal.state("update"), "ATTEMPTED")
+
+    def test_interrupted_update_checks_the_installed_executor_even_for_a_same_version_request(self):
+        for copied, wrong_source in ((False, False), (True, False), (True, True)):
+            with self.subTest(copied=copied, wrong_source=wrong_source):
+                self.tool = FakeTool(private_temporary(self))
+                self.tool.journal.finish("assignment", {})
+                cluster = self.tool.cluster
+                cluster.data = pending_item()
+                step = "open_browser" if copied else "stop_services"
+                with patch.object(self.tool, step, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    self.run_update()
+                # An older tool pinned an image with no dispatch support or from a different checkout.
+                cluster.session[OLD] = (cluster.session[NEW] if wrong_source
+                                        else reader_image(cluster.blobs, OLD, EFFECT_LABEL, None))
+                self.tool.journal.finish("images", self.tool.images(OLD))
+                path = self.tool.folder / "update-before.json"
+                before = json.loads(path.read_bytes())
+                for row in before["objects"]:
+                    if row["metadata"]["name"] == layout.GAME_SESSION:
+                        row["spec"]["template"]["spec"]["containers"][0]["image"] = cluster.session[OLD]
+                path.write_text(json.dumps(before))
+                self.tool.journal = state.Journal(self.tool.folder)
+                self.tool.events.clear()
+                self.tool.import_images = Mock()
+                code, error = self.run_update(commit=OLD)
+                self.assertEqual(code, 30)
+                self.assertIn("saved Game Session" if copied else "deployed Game Session", error)
+                self.assertIn("ENTITY_DISPATCHED", error)
+                self.tool.import_images.assert_not_called()
+                self.assertEqual(self.tool.events, ["stop services", "stop data"])
+                self.assertFalse(cluster.running)
+                self.assertEqual(cluster.copy if copied else cluster.data, pending_item())
+                if copied:
+                    self.assertEqual((cluster.version, cluster.data), (NEW, "new data"))
+                self.assertEqual(self.tool.journal.state("update"), "ATTEMPTED")
+                self.assertTrue(path.exists())
+
     def test_a_substituted_config_cannot_supply_the_logout_label(self):
         cluster = self.tool.cluster
-        image = account_image(cluster.blobs, NEW, None)
+        image = reader_image(cluster.blobs, NEW, LOGOUT_LABEL, None)
         config = json.loads(cluster.blobs[image.split("@")[1]])["config"]["digest"]
         good = json.loads(cluster.blobs[cluster.account[NEW].split("@")[1]])["config"]["digest"]
         cluster.blobs[config] = cluster.blobs[good]
@@ -467,6 +588,18 @@ class UpdateTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "configuration differs from its digest"):
             updates.update(self.tool, release())
         self.assertEqual(self.tool.events, [])
+
+    def test_a_retained_object_that_would_change_is_refused_before_any_change(self):
+        """Its rollback would leave the change, or would have to make the volume again."""
+        cluster = self.tool.cluster
+        cluster.fixed = {"spec": {"persistentVolumeReclaimPolicy": "Delete"}}
+        with self.assertRaisesRegex(updates.NeedsNewWorld, "persistentvolume v would change"):
+            updates.update(self.tool, release())
+        cluster.fixed, find = {}, cluster.find
+        cluster.find = lambda kind, name: None if kind == "persistentvolume" else find(kind, name)
+        with self.assertRaisesRegex(updates.NeedsNewWorld, "persistentvolume v would change"):
+            updates.update(self.tool, release())
+        self.assertEqual((self.tool.events, self.tool.journal.state("update")), ([], None))
 
     def test_live_account_must_be_the_reader_the_journal_names(self):
         self.tool.cluster.account[OLD] = self.tool.cluster.account[NEW]
@@ -503,7 +636,7 @@ class UpdateTest(unittest.TestCase):
         def different_image(*args, **kwargs):
             apply(*args, **kwargs)
             if kwargs.get("force"):
-                cluster.account[OLD] = account_image(cluster.blobs, OLD, None)
+                cluster.account[OLD] = reader_image(cluster.blobs, OLD, LOGOUT_LABEL, None)
 
         self.tool.fails = "registration"
         with patch.object(cluster, "apply", different_image), self.assertRaisesRegex(RuntimeError, "deployed Account"):
@@ -530,7 +663,7 @@ class UpdateTest(unittest.TestCase):
                 # Resume an update begun by a tool that did not require logout-aware readers.
                 path = self.tool.folder / "update-before.json"
                 before = json.loads(path.read_bytes())
-                cluster.account[OLD] = account_image(cluster.blobs, OLD, None)
+                cluster.account[OLD] = reader_image(cluster.blobs, OLD, LOGOUT_LABEL, None)
                 self.tool.journal.finish("images", self.tool.images(OLD))
                 for row in before["objects"]:
                     if row["metadata"]["name"] == layout.ACCOUNT:
@@ -551,7 +684,7 @@ class UpdateTest(unittest.TestCase):
                 # An operator retrying play must hit the same barrier before browser admission.
                 client = installer.FirstWalkInstall(self.tool.folder, SimpleNamespace(service=False), out=self.tool.out)
                 client.cluster, client.registration = cluster, self.tool.registration
-                client.checkout = lambda: OLD
+                client.clean_checkout = lambda: OLD
                 client.open_browser = Mock()
                 client.start_services = Mock()
                 with self.assertRaisesRegex(RuntimeError, "browser logout"):
@@ -698,7 +831,7 @@ class CommandTest(unittest.TestCase):
                 raise failure
 
         errors = io.StringIO()
-        with (patch.object(installer.FirstWalkInstall, "checkout", lambda _t: head),
+        with (patch.object(installer.FirstWalkInstall, "clean_checkout", lambda _t: head),
               patch.object(installer.FirstWalkInstall, command, act), redirect_stderr(errors)):
             return installer.main([command, "--folder", str(folder), "--release", str(path)]), errors.getvalue()
 
@@ -725,9 +858,33 @@ class CopyTest(unittest.TestCase):
         command = cluster.change_node.call_args.args[-1]
         self.assertTrue(command.endswith(f"mv {clusters._COPY}.pending {clusters._COPY}; sync -f {clusters._COPY}"))
 
-    def test_the_copy_is_complete_and_the_volume_directories_stay(self):
-        import subprocess
+    def test_a_writer_that_outlives_its_command_is_waited_for(self):
+        """Killing ``docker exec`` leaves its command running in the node."""
+        root = private_temporary(self)
+        for name in layout.BACKING:
+            (root / "data" / name).mkdir(parents=True)
+        cluster = object.__new__(clusters.FirstWalkCluster)
+        cluster.dock, cluster._before_change = [], lambda: None
+        cluster._run = lambda argv, _body, **_k: subprocess.run(argv, check=True, capture_output=True, text=True).stdout
+        with patch.object(layout, "NODE_DATA", str(root / "data")), patch.object(clusters, "_COPY", str(root / "copy")):
+            for then in (cluster.copy_data, cluster.copy_back, cluster.has_copy, cluster.forget_copy):
+                with self.subTest(then.__name__):
+                    left = subprocess.Popen(cluster._only_writer(
+                        "sh", "-c", f"echo; sleep 1; touch {root}/ended"), stdout=subprocess.PIPE)
+                    left.stdout.readline()
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, "still writes"):
+                            cluster.wait_for_writer(seconds=0)
+                        with self.assertRaises(subprocess.CalledProcessError):  # It never queues.
+                            subprocess.run(["flock", "--nonblock", f"{root}/copy.lock", "true"], check=True)
+                        then()
+                        self.assertTrue((root / "ended").exists())
+                        (root / "ended").unlink()
+                    finally:
+                        left.wait()
+                        left.stdout.close()
 
+    def test_the_copy_is_complete_and_the_volume_directories_stay(self):
         root = private_temporary(self)
         data = root / "data"
         for name in layout.BACKING:

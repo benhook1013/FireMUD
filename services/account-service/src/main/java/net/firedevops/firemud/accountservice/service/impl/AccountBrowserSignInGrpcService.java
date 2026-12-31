@@ -101,7 +101,13 @@ public final class AccountBrowserSignInGrpcService
         observer.onError(Status.UNAVAILABLE.asRuntimeException());
         return;
       }
-      response = IssuePlayerBootstrapResponse.newBuilder().setRefusal(refusal).build();
+      var reply = IssuePlayerBootstrapResponse.newBuilder().setRefusal(refusal);
+      if (refusal == BrowserSignInRefusal.BROWSER_SIGN_IN_REFUSAL_RETRY_LATER) {
+        Long millis = denial.getRetryAfterMillis();
+        // Same bounded one-second hint as the direct HTTP path for older contention producers.
+        reply.addRetryAfterMillis(millis == null ? 1_000L : millis);
+      }
+      response = reply.build();
     } catch (RuntimeException unavailable) {
       observer.onError(Status.UNAVAILABLE.asRuntimeException());
       return;

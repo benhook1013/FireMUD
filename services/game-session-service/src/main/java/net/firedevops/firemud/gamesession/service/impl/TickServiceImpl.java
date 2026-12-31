@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit;
 import lombok.RequiredArgsConstructor;
 import net.firedevops.firemud.common.LoggingUtil;
 import net.firedevops.firemud.common.conflict.ConflictTracker;
+import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.command.text.GameplayLoggingContext;
 import net.firedevops.firemud.gamesession.entity.RuntimeRegionStatus;
@@ -48,6 +49,9 @@ public class TickServiceImpl implements TickService {
   private final TickBatchExecutionService tickBatchExecutionService;
   private final TickStagingService tickStagingService;
   private final TickRuntimeProgressService tickRuntimeProgressService;
+
+  @Value("${" + FirstWalkWorkload.ENABLED + ":false}")
+  private boolean firstWalk;
 
   @Value("${game.tick-duration-ms:1000}")
   private long tickDurationMs;
@@ -181,6 +185,11 @@ public class TickServiceImpl implements TickService {
     }
   }
 
+  // Direct callers can bypass the scheduler, including solo commands and automation.
+  private void requireNumericTicks() {
+    if (firstWalk) throw new IllegalStateException("Numeric ticks are disabled in first walk");
+  }
+
   @Override
   @Timed(value = "gamesession.command.enqueue")
   public void enqueueCommand(
@@ -189,6 +198,7 @@ public class TickServiceImpl implements TickService {
       String commandId,
       String command,
       boolean requiresSoloTick) {
+    requireNumericTicks();
     requireText(commandId, "command_id");
     requireText(command, "command");
     Long normalizedTenantId = tenantId != null ? tenantId : 0L;
@@ -232,6 +242,7 @@ public class TickServiceImpl implements TickService {
   @Override
   @Timed(value = "gamesession.tick.process")
   public void processTick(Long tenantId, Long queueTargetId) {
+    requireNumericTicks();
     Long normalizedTenantId = tenantId != null ? tenantId : 0L;
     Long normalizedQueueTargetId = queueTargetId != null ? queueTargetId : 0L;
     long start = System.nanoTime();

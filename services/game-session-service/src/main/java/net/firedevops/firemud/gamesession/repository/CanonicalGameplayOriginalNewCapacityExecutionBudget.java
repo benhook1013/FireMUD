@@ -638,6 +638,13 @@ final class CanonicalGameplayOriginalNewCapacityExecutionBudget {
         CompletableFuture.delayedExecutor(effectiveRemainingNanos, TimeUnit.NANOSECONDS));
   }
 
+  /**
+   * A borrower shares this worker and its cleanup. Observing drain must not itself hold a permit.
+   */
+  void afterResourcesDrained(Runnable action) {
+    resourcesDrained.thenRun(action);
+  }
+
   /** Keeps this operation's permits until borrowed work has actually exited. */
   void retainUntilCompletion(CompletableFuture<?> work) {
     Objects.requireNonNull(work);

@@ -77,6 +77,7 @@ final class TickCommandDriver implements CommandDriver {
       CommandScenario.Mode mode)
       throws Exception {
     this.mode = mode;
+    reader.setNetworkTimeout(Runnable::run, CommandWork.NETWORK_MS);
     this.reader = reader;
     boolean batch = mode == CommandScenario.Mode.BATCH;
     Class<?>[] configs =

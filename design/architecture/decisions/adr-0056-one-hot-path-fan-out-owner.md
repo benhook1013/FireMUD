@@ -28,7 +28,9 @@ Current gameplay paths have bounded orchestration seams, but the universal one-o
 
 ## Revision of 27 December 2026
 
-Game Session is also the fan-out owner of item commands: Game Logic plans, Entity applies. One tick may hold both kinds and ends when every service with members has answered.
+Game Session is also the fan-out owner of item commands: Game Logic plans, Entity applies. The limit counts the participants of one command, and each still has two: Game Logic and World for a move, Game Logic and Entity for an item command.
+
+One tick may hold both kinds and ends when every service with members has answered. If Entity stops answering after the tick is sealed, that region waits, moves included, while Game Session repeats the same batch. If Entity is unavailable before the seal, only item commands wait.
 
 ## Revision of 26 December 2026
 
