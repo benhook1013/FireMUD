@@ -4,9 +4,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -14,6 +16,8 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -22,7 +26,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import javax.sql.DataSource;
 import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
+import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.region.PostgresRegionCommands;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
@@ -31,6 +37,9 @@ import net.firedevops.firemud.gamesession.region.RegionPlayerLook;
 import net.firedevops.firemud.gamesession.region.RegionRoster;
 import net.firedevops.firemud.gamesession.region.RegionScheduler;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import org.jooq.SQLDialect;
+import org.jooq.exception.DataAccessException;
+import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -150,6 +159,28 @@ class RegionalPlayTest {
                 : IllegalStateException.class);
     assertThat(opened).isFalse();
     verifyNoInteractions(commands);
+  }
+
+  @Test
+  void aSaveCannotHoldAWorkerOnASilentConnection() throws Exception {
+    var pool = mock(DataSource.class);
+    var connection = mock(Connection.class);
+    when(pool.getConnection()).thenReturn(connection);
+    try (var unstubbed = connection.prepareStatement(anyString())) {
+      when(unstubbed).thenThrow(new SQLException("Lost", "08006"));
+    }
+    var runtime = mock(RuntimeIdentity.class);
+    when(runtime.serviceInstanceId()).thenReturn("server");
+    var commands =
+        new RegionalPlayConfiguration()
+            .regionCommands(
+                DSL.using(pool, SQLDialect.POSTGRES), runtime, mock(RegionRoster.class));
+
+    assertThatThrownBy(() -> commands.save(List.of())).isInstanceOf(DataAccessException.class);
+
+    var order = inOrder(connection);
+    order.verify(connection).setNetworkTimeout(any(), eq(5000));
+    order.verify(connection).close();
   }
 
   @Test

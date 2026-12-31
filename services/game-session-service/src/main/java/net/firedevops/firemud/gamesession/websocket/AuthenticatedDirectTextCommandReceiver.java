@@ -461,6 +461,9 @@ public final class AuthenticatedDirectTextCommandReceiver {
     if (!connection.isOrdinaryTransport()) {
       return failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
     }
+    if (connection.isLogoutUnfinished()) {
+      return failure("UNAVAILABLE", "Your logout has not finished yet. Try LOGOUT again.");
+    }
     if (connection.connectContext().isPresent()
         && connection.joinedOrdinary == null
         && connection.ordinaryAttempt == null) {
