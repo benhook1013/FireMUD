@@ -5,7 +5,9 @@ itself and answers with the broken rule and the entry's key.
 """
 
 import json
+import os
 import subprocess
+import tempfile
 from collections import namedtuple
 from hashlib import sha256
 from pathlib import Path
@@ -51,12 +53,16 @@ def retain(folder, path):
         route(raw)
     except (AttributeError, KeyError, TypeError):
         raise RuntimeError(f"{path} is not a built world content file: a room or its exits can't be read") from None
-    copy.unlink(missing_ok=True)
-    write_private(copy, raw)
-    return {"sha256": digest(raw), "commit": _commit(path), "file": str(path)}
+    # Keep the previous content available until the private replacement is complete.
+    # The existing writer still exclusively creates and flushes the staged file.
+    with tempfile.TemporaryDirectory(prefix=".world-content-", dir=folder) as staged:
+        replacement = Path(staged) / _COPY
+        write_private(replacement, raw)
+        os.replace(replacement, copy)
+    return {"sha256": digest(raw), "commit": _commit(path, raw), "file": str(path)}
 
 
-def _commit(path):
+def _commit(path, raw):
     """The commit that holds exactly these bytes, or None."""
     def git(*command):
         return subprocess.run(["git", "-C", str(path.parent), *command], capture_output=True, check=False)
@@ -66,7 +72,13 @@ def _commit(path):
         return None
     if git("status", "--porcelain", "--", path.name).stdout.strip():
         return None
-    return head.stdout.decode("ascii").strip()
+    revision = head.stdout.decode("ascii").strip()
+    # A clean Git status can still hide line-ending normalization. Compare
+    # the exact bytes captured by retain against the pinned commit's blob.
+    committed = git("cat-file", "blob", f"{revision}:./{path.name}")
+    if committed.returncode or committed.stdout != raw:
+        return None
+    return revision
 
 
 def require_retained(path, retained):
