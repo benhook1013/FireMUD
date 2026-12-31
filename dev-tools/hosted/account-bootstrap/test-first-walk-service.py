@@ -690,13 +690,15 @@ class ServiceTest(unittest.TestCase):
             finally:
                 os._exit(1)
         port = opened.LocalPort("Telnet", number, None, None)
-        for _ in range(100):
-            if (self.folder / "open").exists():
-                break
-            time.sleep(0.1)
-        self.assertTrue(port._answers())
-        os.kill(child, signal.SIGKILL)
-        os.waitpid(child, 0)
+        try:
+            for _ in range(100):
+                if (self.folder / "open").exists():
+                    break
+                time.sleep(0.1)
+            self.assertTrue(port._answers())
+        finally:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
         for _ in range(50):
             if not port._answers():
                 break
