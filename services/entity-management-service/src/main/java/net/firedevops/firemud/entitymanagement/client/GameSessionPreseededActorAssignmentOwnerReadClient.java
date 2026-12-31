@@ -92,6 +92,8 @@ public final class GameSessionPreseededActorAssignmentOwnerReadClient
             "Game Session actor assignment owner read client is not initialized");
     GetPreseededActorAssignmentOwnerReadResponse response =
         currentStub
+            .withMaxInboundMessageSize(
+                PreseededActorAssignmentOwnerReadGrpcCodec.MAX_RESPONSE_BYTES)
             .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
             .getPreseededActorAssignmentOwnerRead(
                 PreseededActorAssignmentOwnerReadGrpcCodec.toRequest(request));
