@@ -1694,7 +1694,15 @@ class RegionCommandPostgresIntegrationTest {
     var later = next(c, 2);
     save(later);
     for (int tick = 1; tick < 4; tick++) assertThat(pick(OWNER, tick).getMovesList()).isEmpty();
-    var second = seal(pick(OWNER, 4), false);
+    var pick = pick(OWNER, 4);
+    var onward = plan(pick, false).toBuilder();
+    onward
+        .getPlansBuilder(0)
+        .getRouteBuilder()
+        .setFromRoomInstanceId(102)
+        .setFromLocationVersion(6)
+        .setToRoomInstanceId(103);
+    var second = store.seal(pick, onward.build()).orElseThrow();
     var refused = answers(second).orElseThrow();
     store.finish(
         OWNER,
