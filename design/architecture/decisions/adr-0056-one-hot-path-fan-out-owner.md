@@ -26,9 +26,11 @@ Current gameplay paths have bounded orchestration seams, but the universal one-o
 - Human review disposition: Revised
 - Review source: `HOTPATH-01`
 
-## Revision of 27 December 2026
+## Proposed Revision of 27 December 2026
 
-Game Session is also the fan-out owner of item commands: Game Logic plans, Entity applies. The limit counts the participants of one command, and each still has two: Game Logic and World for a move, Game Logic and Entity for an item command.
+Proposed - Pending Human Review. The accepted decision, with its revision of 26 December, stands until the human product and architecture owner approves this section.
+
+Game Session is also the fan-out owner of item commands: Game Logic plans, Entity applies. While planning, Game Logic makes one read of Entity for the whole batch, as it does of World for moves. Entity is already counted, so this adds no third participant. The limit counts the participants of one command, and each still has two: Game Logic and World for a move, Game Logic and Entity for an item command.
 
 One tick may hold both kinds and ends when every service with members has answered. If Entity stops answering after the tick is sealed, that region waits, moves included, while Game Session repeats the same batch. If Entity is unavailable before the seal, only item commands wait.
 
