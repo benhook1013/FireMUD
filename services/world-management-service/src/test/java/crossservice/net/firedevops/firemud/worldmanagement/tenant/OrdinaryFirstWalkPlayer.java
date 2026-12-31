@@ -187,7 +187,7 @@ final class OrdinaryFirstWalkPlayer implements AutoCloseable {
                       ? "Room: Selected destination"
                       : "Room: Selected start");
           assertThat(lines.get(++i)).startsWith("Short:");
-          // Things and other players show only where there are some; the things all lie in the start.
+          // Things and people show only where there are some. The things all lie in the start.
           if (line.equals("You move west.") && lines.get(i + 1).startsWith("On the ground: ")) i++;
           if (PEOPLE.matcher(lines.get(i + 1)).matches()) i++;
           assertThat(lines.get(++i)).startsWith("Exits:");
