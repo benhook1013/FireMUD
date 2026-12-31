@@ -3262,6 +3262,22 @@ class WalkingProofTest(unittest.TestCase):
             self.assertEqual([line for line in world.lines if line.endswith("LOOK")], [f"{p}: LOOK" for p in layout.PLAYERS])
             self.assertFalse(any("MOVE" in line or "CHECKED" in line for line in world.lines))
 
+    def test_a_version_is_accepted_only_when_every_player_sees_a_room(self):
+        def check(telnet):
+            proof.still_there(None, self.keys, lambda: nullcontext(SimpleNamespace(play=nullcontext)), out=lambda _: None,
+                              telnet=telnet, tries=1)
+
+        world = ScriptedWorld("Pantry")  # Whoever played may have left the two rooms of the walk.
+        check(world.telnet)
+        self.assertEqual([line for line in world.lines if line.endswith("LOOK")], [f"{p}: LOOK" for p in layout.PLAYERS])
+
+        @contextmanager
+        def without_a_room(*_args):
+            yield proof.Player("telnet", lambda _line, expected, _label, _timeout: f"{expected[0]}\nLong: Fog.\r\n")
+
+        with self.assertRaisesRegex(RuntimeError, "did not show a room"):
+            check(without_a_room)
+
     def test_smoke_walks_once_on_each_connection_and_never_restarts(self):
         world = ScriptedWorld()
 

@@ -204,7 +204,7 @@ def still_there(cluster, keys, answering, *, out=print, telnet=telnet_player, tr
             try:
                 with answering() as attestor, telnet(cluster, keys) as player:
                     player.enter(keys.sign_in(person), attestor.play)
-                    player.say("LOOK", "OK LOOK", "LOOK")
+                    player.look()  # Any room will do, but it must show one.
                     player.leave()
                 break
             except (RuntimeError, OSError) as failure:

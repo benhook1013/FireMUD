@@ -901,6 +901,21 @@ class BackupTest(unittest.TestCase):
             undo()
             self.assertEqual((self.events, self.data), ([], b"world"))
 
+    def test_a_backup_from_before_the_new_realm_policy_only_returns_to_a_version_from_before_it(self):
+        older, newer = private_temporary(self), private_temporary(self)
+        backups.backup(self.tool, older)
+        self.packaged = {**ROWS, (1039,): ROWS[(1,)]}
+        with patch.object(backups, "applied_migrations", lambda *_: self.packaged):
+            backups.backup(self.tool, newer)
+        self.tool.journal.finish("images", {**self.tool.journal.receipt("images"), "head": "b"})
+        self.data = b"later"
+        self.events.clear()
+        with self.assertRaisesRegex(RuntimeError, f"{layout.GAME_DESIGN}'s migrations differ.*V1039"):
+            backups.restore(self.tool, older)
+        self.assertEqual((self.events, self.staged, self.data), ([], {}, b"later"))
+        backups.restore(self.tool, newer)
+        self.assertEqual(self.data, b"world")
+
     def lost(self):
         raise coordination.CoordinationLost("lost")
 
