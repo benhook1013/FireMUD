@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.command.text;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -18,5 +19,16 @@ class DirectTextHelpTest {
     }
     assertFalse(DirectTextHelp.list(DirectTextHelp.Place.LOBBY, Map.of()).contains("LOGIN (browser)"));
     assertFalse(DirectTextHelp.list(DirectTextHelp.Place.WORLD, Map.of()).contains("LOGIN (browser)"));
+  }
+
+  @Test
+  void listsTheCloseCommandInEveryPlaceAndRecognizesQuitAsAnAlias() {
+    for (DirectTextHelp.Place place : DirectTextHelp.Place.values()) {
+      assertTrue(
+          DirectTextHelp.list(place, Map.of()).contains("- LOGOUT: Leave and close the connection."));
+    }
+    assertEquals(
+        DirectTextHelp.read("LOGOUT", Map.of()), DirectTextHelp.read("QUIT", Map.of()));
+    assertTrue(DirectTextHelp.read("QUIT", Map.of()).isPresent());
   }
 }
