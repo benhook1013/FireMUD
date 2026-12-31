@@ -299,6 +299,44 @@ class RegionalPlanningTest {
     assertThat(plans.getFirst().getRefusalReason()).isEqualTo("ITEMS_UNREADABLE");
     assertThat(plans.get(1).hasSpeech()).isTrue();
     assertThat(plans.getLast()).isEqualTo(ROUTE);
+
+    var other =
+        GET_LAMP.toBuilder()
+            .setCommandId("019d22d0-8000-789a-8152-bb3a0aa51645")
+            .setPlayer(
+                GET_LAMP.getPlayer().toBuilder().setCharacterId(ASH.getCharacterId()).build())
+            .build();
+    var readable =
+        ItemFacts.newBuilder()
+            .setCommandId(other.getCommandId())
+            .addItems(ItemPlannerTest.LAMP)
+            .build();
+    var reads =
+        new PlanningReads(
+            (query, limit) -> {
+              throw new AssertionError();
+            },
+            (query, limit) ->
+                List.of(facts, readable).stream()
+                    .map(answer ->
+                        ReadItemFactsResponse.newBuilder().setTurn(TURN).addFacts(answer).build())
+                    .iterator(),
+            (query, limit) -> {
+              throw new AssertionError();
+            });
+    var both =
+        new MovePlanner(reads, region -> 1000)
+            .plan(
+                PlanMovesRequest.newBuilder()
+                    .setTurn(TURN)
+                    .addMoves(GET_LAMP)
+                    .addMoves(other)
+                    .addActors(ASH)
+                    .addActors(BRYN)
+                    .build())
+            .getPlansList();
+    assertThat(both.getFirst().getRefusalReason()).isEqualTo("ITEMS_UNREADABLE");
+    assertThat(both.getLast().getItem()).isEqualTo(PICKUP.getItem());
   }
 
   @Test
