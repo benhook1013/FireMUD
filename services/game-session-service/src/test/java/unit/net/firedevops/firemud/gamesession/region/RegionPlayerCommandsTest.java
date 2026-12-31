@@ -751,6 +751,43 @@ class RegionPlayerCommandsTest {
     verify(look).attempt(any(), anyLong(), any(), any(), any());
   }
 
+  @ParameterizedTest
+  @CsvSource({"1, false, false", "1, true, true", "2, false, true"})
+  void aHeldInventoryNeverHidesALaterItemCommand(
+      long finishedThrough, boolean speech, boolean accepted) throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var snapshot = PlayerOutput.message("You carry a lamp.", "message.gameplay.received");
+    when(look.inventory(any(), anyLong(), any(), any()))
+        .thenAnswer(call -> {
+          started.countDown();
+          assertThat(release.await(4, TimeUnit.SECONDS)).isTrue();
+          return new RegionPlayerLook.View(101, snapshot, finishedThrough);
+        });
+    player.receive(new TextCommand(TextCommandType.GET, List.of("lamp"), "get lamp"), replies::add);
+    var first = take();
+    var answer = new CompletableFuture<TextCommandInterpretationResult>();
+    player.receive(
+        new TextCommand(TextCommandType.INVENTORY, List.of(), "inventory"), answer::complete);
+    player.receive(
+        speech
+            ? new TextCommand(TextCommandType.SAY, List.of("hello"), "say hello")
+            : new TextCommand(TextCommandType.DROP, List.of("lamp"), "drop lamp"),
+        replies::add);
+    var second = take();
+    try {
+      assertThat(started.await(1, TimeUnit.SECONDS)).isTrue();
+      assertThat(connections.deliver(notice(applied(first, 101), applied(second, 101)))).isTrue();
+    } finally {
+      release.countDown();
+    }
+    var result = answer.get(1, TimeUnit.SECONDS);
+    assertThat(result.commandResult().accepted()).isEqualTo(accepted);
+    if (accepted) assertThat(result.outputs()).containsExactly(snapshot);
+    else assertThat(result.commandResult().errorCode()).isEqualTo("STEP_UNDER_WAY");
+  }
+
   @Test
   void anotherLooksCorrectionIsNeverCoveredByTheStepSequence() throws Exception {
     var player = open(FIRST_SOCKET, this::save);

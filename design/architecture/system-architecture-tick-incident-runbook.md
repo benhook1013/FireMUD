@@ -87,11 +87,13 @@ Use this procedure only for the [regional command scheduler](system-architecture
    ```
 
 2. Match every scope to the assignment and confirm the member counts sum to the sealed count. The open tick must immediately follow the committed tick. Preserve the identifiers, counts, digests, timing and attempts in the incident record. For each nonzero count compare both retained batch IDs and the matching answers in the corresponding region row. Check World’s `world_move_region` for moves and Entity’s `entity_item_region` for item changes. Check both for a mixed tick. A missing answer does not prove the outcome. If the scheduler reported contradictory evidence, the digest or identity conflicts, or the scope cannot be established, keep the region stalled and escalate for owner reconciliation.
-3. Restore each affected dependency and verify service health and routing. Confirm that no reset or restore is in progress and that the previous worker has withdrawn. Leave a still-live foreign grant alone. Obtain the operator's authorization for this exact batch and record it with the incident.
+3. Restore each affected dependency and verify service health and routing. Confirm that no reset or restore is in progress and that the previous worker has withdrawn. Leave a still-live foreign grant alone.
 
-Run the following only for `EXHAUSTED`. In `playable-dev` the [install tool](../../dev-tools/hosted/account-bootstrap/first-walk/README.md#stuck-moves) creates the dedicated `NOLOGIN` role `firemud_command_operator`; elsewhere a DBA provisions it separately. It needs schema usage, SELECT on `gs_command_region` and `gs_command_batch`, and UPDATE on just `gs_command_region.state` and `gs_command_batch.retry_state`. Grant membership only to authorized database operators. Game Session must have no access to this role.
+A batch with item changes, alone or together with moves, has no manual resend here. Stop at this point and leave the region STALLED with its batch open until the [audited operator route](system-architecture-ticks.md#planning-sealing-and-finishing) exists and authorizes that exact batch.
 
-Use a fresh psql session with the same schema and scope variables. Set `batch_id` from the observed `open_batch_id`, plus `owner_count`, `executor_fence`, `world_count`, `entity_count`, `world_digest`, `entity_digest`, `tick_id` and `attempts` from the reviewed record. Supply each digest in hex. For a participant with zero commands set its digest variable to an empty string, for example `\set world_digest ''` for an item-only batch. Each `\gset` requires exactly one row. On any error roll back and inspect again. If the connection drops at commit, check the state before taking any other action.
+Run the following only for `EXHAUSTED` and only when `entity_count` is 0. First obtain the operator's authorization for this exact batch and record it with the incident. In `playable-dev` the [install tool](../../dev-tools/hosted/account-bootstrap/first-walk/README.md#stuck-moves) creates the dedicated `NOLOGIN` role `firemud_command_operator`; elsewhere a DBA provisions it separately. It needs schema usage, SELECT on `gs_command_region` and `gs_command_batch`, and UPDATE on just `gs_command_region.state` and `gs_command_batch.retry_state`. Grant membership only to authorized database operators. Game Session must have no access to this role.
+
+Use a fresh psql session with the same schema and scope variables. Set `batch_id` from the observed `open_batch_id`, plus `owner_count`, `executor_fence`, `world_count`, `world_digest` (hex), `tick_id` and `attempts` from the reviewed record. Each `\gset` requires exactly one row. On any error roll back and inspect again. If the connection drops at commit, check the state before taking any other action.
 
 ```sql
 \set ON_ERROR_STOP on
@@ -108,10 +110,8 @@ WHERE r.tenant_id = :'tenant_id'::uuid AND r.game_instance_id = :'game_instance_
   AND r.owner_count = :'owner_count'::bigint AND r.executor_fence = :'executor_fence'
   AND r.state = 'STALLED' AND r.open_batch_id = b.batch_id
   AND b.batch_id = :'batch_id'::uuid AND b.retry_state = 'EXHAUSTED'
-  AND b.finished_at IS NULL AND (b.world_count > 0 OR b.entity_count > 0)
-  AND b.world_count = :'world_count'::integer AND b.entity_count = :'entity_count'::integer
-  AND b.world_digest IS NOT DISTINCT FROM decode(nullif(:'world_digest', ''), 'hex')
-  AND b.entity_digest IS NOT DISTINCT FROM decode(nullif(:'entity_digest', ''), 'hex')
+  AND b.finished_at IS NULL AND b.world_count > 0 AND b.entity_count = 0
+  AND b.world_count = :'world_count'::integer AND b.world_digest = decode(:'world_digest', 'hex')
   AND b.tick_id = :'tick_id'::bigint AND b.tick_id = r.last_tick + 1
   AND b.attempts = :'attempts'::integer
 FOR UPDATE OF r, b
@@ -131,7 +131,7 @@ COMMIT;
 
 The assigned scheduler must acquire the lease, install a fresh owner and settle the original batch. If Game Session started while the region was stalled, its startup roster may omit the region. Use the normal controlled Game Session restart after the transaction to reload that assignment if needed. Do not force a takeover.
 
-Check the same scope and batch on the primary. `MANUAL` means the authorization is still pending. `SENT` means the scheduler consumed it and incremented the attempt count before contacting the participants. A crash can consume the authorization even before the request arrives. Neither value proves that the commands took effect.
+Check the same scope and batch on the primary. `MANUAL` means the authorization is still pending. `SENT` means the scheduler consumed it and incremented the attempt count before calling World. A crash can consume the authorization even before the request arrives. Neither value proves that the moves happened.
 
 On success, verify Game Session committed at least the recorded tick in that epoch, cleared that open batch and recorded exactly one outcome per original command in `gs_command_history`. Check that service returns to ACTIVE and progress resumes. A newer seal can replace the finished header. If no answer was established, expect STALLED with the same open batch and `EXHAUSTED` again. Repeat the investigation and obtain a new authorization before another attempt. A `CONFLICT` requires reconciliation, even after the age limit passes.
 

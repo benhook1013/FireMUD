@@ -135,6 +135,7 @@ public final class RegionPlayerCommands {
   private long roomRevision;
   private long lastCorrectionRevision;
   private long latestAppliedSequence;
+  private long latestItemSequence;
   private boolean saving;
   // A TELL can come from any region of the world, and each counts its own ticks.
   private final Map<String, Source> lastHeard = new HashMap<>();
@@ -185,6 +186,14 @@ public final class RegionPlayerCommands {
     return type == TextCommandType.SAY
         || type == TextCommandType.WHISPER
         || type == TextCommandType.TELL;
+  }
+
+  private static boolean changesItems(Step step) {
+    if (!step.direction().isEmpty()) return false;
+    return switch (RegionIntake.decode(step.command().getNormalizedRequest()).getKind()) {
+      case KIND_GET, KIND_DROP, KIND_PUT, KIND_TAKE, KIND_WEAR, KIND_REMOVE -> true;
+      default -> false;
+    };
   }
 
   /** Five lines at once, then one a second. */
@@ -604,6 +613,8 @@ public final class RegionPlayerCommands {
                   Math.max(latestAppliedSequence, step.command().getSessionSequence());
             }
           }
+          if (result.state() == State.APPLIED && changesItems(step))
+            latestItemSequence = Math.max(latestItemSequence, step.command().getSessionSequence());
           results.put(id, result);
         }
         if (!own.isEmpty() && results.isEmpty()) changed(0);
@@ -763,6 +774,7 @@ public final class RegionPlayerCommands {
     private boolean dirty;
     private RegionPlayerLook.View awaitingNotice;
     private long observedRevision;
+    private long observedItemSequence;
 
     private final boolean inventory;
 
@@ -831,7 +843,10 @@ public final class RegionPlayerCommands {
         if (!reads.contains(this)) return;
         dirty = false;
         hint = room;
-        if (awaitingNotice == null) observedRevision = roomRevision;
+        if (awaitingNotice == null) {
+          observedRevision = roomRevision;
+          observedItemSequence = latestItemSequence;
+        }
       }
       RegionPlayerLook.Outcome result;
       try {
@@ -870,8 +885,10 @@ public final class RegionPlayerCommands {
     }
 
     private boolean current(RegionPlayerLook.View view) {
-      // What a player carries doesn't depend on the room.
-      if (inventory) return true;
+      // What a player carries doesn't depend on the room, but a later item command changes it.
+      if (inventory)
+        return observedItemSequence == latestItemSequence
+            || latestItemSequence <= view.finishedThrough();
       // A snapshot can cover delayed predecessor notices, but never a correction
       // by another LOOK or a later step that happens to end in the same room.
       return observedRevision == roomRevision
