@@ -26,6 +26,7 @@ import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
 import net.firedevops.firemud.gamesession.client.RegionLookClient;
 import net.firedevops.firemud.gamesession.command.text.LookTextRenderer;
 import net.firedevops.firemud.gamesession.config.PresentationProperties;
+import net.firedevops.firemud.gamesession.presentation.LookViewOutput;
 import net.firedevops.firemud.gamesession.presentation.TextPlayerOutputRenderer;
 import net.firedevops.firemud.gamesession.region.RegionPlayerLook.Pending;
 import net.firedevops.firemud.gamesession.region.RegionPlayerLook.Target;
@@ -177,7 +178,7 @@ class RegionPlayerLookIntegrationTest {
     assertThat(view.room()).isEqualTo(102);
     assertThat(view.finishedThrough()).isOne();
     assertThat(view.output())
-        .isEqualTo(new LookTextRenderer().toPlayerOutput(answer(LOOK).getLook()));
+        .isEqualTo(new LookTextRenderer().toPlayerOutput(answer(LOOK, 102).getLook()));
     var renderer =
         new TextPlayerOutputRenderer(
             new PresentationProperties(
@@ -317,7 +318,7 @@ class RegionPlayerLookIntegrationTest {
 
   @Test
   void refusesAProofForAnotherEpochOrAViewFromAnotherInstance() {
-    var good = answer(LOOK);
+    var good = answer(LOOK, 101);
     var wrongProof =
         good.getWorld().toBuilder()
             .setFloor(good.getWorld().getFloor().toBuilder().setRegionEpoch(2));
@@ -347,13 +348,14 @@ class RegionPlayerLookIntegrationTest {
           return answer(call.getArgument(0));
         });
     assertThat(attempt(0))
-        .isInstanceOfSatisfying(View.class, view -> assertThat(view.room()).isEqualTo(102));
+        .isInstanceOfSatisfying(
+            View.class,
+            view -> {
+              assertThat(view.room()).isEqualTo(102);
+              assertThat(shown(view).players()).isEqualTo("Person24 is here.");
+            });
     assertThat(asked).hasSize(2);
     assertThat(asked.getLast().getFloor().getRoomInstanceId()).isEqualTo(102);
-    assertThat(asked.getLast().getActorsList())
-        .singleElement()
-        .satisfies(actor -> assertThat(actor.getName()).isEqualTo("Person24"));
-    assertThat(asked.getLast().getOthers()).isZero();
   }
 
   @Test
@@ -361,7 +363,9 @@ class RegionPlayerLookIntegrationTest {
     when(client.look(any(), any()))
         .thenAnswer(call -> {
           ResolveRegionLookRequest request = call.getArgument(0);
-          return answer(request, request.getFloor().getRoomInstanceId() + 1);
+          return ResolveRegionLookResponse.newBuilder()
+              .setCorrectedRoomInstanceId(request.getFloor().getRoomInstanceId() + 1)
+              .build();
         });
     assertThatThrownBy(() -> attempt(0)).isInstanceOf(StatusRuntimeException.class);
     verify(client, times(2)).look(any(), any());
@@ -409,19 +413,19 @@ class RegionPlayerLookIntegrationTest {
   @Test
   void oneStatementAlsoNamesTheConnectedPeopleInTheRoom() {
     crowd();
-    when(client.look(any(), any()))
-        .thenAnswer(call -> {
-          ResolveRegionLookRequest request = call.getArgument(0);
-          assertThat(request.getActorsList())
-              .hasSize(20)
-              .allMatch(actor -> actor.getRoomInstanceId() == 101)
-              .allMatch(actor -> actor.getAway() == actor.getName().equals("Person1"))
-              .noneMatch(actor -> List.of("Person24", "Person25").contains(actor.getName()));
-          assertThat(request.getOthers()).isEqualTo(3);
-          return answer(request, 101);
-        });
-    assertThat(attempt(0)).isInstanceOf(View.class);
+    // Person2 is on record here, but World has a newer place for them.
+    db.execute("UPDATE gs_command_actor SET place_stale = true WHERE display_name = 'Person2'");
+    when(client.look(any(), any())).thenAnswer(call -> answer(call.getArgument(0), 101));
+    var line = shown((View) attempt(0)).players();
+    // Person1 is away. Names go by ID, so they may be among the 20 named or the 2 counted.
+    assertThat(line).endsWith(" and 2 others are here.").doesNotContain("Person1,", "Person1 and");
+    var named = List.of(line.replace(" and 2 others are here.", "").split(", "));
+    assertThat(named).hasSize(20).doesNotContain("Person2", "Person24", "Person25");
     assertThat(queries.get()).isOne();
+  }
+
+  private static LookViewOutput shown(View view) {
+    return (LookViewOutput) view.output().payload();
   }
 
   private static Target target(long sequence) {
@@ -469,8 +473,11 @@ class RegionPlayerLookIntegrationTest {
     db.execute("UPDATE gs_command_actor SET last_settled_sequence = ?", sequence);
   }
 
+  /** The player is really in 102, whatever room the request names. */
   static ResolveRegionLookResponse answer(ResolveRegionLookRequest request) {
-    return answer(request, 102);
+    return request.getFloor().getRoomInstanceId() == 102
+        ? answer(request, 102)
+        : ResolveRegionLookResponse.newBuilder().setCorrectedRoomInstanceId(102).build();
   }
 
   static ResolveRegionLookResponse answer(ResolveRegionLookRequest request, long room) {

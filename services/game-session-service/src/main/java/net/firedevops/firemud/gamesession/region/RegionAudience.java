@@ -43,7 +43,7 @@ final class RegionAudience {
 
   private static final String CONNECTED =
       """
-      select a.display_name,a.room_instance_id,a.region_id,s.*
+      select a.display_name,a.room_instance_id,a.place_stale,a.region_id,s.*
       from gs_command_actor a cross join lateral (
         select * from gs_command_session
         where tenant_id=a.tenant_id and game_instance_id=a.game_instance_id
@@ -60,7 +60,9 @@ final class RegionAudience {
     return ConnectedActor.newBuilder()
         .setCharacterId(text(row, "actor_id"))
         .setName(text(row, "display_name"))
-        .setRoomInstanceId(number(row, "room_instance_id"))
+        // World has a newer place than this one. Hear and see nothing here until it is confirmed.
+        .setRoomInstanceId(
+            row.get("place_stale", Boolean.class) ? 0 : number(row, "room_instance_id"))
         .setAway(row.get("away", Boolean.class))
         .build();
   }
@@ -96,6 +98,7 @@ final class RegionAudience {
                 + CONNECTED
                 + """
                   and a.region_id=?::uuid and a.region_epoch=? and a.room_instance_id=k.room::bigint
+                  and not a.place_stale
                   order by a.actor_id limit (101 + k.departures::int)
                 ) found
                 union all
@@ -159,7 +162,7 @@ final class RegionAudience {
         members,
         tx.fetch(
             """
-            select a.display_name,a.room_instance_id,a.region_id,s.*
+            select a.display_name,a.room_instance_id,a.place_stale,a.region_id,s.*
             from jsonb_to_recordset(?::jsonb) k(id uuid,session uuid)
             cross join lateral (
               select * from gs_command_session
