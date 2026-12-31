@@ -114,6 +114,7 @@ final class CommandAdmission {
       with keys as (select distinct * from jsonb_to_recordset(?::jsonb)
         as k(tenant_id uuid,game_instance_id uuid,region_id uuid,namespace_id uuid,actor_id uuid,command_id uuid))
       """;
+
   /** In the lock order. Look each actor up by key, as {@link CommandSql#lockActors} does. */
   private static final String ACTORS =
       """
@@ -371,16 +372,10 @@ final class CommandAdmission {
                   where (t.tenant_id,t.game_instance_id,t.namespace_id,t.actor_id)
                     =(k.tenant_id,k.game_instance_id,k.namespace_id,k.actor_id) offset 0) a
                 cross join lateral (
-                  select * from gs_region_command w
-                  where (w.tenant_id,w.game_instance_id,w.region_id,w.region_epoch,w.namespace_id,w.actor_id)
-                      =(a.tenant_id,a.game_instance_id,a.region_id,a.region_epoch,a.namespace_id,a.actor_id)
-                    and w.state='WAITING' and w.depends_on_place
-                  union all
-                  select * from gs_region_command w
-                  where (w.tenant_id,w.game_instance_id,w.region_id,w.region_epoch,w.namespace_id,w.actor_id)
-                      =(a.tenant_id,a.game_instance_id,a.region_id,a.region_epoch,a.namespace_id,a.actor_id)
-                    and w.state='WAITING' and not w.depends_on_place
-                  offset 0) c
+                """
+                + CommandSql.waitingWork("a")
+                + """
+                ) c
                 where c.session_id is not null
                 """,
             keys)) {
@@ -517,11 +512,14 @@ final class CommandAdmission {
                 + """
                 , ids as (select distinct tenant_id,game_instance_id,command_id from keys)
                 select c.tenant_id,c.game_instance_id,c.command_id,c.subject_id,c.actor_id,c.content_fingerprint,c.state,
-                  null::text as reason,null::bigint as result_version,c.first_tick from gs_region_command c join ids
-                  using(tenant_id,game_instance_id,command_id)
+                  null::text as reason,null::bigint as result_version,c.first_tick from ids cross join lateral (
+                    select * from gs_region_command w where (w.tenant_id,w.game_instance_id,w.command_id)
+                      =(ids.tenant_id,ids.game_instance_id,ids.command_id) offset 0) c
                 union all
                 select h.tenant_id,h.game_instance_id,h.command_id,h.subject_id,h.actor_id,h.content_fingerprint,h.state,
-                  h.reason,h.result_version,-1 from gs_command_history h join ids using(tenant_id,game_instance_id,command_id)
+                  h.reason,h.result_version,-1 from ids cross join lateral (
+                    select * from gs_command_history w where (w.tenant_id,w.game_instance_id,w.command_id)
+                      =(ids.tenant_id,ids.game_instance_id,ids.command_id) offset 0) h
                 """,
             keys)) {
       var binding =

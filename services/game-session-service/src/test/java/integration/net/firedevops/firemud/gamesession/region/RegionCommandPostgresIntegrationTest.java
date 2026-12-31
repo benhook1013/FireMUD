@@ -2896,7 +2896,7 @@ class RegionCommandPostgresIntegrationTest {
               + (enabled ? " reset (autovacuum_enabled)" : " set (autovacuum_enabled=false)"));
   }
 
-  /** In a world this small, PostgreSQL would rather read everybody than look up a few players. */
+  /** In a world this small, PostgreSQL would rather read everybody, and all their history. */
   @Test
   void savingOneStepInASmallWorldReadsOnlyThatPlayersRows() throws Exception {
     try (var one = new HikariDataSource()) {
@@ -2912,6 +2912,13 @@ class RegionCommandPostgresIntegrationTest {
       player(OWNER, 1);
       crowd(single, 500, 0);
       db.execute("analyze " + CROWDED);
+      single.execute(
+          """
+          insert into gs_command_history(tenant_id,game_instance_id,command_id,actor_id,region_id,region_epoch,
+            finished_at,content_fingerprint,state,reason)
+          select tenant_id,game_instance_id,uuidv7(),actor_id,region_id,region_epoch,now(),sha256('old'),
+            'LOST_BEFORE_STAGING','OLD' from gs_command_actor
+          """);
       for (int i = 0; i < 12; i++) {
         var input = step(player(OWNER, 4));
         rowsRead(single);
@@ -2957,7 +2964,8 @@ class RegionCommandPostgresIntegrationTest {
     long now =
         db.fetchSingle(
                 "select sum(seq_tup_read+idx_tup_fetch) from pg_stat_user_tables"
-                    + " where schemaname=current_schema() and relname=any(string_to_array(?,','))",
+                    + " where schemaname=current_schema()"
+                    + " and (relname=any(string_to_array(?,',')) or relname like 'gs_history_%')",
                 CROWDED)
             .get(0, Long.class);
     long read = now - lastRowsRead;

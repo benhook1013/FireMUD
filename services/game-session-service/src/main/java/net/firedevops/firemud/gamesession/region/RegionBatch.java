@@ -86,7 +86,9 @@ final class RegionBatch {
               and not exists (select from gs_command_session s
                 where (s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id)
                      =(c.tenant_id,c.game_instance_id,c.namespace_id,c.actor_id)
-                  and s.end_reason is not null and s.end_reason <> 'DISCONNECTED')
+                  and s.end_reason is not null and s.end_reason <> 'DISCONNECTED'
+                -- Keep this a lookup too, instead of a join to everybody in the world.
+                offset 0)
             """,
             json(ids),
             scope.getTenantId(),
@@ -452,17 +454,20 @@ final class RegionBatch {
                     where s.room is null or (s.epoch,s.version)<=(a.lifecycle_epoch,a.location_version))
               from steps s where (a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id)
                  =(s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id)
-              returning a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id,s.broken,a.next_step_tick
+              returning a.tenant_id,a.game_instance_id,a.region_id,a.region_epoch,a.namespace_id,a.actor_id,
+                s.broken,a.next_step_tick
             ), paced as (
               update gs_region_command c set first_tick=greatest(c.due_tick_id,a.next_step_tick),
                 command_revision=c.command_revision+1
-              from changed a where c.state='WAITING' and c.is_step and a.broken=0
-                and (c.tenant_id,c.game_instance_id,c.namespace_id,c.actor_id)
-                   =(a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id)
+              from changed a cross join lateral %s found
+              where c.ctid=found.place and found.is_step and a.broken=0
             )
-            select c.*,a.broken from gs_region_command c join changed a using(tenant_id,game_instance_id,namespace_id,actor_id)
-              where c.state='WAITING' and c.depends_on_place and c.path_number<=a.broken
-            """,
+            select c.*,a.broken from changed a cross join lateral %s c
+              where a.broken>0 and c.path_number<=a.broken
+            """
+                .formatted(
+                    CommandSql.waitingPlaceWork("w.ctid as place,w.is_step", "a"),
+                    CommandSql.waitingPlaceWork("*", "a")),
             scope.getTenantId(),
             scope.getGameInstanceId(),
             json(steps),

@@ -203,16 +203,7 @@ public final class RegionPlayerLook {
                              AND c.front_end_generation = s.front_end_generation) AS first_waiting,
                          min(c.first_tick) FILTER (WHERE c.state = 'WAITING') AS first_step
                   FROM (
-                    -- One branch for each partial index. Together with OR, none of them can be used.
-                    SELECT * FROM gs_region_command w WHERE w.tenant_id = a.tenant_id AND w.game_instance_id = a.game_instance_id
-                      AND w.region_id = a.region_id AND w.region_epoch = a.region_epoch
-                      AND w.namespace_id = a.namespace_id AND w.actor_id = a.actor_id
-                      AND w.state = 'WAITING' AND w.depends_on_place
-                    UNION ALL
-                    SELECT * FROM gs_region_command w WHERE w.tenant_id = a.tenant_id AND w.game_instance_id = a.game_instance_id
-                      AND w.region_id = a.region_id AND w.region_epoch = a.region_epoch
-                      AND w.namespace_id = a.namespace_id AND w.actor_id = a.actor_id
-                      AND w.state = 'WAITING' AND NOT w.depends_on_place
+                    %s
                     UNION ALL
                     SELECT * FROM gs_region_command w WHERE w.tenant_id = a.tenant_id AND w.game_instance_id = a.game_instance_id
                       AND w.region_id = a.region_id AND w.region_epoch = a.region_epoch
@@ -243,7 +234,8 @@ public final class RegionPlayerLook {
                   AND a.namespace_id = ? AND a.actor_id = ?
                   AND s.subject_id = ? AND s.session_id = ? AND s.binding_generation = ?
                   AND s.connection_server = ? AND s.front_end_generation = ? AND s.end_reason IS NULL
-                """,
+                """
+                    .formatted(CommandSql.waitingWork("a")),
                 target.lastStepSequence(),
                 corrected,
                 room,

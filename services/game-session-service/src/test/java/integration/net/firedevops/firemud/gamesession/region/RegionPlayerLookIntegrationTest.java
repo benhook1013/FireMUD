@@ -595,7 +595,9 @@ class RegionPlayerLookIntegrationTest {
     assertThat(cost[2][1]).isLessThan(cost[0][1] + 100);
   }
 
-  /** Other players' waiting and sealed steps are found by actor or batch, never by reading them all. */
+  /**
+   * Other players' waiting and sealed steps are found by actor or batch, never by reading them all.
+   */
   @Test
   void otherPlayersWaitingStepsDoNotSlowLook() throws Exception {
     db.execute("ALTER TABLE gs_region_command SET (autovacuum_enabled=false)");
