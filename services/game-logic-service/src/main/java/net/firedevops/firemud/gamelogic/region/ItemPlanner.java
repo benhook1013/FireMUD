@@ -10,6 +10,7 @@ import io.grpc.Status;
 import java.util.HashSet;
 import java.util.List;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
 import net.firedevops.firemud.common.command.RegionalWords.ItemNames;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
@@ -19,6 +20,9 @@ import net.firedevops.firemud.gamesession.v1.PlayerAction.Kind;
 
 /** Select concrete instances before sealing. Entity rechecks the versions and capacity in order. */
 final class ItemPlanner {
+  // A whole room can match one word. Bound the question, for the player and for the region's reply.
+  private static final int MAX_CHOICES = 10;
+
   private final ItemNames names = new ItemNames();
 
   static void checkFacts(List<ItemFact> facts) {
@@ -156,9 +160,12 @@ final class ItemPlanner {
       plan.setRefusalReason("AMBIGUOUS");
       plan.getPresentationBuilder()
           .addAllChoices(
-              matches.values().stream()
-                  .map(item -> singleLine(item.getKind().getName()))
-                  .sorted()
+              Stream.concat(
+                      matches.values().stream()
+                          .map(item -> singleLine(item.getKind().getName()))
+                          .sorted()
+                          .limit(MAX_CHOICES),
+                      matches.size() > MAX_CHOICES ? Stream.of("something else") : Stream.empty())
                   .toList());
       return null;
     }

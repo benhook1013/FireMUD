@@ -1818,6 +1818,39 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
+  void anItemCommandStillTimesOutWhenEntitySettlesButItsReadsKeepFailing() {
+    var ash = player(OWNER, 4);
+    place(ash, "Ash", 101, 5);
+    store.save(List.of(action(ash, GET_LAMP.getAction()), step(next(ash, 2))));
+    for (int attempt = 0; attempt < 3; attempt++) {
+      // Entity answers its settlement again, so items look ready, and then the read fails.
+      store.entityReady(OWNER);
+      if (attempt == 2)
+        db.execute(
+            "update gs_region_command set accepted_at=now()-interval '6 seconds' where is_item");
+      var pick = pick(OWNER, 0);
+      assertThat(pick.getMovesList()).singleElement().matches(PickedMove::hasAction);
+      var unread =
+          PlanMovesResponse.newBuilder()
+              .setTurn(pick.getTurn())
+              .addPlans(
+                  MovePlan.newBuilder()
+                      .setMove(pick.getMoves(0))
+                      .setCost(1)
+                      .setPresentation(RegionalLine.newBuilder().setKind("GET"))
+                      .setRefusalReason("ITEM_UNAVAILABLE"))
+              .build();
+      assertThat(store.seal(pick, unread)).isEmpty();
+      assertThat(scalar("select count(*) from gs_command_history")).isZero();
+    }
+    // The region picks again at once, before Entity is asked again.
+    assertThat(pick(OWNER, 0).getMovesList()).isEmpty();
+    assertThat(scalar("select count(*) from gs_command_history where reason='ITEM_UNAVAILABLE'"))
+        .isOne();
+    assertThat(pick(OWNER, 1).getMovesList()).singleElement().matches(move -> !move.hasAction());
+  }
+
+  @Test
   void anItemTimeoutWaitsForBusyIntakeWithoutLosingTheNextStep() throws Exception {
     var ash = player(OWNER, 4);
     place(ash, "Ash", 101, 5);
