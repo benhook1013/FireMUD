@@ -1715,6 +1715,28 @@ class RegionCommandPostgresIntegrationTest {
     assertThat(pick(OWNER, 6).getMovesCount()).isOne();
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aLateRouteRefusalLeavesANewerConfirmedPlaceAlone(boolean confirmed) {
+    var c = player(OWNER, 4);
+    place(c, "Ash", 101, 5);
+    save(c);
+    var batch = seal(pick(OWNER, 0), false);
+    if (confirmed) place(c, "Ash", 103, 7);
+    var refused = answers(batch).orElseThrow();
+    store.finish(
+        OWNER,
+        batch,
+        Optional.of(
+            refused.toBuilder()
+                .setAnswers(0, refused.getAnswers(0).toBuilder().setRefusedReason("STALE_ROUTE"))
+                .build()));
+    assertThat(scalar("select count(*) from gs_command_actor where place_stale"))
+        .isEqualTo(confirmed ? 0 : 1);
+    assertThat(scalar("select room_instance_id from gs_command_actor"))
+        .isEqualTo(confirmed ? 103 : 101);
+  }
+
   @Test
   void anActorWithoutAPlaceIsRefusedWithoutStoppingTheRegion() {
     var ash = player(OWNER, 4);
