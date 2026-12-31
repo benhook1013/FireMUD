@@ -49,7 +49,7 @@ def backup(tool, target, *, before_restore=False):
     _save_installation(tool, target / _INSTALLATION)
     tool.cluster.save_identity(target / _IDENTITY)
     updates.write_before(tool)
-    tool.journal.attempt(updates.STEP)  # If this is cut off, the next command puts the untouched copy back.
+    tool.journal.attempt_backup()  # If this is cut off, the next command puts the untouched copy back.
     tool.out("backup: stopping the game to copy its data")
     tool.stop_services()
     tool.cluster.stop(*layout.BACKING)
@@ -131,6 +131,7 @@ def finish_restore(tool):
         tool.start_services()
     tool.journal.finish("restore", {})
     try:
+        tool.cluster.forget_copy()  # A backup that this replaced may have left one.
         for previous in (0, 1):
             tool.cluster.forget_restore(previous)
     except (RuntimeError, OSError, subprocess.SubprocessError):

@@ -540,6 +540,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     // Pinned before dispatch. An open can commit without ever returning a player.
     private volatile Address opening;
     private volatile EndReason endReason = EndReason.DISCONNECTED;
+    // Output has stopped, but the end is not confirmed. Changed only while a command is held.
+    private volatile boolean logoutUnfinished;
     String ordinaryPlaySelector;
 
     private Connection(
@@ -627,6 +629,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         admittedOrdinary = null;
         ordinaryAttempt = null;
         ordinaryPlaySelector = null;
+        logoutUnfinished = false;
         fixtureAttempt.set(null);
         fixtureAttemptMayHaveEffects = false;
         credentials = presentation.get();
@@ -894,6 +897,19 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
      */
     AdmittedGameplayTeardown.Outcome endOrdinaryAdmission() {
       if (!command.isHeldByCurrentThread()) throw unavailable();
+      // A throw below leaves this set. Only a LOGOUT that finishes clears it.
+      logoutUnfinished = true;
+      var result = endAdmission();
+      logoutUnfinished = false;
+      return result;
+    }
+
+    /** PLAY cannot resume an admission whose LOGOUT stopped partway. */
+    boolean isLogoutUnfinished() {
+      return logoutUnfinished;
+    }
+
+    private AdmittedGameplayTeardown.Outcome endAdmission() {
       AdmittedGameplayTeardown.Outcome result;
       if (player != null) {
         output.suspend();

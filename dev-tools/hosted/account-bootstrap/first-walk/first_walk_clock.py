@@ -22,6 +22,7 @@ _SECOND = 1_000_000_000
 _SKEW_US = 5_000_000
 _GUARD = 360 * _SECOND
 _MARGIN = (360 - 300 - 2 * 5) * _SECOND  # LOGIN lifetime and the profile's skew allowance at both ends.
+_RESERVE = 30 * _SECOND  # How far ahead of the last read the record on disk may be after an abrupt end.
 _HELD = "Public play is on clock hold. Stop the service and run clear-clock-hold with this folder"
 _UNKNOWN = "Public play stays closed: cannot establish the latest LOGIN issuance time"
 _LOST = "Public play stays closed. The latest LOGIN before restore could not be verified. This hold cannot be cleared"
@@ -177,7 +178,7 @@ FROM account_gameplay_delegation_issuance_operations;""", timeout=5)
         # Keep an upper bound on disk through an abrupt exit without syncing every half second.
         # A controlled stop, including a detected fault, replaces it with the actual high.
         if self.high > self.covered:
-            self.save(True, reserve=30 * _SECOND)
+            self.save(True, reserve=_RESERVE)
 
 
 def preserve_clock_hold(cluster, out):
@@ -230,7 +231,8 @@ def clear_clock_hold(cluster):
 
 def wait_for_clock(cluster, out, *, waiting=lambda: None, sleep=time.sleep):
     """Before a public start. A hold that only an abrupt end or a lost synchronization left ends by itself, on the
-    same proof and after the same time as the command's. Nothing is open meanwhile."""
+    same proof and after the same time as the command's. Nothing is open meanwhile. If the time is now further behind
+    than such an end explains, the clock moved back while nothing watched it."""
     clock = PublicClock(cluster)
     require(not (clock.held and clock.person), _HELD)
     said = set()
@@ -239,7 +241,11 @@ def wait_for_clock(cluster, out, *, waiting=lambda: None, sleep=time.sleep):
             if not clock.held:
                 _stable_time()
                 return
-            seconds, _ = _end_hold(clock)
+            seconds, wall = _end_hold(clock)
+            if wall + _MARGIN + _RESERVE < clock.high:
+                clock.person = True
+                clock.save(True)
+                raise RuntimeError(_HELD)
             if not seconds:
                 out("play: the clock is in order and every earlier LOGIN has expired")
                 return

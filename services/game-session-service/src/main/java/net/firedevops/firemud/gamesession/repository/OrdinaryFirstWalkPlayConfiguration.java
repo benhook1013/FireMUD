@@ -257,7 +257,7 @@ class OrdinaryFirstWalkPlayConfiguration {
                         .request()
                         .identity())
                 .readFreshCurrentState(budget);
-    var cleanup = RegionalPlayConfiguration.RecoveryConnections.forTeardown(dsl);
+    var cleanup = RegionalPlayConfiguration.RecoveryConnections.bounded(dsl);
     return new AdmittedGameplayTeardownConfiguration.Sources(
         cleanup,
         firstWalkCoordinationRedis,
