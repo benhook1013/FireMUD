@@ -453,7 +453,18 @@ class RegionSchedulerTest {
     var asked = new CopyOnWriteArrayList<String>();
     var release = new Semaphore(0);
     var ready = new CountDownLatch(1);
+    var idle = ConcurrentHashMap.<CommandRegion>newKeySet();
     when(lease.renew()).thenReturn(true);
+    when(db.pickOrAdvance(any(), any()))
+        .thenAnswer(i -> {
+          List<CommandTurn> due = i.getArgument(0);
+          var result = new HashMap<CommandTurn, PlanMovesRequest>();
+          for (var turn : due) {
+            result.put(turn, PlanMovesRequest.newBuilder().setTurn(turn).build());
+            idle.add(turn.getOwner().getRegion());
+          }
+          return result;
+        });
     when(calls.settleItems(any(), any()))
         .thenAnswer(i -> {
           RegionItemsServiceSettleRegionRequest request = i.getArgument(0);
@@ -483,6 +494,8 @@ class RegionSchedulerTest {
       pulseUntil(scheduler, () -> ready.getCount() == 0);
       // Every other slow region is still waiting. This world has one worker of its own.
       assertThat(asked).hasSize(1);
+      // Until its next tick, every region now waits only for its items.
+      pulseUntil(scheduler, () -> idle.size() == all.size() && !scheduler.selecting());
       // Each failure is due again at once, yet every region gets a turn before any second try.
       for (int turn = 1; turn < slow.size(); turn++) {
         int before = turn;
