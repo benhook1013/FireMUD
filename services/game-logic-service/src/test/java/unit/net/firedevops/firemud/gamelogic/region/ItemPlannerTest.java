@@ -98,6 +98,9 @@ class ItemPlannerTest {
     var tin = item(8, "a tin lamp", "tin lamps").build();
     assertThat(plan(action(Kind.KIND_GET, "the LAMP"), later, LAMP).getItem())
         .isEqualTo(PICKUP.getItem());
+    var changed = LAMP.toBuilder().setVersion(9).build();
+    assertThat(plan(action(Kind.KIND_GET, "lamp"), changed).getItem().getExpectedVersion())
+        .isEqualTo(9);
     assertThat(plan(action(Kind.KIND_GET, "LIGHT"), LAMP, tin).getItem())
         .isEqualTo(PICKUP.getItem());
     assertThat(plan(action(Kind.KIND_GET, "lamp1"), LAMP).getRefusalReason())

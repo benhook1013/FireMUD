@@ -12,6 +12,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Empty;
+import io.grpc.Context;
 import io.grpc.StatusRuntimeException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -319,6 +320,13 @@ class RegionItemsPostgresIntegrationTest {
             .addMoves(get.getMove())
             .build();
     var facts = items.facts(query);
+    try (var clock = Executors.newSingleThreadScheduledExecutor()) {
+      var late = Context.current().withDeadlineAfter(-1, TimeUnit.SECONDS, clock);
+      assertThatThrownBy(() -> late.call(() -> items.facts(query)))
+          .isInstanceOf(StatusRuntimeException.class)
+          .hasMessageContaining("DEADLINE_EXCEEDED");
+      late.cancel(null);
+    }
     assertThat(facts.getFacts(0).getCommandId()).isEqualTo(get.getMove().getCommandId());
     assertThat(facts.getFacts(0).getItemsList()).contains(first);
     assertThatThrownBy(() -> items.facts(query.toBuilder().addMoves(get.getMove()).build()))
@@ -1016,9 +1024,16 @@ class RegionItemsPostgresIntegrationTest {
     for (var bad : List.of(wrong, early)) {
       var good = create(ash, coins, 1);
       var other = create(bad, coins, 1);
-      assertThat(apply(good, other).getFirst().hasApplied()).isTrue();
-      assertThat(apply(create(bad, coins, 1), create(ash, coins, 1)).getLast().hasApplied())
-          .isTrue();
+      var first = apply(good, other);
+      var last = apply(create(bad, coins, 1), create(ash, coins, 1));
+      assertThat(List.of(first.getFirst(), last.getLast())).allMatch(ItemAnswer::hasApplied);
+      assertThat(List.of(first.getLast(), last.getFirst()))
+          .allMatch(answer -> answer.getRefusedReason().equals("ITEMS_UNREADABLE"));
+      assertThat(
+              dsl.fetchCount(
+                  DSL.table("entity_item"),
+                  DSL.field("character_id", UUID.class).eq(UUID.fromString(bad.getCharacterId()))))
+          .isZero();
       var facts =
           items.facts(
               ReadItemFactsRequest.newBuilder()
