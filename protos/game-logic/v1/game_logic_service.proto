@@ -103,6 +103,10 @@ message LookResult {
   string look_snapshot_id = 10;
   RoomAmbientState ambient_state = 11;
   shared.v1.ErrorDetail error = 12;
+  // One finished line, shown in the full and the brief view. Empty when nobody else is there.
+  string players = 13;
+  // One finished line of the things lying here, shown in both views. Empty when there are none.
+  string ground = 14;
 }
 
 message SendCommunicationRequest {
