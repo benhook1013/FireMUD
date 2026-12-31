@@ -199,7 +199,15 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
       if (slot.handedOff == serving.grant) return;
       if (slot.lostGrant != serving.grant) {
         try {
-          if (!scheduler.isActive(serving.grant)) serving.grant.handoffTo(scheduler);
+          // The grant pins its recipient before the read, so a handoff that finishes late is
+          // still this exact handoff, and the next PLAY finds it.
+          CanonicalGameplayRegionLeaseOwner.schedulerRead(
+              clock,
+              limit,
+              () -> {
+                if (!scheduler.isActive(serving.grant)) serving.grant.handoffTo(scheduler);
+                return true;
+              });
           slot.handedOff = serving.grant;
           return;
         } catch (RuntimeException refused) {

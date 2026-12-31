@@ -5,6 +5,7 @@ import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.redis.CoordinationRedis;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.repository.RegionalLeaseOwner;
 import net.firedevops.firemud.gamesession.service.impl.TickScheduler;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -16,6 +17,17 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 /** Import only from the first-walk cutover, after removing the numeric scheduler. */
 @EnableConfigurationProperties(RegionSettings.class)
 public class RegionalSchedulingConfiguration {
+  // The scheduler renews every third of the lease, and a later PLAY only reads what is left. Even
+  // after one missed renewal, that must cover PLAY's longest step.
+  static final long MIN_LEASE_MILLIS = 3 * OperationDeadline.FINAL_ADMISSION_MAX_MILLIS;
+
+  static void requireLeaseCoversPlay(RegionSettings settings) {
+    if (settings.leaseMs() < MIN_LEASE_MILLIS) {
+      throw new IllegalArgumentException(
+          "firemud.regions.lease-ms must be at least " + MIN_LEASE_MILLIS + " ms");
+    }
+  }
+
   @Bean
   static BeanFactoryPostProcessor rejectConcurrentEngines() {
     return factory -> {
@@ -55,6 +67,7 @@ public class RegionalSchedulingConfiguration {
       RegionSessions sessions,
       RegionCalls calls,
       RegionSettings settings) {
+    requireLeaseCoversPlay(settings);
     var scheduler = new RegionScheduler(commands, recovery, leases, sessions, calls, settings);
     leases.onTransferRequest((region, epoch) -> {
       // A prior process may have stopped between PLAY admission and the first command row.
