@@ -183,7 +183,7 @@ final class RegionRun {
    * stays with its single worker.
    */
   private static final class EntityReadiness {
-    private boolean installed;
+    private RegionItemsServiceSettleRegionRequest settlement;
     private boolean published;
     private long nextAttempt;
     private int failures;
@@ -200,12 +200,22 @@ final class RegionRun {
       return nextAttempt;
     }
 
-    synchronized boolean installed() {
-      return installed;
+    /**
+     * The one request this owner may repeat. Entity refuses a different one from the same owner.
+     */
+    synchronized RegionItemsServiceSettleRegionRequest settlement(RegionOwner owner) {
+      if (settlement == null) {
+        settlement =
+            RegionItemsServiceSettleRegionRequest.newBuilder()
+                .setInstalling(owner)
+                .setNothingForEntity(Empty.getDefaultInstance())
+                .build();
+      }
+      return settlement;
     }
 
-    synchronized void settled() {
-      installed = true;
+    synchronized void settled(RegionItemsServiceSettleRegionRequest request) {
+      settlement = request;
     }
 
     synchronized void ready() {
@@ -450,19 +460,19 @@ final class RegionRun {
   void installEntity() {
     try {
       if (!current()) return;
-      if (!entity.installed()) {
-        var request =
-            RegionItemsServiceSettleRegionRequest.newBuilder()
-                .setInstalling(owner)
-                .setNothingForEntity(Empty.getDefaultInstance())
-                .build();
-        var reply = services.calls.settleItems(request, callLimit());
-        if (reply.hasStaleOwner()) retire();
-        if (!reply.hasInstalledWithoutItems()) {
-          if (!reply.hasStaleOwner()) itemsFailed("answer " + reply.getOutcomeCase());
-          return;
-        }
-        entity.settled();
+      // Ask every time. After an outage only an answer shows that Entity is back, and repeating
+      // the same settlement changes nothing.
+      var request = entity.settlement(owner);
+      var reply = services.calls.settleItems(request, callLimit());
+      if (reply.hasStaleOwner()) retire();
+      boolean settled =
+          request.hasOpenBatch()
+              ? reply.hasSettled()
+                  && ItemBatchContract.answersMatch(request.getOpenBatch(), reply.getSettled())
+              : reply.hasInstalledWithoutItems();
+      if (!settled) {
+        if (!reply.hasStaleOwner()) itemsFailed("answer " + reply.getOutcomeCase());
+        return;
       }
       if (!permitted()) return;
       // Mark it first: a tick can use the stored readiness, and withdraw it, before we return.
@@ -554,8 +564,10 @@ final class RegionRun {
           != BatchTransitions.Settle.CONFLICT) {
         var reply = services.calls.settleItems(request, limit);
         if (reply.hasStaleOwner()) retire();
-        if (reply.hasSettled() && ItemBatchContract.answersMatch(subset, reply.getSettled()))
+        if (reply.hasSettled() && ItemBatchContract.answersMatch(subset, reply.getSettled())) {
+          entity.settled(request);
           return reply.getSettled();
+        }
       }
     } else {
       var request = ApplyItemBatchRequest.newBuilder().setBatch(subset).build();
@@ -586,7 +598,6 @@ final class RegionRun {
     }
     try {
       items = Optional.of(pending.get());
-      if (settling) entity.settled();
     } catch (InterruptedException interrupted) {
       pending.cancel(true);
       Thread.currentThread().interrupt();
