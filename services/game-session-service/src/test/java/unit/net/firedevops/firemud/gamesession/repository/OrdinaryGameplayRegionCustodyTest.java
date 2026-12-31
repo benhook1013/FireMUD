@@ -236,7 +236,7 @@ class OrdinaryGameplayRegionCustodyTest {
     var release = new CountDownLatch(1);
     when(scheduler.isActive(installed.grant))
         .thenAnswer(call -> {
-          release.await(10, TimeUnit.SECONDS);
+          assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
           return false;
         })
         .thenReturn(false);
