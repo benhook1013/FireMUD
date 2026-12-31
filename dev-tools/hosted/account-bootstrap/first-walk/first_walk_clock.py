@@ -26,7 +26,16 @@ _HELD = "Public play is on clock hold. Stop the service and run clear-clock-hold
 _UNKNOWN = "Public play stays closed: cannot establish the latest LOGIN issuance time"
 _LOST = "Public play stays closed. The latest LOGIN before restore could not be verified. This hold cannot be cleared"
 _HOST = "Public play needs every service and store on this machine's one Kind node"
+_SLOW = "Cannot confirm a stable clock. Public play stays closed"
 _FAULT = "Public play stopped because this machine's clock is no longer qualified"
+
+
+class ClockNotReady(RuntimeError):
+    """The clock can't be used now. It may well be usable later, without anybody's help."""
+
+
+class ClockMovedBack(RuntimeError):
+    """The time was wrong before or is wrong now, and this tool can't know which."""
 
 
 def single_host(cluster):
@@ -75,9 +84,9 @@ def linux_clock():
         def check():
             now = _NtpTime()
             # TIME_OK and the four leap-second states are synchronized. TIME_ERROR is 5.
-            require(0 <= libc.ntp_gettimex(ctypes.byref(now)) < 5 and now.seconds > 0
-                    and 0 <= now.maxerror <= _SKEW_US and 0 <= now.esterror <= _SKEW_US,
-                    "Linux clock is unsynchronized or outside the LOGIN skew allowance")
+            if not (0 <= libc.ntp_gettimex(ctypes.byref(now)) < 5 and now.seconds > 0
+                    and 0 <= now.maxerror <= _SKEW_US and 0 <= now.esterror <= _SKEW_US):
+                raise ClockNotReady("Linux clock is unsynchronized or outside the LOGIN skew allowance")
             if not select.select([fd], [], [], 0)[0]:
                 return False
             # Reading ECANCELED acknowledges the step. It says nothing about its size.
@@ -94,11 +103,11 @@ def linux_clock():
         os.close(fd)
 
 
-def _save(folder, held, high):
+def _save(folder, held, high, person=False):
     path = folder / "public-clock.json"
     pending = path.with_suffix(".pending")
     pending.unlink(missing_ok=True)
-    write_private(pending, json.dumps({"held": held, "highestNs": high}))
+    write_private(pending, json.dumps({"held": held, "highestNs": high, "person": person}))
     pending.replace(path)
     directory = os.open(folder, os.O_RDONLY)
     try:
@@ -117,16 +126,17 @@ class PublicClock:
         try:
             data = json.loads((cluster.folder / "public-clock.json").read_bytes())
         except FileNotFoundError:
-            data = {"held": False, "highestNs": 0}
-        require(data != {"held": True, "highestNs": None}, _LOST)
-        require(isinstance(data, dict) and type(data.get("held")) is bool
+            data = {"held": False, "highestNs": 0, "person": False}
+        require(data != {"held": True, "highestNs": None, "person": False}, _LOST)
+        require(isinstance(data, dict) and type(data.get("held")) is bool and type(data.get("person")) is bool
                 and type(data.get("highestNs")) is int and data["highestNs"] >= 0,
                 "Public clock record is damaged. Access stays closed")
-        self.held, self.high = data["held"], data["highestNs"]
+        # ``person``: somebody must look at this machine's time before the hold may end.
+        self.held, self.high, self.person = data["held"], data["highestNs"], data["person"]
 
     def save(self, held, *, reserve=0):
         self.covered = self.high + reserve
-        _save(self.cluster.folder, held, self.covered)
+        _save(self.cluster.folder, held, self.covered, self.person)
 
     def include_issuance(self):
         # A jump ahead and back can happen entirely between reads. V147 retains each original
@@ -153,14 +163,16 @@ FROM account_gameplay_delegation_issuance_operations;""", timeout=5)
             self.offsets.popleft()
         self.offsets.append((after, wall - after))
         expected = before + max(offset for _, offset in self.offsets)
-        require(wall + _MARGIN >= max(self.high, expected), "Linux clock moved back too far")
+        if wall + _MARGIN < max(self.high, expected):
+            raise ClockMovedBack("Linux clock moved back too far")
         return wall
 
     def sample(self, check):
         wall = self._observe()
         if check():
             self.include_issuance()
-            require(wall + _MARGIN >= self.high, "Linux clock moved back behind a recorded LOGIN")
+            if wall + _MARGIN < self.high:
+                raise ClockMovedBack("Linux clock moved back behind a recorded LOGIN")
             self._observe()  # A correction might have happened after the first read.
         # Keep an upper bound on disk through an abrupt exit without syncing every half second.
         # A controlled stop, including a detected fault, replaces it with the actual high.
@@ -183,24 +195,62 @@ def preserve_clock_hold(cluster, out):
         clock.save(True)
 
 
+def _stable_time():
+    with linux_clock() as (check, _):
+        if not check():
+            wall = time.time_ns()
+            if wall > 0 and not check():
+                return wall
+    raise ClockNotReady(_SLOW)
+
+
+def _end_hold(clock):
+    """End the hold if every earlier LOGIN has expired. Returns the seconds still needed and the time it read."""
+    single_host(clock.cluster)
+    clock.include_issuance()
+    clock.save(True)  # Even a failed clear must retain a later issuer reading.
+    wall = _stable_time()
+    remaining = clock.high + _GUARD - wall
+    if remaining > 0:
+        return (remaining + _SECOND - 1) // _SECOND, wall
+    clock.high, clock.person = wall, False
+    clock.save(False)
+    return 0, wall
+
+
 def clear_clock_hold(cluster):
     clock = PublicClock(cluster)
     require(clock.held, "There is no public clock hold to clear")
-    single_host(cluster)
-    clock.include_issuance()
-    clock.save(True)  # Even a failed clear must retain a later issuer reading.
-    with linux_clock() as (check, _):
-        require(not check(), "Cannot confirm a stable clock. Public play stays closed")
-        wall = time.time_ns()
-        require(wall > 0 and not check(), "Cannot confirm a stable clock. Public play stays closed")
-    remaining = clock.high + _GUARD - wall
-    if remaining > 0:
-        seconds = (remaining + _SECOND - 1) // _SECOND
+    seconds, wall = _end_hold(clock)
+    if seconds:
         reason = "The clock was ahead. " if wall < clock.high else ""
         raise RuntimeError(f"{reason}Public play stays closed. At least {seconds} more seconds are needed "
                            "to cover the last possible LOGIN. There is no override")
-    clock.high = wall
-    clock.save(False)
+
+
+def wait_for_clock(cluster, out, *, waiting=lambda: None, sleep=time.sleep):
+    """Before a public start. A hold that only an abrupt end or a lost synchronization left ends by itself, on the
+    same proof and after the same time as the command's. Nothing is open meanwhile."""
+    clock = PublicClock(cluster)
+    require(not (clock.held and clock.person), _HELD)
+    said = set()
+    while True:
+        try:
+            if not clock.held:
+                _stable_time()
+                return
+            seconds, _ = _end_hold(clock)
+            if not seconds:
+                out("play: the clock is in order and every earlier LOGIN has expired")
+                return
+            reason, line = "time", f"play: closed for at least {seconds} more seconds, until every earlier LOGIN has expired"
+        except ClockNotReady as failure:
+            seconds, reason, line = 10, "clock", f"play: closed until the clock is in order. {failure}"
+        if reason not in said:
+            said.add(reason)
+            out(line)
+        waiting()
+        sleep(min(seconds, 30))
 
 
 class ClockWatch:
@@ -212,8 +262,9 @@ class ClockWatch:
         self._children = []
         self._failed = False
 
-    def _fail(self):
+    def _fail(self, failure=None):
         self._failed = True
+        self.clock.person = self.clock.person or isinstance(failure, ClockMovedBack)
         for child in self._children:
             # Try every port. LocalPort.stop also reaps each child on the way out.
             with suppress(OSError):
@@ -224,8 +275,8 @@ class ClockWatch:
         require(not self._failed, _FAULT)
         try:
             self.clock.sample(self._read)
-        except Exception:
-            self._fail()
+        except Exception as failure:
+            self._fail(failure)
             raise
 
     def check(self):
@@ -261,7 +312,7 @@ def watch_clock(cluster):
     require(not clock.held, _HELD)
     single_host(cluster)
     # Arm the hold before any forward. Even an interrupted write or a killed watcher
-    # must leave the next service start closed until the operator can qualify it.
+    # must leave the next service start closed until ``wait_for_clock`` or the operator ends it.
     clock.save(True)
     with linux_clock() as (check, fd):
         watch, done = ClockWatch(clock, check), Event()
