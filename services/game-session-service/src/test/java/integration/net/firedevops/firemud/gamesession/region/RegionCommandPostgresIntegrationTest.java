@@ -2068,6 +2068,31 @@ class RegionCommandPostgresIntegrationTest {
         });
   }
 
+  @Test
+  void savedSpeechKeepsItsSpeakersNameAfterTheyDisconnect() {
+    var speaker = player(OWNER, 4);
+    var listener = player(OWNER, 4);
+    place(speaker, "Speaker", 101, 5);
+    place(listener, "Listener", 101, 5);
+    store.save(List.of(say(speaker)));
+    store.end(address(speaker), EndReason.DISCONNECTED);
+
+    var pick = pick(OWNER, 0);
+    assertThat(pick.getActorsList())
+        .singleElement()
+        .satisfies(actor -> assertThat(actor.getName()).isEqualTo("Listener"));
+    var sealed = store.seal(pick, mixed(pick)).orElseThrow();
+    store.finish(OWNER, sealed, Optional.empty());
+
+    assertThat(store.pending(10).stream().flatMap(n -> n.observers().stream()))
+        .singleElement()
+        .satisfies(line -> {
+          assertThat(line.line().getActor()).isEqualTo("Speaker");
+          assertThat(line.line().getText()).isEqualTo("hello");
+          assertThat(line.recipients()).containsExactly(address(listener));
+        });
+  }
+
   /** The lookup for a TELL and the planner must agree on which spellings are one name. */
   @ParameterizedTest
   @CsvSource({"Iris,iRIS", "Iris,ırıs", "Iris,İris", "Éowyn,éOWYN", "Straße,STRASSE", "Kai,Kai"})
