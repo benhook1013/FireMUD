@@ -70,21 +70,23 @@ class OrdinaryDevRegionIncarnationSourceTest {
   void anotherStoreOrSetupChangesTheIncarnation(String field) throws Exception {
     var scope = scope();
     var first = OrdinaryDevRegionIncarnationSource.evidence(scope, registered(1, root -> {}));
-    var changed =
-        OrdinaryDevRegionIncarnationSource.evidence(
-            scope,
-            registered(
-                2,
-                root ->
-                    root.withObject("/redis/redis-coord")
-                        .put(
-                            field,
-                            field.endsWith("Digest")
-                                ? "sha256:" + "9".repeat(64)
-                                : field.endsWith("Identity")
-                                    ? "9:999"
-                                    : UUID.randomUUID().toString())));
-    assertThat(changed.digest()).isNotEqualTo(first.digest());
+    for (String member : List.of("redis-coord", "redis-coord-replica")) {
+      var changed =
+          OrdinaryDevRegionIncarnationSource.evidence(
+              scope,
+              registered(
+                  2,
+                  root ->
+                      root.withObject("/redis/" + member)
+                          .put(
+                              field,
+                              field.endsWith("Digest")
+                                  ? "sha256:" + "9".repeat(64)
+                                  : field.endsWith("Identity")
+                                      ? "9:999"
+                                      : UUID.randomUUID().toString())));
+      assertThat(changed.digest()).as(member).isNotEqualTo(first.digest());
+    }
   }
 
   @Test

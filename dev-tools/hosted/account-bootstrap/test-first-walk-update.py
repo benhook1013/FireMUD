@@ -758,6 +758,23 @@ class UpdateTest(unittest.TestCase):
                 self.assertEqual((self.head(), self.tool.cluster.version, self.tool.cluster.data),
                                  (OLD, OLD, "old data"))
 
+    def test_a_cut_off_update_is_undone_without_the_new_versions_file(self):
+        for release_option in ([], ["--release", str(self.tool.folder / "gone.json")]):
+            with self.subTest(release_option):
+                self.tool = FakeTool(private_temporary(self))
+                self.tool.journal.finish("assignment", {})
+                with (patch.object(self.tool.cluster, "copy_data", side_effect=KeyboardInterrupt),
+                      self.assertRaises(KeyboardInterrupt)):
+                    updates.update(self.tool, release())
+                argv = ["update", "--folder", str(self.tool.folder), *release_option]
+                self.tool.options = installer.arguments(argv)
+                errors = io.StringIO()
+                with patch.object(installer, "FirstWalkInstall", return_value=self.tool), redirect_stderr(errors):
+                    self.assertEqual(installer.main(argv), installer.PUT_BACK, errors.getvalue())
+                self.assertEqual((self.head(), self.tool.cluster.data), (OLD, "old data"))
+                with patch.object(installer, "FirstWalkInstall", return_value=self.tool), redirect_stderr(errors):
+                    self.assertEqual(installer.main(argv), 1)  # Nothing to undo: now the file is needed.
+
     def test_an_interrupted_update_cannot_claim_rollback_without_the_published_copy(self):
         self.tool.journal.finish("assignment", {})
         self.probe = Mock(side_effect=KeyboardInterrupt)

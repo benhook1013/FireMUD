@@ -635,7 +635,9 @@ SELECT json_build_object(
                 "A restart was cut off. First run `reregister` from the checkout of the installed version")
         require(self.journal.state("restore") != "ATTEMPTED",
                 "Finish the restore first with `reregister` from the checkout of the installed version")
-        return updates.update(self, read_release(self.options.release))
+        # Undoing an update that was cut off needs only what it left behind, not the new version's file.
+        cut_off = self.journal.state(updates.STEP) == "ATTEMPTED"
+        return updates.update(self, None if cut_off else read_release(self.options.release))
 
     def _finish_update(self, *, discard=False):
         """Always undo an interrupted update. Only an explicit discard can replace a pending backup or data restore."""
@@ -804,7 +806,8 @@ def main(argv=None):
                 require(tool.journal.state("ingress") == "DONE", "Finish the installation first")
                 tool.restart_services()
             elif options.command == "update":
-                require(options.release, "Name the version with --release")
+                require(options.release or tool.journal.state(updates.STEP) == "ATTEMPTED",
+                        "Name the version with --release")
                 require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
                 tool.update()
             elif options.command == "public":
