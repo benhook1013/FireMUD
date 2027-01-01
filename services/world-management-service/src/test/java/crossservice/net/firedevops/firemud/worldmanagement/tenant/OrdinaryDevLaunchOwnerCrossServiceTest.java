@@ -1107,12 +1107,11 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     while (true) {
       var answer = player.type("PLAY " + world);
       if (answer.startsWith("OK")) break;
+      assertThat(System.nanoTime()).as("PLAY stayed refused: %s", answer).isLessThan(end);
       // The attempt may outlive its JOIN. This connection can then choose the world again.
       if (answer.contains("Run JOIN")) {
         assertThat(player.type("JOIN " + world)).startsWith("OK");
-        continue;
       }
-      assertThat(System.nanoTime()).as("PLAY stayed refused: %s", answer).isLessThan(end);
       TimeUnit.SECONDS.sleep(5);
     }
     assertThat(gameSession.fetch(starts).getValues(0, String.class))
