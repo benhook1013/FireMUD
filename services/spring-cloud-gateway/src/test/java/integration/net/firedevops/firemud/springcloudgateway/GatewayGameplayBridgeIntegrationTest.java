@@ -2,11 +2,22 @@ package integration.net.firedevops.firemud.springcloudgateway;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.BufferedOutputStream;
+import java.io.DataOutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -199,21 +210,7 @@ class GatewayGameplayBridgeIntegrationTest {
 
     // A plain socket keeps its TCP connection open but never answers a ping.
     try (var socket = new Socket(gateway.getHost(), gateway.getPort())) {
-      socket
-          .getOutputStream()
-          .write(
-              ("GET "
-                      + gateway.getPath()
-                      + " HTTP/1.1\r\nHost: "
-                      + gateway.getAuthority()
-                      + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                      + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                      + "Sec-WebSocket-Version: 13\r\n"
-                      + "X-Proxy-Client-IP: 203.0.113.10\r\n"
-                      + "X-Proxy-Game-Instance-Id: 42\r\n"
-                      + "X-Proxy-Tenant-Id: 22\r\n"
-                      + "X-Proxy-Connection-Id: bridge-test-conn\r\n\r\n")
-                  .getBytes(StandardCharsets.US_ASCII));
+      openGameplay(socket, gateway);
       TestAsyncAssertions.assertEventually(
           "upstream connection of the client that will vanish",
           Duration.ofSeconds(5),
@@ -232,6 +229,99 @@ class GatewayGameplayBridgeIntegrationTest {
           .isBetween(SILENCE_LIMIT.minusMillis(100), SILENCE_LIMIT.plusMillis(600));
       assertThat(state.connectionCount()).isEqualTo(1);
     }
+  }
+
+  @Test
+  void clientThatVanishesDuringAStalledUpstreamWriteStillLosesItsUpstream() throws Exception {
+    byte[] command = new byte[60_000];
+    Arrays.fill(command, (byte) 'A');
+    int commands = 200;
+    try (var upstream = new ServerSocket()) {
+      // Game Session's side accepts the connection and then reads nothing.
+      upstream.setReceiveBufferSize(4_096);
+      upstream.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+      GATEWAY = startGateway("ws://localhost:" + upstream.getLocalPort() + "/ws/game").app();
+      var gateway = URI.create(GATEWAY.websocketUrl());
+      try (var socket = new Socket(gateway.getHost(), gateway.getPort())) {
+        openGameplay(socket, gateway);
+        upstream.setSoTimeout(5_000);
+        try (var stalled = upstream.accept()) {
+          acceptUpgrade(stalled);
+          var frames = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+          for (int sent = 0; sent < commands; sent++) {
+            frames.writeShort(0x81FE);
+            frames.writeShort(command.length);
+            frames.writeInt(0);
+            frames.write(command);
+          }
+          frames.flush();
+
+          Thread.sleep(SILENCE_LIMIT.plusSeconds(8).toMillis());
+          // Only a socket that was closed already loses what was still waiting to be written.
+          stalled.setSoTimeout(5_000);
+          long received = 0;
+          byte[] chunk = new byte[65_536];
+          try {
+            for (int read; (read = stalled.getInputStream().read(chunk)) >= 0; ) {
+              received += read;
+            }
+          } catch (SocketTimeoutException stillOpen) {
+            throw new AssertionError("The upstream socket is still open", stillOpen);
+          } catch (SocketException reset) {
+            // A reset is a close too.
+          }
+          assertThat(received).isLessThan((long) commands * command.length);
+        }
+      }
+    }
+  }
+
+  private static void acceptUpgrade(Socket upstream) throws Exception {
+    var request = new StringBuilder();
+    while (request.indexOf("\r\n\r\n") < 0) {
+      int next = upstream.getInputStream().read();
+      assertThat(next).isNotNegative();
+      request.append((char) next);
+    }
+    String key =
+        request
+            .toString()
+            .lines()
+            .filter(line -> line.toLowerCase(Locale.ROOT).startsWith("sec-websocket-key:"))
+            .findFirst()
+            .orElseThrow()
+            .substring("sec-websocket-key:".length())
+            .strip();
+    byte[] accepted =
+        MessageDigest.getInstance("SHA-1")
+            .digest(
+                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(StandardCharsets.US_ASCII));
+    upstream
+        .getOutputStream()
+        .write(
+            ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    + "Sec-WebSocket-Accept: "
+                    + Base64.getEncoder().encodeToString(accepted)
+                    + "\r\n\r\n")
+                .getBytes(StandardCharsets.US_ASCII));
+  }
+
+  private static void openGameplay(Socket socket, URI gateway) throws Exception {
+    socket
+        .getOutputStream()
+        .write(
+            ("GET "
+                    + gateway.getPath()
+                    + " HTTP/1.1\r\nHost: "
+                    + gateway.getAuthority()
+                    + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    + "Sec-WebSocket-Version: 13\r\n"
+                    + "X-Proxy-Client-IP: 203.0.113.10\r\n"
+                    + "X-Proxy-Game-Instance-Id: 42\r\n"
+                    + "X-Proxy-Tenant-Id: 22\r\n"
+                    + "X-Proxy-Connection-Id: bridge-test-conn\r\n\r\n")
+                .getBytes(StandardCharsets.US_ASCII));
   }
 
   private static synchronized void ensureStarted() {

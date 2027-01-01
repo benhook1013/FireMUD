@@ -41,6 +41,7 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
   private static final Logger LOG = LoggerFactory.getLogger(GameplayWebSocketBridgeHandler.class);
   private static final Duration UPSTREAM_CONNECT_TIMEOUT = Duration.ofSeconds(1);
   private static final Duration DOWNSTREAM_CLOSE_TIMEOUT = UPSTREAM_CONNECT_TIMEOUT;
+  private static final Duration UPSTREAM_CLOSE_TIMEOUT = Duration.ofSeconds(5);
   private static final Duration SILENCE_LIMIT = Duration.ofSeconds(90);
   private static final int PINGS_PER_SILENCE_LIMIT = 3;
   private static final CloseStatus PLANNED_DRAIN =
@@ -248,10 +249,14 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
               state.downstreamClosed.set(true);
               state.inboundToUpstream.tryEmitComplete();
               state.outboundToClient.tryEmitComplete();
+              state.downstreamGone.tryEmitEmpty();
             });
 
+    // The last commands get a moment to be sent. A write that is stuck can't hold the upstream
+    // socket, and with it the character, any longer than that.
     Mono<Void> upstreamLoop =
-        connectWithRetry(downstream, upstreamConnector, state, 0, reconnectAttempts);
+        connectWithRetry(downstream, upstreamConnector, state, 0, reconnectAttempts)
+            .takeUntilOther(state.downstreamGone.asMono().then(Mono.delay(UPSTREAM_CLOSE_TIMEOUT)));
     return Mono.using(
             () -> watchForSilence(state),
             watch -> Mono.when(downstreamSend, downstreamReceive, upstreamLoop),
@@ -502,6 +507,7 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
                   state.armCloseDeadline.run();
                   state.inboundToUpstream.tryEmitComplete();
                   state.outboundToClient.tryEmitComplete();
+                  state.downstreamGone.tryEmitEmpty();
                   return Mono.defer(() -> state.downstream.close(closeClassification.status()))
                       .timeout(DOWNSTREAM_CLOSE_TIMEOUT)
                       .doOnSuccess(unused -> {
@@ -627,6 +633,7 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
     private final AtomicReference<Mono<Void>> closeOperation = new AtomicReference<>();
     private final AtomicBoolean upstreamConnected = new AtomicBoolean(false);
     private final AtomicBoolean downstreamClosed = new AtomicBoolean(false);
+    private final Sinks.Empty<Void> downstreamGone = Sinks.empty();
     private volatile long lastHeardNanos = System.nanoTime();
 
     private final AtomicBoolean freshLoginRequired = new AtomicBoolean();
