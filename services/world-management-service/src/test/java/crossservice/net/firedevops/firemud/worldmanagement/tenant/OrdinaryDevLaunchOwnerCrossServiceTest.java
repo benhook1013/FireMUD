@@ -39,6 +39,7 @@ import java.net.BindException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.Duration;
@@ -521,7 +522,11 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     var content = WorldContentFixture.regional(rooms);
     try (var launch =
         new Composition(
-            temporary, new LossyChannels(), Duration.ofMinutes(5), Optional.of(content))) {
+            temporary,
+            new LossyChannels(),
+            Duration.ofMinutes(5),
+            Optional.of(content),
+            Optional.empty())) {
       var binding = launch.published.captured().request().plan().binding();
       assertThat(binding.world()).contains(content.manifest());
       assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part")))
@@ -628,6 +633,39 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           assertThat(returning.type("MOVE SOUTH")).contains(onward.name());
           assertThat(returning.type("LOOK")).contains(onward.name(), onward.description().strip());
         }
+      }
+    }
+  }
+
+  /**
+   * The statistics describe only the smaller world when the larger one is saved and launched, so
+   * every plan is made for the wrong number of places. {@link WorldWork} bounds the rows read.
+   */
+  @Test
+  void aLargerWorldIsSavedAndLaunchedWithoutScanningBesideAnotherOne() throws Exception {
+    var small = WorldContentFixture.regional(100);
+    var large = WorldContentFixture.regional(500);
+    try (var first =
+        new Composition(
+            Files.createDirectory(temporary.resolve("first")),
+            new LossyChannels(),
+            Duration.ofMinutes(5),
+            Optional.of(small),
+            Optional.empty())) {
+      first.assertCommitted(first.owner().launch(first.claim, first.request));
+      first.work.verify(small.manifest());
+      try (var second =
+          new Composition(
+              Files.createDirectory(temporary.resolve("second")),
+              new LossyChannels(),
+              Duration.ofMinutes(5),
+              Optional.of(large),
+              Optional.of(first.world))) {
+        second.owner().launch(second.claim, second.request);
+        second.work.verify(large.manifest());
+        assertThat(count(second.world, "room_instance")).isEqualTo(600);
+        assertThat(count(second.world, "room_instance_exit"))
+            .isEqualTo((long) small.manifest().exits() + large.manifest().exits());
       }
     }
   }
@@ -928,15 +966,19 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
     private Composition(Path directory, LossyChannels channels, Duration attemptLifetime)
         throws Exception {
-      this(directory, channels, attemptLifetime, Optional.empty());
+      this(directory, channels, attemptLifetime, Optional.empty(), Optional.empty());
     }
 
-    /** {@code attemptLifetime} bounds Account's authorization and Game Session's original lease. */
+    /**
+     * {@code attemptLifetime} bounds Account's authorization and Game Session's original lease. A
+     * {@code shared} World database belongs to an earlier composition, which closes it.
+     */
     private Composition(
         Path directory,
         LossyChannels channels,
         Duration attemptLifetime,
-        Optional<WorldContent> further)
+        Optional<WorldContent> further,
+        Optional<Database> shared)
         throws Exception {
       this.attemptLifetime = attemptLifetime;
       this.directory = directory;
@@ -966,12 +1008,16 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                     directory.resolve("account"),
                     creation,
                     true));
-        world = open(database(WORLD, WORLD_SERVICE, true, true));
+        world =
+            shared.isPresent()
+                ? shared.orElseThrow()
+                : open(database(WORLD, WORLD_SERVICE, true, true));
         work = new WorldWork(world);
         if (further.isPresent()) {
           world.manager().addListener(work);
           // A live server has usually analyzed the transient tables after the last world emptied
-          // them. Plans made for an empty table must still not scan it for each place.
+          // them. Plans made for an empty table, or for the worlds already there, must still not
+          // scan it for each place.
           world.dsl().execute("VACUUM ANALYZE");
         }
         gameSession = open(database(GS, GAME_SESSION, true));
