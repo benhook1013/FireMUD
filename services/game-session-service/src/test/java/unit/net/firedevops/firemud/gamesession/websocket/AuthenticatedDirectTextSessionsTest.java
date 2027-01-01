@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.websocket;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -1059,12 +1060,12 @@ class AuthenticatedDirectTextSessionsTest {
               started.complete(false);
             }
           });
-      try {
-        // Long enough for a command that nothing holds back.
-        typing.join(Duration.ofMillis(300));
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
-      }
+      // The command has either been answered or is held back by the idle check.
+      assertTimeoutPreemptively(
+          Duration.ofSeconds(5),
+          () -> {
+            while (!started.isDone() && typing.getState() != Thread.State.BLOCKED) Thread.sleep(1);
+          });
     });
     closeIdle(timed);
     assertThat(started.get(5, TimeUnit.SECONDS)).isFalse();
