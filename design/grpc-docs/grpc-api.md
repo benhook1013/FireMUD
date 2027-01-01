@@ -3513,6 +3513,7 @@ Exactly one decoded value for each field, including the verified HTTP address.
 | ----- | ---- | ----- | ----------- |
 | bootstrap | [BrowserBootstrap](#account-v1-BrowserBootstrap) |  |  |
 | refusal | [BrowserSignInRefusal](#account-v1-BrowserSignInRefusal) |  |  |
+| retry_after_millis | [int64](#int64) | repeated | Exactly one bounded Account-owned hint for RETRY_LATER; absent otherwise. Reject duplicates. |
 
 
 
@@ -12555,7 +12556,7 @@ Only Game Logic reads. Only Game Session sets up, applies and settles.
 
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
-| ReadItemFacts | [ReadItemFactsRequest](#entity_management-v1-ReadItemFactsRequest) | [ReadItemFactsResponse](#entity_management-v1-ReadItemFactsResponse) |  |
+| ReadItemFacts | [ReadItemFactsRequest](#entity_management-v1-ReadItemFactsRequest) | [ReadItemFactsResponse](#entity_management-v1-ReadItemFactsResponse) stream | One snapshot, one bounded reply per command in request order. |
 | ReadCarried | [ReadCarriedRequest](#entity_management-v1-ReadCarriedRequest) | [ReadCarriedResponse](#entity_management-v1-ReadCarriedResponse) |  |
 | ApplyItemBatch | [ApplyItemBatchRequest](#entity_management-v1-ApplyItemBatchRequest) | [ApplyItemBatchResponse](#entity_management-v1-ApplyItemBatchResponse) |  |
 | SetUpWorldItems | [SetUpWorldItemsRequest](#entity_management-v1-SetUpWorldItemsRequest) | [SetUpWorldItemsResponse](#entity_management-v1-SetUpWorldItemsResponse) | Once for every new world, before it opens. The same request again changes nothing. |
@@ -16406,6 +16407,7 @@ Read-only exact Account/Game Session workload handoff for owner-created tenant e
 | look_snapshot_id | [string](#string) |  |  |
 | ambient_state | [RoomAmbientState](#game_logic-v1-RoomAmbientState) |  |  |
 | error | [shared.v1.ErrorDetail](#shared-v1-ErrorDetail) |  |  |
+| ground | [string](#string) |  | One finished line of the things lying here, shown in the full and the brief view. Empty when there are none. |
 
 
 
@@ -17035,8 +17037,6 @@ Standalone and unregistered. Only the same-namespace Account workload may read.
 | world | [game_session.v1.LookWorkSpan](#game_session-v1-LookWorkSpan) |  |  |
 | entity | [game_session.v1.LookWorkSpan](#game_session-v1-LookWorkSpan) |  |  |
 | preferred_locale | [string](#string) |  |  |
-| actors | [game_session.v1.ConnectedActor](#game_session-v1-ConnectedActor) | repeated |  |
-| others | [int32](#int32) |  |  |
 
 
 
@@ -17046,7 +17046,7 @@ Standalone and unregistered. Only the same-namespace Account workload may read.
 <a name="game_logic-v1-ResolveRegionLookResponse"></a>
 
 ### ResolveRegionLookResponse
-
+Either the complete view or only the room where World says the player really is.
 
 
 | Field | Type | Label | Description |
@@ -17054,6 +17054,7 @@ Standalone and unregistered. Only the same-namespace Account workload may read.
 | look | [LookResult](#game_logic-v1-LookResult) |  |  |
 | world | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
 | entity | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
+| corrected_room_instance_id | [int64](#int64) |  |  |
 
 
 
@@ -21951,7 +21952,7 @@ use an answer from a different command revision, owner or tick.
 | ----- | ---- | ----- | ----------- |
 | character_id | [string](#string) |  |  |
 | name | [string](#string) |  |  |
-| room_instance_id | [int64](#int64) |  |  |
+| room_instance_id | [int64](#int64) |  | Zero while World has yet to confirm where the player is. They match no room until then. |
 | away | [bool](#bool) |  |  |
 
 
@@ -27836,3 +27837,9 @@ retained APPLIED graph and derives its private owner binding locally.
 | <a name="bool" /> bool |  | bool | boolean | boolean | bool | bool | boolean | TrueClass/FalseClass |
 | <a name="string" /> string | A string must always contain UTF-8 encoded or 7-bit ASCII text. | string | String | str/unicode | string | string | string | String (UTF-8) |
 | <a name="bytes" /> bytes | May contain any arbitrary sequence of bytes. | string | ByteString | str | []byte | ByteString | string | String (ASCII-8BIT) |
+
+<a name="google-protobuf-Empty"></a>
+
+## google.protobuf.Empty
+
+An empty message with no fields.

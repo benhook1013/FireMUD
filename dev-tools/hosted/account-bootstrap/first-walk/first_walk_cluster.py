@@ -393,21 +393,22 @@ class FirstWalkCluster:
 
     def save_copy(self, path):
         """Write the copy to a new private file on this machine."""
-        self._save(path, ["tar", "-C", _COPY, "-czf", "-", "."])
+        self._save(path, [*self.dock, "tar", "-C", _COPY, "-czf", "-", "."])
 
     def save_identity(self, path):
         """Write Kubernetes' own store and keys. Only they hold the IDs that the world's records name."""
         pki = "/etc/kubernetes/pki/etcd"
-        # The snapshot holds every Secret, so it goes away however this ends.
-        self._save(path, ["sh", "-ceu", (
+        # The snapshot holds every Secret, so it goes away however this ends. An interrupted one goes on in the node,
+        # so it holds the writer's lock: it must not remove the next one's.
+        self._save(path, self._only_writer("sh", "-ceu", (
             f"trap 'rm -f {_IDENTITY} {_IDENTITY}.part' EXIT; rm -f {_IDENTITY}; "
             f'crictl exec "$(crictl ps --name "^etcd$" -q | head -n 1)" etcdctl --endpoints=https://127.0.0.1:2379'
             f" --cacert={pki}/ca.crt --cert={pki}/server.crt --key={pki}/server.key snapshot save {_IDENTITY} >&2; "
-            f"tar -C / -czf - etc/kubernetes {_IDENTITY[1:]}")])
+            f"tar -C / -czf - etc/kubernetes {_IDENTITY[1:]}")))
 
     def _save(self, path, command):
         with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as target:
-            subprocess.run([*self.dock, *command], stdin=subprocess.DEVNULL, stdout=target,
+            subprocess.run(command, stdin=subprocess.DEVNULL, stdout=target,
                            stderr=subprocess.DEVNULL, check=True, timeout=1800)
             target.flush()
             os.fsync(target.fileno())

@@ -7,7 +7,9 @@ import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.HOLDER_
 import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.HOLDER_GROUND;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.Arrays;
 import java.util.List;
+import java.util.stream.IntStream;
 import net.firedevops.firemud.common.command.ItemBatchContract;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
@@ -115,6 +117,25 @@ class ItemPlannerTest {
                     LAMP.toBuilder().setKind(LAMP.getKind().toBuilder().setCanCarry(false)).build())
                 .getRefusalReason())
         .isEqualTo("NOT_PORTABLE");
+  }
+
+  @Test
+  void aRoomFullOfMatchesOffersOnlyTheFirstTenNames() {
+    var lamps =
+        IntStream.range(10, 210)
+            .mapToObj(i -> item(i, "lamp %03d".formatted(i), "lamps").build())
+            .toArray(ItemFact[]::new);
+    var ten = plan(action(Kind.KIND_GET, "lamp"), Arrays.copyOf(lamps, 10));
+    assertThat(ten.getPresentation().getChoicesList())
+        .hasSize(10)
+        .startsWith("lamp 010")
+        .endsWith("lamp 019");
+    var full = plan(action(Kind.KIND_GET, "lamp"), lamps);
+    assertThat(full.getRefusalReason()).isEqualTo("AMBIGUOUS");
+    assertThat(full.getPresentation().getChoicesList())
+        .hasSize(11)
+        .startsWith("lamp 010")
+        .endsWith("lamp 019", "something else");
   }
 
   @Test

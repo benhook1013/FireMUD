@@ -144,6 +144,8 @@ public final class DevReviewedDraftGrpcCodec {
                           new String(header, StandardCharsets.UTF_8), wire.getBindingDigest())));
       if (upload.header().isEmpty()) return upload;
       var binding = upload.header().orElseThrow();
+      // Decoding replaces malformed UTF-8, so the original bytes must be the canonical ones.
+      if (!Arrays.equals(header, binding.canonicalBytes())) throw invalid();
       if (!upload.equals(Upload.forPart(binding, wire.getDigest()))) throw invalid();
       var manifest = binding.world().orElseThrow();
       if (wire.getDigest().equals(manifest.topicsDigest())) {

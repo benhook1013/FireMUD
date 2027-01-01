@@ -1011,6 +1011,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             ashAgain.type("LOGOUT");
             ashAgain.reads(
                 "Logged out of this connection. Character cleanup is pending; PLAY may be unavailable until it completes.");
+            cluster.awaitFreePlace();
             OrdinaryFirstWalkTelnet.returnThroughProxy(
                 temporary, accounts.get(0).email(), PASSWORD, world, bryn);
             OrdinaryFirstWalkThings.requireNothingLostOrMade(launch.entity.dsl());
