@@ -240,7 +240,16 @@ class WorldContentTest {
               .rooms()
               .forEach((key, room) -> {
                 assertThat(keys.add(key)).isTrue();
-                assertThat(room.exits()).isEqualTo(content.rooms().get(key).exits());
+                var exits = new java.util.HashMap<String, WorldManifest.Destination>();
+                content
+                    .rooms()
+                    .get(key)
+                    .exits()
+                    .forEach((way, to) ->
+                        exits.put(
+                            way.word(),
+                            new WorldManifest.Destination(regionOf(content, to), to)));
+                assertThat(room.exits()).isEqualTo(exits);
               });
           bytes[0] ^= 1;
           assertThatThrownBy(() -> ref.verify(bytes))
@@ -306,5 +315,14 @@ class WorldContentTest {
         .hasMessage(rule)
         .hasNoCause()
         .hasMessageNotContaining("Test");
+  }
+
+  private static String regionOf(WorldContent content, String room) {
+    String zone = content.rooms().get(room).zone();
+    return content.regions().entrySet().stream()
+        .filter(region -> region.getValue().zones().contains(zone))
+        .map(Map.Entry::getKey)
+        .findFirst()
+        .orElse("region");
   }
 }
