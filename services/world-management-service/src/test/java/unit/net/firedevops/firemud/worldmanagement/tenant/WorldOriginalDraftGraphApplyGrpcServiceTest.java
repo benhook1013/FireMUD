@@ -6,7 +6,6 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import ch.qos.logback.classic.Level;
@@ -197,10 +196,13 @@ class WorldOriginalDraftGraphApplyGrpcServiceTest {
   }
 
   private static Status.Code stage(StageWorldPartRequest wire, RuntimeException failure) {
+    var staged = new java.util.ArrayList<List<Object>>();
     var owner =
         mock(
             WorldOriginalDraftGraphApplicationService.class,
-            ignored -> {
+            call -> {
+              assertThat(call.getMethod().getName()).isEqualTo("stage");
+              staged.add(List.of(call.getArguments()));
               if (failure != null) throw failure;
               return null;
             });
@@ -236,14 +238,17 @@ class WorldOriginalDraftGraphApplyGrpcServiceTest {
     assertThat(completions.get()).isEqualTo(succeeded ? 1 : 0);
     assertThat(errors.get()).isEqualTo(succeeded ? 0 : 1);
     // A malformed request never reaches storage. Any other reaches it once, unchanged.
-    if (refused.get() != Status.Code.INVALID_ARGUMENT) {
-      verify(owner)
-          .stage(
+    if (refused.get() == Status.Code.INVALID_ARGUMENT) {
+      assertThat(staged).isEmpty();
+    } else {
+      assertThat(staged).hasSize(1);
+      assertThat(staged.getFirst())
+          .usingRecursiveFieldByFieldElementComparator()
+          .containsExactly(
               DevReviewedDraftGrpcCodec.stagedBinding(wire),
               wire.getDigest(),
               wire.getCanonicalPart().toByteArray());
     }
-    verifyNoMoreInteractions(owner);
     return refused.get();
   }
 
