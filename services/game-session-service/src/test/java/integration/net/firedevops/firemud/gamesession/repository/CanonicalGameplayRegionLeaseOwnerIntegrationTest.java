@@ -1720,13 +1720,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var inventory = mock(CanonicalGameplayBindingInventoryRepository.class);
       when(inventory.readProvisionalCasEvidence(TRANSITION_ID)).thenReturn(evidence);
       var source = source(world.originalEvidence());
-      var expired = new java.util.concurrent.atomic.AtomicBoolean();
+      var installedReads = new java.util.concurrent.atomic.AtomicInteger();
       org.mockito.Mockito.doAnswer(
               invocation -> {
                 Object result = invocation.callRealMethod();
                 // The owner row and the finished start commit together, so a row means installed.
+                // Verification reads it twice, and Redis is checked again between the two.
                 if (((java.util.Optional<?>) result).isPresent()
-                    && expired.compareAndSet(false, true)) {
+                    && installedReads.incrementAndGet() == 2) {
                   // Deterministically model lease expiry while the final blocking SQL read is in
                   // flight.
                   String key =
@@ -1741,7 +1742,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var owner = owner(inventory, status, redisOwner, world, "lease-lost-final-read", incarnation);
       assertThatThrownBy(() -> owner.installForTransition(TRANSITION_ID, world.request()))
           .isInstanceOf(IllegalStateException.class);
-      assertThat(expired.get()).isTrue();
+      assertThat(installedReads).hasValue(2);
       assertThat(status.findTimelinePreparation(source).orElseThrow().phase())
           .isEqualTo(
               CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INSTALLED);

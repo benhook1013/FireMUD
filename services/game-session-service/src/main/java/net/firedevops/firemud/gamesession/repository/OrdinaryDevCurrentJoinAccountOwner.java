@@ -51,8 +51,8 @@ final class OrdinaryDevCurrentJoinAccountOwner {
 
   /**
    * Proves the player's INITIAL barrier OPEN for this realm, creating it for a player who has never
-   * entered it and finishing one that an interrupted first PLAY left. A target that may already
-   * have been written is only read back, never created again.
+   * entered it and finishing one that an interrupted first PLAY left. Until it is recorded as
+   * installed, a target that can't be read back may be sent again; after that it is only read.
    */
   void requireInitialOpen(
       CurrentJoin join,
