@@ -522,11 +522,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     var content = WorldContentFixture.regional(rooms);
     try (var launch =
         new Composition(
-            temporary,
-            new LossyChannels(),
-            Duration.ofMinutes(5),
-            Optional.of(content),
-            Optional.empty())) {
+            temporary, new LossyChannels(), Duration.ofMinutes(5), Optional.of(content))) {
       var binding = launch.published.captured().request().plan().binding();
       assertThat(binding.world()).contains(content.manifest());
       assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part")))
@@ -650,8 +646,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             Files.createDirectory(temporary.resolve("first")),
             new LossyChannels(),
             Duration.ofMinutes(5),
-            Optional.of(small),
-            Optional.empty())) {
+            Optional.of(small))) {
       first.assertCommitted(first.owner().launch(first.claim, first.request));
       first.work.verify(small.manifest());
       try (var second =
@@ -966,7 +961,16 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
     private Composition(Path directory, LossyChannels channels, Duration attemptLifetime)
         throws Exception {
-      this(directory, channels, attemptLifetime, Optional.empty(), Optional.empty());
+      this(directory, channels, attemptLifetime, Optional.empty());
+    }
+
+    private Composition(
+        Path directory,
+        LossyChannels channels,
+        Duration attemptLifetime,
+        Optional<WorldContent> further)
+        throws Exception {
+      this(directory, channels, attemptLifetime, further, Optional.empty());
     }
 
     /**
