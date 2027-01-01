@@ -76,6 +76,7 @@ import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.worldmanagement.WorldManagementServiceApplication;
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.Database;
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.PublishedWorld;
+import org.jooq.DSLContext;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.context.TypeExcludeFilter;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
@@ -498,6 +499,23 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     session.close();
     register();
     startGameSession();
+  }
+
+  /**
+   * The fixture allows three players at once, and a player who left holds a place until cleanup.
+   */
+  void awaitFreePlace() throws InterruptedException {
+    long end = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+    while (account
+            .getBean(DSLContext.class)
+            .fetchSingle(
+                "SELECT held_units + used_units FROM account_tenant_capacity_usage"
+                    + " WHERE owner_service = 'game-session-service'")
+            .get(0, Long.class)
+        >= 3) {
+      assertThat(System.nanoTime()).as("a place for one more player").isLessThan(end);
+      TimeUnit.MILLISECONDS.sleep(250);
+    }
   }
 
   /** What the install tool registers: this Redis, these scripts and one new Game Session Pod. */

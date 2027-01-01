@@ -21,6 +21,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.WorldHelpTopics;
@@ -261,6 +262,7 @@ class RealmPolicyPublicationGrpcServiceTest {
       GrpcPeerIdentity peer)
       throws Exception {
     var answer = new CompletableFuture<ReadPublishedThingsResponse>();
+    var received = new AtomicReference<ReadPublishedThingsResponse>();
     Context.current()
         .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
         .run(() ->
@@ -269,7 +271,7 @@ class RealmPolicyPublicationGrpcServiceTest {
                 new StreamObserver<>() {
                   @Override
                   public void onNext(ReadPublishedThingsResponse value) {
-                    answer.complete(value);
+                    assertThat(received.getAndSet(value)).isNull();
                   }
 
                   @Override
@@ -278,7 +280,9 @@ class RealmPolicyPublicationGrpcServiceTest {
                   }
 
                   @Override
-                  public void onCompleted() {}
+                  public void onCompleted() {
+                    answer.complete(received.get());
+                  }
                 }));
     try {
       return answer.get(1, TimeUnit.SECONDS);
