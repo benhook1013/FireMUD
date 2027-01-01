@@ -343,7 +343,7 @@ final class OrdinaryFirstWalkThings {
       cyd.reads("You move west.");
     }
     for (var player : everyone) player.look();
-    for (var player : List.of(ash, bryn)) player.noMoreAnswers();
+    for (var player : everyone) player.noMoreAnswers();
     for (var player : everyone) player.forget();
   }
 

@@ -264,7 +264,8 @@ class OrdinaryDevLaunchOwnerTest {
         clients.worldPreparation(),
         clients.worldActivation(),
         clients.worldHold(),
-        clients.accountSettlement());
+        clients.accountSettlement(),
+        clients.startingItems());
   }
 
   private static Launch launch(OrdinaryFirstWalkLaunchRequest request, byte[] receipt) {

@@ -18,6 +18,7 @@ import io.grpc.stub.StreamObserver;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
@@ -203,6 +204,9 @@ class WorldOriginalDraftGraphApplyGrpcServiceTest {
               return null;
             });
     var refused = new AtomicReference<Status.Code>();
+    var responses = new AtomicInteger();
+    var completions = new AtomicInteger();
+    var errors = new AtomicInteger();
     Context.current()
         .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer("game-design-service", "test"))
         .run(() ->
@@ -211,16 +215,25 @@ class WorldOriginalDraftGraphApplyGrpcServiceTest {
                     wire,
                     new StreamObserver<>() {
                       @Override
-                      public void onNext(StageWorldPartResponse value) {}
+                      public void onNext(StageWorldPartResponse value) {
+                        responses.incrementAndGet();
+                      }
 
                       @Override
                       public void onError(Throwable error) {
+                        errors.incrementAndGet();
                         refused.set(Status.fromThrowable(error).getCode());
                       }
 
                       @Override
-                      public void onCompleted() {}
+                      public void onCompleted() {
+                        completions.incrementAndGet();
+                      }
                     }));
+    boolean succeeded = refused.get() == null;
+    assertThat(responses.get()).isEqualTo(succeeded ? 1 : 0);
+    assertThat(completions.get()).isEqualTo(succeeded ? 1 : 0);
+    assertThat(errors.get()).isEqualTo(succeeded ? 0 : 1);
     return refused.get();
   }
 
