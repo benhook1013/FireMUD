@@ -247,7 +247,7 @@ public final class RealmPolicyPublicationRepository {
               new DraftCommitCoordinatorRepository(dsl)
                   .read(selected.target(), selected.requestId())
                   .map(DraftCommitCoordinatorRepository.CommitSnapshot::binding)
-                  .filter(selected::equals)
+                  .filter(selected::names)
                   .map(WorldHelpTopics::of)
                   .orElseThrow(() -> new IllegalStateException("PUBLISHED_COMMIT_UNAVAILABLE"));
           if (!topics.digest().equals(selection.helpTopicsDigest())) {

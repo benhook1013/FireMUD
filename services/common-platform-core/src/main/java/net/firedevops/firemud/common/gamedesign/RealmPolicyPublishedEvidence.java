@@ -94,7 +94,7 @@ public final class RealmPolicyPublishedEvidence {
       }
       var snapshot = RealmPolicySnapshot.fromStored(snapshotJson);
       var selectedCommit = operation.account().input().selection().selectedCommit();
-      if (!snapshot.binding().equals(selectedCommit)
+      if (!selectedCommit.names(snapshot.binding())
           || !snapshot.binding().target().equals(target)
           || !snapshot.binding().commitId().equals(sourceCommitId)
           || !snapshot.sourceEpoch().equals(sourceEpoch)) {

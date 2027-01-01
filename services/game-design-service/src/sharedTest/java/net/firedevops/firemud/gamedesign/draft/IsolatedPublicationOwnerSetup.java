@@ -29,6 +29,7 @@ import net.firedevops.firemud.gamedesign.repository.PublishAttemptRepository;
 import net.firedevops.firemud.gamedesign.repository.VersionAssetArtifactRepository;
 import net.firedevops.firemud.gamedesign.repository.VersionAssetPublicationRepository;
 import net.firedevops.firemud.gamedesign.repository.VersionRepository;
+import net.firedevops.firemud.gamedesign.service.impl.PublishedWorldSelectorFixtures;
 import org.jooq.DSLContext;
 
 /**
@@ -80,6 +81,20 @@ public final class IsolatedPublicationOwnerSetup {
       DSLContext dsl, DraftCommitBinding.TargetProof target, long draftEpoch) throws Exception {
     return retain(
         dsl, target, draftEpoch, "ISOLATED retained pre-V56 owner history", false, null, true);
+  }
+
+  /** The full commit behind a retained operation, read back from the coordinator's own rows. */
+  public static DraftCommitBinding selectedCommit(
+      DSLContext dsl, GameDesignPublicationOperation operation) {
+    return selectedCommit(dsl, operation.account().input().selection().selectedCommit());
+  }
+
+  public static DraftCommitBinding selectedCommit(
+      DSLContext dsl, DraftCommitBinding.Reference selected) {
+    return new DraftCommitCoordinatorRepository(dsl)
+        .read(selected.target(), selected.requestId())
+        .orElseThrow()
+        .binding();
   }
 
   /** Actual source inheritance precedes selection; only the remote owner inputs are isolated. */
@@ -229,7 +244,12 @@ public final class IsolatedPublicationOwnerSetup {
                     target, evidence.reference().canonicalValue())
                 : IsolatedPublicationOperationFixtures.fresh(target);
     var seedWorld = seed.world();
-    var draft = seed.account().input().selection().selectedCommit();
+    var draft =
+        IsolatedPublicationOperationFixtures.selectedCommit(
+            seed,
+            evidence == null
+                ? PublishedWorldSelectorFixtures.DEFAULT_BASE_REFERENCE
+                : evidence.reference().canonicalValue());
     var coordinator = new DraftCommitCoordinatorRepository(dsl);
     // The original Draft Account/World result is stipulated upstream fixture evidence, not a new
     // GD Draft-authorization operation or live Account authority issued by this helper.
@@ -257,7 +277,7 @@ public final class IsolatedPublicationOwnerSetup {
             draft.commitId(),
             draft.digest(),
             "ISOLATED-world-applied",
-            seedWorld.appliedResultBytes(),
+            PublishedWorldSelectorFixtures.appliedResultBytes(draft),
             epochs);
     coordinator.markOwnerInProgress(draft, DraftCommitBinding.Owner.WORLD_MANAGEMENT);
     coordinator.recordOwnerOutcome(draft, outcome);

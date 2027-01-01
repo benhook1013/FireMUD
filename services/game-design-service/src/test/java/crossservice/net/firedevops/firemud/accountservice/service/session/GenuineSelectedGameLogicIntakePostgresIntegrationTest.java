@@ -252,7 +252,7 @@ class GenuineSelectedGameLogicIntakePostgresIntegrationTest {
                   reviewedBaseOwner.resolve(
                       local.target(), DraftBaseReference.parse(binding.baseCommitId()));
               new GameDesignSourceRepository(local.dsl()).claimReviewed(binding, reviewedBase);
-              var retained = reviewedBaseOwner.requireCurrentRetained(binding);
+              var retained = reviewedBaseOwner.requireCurrentRetained(binding.reference());
               assertThat(retained.canonicalBytes()).containsExactly(reviewedBase.canonicalBytes());
               assertThat(retained.digest()).isEqualTo(reviewedBase.digest());
               return null;
@@ -528,9 +528,12 @@ class GenuineSelectedGameLogicIntakePostgresIntegrationTest {
           assertThat(authorizationCalls).hasValue(0);
           assertThat(gameDesignSourceReads).hasValue(0);
 
+          var selectedCommit =
+              net.firedevops.firemud.gamedesign.draft.IsolatedPublicationOwnerSetup.selectedCommit(
+                  local.dsl(), selection.selectedCommit());
           var request =
               GameLogicIntakeAuthorizationEvidence.Request.create(
-                  NAMESPACE, UUID.randomUUID(), selection.selectedCommit());
+                  NAMESPACE, UUID.randomUUID(), selectedCommit);
           assertThatThrownBy(() -> command.authorizeAndRetain(selection, request, credential))
               .isInstanceOf(IllegalStateException.class)
               .hasMessageContaining("Account intake authorization denied or unavailable");
@@ -546,7 +549,7 @@ class GenuineSelectedGameLogicIntakePostgresIntegrationTest {
           SelectedDraftGameLogicReceipt recovered =
               command.recoverAndRetain(selection, request, credential);
           assertThat(recovered.authorization().source().binding().canonicalBytes())
-              .containsExactly(selection.selectedCommit().canonicalBytes());
+              .containsExactly(selectedCommit.canonicalBytes());
           assertThat(recovered.receipt().terminal().outcome())
               .isEqualTo(
                   net.firedevops.firemud.common.gamelogic.GameLogicGameplayRuleIntakeTerminal

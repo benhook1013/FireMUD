@@ -410,7 +410,7 @@ public class PublishedRealmEntryPolicySetEvidenceTest {
   static Fixture fixture(boolean includeSide) throws Exception {
     GameDesignPublicationOperationBinding operation = operation(5L);
     var target = operation.account().input().selection().target();
-    var sourceBinding = operation.account().input().selection().selectedCommit();
+    var sourceBinding = operation.account().input().selection().selectedCommitContent();
     var terminal = terminal(operation, release(operation, "generation-1"), 6L);
     List<Source> sources = new ArrayList<>();
     sources.add(

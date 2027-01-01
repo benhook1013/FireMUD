@@ -106,8 +106,7 @@ public final class SelectedDraftGameLogicIntakeCommandService {
       throw new IllegalArgumentException("Intake authorization namespace mismatch");
     byte[] selectionBytes = selection.canonicalBytes();
     if (selectionBytes.length > SelectedDraftGameLogicReceipt.MAX_SELECTION_BYTES
-        || !Arrays.equals(
-            selection.selectedCommit().canonicalBytes(), request.selectedDraftBinding()))
+        || !selection.selectedCommit().names(request.selected()))
       throw new IllegalArgumentException("Intake request differs from selected Draft binding");
     // Re-parse the caller's selection so only the canonical immutable representation proceeds.
     var canonical =

@@ -103,7 +103,7 @@ public final class AccountPublicationAuthorizationRepository {
         .map(row -> {
           var original =
               AccountPublicationAuthorizationBinding.fromStored(row.get("binding", byte[].class));
-          if (!original.input().selection().selectedCommit().equals(committed)) {
+          if (!original.input().selection().selectedCommit().names(committed)) {
             throw new IllegalArgumentException("Publication belongs to another committed Draft");
           }
           return row.get("world_outcome", String.class);

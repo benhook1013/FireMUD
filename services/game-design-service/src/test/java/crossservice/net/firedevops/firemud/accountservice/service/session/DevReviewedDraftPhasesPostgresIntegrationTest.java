@@ -648,7 +648,9 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
             .get(0, byte[].class);
     var selection =
         GameDesignPublicationOperationBinding.fromStored(published).account().input().selection();
-    var selected = selection.selectedCommit();
+    var selected =
+        net.firedevops.firemud.gamedesign.draft.IsolatedPublicationOwnerSetup.selectedCommit(
+            gameDesign.dsl(), selection.selectedCommit());
     assertThat(TemplateConfigSourceValues.content(selected)).contains(content);
     assertThat(selection.helpTopicsDigest()).isEqualTo(WorldHelpTopics.of(selected).digest());
   }

@@ -331,7 +331,7 @@ public final class EntitySelectedSourceIntakeTerminalReadFixtures {
     var acknowledgement = freezeEvidence.acknowledgement();
     var account = request.accountBinding();
     var selection = account.input().selection();
-    var selected = selection.selectedCommit();
+    var selected = selection.selectedCommitContent();
     var sourceModel =
         new SourceModel(
             WorldSelectedPublicationArtifactInventoryEvidence.INBOUND_CLOSURE_SOURCE_MODEL,
