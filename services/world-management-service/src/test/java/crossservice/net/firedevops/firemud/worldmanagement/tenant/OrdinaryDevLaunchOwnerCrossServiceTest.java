@@ -703,8 +703,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           }
           severalJoinAtOnce(cluster, world);
           // This player stood in the second room and saw every one of them arrive.
-          assertThat(readsUntil(returning, "LOGOUT", "OK"))
-              .contains(TOGETHER.stream().map(name -> name + " arrives from the west.").toList());
+          readArrivals(
+              returning, TOGETHER.stream().map(name -> name + " arrives from the west.").toList());
+          assertThat(readsUntil(returning, "LOGOUT", "OK")).contains("OK");
         }
         // Leaving together must not refuse either player.
         for (int round = 0; round < 3; round++) {
@@ -1104,6 +1105,19 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
   private static final List<String> TOGETHER = List.of("Cole", "Dara", "Edda", "Finn", "Gwen");
 
   /** Types one line and returns all that the player reads up to its answer. */
+  private static void readArrivals(
+      OrdinaryFirstWalkCluster.Connection player, List<String> expected) throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(40);
+    var read = new StringBuilder();
+    while (!expected.stream().allMatch(read.toString()::contains)) {
+      long remaining = deadline - System.nanoTime();
+      assertThat(remaining).as("arrivals after <%s>", read).isPositive();
+      var next = player.next(remaining);
+      assertThat(next).as("arrivals after <%s>", read).isNotNull();
+      read.append(next).append('\n');
+    }
+  }
+
   private static String readsUntil(
       OrdinaryFirstWalkCluster.Connection player, String typed, String answer) throws Exception {
     player.send(typed);
