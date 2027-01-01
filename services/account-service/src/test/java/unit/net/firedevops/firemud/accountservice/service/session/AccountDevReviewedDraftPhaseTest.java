@@ -113,6 +113,35 @@ class AccountDevReviewedDraftPhaseTest {
   }
 
   @Test
+  void aFailedUploadSendsNoCommitAndIsResumedWithTheSameOriginalUntilSettled() {
+    when(actors.readRetainedOriginalDraft(operation))
+        .thenReturn(Optional.empty())
+        .thenReturn(Optional.of(original.original()));
+    when(gameDesign.propose(proposal)).thenReturn(reviewed);
+    when(actors.reserveReviewedDraft(eq(CREATOR), eq(proposal), eq(reviewed), any()))
+        .thenReturn(original);
+    org.mockito.Mockito.doThrow(Status.UNAVAILABLE.asRuntimeException())
+        .doNothing()
+        .when(gameDesign)
+        .stage(reviewed, content);
+    when(owners.reconcile(operation)).thenReturn(Optional.of(Settlement.PENDING));
+
+    assertThat(phase.commit(CREATOR, initial, operation, content, reviewed.digest()).outcome())
+        .isEqualTo(Outcome.UNRESOLVED);
+    verify(gameDesign, never()).commit(any(), any());
+    verify(owners).reconcile(operation);
+
+    phase.commit(CREATOR, initial, operation, content, reviewed.digest());
+    verify(gameDesign).commit(original, CREATOR);
+
+    when(owners.reconcile(operation)).thenReturn(Optional.of(Settlement.COMMITTED));
+    assertThat(phase.commit(CREATOR, initial, operation, content, reviewed.digest()).outcome())
+        .isEqualTo(Outcome.COMMITTED);
+    verify(gameDesign, times(2)).stage(reviewed, content);
+    verify(actors).reserveReviewedDraft(any(), any(), any(), any());
+  }
+
+  @Test
   void aRetainedDigestCannotAuthorizeOtherContentOrEvenReadItsOutcome() {
     when(actors.readRetainedOriginalDraft(operation)).thenReturn(Optional.of(original.original()));
     var changed = WorldContent.parse(content.canonicalJson().replace("Test Hall", "Lobby"));

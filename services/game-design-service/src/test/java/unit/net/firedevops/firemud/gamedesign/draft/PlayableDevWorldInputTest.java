@@ -8,6 +8,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.util.JsonFormat;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.IntStream;
@@ -110,9 +111,28 @@ class PlayableDevWorldInputTest {
   }
 
   private List<String> places(TargetProof target) {
-    return mutations(build("playable-dev", target, DraftBaseReference.Kind.GENESIS)).stream()
-        .map(WorldDesignMutationRevision::getAggregateId)
-        .toList();
+    var places = new ArrayList<String>();
+    content.regions().keySet().forEach(key -> places.add(place(target, "region", key)));
+    content.zones().keySet().forEach(key -> places.add(place(target, "zone", key)));
+    content
+        .rooms()
+        .forEach((key, room) -> {
+          places.add(place(target, "room", key));
+          room.exits()
+              .keySet()
+              .forEach(way -> places.add(place(target, "exit", key + "/" + way.word())));
+        });
+    assertThat(places)
+        .hasSize(6)
+        .containsAll(
+            mutations(build("playable-dev", target, DraftBaseReference.Kind.GENESIS)).stream()
+                .map(WorldDesignMutationRevision::getAggregateId)
+                .toList());
+    return places;
+  }
+
+  private static String place(TargetProof target, String kind, String key) {
+    return PlayableDevWorldInput.placeId(target, kind, key).toString();
   }
 
   private PlayableDevWorldInput.Input build(
