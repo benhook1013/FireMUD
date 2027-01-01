@@ -126,6 +126,9 @@ def serve_installed_initial_account_observations(scope, actor_grant, backing, ow
 class InstalledInitialAccountAttestor:
     """Accept only one scoped request at a time within the independent installer hold."""
 
+    request_schema = _REQUEST
+    response_schema = _RESPONSE
+
     def __init__(self, scope, actor_grant, private_key, key_id, read_current_binding, require_current,
                  require_initial_account_access, *, window=None, require_local_current=None, query=run):
         self.scope = scope
@@ -230,7 +233,7 @@ class InstalledInitialAccountAttestor:
 
     def _reply(self, challenge, stop_admission, mark):
         mark("REQUEST_BINDING")
-        require(set(challenge) == _REQUEST_FIELDS and challenge["schema"] == _REQUEST,
+        require(set(challenge) == _REQUEST_FIELDS and challenge["schema"] == self.request_schema,
                 "Invalid INITIAL observation request")
         require(re.fullmatch(r"[A-Za-z0-9_-]{43}", challenge["observationNonce"]), "Invalid INITIAL nonce")
         issued = challenge["observationIssuedAtEpochMillis"]
@@ -299,6 +302,6 @@ class InstalledInitialAccountAttestor:
         self.answered_context = context
         self.answered_generation = generation
         return _encode({
-            "schema": _RESPONSE, "keyId": self.key_id, "payloadBase64": b64encode(payload).decode("ascii"),
+            "schema": self.response_schema, "keyId": self.key_id, "payloadBase64": b64encode(payload).decode("ascii"),
             "signatureBase64": b64encode(signature).decode("ascii"),
         })

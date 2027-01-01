@@ -1,0 +1,41 @@
+# Nothing outside this namespace can call it, and it can call nothing outside except cluster DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: playable-dev-only
+  namespace: playable-dev
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector: {}
+  egress:
+    - to:
+        - podSelector: {}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+# Account and the signer's materializer also call the Kubernetes API, on the node's own private address.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: playable-dev-kubernetes-api
+  namespace: playable-dev
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [account-service, account-jwt-materializer]}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        # An address that nobody has (RFC 5737). The install tool writes the node's own, now and after a restart.
+        - ipBlock: {cidr: 192.0.2.1/32}
+      ports:
+        - {protocol: TCP, port: 6443}

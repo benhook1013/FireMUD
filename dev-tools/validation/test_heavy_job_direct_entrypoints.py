@@ -10,7 +10,7 @@ from pathlib import Path
 DEV_TOOLS = Path(__file__).resolve().parents[1]
 CASES = (
     ("build-local-smoke-images.sh", ("a" * 40,)),
-    ("hosted/account-bootstrap/installed-smoke/build-migration-driver-image.sh", ("a" * 40,)),
+    ("hosted/account-bootstrap/first-walk/build-tool-images.sh", ("a" * 40,)),
     ("minio/build-and-smoke-images.sh", ("server image", "client image")),
     ("backups/smoke-backup-verifier-image.sh", ("backup image", "1.2.3")),
     ("hosted/controller/smoke-paused-controller-image.sh", ("controller image",)),
@@ -23,7 +23,7 @@ class HeavyJobDirectEntrypoints(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.dev_tools = self.root / "dev-tools"
-        for relative, _ in (*CASES, ("validation/heavy-job-runner.sh", ())):
+        for relative, _ in (*CASES, ("validation/heavy-job-runner.sh", ()), ("validation/source-images.sh", ())):
             path = self.dev_tools / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(DEV_TOOLS / relative, path)
@@ -68,6 +68,55 @@ exit 42
         result = subprocess.run(command, check=False, env={**self.env, **additions}, cwd=self.root,
                                 capture_output=True, text=True, timeout=10)
         return result, command, self.queue_log.read_bytes(), self.work_log.read_text()
+
+    def test_image_tags_require_clean_sources_through_the_last_build(self):
+        (self.bin / "git").unlink()  # Use a real, disposable checkout, still with fake Gradle and Docker.
+        (self.root / ".gitignore").write_text("*.log\n")
+        for path in (self.dev_tools / "build-compose-service-jars.sh",
+                     self.dev_tools / "validation/run-gradle-with-dependency-recovery.sh"):
+            self.write_command(path, 'echo gradle >> "$WORK_LOG"\n')
+        self.write_command(self.bin / "docker", """#!/usr/bin/env bash
+set -eu
+echo "$*" >> "$WORK_LOG"
+if [[ $1 == build && $* == *account-jwt-materializer/Dockerfile* && -n ${CHANGE:-} ]]; then
+  touch "$CHANGE"
+fi
+""")
+        git = ["git", "-C", str(self.root)]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "config", "status.showUntrackedFiles", "no"], check=True)
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "--no-gpg-sign", "-qm", "fixture"], check=True)
+        head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        extra = self.root / "services/account-service/src/main/java/Extra.java"
+        extra.parent.mkdir(parents=True)
+        env = {"FIREMUD_BUILD_INSTALL_TOOL_IMAGES": "true"}
+        for relative, expected in (("build-local-smoke-images.sh", 13),
+                                   ("hosted/account-bootstrap/first-walk/build-tool-images.sh", 2)):
+            with self.subTest(relative=relative):
+                result, _, _, work = self.exercise(relative, ("b" * 40,), env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(work, "")
+                extra.write_text("class Extra {}")
+                result, _, _, work = self.exercise(relative, (head,), env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(work, "")
+                extra.unlink()
+
+                result, _, _, work = self.exercise(relative, (head,), {**env, "CHANGE": str(extra)})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("image tag", work)
+                staged = [line.split()[2] for line in work.splitlines() if line.startswith("build --tag ")]
+                self.assertEqual(len(staged), expected)
+                self.assertEqual(work.splitlines()[-1].split(), ["image", "rm", *staged])
+                extra.unlink()
+
+                result, _, _, work = self.exercise(relative, (head,), env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(work.count(f"--label net.firedevops.firemud.play.source={head}"), expected)
+                self.assertEqual(work.count("image tag "), expected)
+                self.assertIn(f"firemud-account-jwt-materializer:{head}", work)
 
     def test_direct_entrypoints_queue_once_before_heavy_work(self):
         prefix = str(self.runner) + " --require-limit"

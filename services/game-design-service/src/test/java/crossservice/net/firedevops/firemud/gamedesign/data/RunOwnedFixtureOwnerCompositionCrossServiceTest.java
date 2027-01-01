@@ -1229,9 +1229,11 @@ class RunOwnedFixtureOwnerCompositionCrossServiceTest extends TestDataSeederInte
       String qualified = DSL.name(table).toString();
       var result =
           owner.fetch(
-              "SELECT row_to_json(t)::text AS bytes, xmin::text AS row_version FROM "
+              // Whole rows of every table, kept several times, don't fit in the test's memory.
+              "SELECT encode(sha256(convert_to(row_to_json(t)::text, 'UTF8')), 'hex') AS digest, "
+                  + "xmin::text AS row_version FROM "
                   + qualified
-                  + " t ORDER BY row_to_json(t)::text");
+                  + " t ORDER BY 1, 2");
       rows.put(table, ChunkedText.capture(result::formatJSON));
     }
     return rows;

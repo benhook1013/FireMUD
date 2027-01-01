@@ -121,6 +121,18 @@ def _redis_read(backing, observer_password, *args, cap_timeout=None):
     ).strip()
 
 
+def _redis_writers(clients):
+    """The connections that could have written. One that never sent a command is a health check opening the port."""
+    rows = [dict(field.split("=", 1) for field in line.split() if "=" in field) for line in clients.splitlines()]
+    return [
+        row
+        for row in rows
+        if row.get("user") != MIGRATION_OBSERVER
+        and not ("S" in row.get("flags", "") and row.get("user") == "coord_replica")
+        and not (row.get("user") == "default" and row.get("cmd") == "NULL")
+    ]
+
+
 def _redis_observation(backing, installation, observer_password, *, cap_timeout=None):
     def read(*args):
         return _redis_read(backing, observer_password, *args, cap_timeout=cap_timeout)
@@ -132,12 +144,10 @@ def _redis_observation(backing, installation, observer_password, *, cap_timeout=
         and read("DBSIZE") == "0",
         "The migration Redis listener is no longer an empty TLS cohort",
     )
-    for line in read("CLIENT", "LIST").splitlines():
-        row = dict(field.split("=", 1) for field in line.split() if "=" in field)
-        require(
-            row.get("user") == MIGRATION_OBSERVER or "S" in row.get("flags", "") and row.get("user") == "coord_replica",
-            "A Redis writer is connected before migration completes",
-        )
+    require(
+        not _redis_writers(read("CLIENT", "LIST")),
+        "A Redis writer is connected before migration completes",
+    )
     raw = read("INFO", "server")
     runs = [row.split(":", 1)[1] for row in raw.splitlines() if row.startswith("run_id:")]
     require(len(runs) == 1 and re.fullmatch(r"[0-9a-f]{40}", runs[0]), "Redis did not report an exact run identity")
@@ -360,9 +370,8 @@ def migrate_game_session(scope, backing, redis, observer_password, postgres_volu
     }
 
 
-def stage_game_session_migration(scope, backing, redis, observer_password, image, runtime_pod, volume, admin_password):
-    """Start the socket-only database on the very claim later used by the runtime."""
-    password = secrets.token_hex(32)
+def migration_postgres_pod(runtime_pod, driver_image):
+    """The runtime's own PostgreSQL Pod with a Unix socket only, plus the one-shot migration driver."""
     credential = {"name": _CREDENTIALS, "key": "password"}
     pod = deepcopy(runtime_pod)
     spec = pod["spec"]
@@ -402,7 +411,7 @@ def stage_game_session_migration(scope, backing, redis, observer_password, image
     spec["containers"].append(
         {
             "name": "driver",
-            "image": image["runtimeRef"],
+            "image": driver_image,
             "imagePullPolicy": "Never",
             "command": ["sleep", "600"],
             "securityContext": {
@@ -427,6 +436,13 @@ def stage_game_session_migration(scope, backing, redis, observer_password, image
             ],
         }
     )
+    return pod
+
+
+def stage_game_session_migration(scope, backing, redis, observer_password, image, runtime_pod, volume, admin_password):
+    """Start the socket-only database on the very claim later used by the runtime."""
+    password = secrets.token_hex(32)
+    pod = migration_postgres_pod(runtime_pod, image["runtimeRef"])
     ids = backing.create(
         (
             {

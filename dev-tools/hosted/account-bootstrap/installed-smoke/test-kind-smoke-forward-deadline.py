@@ -12,7 +12,7 @@ class FixtureForwardDeadlineTest(unittest.TestCase):
     def setUp(self):
         self.now = 10.0
         self.deadline = 11.0
-        self.scope = Mock(node="fixture-node")
+        self.scope = Mock(node="fixture-node", namespace="dev")
         self.scope.kubectl.side_effect = lambda *args: args
         self.pod = smoke.RetainedPod("fixture-pod", "fixture-uid", "fixture-container")
         self.process = MagicMock()
