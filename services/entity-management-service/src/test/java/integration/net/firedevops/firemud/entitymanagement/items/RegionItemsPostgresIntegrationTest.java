@@ -488,12 +488,17 @@ class RegionItemsPostgresIntegrationTest {
     return count;
   }
 
-  /** Counts can include this connection's earlier unflushed work. Compare two readings. */
+  /**
+   * Counts can include this connection's earlier unflushed work. Compare two readings.
+   *
+   * <p>Leaves out the item kinds: PostgreSQL may scan all of that small table for each item,
+   * depending on when it last gathered statistics.
+   */
   private long rowsRead() {
     return dsl.fetchSingle(
             """
             SELECT coalesce(sum(seq_tup_read+idx_tup_fetch),0) FROM pg_stat_xact_user_tables
-            WHERE schemaname=current_schema() AND relname IN ('entity_item_region','entity_item','entity_item_kind',
+            WHERE schemaname=current_schema() AND relname IN ('entity_item_region','entity_item',
               'characters','entity_preseeded_actor_assignment_operations','entity_preseeded_actor_runtime_projections')
             """)
         .get(0, Long.class);
