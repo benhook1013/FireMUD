@@ -84,10 +84,19 @@ public final class RegionIntake {
       var action = decode(command.getNormalizedRequest());
       var kind =
           switch (action.getKind()) {
-            case KIND_TELL -> Kind.INDEPENDENT;
+            case KIND_WEAR, KIND_REMOVE, KIND_TELL -> Kind.INDEPENDENT;
             default -> Kind.PLACE;
           };
       return new Input(command, kind, null, 0, 1, 0, 0);
+    }
+
+    boolean item() {
+      var bytes = command.getNormalizedRequest();
+      if (!bytes.startsWith(ACTION)) return false;
+      return switch (decode(bytes).getKind()) {
+        case KIND_SAY, KIND_TELL, KIND_WHISPER -> false;
+        default -> true;
+      };
     }
 
     boolean place() {
@@ -98,7 +107,7 @@ public final class RegionIntake {
   private static final ByteString ACTION = ByteString.copyFromUtf8("v1:action:");
 
   static ByteString normalize(PlayerAction action) {
-    if (!MovePlanChecks.validAction(action))
+    if (!MovePlanChecks.validAction(action) || action.getKind() == PlayerAction.Kind.KIND_CREATE)
       throw new IllegalArgumentException("Invalid player action");
     return ACTION.concat(ByteString.copyFrom(Base64.getEncoder().encode(action.toByteArray())));
   }

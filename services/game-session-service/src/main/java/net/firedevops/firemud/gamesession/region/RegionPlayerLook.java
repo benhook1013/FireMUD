@@ -17,6 +17,7 @@ import net.firedevops.firemud.common.command.CommandTransitions.LookDecision;
 import net.firedevops.firemud.common.command.CommandTransitions.PrecedingStep;
 import net.firedevops.firemud.common.command.CommandTransitions.Step;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
+import net.firedevops.firemud.gamelogic.v1.ResolveInventoryRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
 import net.firedevops.firemud.gamesession.client.RegionLookClient;
@@ -105,6 +106,16 @@ public final class RegionPlayerLook {
 
   public record View(long room, PlayerOutput output, long finishedThrough) implements Outcome {}
 
+  public Outcome attempt(
+      Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
+    return read(target, room, locale, deadline, stillServed, false);
+  }
+
+  public Outcome inventory(
+      Target target, long room, Deadline deadline, BooleanSupplier stillServed) {
+    return read(target, room, "", deadline, stillServed, true);
+  }
+
   boolean away(PlayerExecutionContext player, Address address, boolean value) {
     return dsl.query(
                 """
@@ -126,8 +137,13 @@ public final class RegionPlayerLook {
         == 1;
   }
 
-  public Outcome attempt(
-      Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
+  private Outcome read(
+      Target target,
+      long room,
+      String locale,
+      Deadline deadline,
+      BooleanSupplier stillServed,
+      boolean inventory) {
     if (deadline.isExpired()) return Pending.STEP_UNDER_WAY;
     var world =
         worlds.computeIfAbsent(
@@ -136,7 +152,7 @@ public final class RegionPlayerLook {
     try {
       acquire(server, deadline);
       try {
-        return resolve(target, room, false, locale, deadline, stillServed);
+        return resolve(target, room, false, locale, deadline, stillServed, inventory);
       } finally {
         server.release();
       }
@@ -161,7 +177,8 @@ public final class RegionPlayerLook {
       boolean corrected,
       String locale,
       Deadline deadline,
-      BooleanSupplier stillServed) {
+      BooleanSupplier stillServed,
+      boolean inventory) {
     if (!stillServed.getAsBoolean()) return Pending.STOPPED;
     var player = target.player();
     var holder = target.holder();
@@ -219,7 +236,7 @@ public final class RegionPlayerLook {
                       AND namespace_id = o.namespace_id AND actor_id = o.actor_id AND end_reason IS NULL
                     LIMIT 1
                   ) os
-                  WHERE o.tenant_id = a.tenant_id AND o.game_instance_id = a.game_instance_id
+                  WHERE ? AND o.tenant_id = a.tenant_id AND o.game_instance_id = a.game_instance_id
                     AND o.region_id = a.region_id AND o.region_epoch = a.region_epoch
                     AND o.room_instance_id = CASE WHEN ? THEN ? ELSE coalesce(a.room_instance_id, ?) END AND o.actor_id <> a.actor_id
                     AND o.display_name IS NOT NULL AND NOT o.place_stale
@@ -233,6 +250,7 @@ public final class RegionPlayerLook {
                   AND s.connection_server = ? AND s.front_end_generation = ? AND s.end_reason IS NULL
                 """,
                 target.lastStepSequence(),
+                !inventory,
                 corrected,
                 room,
                 room,
@@ -284,6 +302,19 @@ public final class RegionPlayerLook {
             .setRoomInstanceId(room)
             .build();
     var work = span(row.get("entity_work_tick", Long.class), tick);
+    Long waiting = row.get("first_waiting", Long.class);
+    long finished = waiting == null ? target.lastStepSequence() : waiting - 1;
+    if (inventory) {
+      var read = LookRead.newBuilder().setPlayer(player).setFloor(floor).setWork(work);
+      var inventoryResult =
+          logic.inventory(ResolveInventoryRequest.newBuilder().setRead(read).build(), deadline);
+      if (!stillServed.getAsBoolean()) return Pending.STOPPED;
+      if (deadline.isExpired()
+          || !CommandTransitions.provesFloor(floor, work, inventoryResult.getProof()))
+        throw Status.UNAVAILABLE.asRuntimeException();
+      return new View(
+          room, PlayerOutput.message(RegionalText.inventory(inventoryResult)), finished);
+    }
     var others =
         rows.stream().filter(r -> r.get("actor_id") != null).map(RegionAudience::actor).toList();
     var request =
@@ -297,8 +328,6 @@ public final class RegionPlayerLook {
     var response = logic.look(request, deadline);
     if (!stillServed.getAsBoolean()) return Pending.STOPPED;
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
-    Long waiting = row.get("first_waiting", Long.class);
-    long finished = waiting == null ? target.lastStepSequence() : waiting - 1;
     long actual = response.getCorrectedRoomInstanceId();
     if (actual == 0) {
       int more = others.isEmpty() ? 0 : row.get("total", Integer.class) - others.size();
@@ -309,7 +338,7 @@ public final class RegionPlayerLook {
     // read once more from the start with the right one.
     if (corrected || actual < 0 || actual == room)
       throw Status.FAILED_PRECONDITION.asRuntimeException();
-    return resolve(target, actual, true, locale, deadline, stillServed);
+    return resolve(target, actual, true, locale, deadline, stillServed, false);
   }
 
   private static LookWorkSpan span(long work, long tick) {

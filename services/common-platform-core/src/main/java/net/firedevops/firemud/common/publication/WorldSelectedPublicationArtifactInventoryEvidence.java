@@ -256,7 +256,7 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
     AccountPublicationAuthorizationBinding account = request.accountBinding();
     var selection = account.input().selection();
     var intent = selection.intent();
-    var selectedCommit = selection.selectedCommit();
+    var selectedCommit = selection.selectedCommitContent();
     var owner = evidence.ownerScope();
     var application = evidence.selectedApplication();
     var accountOrder = evidence.accountOrder();

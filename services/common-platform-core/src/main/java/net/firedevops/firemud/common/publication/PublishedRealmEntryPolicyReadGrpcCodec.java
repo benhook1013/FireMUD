@@ -3,9 +3,12 @@ package net.firedevops.firemud.common.publication;
 import com.google.protobuf.ByteString;
 import java.util.Objects;
 import java.util.UUID;
+import net.firedevops.firemud.common.authoring.WorldHelpTopics;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.gamedesign.v1.ListPublishedRealmEntryPoliciesRequest;
 import net.firedevops.firemud.gamedesign.v1.ListPublishedRealmEntryPoliciesResponse;
+import net.firedevops.firemud.gamedesign.v1.ReadPublishedHelpTopicsRequest;
+import net.firedevops.firemud.gamedesign.v1.ReadPublishedHelpTopicsResponse;
 import net.firedevops.firemud.gamedesign.v1.ResolvePublishedRealmEntryPolicyRequest;
 import net.firedevops.firemud.gamedesign.v1.ResolvePublishedRealmEntryPolicyResponse;
 
@@ -39,6 +42,76 @@ public final class PublishedRealmEntryPolicyReadGrpcCodec {
       requireNonNil(readRequestId, "readRequestId");
       requireNonNil(canonicalTenantId, "canonicalTenantId");
       requireNonNil(canonicalVersionId, "canonicalVersionId");
+    }
+  }
+
+  public record HelpTopicsRequest(
+      String targetNamespace,
+      UUID readRequestId,
+      UUID canonicalTenantId,
+      UUID canonicalVersionId,
+      String helpTopicsDigest) {
+    public HelpTopicsRequest {
+      requireNamespace(targetNamespace);
+      requireNonNil(readRequestId, "readRequestId");
+      requireNonNil(canonicalTenantId, "canonicalTenantId");
+      requireNonNil(canonicalVersionId, "canonicalVersionId");
+      if (helpTopicsDigest == null || !helpTopicsDigest.matches("sha256:[0-9a-f]{64}")) {
+        throw new IllegalArgumentException("Exact HELP topics digest required");
+      }
+    }
+  }
+
+  public static ReadPublishedHelpTopicsRequest toRequest(HelpTopicsRequest request) {
+    Objects.requireNonNull(request, "request");
+    return ReadPublishedHelpTopicsRequest.newBuilder()
+        .setSchemaVersion(SCHEMA_VERSION)
+        .setTargetNamespace(request.targetNamespace())
+        .setReadRequestId(request.readRequestId().toString())
+        .setCanonicalTenantId(request.canonicalTenantId().toString())
+        .setCanonicalVersionId(request.canonicalVersionId().toString())
+        .setHelpTopicsDigest(request.helpTopicsDigest())
+        .build();
+  }
+
+  public static HelpTopicsRequest fromRequest(ReadPublishedHelpTopicsRequest wire) {
+    Objects.requireNonNull(wire, "wire");
+    if (!wire.getUnknownFields().asMap().isEmpty() || wire.getSchemaVersion() != SCHEMA_VERSION) {
+      throw new IllegalArgumentException("Closed schema-1 HELP topics request required");
+    }
+    return new HelpTopicsRequest(
+        wire.getTargetNamespace(),
+        canonicalUuid(wire.getReadRequestId(), "readRequestId"),
+        canonicalUuid(wire.getCanonicalTenantId(), "canonicalTenantId"),
+        canonicalUuid(wire.getCanonicalVersionId(), "canonicalVersionId"),
+        wire.getHelpTopicsDigest());
+  }
+
+  public static ReadPublishedHelpTopicsResponse toResponse(
+      HelpTopicsRequest request, WorldHelpTopics topics) {
+    requireTopics(request, topics);
+    return ReadPublishedHelpTopicsResponse.newBuilder()
+        .setRequest(toRequest(request))
+        .setHelpTopics(ByteString.copyFrom(topics.canonicalBytes()))
+        .build();
+  }
+
+  public static WorldHelpTopics fromResponse(
+      HelpTopicsRequest request, ReadPublishedHelpTopicsResponse response) {
+    Objects.requireNonNull(response, "response");
+    if (!response.getUnknownFields().asMap().isEmpty()
+        || !response.hasRequest()
+        || !request.equals(fromRequest(response.getRequest()))) {
+      throw new IllegalArgumentException("HELP topics response changed the exact request");
+    }
+    var topics = WorldHelpTopics.fromStored(response.getHelpTopics().toByteArray());
+    requireTopics(request, topics);
+    return topics;
+  }
+
+  private static void requireTopics(HelpTopicsRequest request, WorldHelpTopics topics) {
+    if (!request.helpTopicsDigest().equals(topics.digest())) {
+      throw new IllegalArgumentException("HELP topics differ from the publication's digest");
     }
   }
 

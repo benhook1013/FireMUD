@@ -138,6 +138,9 @@ public final class RegionPlayerCommands {
   private long roomRevision;
   private long lastCorrectionRevision;
   private long latestAppliedSequence;
+  private long latestItemSequence;
+  // WEAR can finish before an earlier GET, so the latest sequence doesn't show every change.
+  private long itemRevision;
   private boolean saving;
   // A TELL can come from any region of the world, and each counts its own ticks.
   private final Map<String, Source> lastHeard = new HashMap<>();
@@ -256,6 +259,14 @@ public final class RegionPlayerCommands {
         || type == TextCommandType.TELL;
   }
 
+  private static boolean changesItems(Step step) {
+    if (!step.direction().isEmpty()) return false;
+    return switch (RegionIntake.decode(step.command().getNormalizedRequest()).getKind()) {
+      case KIND_GET, KIND_DROP, KIND_PUT, KIND_TAKE, KIND_WEAR, KIND_REMOVE -> true;
+      default -> false;
+    };
+  }
+
   /** Five lines at once, then one a second. */
   private boolean maySpeak() {
     long now = System.nanoTime();
@@ -344,7 +355,7 @@ public final class RegionPlayerCommands {
     synchronized (inputLock) {
       if (stopped) return false;
       switch (command.type()) {
-        case MOVE, SAY, WHISPER, TELL -> {
+        case MOVE, SAY, WHISPER, TELL, GET, DROP, PUT, TAKE, WEAR, REMOVE -> {
           String direction = "";
           PlayerAction action = null;
           if (command.type() == TextCommandType.MOVE) {
@@ -402,12 +413,18 @@ public final class RegionPlayerCommands {
             workers.execute(this::nextGroup);
           }
         }
-        case LOOK -> {
+        case LOOK, INVENTORY -> {
           if (!command.args().isEmpty())
-            return immediate(reply, failure("INVALID_ARGUMENT", "Usage: LOOK"));
+            return immediate(reply, failure("INVALID_ARGUMENT", "Usage: " + command.type().name()));
           if (reads.size() >= MAX_OUTSTANDING)
             return immediate(reply, failure("BUSY", "Too many room requests."));
-          var read = new Read(reply, locale, owner.getRegionEpoch(), sequence);
+          var read =
+              new Read(
+                  reply,
+                  locale,
+                  owner.getRegionEpoch(),
+                  sequence,
+                  command.type() == TextCommandType.INVENTORY);
           reads.add(read);
           read.wake();
           workers.schedule(read::expire, 2, TimeUnit.SECONDS);
@@ -666,6 +683,10 @@ public final class RegionPlayerCommands {
                   Math.max(latestAppliedSequence, step.command().getSessionSequence());
             }
           }
+          if (result.state() == State.APPLIED && changesItems(step)) {
+            itemRevision++;
+            latestItemSequence = Math.max(latestItemSequence, step.command().getSessionSequence());
+          }
           results.put(id, result);
         }
         if (!own.isEmpty() && results.isEmpty()) changed(0);
@@ -847,8 +868,12 @@ public final class RegionPlayerCommands {
     private boolean dirty;
     private RegionPlayerLook.View awaitingNotice;
     private long observedRevision;
+    private long observedItemRevision;
 
-    Read(Answer reply, String locale, long epoch, long lastStep) {
+    private final boolean inventory;
+
+    Read(Answer reply, String locale, long epoch, long lastStep, boolean inventory) {
+      this.inventory = inventory;
       this.reply = reply;
       this.locale = locale == null ? "" : locale;
       target = lookTarget(epoch, lastStep, false);
@@ -861,7 +886,7 @@ public final class RegionPlayerCommands {
       }
       Thread.startVirtualThread(() -> {
         if (served()) {
-          reply.write(failure("STEP_UNDER_WAY", "Your step is still under way."));
+          reply.write(underWay());
         }
       });
     }
@@ -912,23 +937,26 @@ public final class RegionPlayerCommands {
         if (!reads.contains(this)) return;
         dirty = false;
         hint = room;
-        if (awaitingNotice == null) observedRevision = roomRevision;
+        if (awaitingNotice == null) {
+          observedRevision = roomRevision;
+          observedItemRevision = itemRevision;
+        }
       }
       RegionPlayerLook.Outcome result;
       try {
         result =
             awaitingNotice != null
                 ? awaitingNotice
-                : look.attempt(target, hint, locale, deadline, RegionPlayerCommands.this::served);
+                : inventory
+                    ? look.inventory(target, hint, deadline, RegionPlayerCommands.this::served)
+                    : look.attempt(
+                        target, hint, locale, deadline, RegionPlayerCommands.this::served);
       } catch (RuntimeException failure) {
         synchronized (inputLock) {
           if (!reads.remove(this)) return;
         }
         if (served()) {
-          reply.write(
-              deadline.isExpired()
-                  ? failure("STEP_UNDER_WAY", "Your step is still under way.")
-                  : failure("LOOK_UNAVAILABLE", "You can't look around right now."));
+          reply.write(deadline.isExpired() ? underWay() : unavailable());
         }
         return;
       }
@@ -938,7 +966,24 @@ public final class RegionPlayerCommands {
       }
     }
 
+    private TextCommandInterpretationResult underWay() {
+      return failure(
+          "STEP_UNDER_WAY",
+          inventory ? "Your last command is still under way." : "Your step is still under way.");
+    }
+
+    private TextCommandInterpretationResult unavailable() {
+      return inventory
+          ? failure("INVENTORY_UNAVAILABLE", RegionalText.UNAVAILABLE)
+          : failure("LOOK_UNAVAILABLE", "You can't look around right now.");
+    }
+
     private boolean current(RegionPlayerLook.View view) {
+      // A later item command of this player changes what they carry and what lies in the room.
+      if (observedItemRevision != itemRevision && latestItemSequence > view.finishedThrough())
+        return false;
+      // What a player carries doesn't depend on the room.
+      if (inventory) return true;
       // A snapshot can cover delayed predecessor notices, but never a correction
       // by another LOOK or a later step that happens to end in the same room.
       return observedRevision == roomRevision
@@ -976,13 +1021,13 @@ public final class RegionPlayerCommands {
         if (!deadline.isExpired()
             && result instanceof RegionPlayerLook.View view
             && current(view)) {
-          if (room != view.room()) {
+          if (!inventory && room != view.room()) {
             room = view.room();
             roomRevision++;
             lastCorrectionRevision = roomRevision;
           }
           response = success(view.output());
-        } else response = failure("STEP_UNDER_WAY", "Your step is still under way.");
+        } else response = underWay();
       }
       if (served()) reply.write(response);
     }
@@ -999,7 +1044,7 @@ public final class RegionPlayerCommands {
     };
   }
 
-  /** Speech refusals need their own wording. */
+  /** Speech and items share the queue with steps, but not their words. */
   private static TextCommandInterpretationResult actionRefusal(String reason) {
     return switch (reason) {
       case "NO_PLACE" -> failure("NO_PLACE", "Too many commands waiting. Try again shortly.");

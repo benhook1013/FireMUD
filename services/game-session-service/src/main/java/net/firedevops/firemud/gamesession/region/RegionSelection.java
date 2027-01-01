@@ -43,7 +43,8 @@ final class RegionSelection {
       DUE
           + """
           , heads as (
-            select c.*,d.tick,row_number() over (
+            select c.*,d.tick,r.entity_ready,
+              c.accepted_at<=statement_timestamp()-interval '5 seconds' as timed_out,row_number() over (
               partition by c.tenant_id,c.game_instance_id,c.region_id,c.namespace_id,c.actor_id,c.lane,c.depends_on_place
               order by case when c.depends_on_place then c.actor_order end,
                 case when c.first_tick <= d.tick-8 then c.first_tick end nulls last,
@@ -132,14 +133,25 @@ final class RegionSelection {
     // waiting for the next tick.
     var dropped = new ArrayList<CommandCompletion.End>();
     for (var r : tx.fetch(ELIGIBLE, json(locked.values().stream().map(Due::new).toList()))) {
-      if ("PLAYER".equals(text(r, "source_kind"))
-          && !r.get("is_step", Boolean.class)
-          && (r.get("room_instance_id") == null
-              || r.get("place_stale", Boolean.class) && !isTell(r))) {
-        dropped.add(
-            CommandCompletion.End.drop(
-                r, CommandTransitions.State.NOT_APPLIED, "PLACE_UNCONFIRMED", 0));
-        continue;
+      boolean item = r.get("is_item", Boolean.class);
+      // An actor without a place can still walk. One such actor never stops the others.
+      boolean stale =
+          item && Boolean.TRUE.equals(r.get("place_stale", Boolean.class))
+              || "PLAYER".equals(text(r, "source_kind"))
+                  && !r.get("is_step", Boolean.class)
+                  && (r.get("room_instance_id") == null
+                      || r.get("place_stale", Boolean.class) && !isTell(r));
+      if (item || stale) {
+        if (stale || !r.get("entity_ready", Boolean.class)) {
+          if (stale || r.get("timed_out", Boolean.class))
+            dropped.add(
+                CommandCompletion.End.drop(
+                    r,
+                    CommandTransitions.State.NOT_APPLIED,
+                    stale ? "PLACE_UNCONFIRMED" : "ITEM_UNAVAILABLE",
+                    0));
+          continue;
+        }
       }
       eligible.computeIfAbsent(region(r), k -> new ArrayList<>()).add(r);
     }

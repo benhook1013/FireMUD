@@ -9,6 +9,7 @@ import net.firedevops.firemud.common.command.BatchTransitions.Sealed;
 import net.firedevops.firemud.common.command.CommandTransitions.Disposition;
 import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
@@ -31,6 +32,9 @@ public interface RegionCommands {
 
   /** Repeating this exact finish is read-only. Read outcomes from history. */
   List<Outcome> finish(RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers);
+
+  List<Outcome> finishItems(
+      RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers, ItemBatchAnswers items);
 
   /**
    * Separate count and cost reserves. No effect work may borrow the action budget or vice versa.
@@ -161,10 +165,19 @@ public interface RegionCommands {
      */
     Installed install(Target target, RegionOwner installing, String tokenCorrelation);
 
-    /** Reserve an exact World retry, or quarantine the open batch under the same lock. */
+    /** Publish the empty settlement only under this installed owner. */
+    void entityReady(RegionOwner owner);
+
+    /** Reserve an exact participant retry, or quarantine the open batch under the same lock. */
     Retry reserveRetry(RegionOwner owner, String batchId);
 
     List<Outcome> finish(RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers);
+
+    List<Outcome> finishItems(
+        RegionOwner writer,
+        Sealed batch,
+        Optional<MoveBatchAnswers> answers,
+        ItemBatchAnswers items);
 
     /** Governing generations of waiting player commands only. Hold transfers until resolved. */
     List<Address> waiting(RegionOwner owner);

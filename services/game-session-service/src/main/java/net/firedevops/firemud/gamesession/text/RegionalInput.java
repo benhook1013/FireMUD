@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.text;
 
 import static net.firedevops.firemud.common.command.RegionalWords.commandName;
 import static net.firedevops.firemud.common.command.RegionalWords.singleLine;
+import static net.firedevops.firemud.common.command.RegionalWords.words;
 
 import java.util.List;
 import net.firedevops.firemud.common.command.RegionalWords;
@@ -9,7 +10,7 @@ import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.v1.PlayerAction;
 import net.firedevops.firemud.gamesession.v1.PlayerAction.Kind;
 
-/** Parse speech consistently for both player connections. */
+/** Keep an omitted quantity distinct from one. Only the item facts tell us what is plural. */
 final class RegionalInput {
   private RegionalInput() {}
 
@@ -19,7 +20,13 @@ final class RegionalInput {
       case SAY -> speech(Kind.KIND_SAY, args);
       case WHISPER -> speech(Kind.KIND_WHISPER, args);
       case TELL -> speech(Kind.KIND_TELL, args);
-      default -> throw new IllegalArgumentException(RegionalText.UNAVAILABLE);
+      case GET -> item(Kind.KIND_GET, args);
+      case DROP -> item(Kind.KIND_DROP, args);
+      case PUT -> item(Kind.KIND_PUT, args);
+      case TAKE -> item(Kind.KIND_TAKE, args);
+      case WEAR -> item(Kind.KIND_WEAR, args);
+      case REMOVE -> item(Kind.KIND_REMOVE, args);
+      default -> throw invalid("ITEM_UNAVAILABLE");
     };
   }
 
@@ -39,7 +46,48 @@ final class RegionalInput {
     return action.setText(text).build();
   }
 
+  private static PlayerAction item(Kind kind, List<String> args) {
+    var tokens = words(String.join(" ", args));
+    var action = PlayerAction.newBuilder();
+    int end = tokens.size();
+    if (kind == Kind.KIND_TAKE || kind == Kind.KIND_PUT) {
+      int index = tokens.indexOf(kind == Kind.KIND_TAKE ? "from" : "in");
+      if (kind == Kind.KIND_PUT) {
+        int into = tokens.indexOf("into");
+        if (into >= 0 && (index < 0 || into < index)) index = into;
+      }
+      if (index < 0 && kind == Kind.KIND_TAKE) {
+        kind = Kind.KIND_GET;
+      } else {
+        if (index < 0 || index + 1 == end) throw invalid("MISSING_HERE");
+        action.setContainer(String.join(" ", tokens.subList(index + 1, end)));
+        end = index;
+      }
+    }
+    int start = 0;
+    if (end > 0 && tokens.getFirst().matches("[+-]?\\d+")) {
+      try {
+        int quantity = Integer.parseInt(tokens.getFirst());
+        if (quantity < 1 || ((kind == Kind.KIND_WEAR || kind == Kind.KIND_REMOVE) && quantity != 1))
+          throw invalid("NOT_ENOUGH");
+        action.setQuantity(quantity);
+        start++;
+      } catch (NumberFormatException overflow) {
+        throw invalid("NOT_ENOUGH");
+      }
+    }
+    if (start >= end)
+      throw invalid(
+          switch (kind) {
+            case KIND_GET -> "MISSING_HERE";
+            case KIND_REMOVE -> "NOT_WORN";
+            case KIND_TAKE -> "NOT_INSIDE";
+            default -> "NOT_CARRIED";
+          });
+    return action.setKind(kind).setItem(String.join(" ", tokens.subList(start, end))).build();
+  }
+
   private static IllegalArgumentException invalid(String reason) {
-    return new IllegalArgumentException(RegionalText.refusal(reason));
+    return new IllegalArgumentException(RegionalText.refusal(reason, List.of()));
   }
 }

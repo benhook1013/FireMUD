@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package game_logic.v1;
 
+import "entity-management/v1/region_items.proto";
 import "game-logic/v1/game_logic_service.proto";
 import "game-session/v1/region_command.proto";
 import "shared/v1/player_execution_context.proto";
@@ -14,6 +15,7 @@ option java_outer_classname = "RegionPlanningProto";
 // Game Logic owns these messages. These calls are for Game Session only.
 service RegionPlanningService {
   rpc PlanMoves(PlanMovesRequest) returns (PlanMovesResponse);
+  rpc ResolveInventory(ResolveInventoryRequest) returns (ResolveInventoryResponse);
   rpc ResolveRegionLook(ResolveRegionLookRequest) returns (ResolveRegionLookResponse);
 }
 
@@ -32,6 +34,7 @@ message MovePlan {
   oneof decision {
     world_management.v1.MoveRoute route = 2;
     string refusal_reason = 3;
+    entity_management.v1.ItemMutation item = 6;
     SpeechPlan speech = 7;
   }
   int32 cost = 4;
@@ -50,6 +53,15 @@ message ResolveRegionLookRequest {
   game_session.v1.LookWorkSpan world = 3;
   game_session.v1.LookWorkSpan entity = 4;
   string preferred_locale = 5;
+}
+
+message ResolveInventoryRequest {
+  game_session.v1.LookRead read = 1;
+}
+
+message ResolveInventoryResponse {
+  game_session.v1.LookProof proof = 1;
+  repeated entity_management.v1.ItemFact items = 2;
 }
 
 // Either the complete view or only the room where World says the player really is.

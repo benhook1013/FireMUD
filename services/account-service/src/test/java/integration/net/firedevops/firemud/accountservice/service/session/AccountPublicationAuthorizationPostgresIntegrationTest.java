@@ -255,7 +255,7 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
                       "UPDATE accounts SET role = 'admin' WHERE id = ?", f.account.getId())))
           .isInstanceOf(org.jooq.exception.DataAccessException.class);
 
-      var committed = proof.selection().selectedCommit();
+      var committed = proof.selection().selectedCommitContent();
       String publishRequestId = proof.selection().intent().publishRequestId();
       var otherCommit =
           DraftCommitBinding.create(
@@ -365,7 +365,8 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
           new AccountPublicationAuthorizationService(issued.actors(), f.fences, repository);
       var first = service.authorize(issued.compact(), proof.selection(), issued.environment());
       var secondSelection =
-          selection(proof.selection().selectedCommit(), "other order", "another-publication");
+          selection(
+              proof.selection().selectedCommitContent(), "other order", "another-publication");
       var second = service.authorize(issued.compact(), secondSelection, issued.environment());
       var operation = operation(first, proof.world());
       var terminal =
@@ -896,7 +897,7 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
       assertThatThrownBy(
               () -> f.tx(() -> f.dsl.execute("DELETE FROM account_selected_publication_sources")))
           .isInstanceOf(org.jooq.exception.DataAccessException.class);
-      var changed = selection(proof.selection().selectedCommit(), "changed notes");
+      var changed = selection(proof.selection().selectedCommitContent(), "changed notes");
       assertThatThrownBy(() -> service.authorize(issued.compact(), changed, issued.environment()))
           .isInstanceOf(IllegalArgumentException.class);
       assertThatThrownBy(() ->

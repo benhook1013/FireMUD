@@ -1,7 +1,8 @@
 package net.firedevops.firemud.gamesession.text;
 
+import static net.firedevops.firemud.common.command.RegionCommandExamples.GET_LAMP;
 import static net.firedevops.firemud.common.command.RegionCommandExamples.NORTH;
-import static net.firedevops.firemud.common.command.RegionCommandExamples.OTHER;
+import static net.firedevops.firemud.common.command.RegionCommandExamples.PICKUP;
 import static net.firedevops.firemud.common.command.RegionCommandExamples.ROUTE;
 import static net.firedevops.firemud.common.command.RegionalWords.commandName;
 import static net.firedevops.firemud.gamesession.text.RegionalAudience.observers;
@@ -21,7 +22,8 @@ import org.junit.jupiter.api.Test;
 
 class RegionalAudienceTest {
   private static final ConnectedActor ASH = actor(NORTH.getPlayer().getCharacterId(), "Ash", 101);
-  private static final ConnectedActor BRYN = actor(OTHER.getPlayer().getCharacterId(), "Bryn", 101);
+  private static final ConnectedActor BRYN =
+      actor(GET_LAMP.getPlayer().getCharacterId(), "Bryn", 101);
 
   private static ConnectedActor actor(String id, String name, long room) {
     return ConnectedActor.newBuilder()
@@ -71,9 +73,9 @@ class RegionalAudienceTest {
   void crowdLimitsApplyIndependentlyToEachRoomAndOnlyAtMoreThanOneHundred() {
     var many = new ArrayList<>(List.of(ASH, BRYN));
     while (many.size() < 100) many.add(actor(UUID.randomUUID().toString(), "Bryn", 101));
-    assertThat(observers(many, many, ROUTE)).hasSize(99);
+    assertThat(observers(many, many, PICKUP)).hasSize(99);
     many.add(actor(UUID.randomUUID().toString(), "Bryn", 101));
-    assertThat(observers(many, many, ROUTE)).isEmpty();
+    assertThat(observers(many, many, PICKUP)).isEmpty();
     var other = actor(UUID.randomUUID().toString(), "Bryn", 102);
     var after = new ArrayList<>(List.of(at(ASH, 102), BRYN, other));
     assertThat(observers(many, after, ROUTE)).containsOnlyKeys(other.getCharacterId());
@@ -81,19 +83,29 @@ class RegionalAudienceTest {
     assertThat(observers(List.of(ASH, BRYN), after, ROUTE)).containsOnlyKeys(BRYN.getCharacterId());
   }
 
+  @Test
+  void itemLinesStayLocalAndARefusalHasNoAudience() {
+    var other = actor(UUID.randomUUID().toString(), "Bryn", 102);
+    var before = List.of(ASH, BRYN, other);
+    assertThat(observers(before, before, PICKUP)).containsOnlyKeys(ASH.getCharacterId());
+    assertThat(
+            observers(before, before, PICKUP.toBuilder().setRefusalReason("ITEM_CHANGED").build()))
+        .isEmpty();
+    assertThat(
+            observers(
+                before,
+                before,
+                PICKUP.toBuilder()
+                    .setPresentation(PICKUP.getPresentation().toBuilder().setReason("ITEM_CHANGED"))
+                    .build()))
+        .isEmpty();
+  }
+
   private static MovePlan speech(Kind kind, String... listeners) {
     var action = PlayerAction.newBuilder().setKind(kind).setText("hello");
     if (kind != Kind.KIND_SAY) action.setTarget("aSh");
     return MovePlan.newBuilder()
-        .setMove(
-            OTHER.toBuilder()
-                .clearDirection()
-                .setPlace(
-                    net.firedevops.firemud.gamesession.v1.ActorPlace.newBuilder()
-                        .setRoomInstanceId(101)
-                        .setLocationVersion(3)
-                        .setLifecycleEpoch(1))
-                .setAction(action))
+        .setMove(GET_LAMP.toBuilder().setAction(action))
         .setPresentation(RegionalLine.newBuilder().setKind(commandName(kind)).setText("hello"))
         .setSpeech(SpeechPlan.newBuilder().addAllListeners(List.of(listeners)))
         .build();

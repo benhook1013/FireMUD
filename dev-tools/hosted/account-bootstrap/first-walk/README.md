@@ -252,7 +252,7 @@ A backup returns only to the installation it came from. World's launch is tied t
 
 ## Stuck moves
 
-If World never answers for a batch of moves, that region stops until a person has looked at it. Follow [the runbook](../../../../design/architecture/system-architecture-tick-incident-runbook.md#unanswered-regional-moves-in-playable-dev). The step `game-session` creates the database role that it uses, `firemud_command_operator`, with only the rights it needs and no login. This is the one case in which you change something by hand. Open the database as below, type the password `postgres` from `keys/passwords.json` in the installation's folder, and start with `SET search_path = game_session_service;`.
+If World or Entity never answers for a batch, that region stops until a person has looked at it. Look, but do not change anything: sending a batch again by hand is only a proposal and [not authorized](../../../../design/architecture/system-architecture-ticks.md#planning-sealing-and-finishing), for moves and for item changes alike, so the region stays stopped. Inspect it with [the runbook](../../../../design/architecture/system-architecture-tick-incident-runbook.md#unanswered-regional-moves-in-playable-dev). The step `game-session` creates the database role that it uses, `firemud_command_operator`, with only the rights that proposal needs and no login; do not use it yet. Open the database as below, type the password `postgres` from `keys/passwords.json` in the installation's folder, and start with `SET search_path = game_session_service;`.
 
 ```bash
 kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind-firemud-playable-dev \

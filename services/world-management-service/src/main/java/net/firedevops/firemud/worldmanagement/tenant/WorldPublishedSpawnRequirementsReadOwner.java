@@ -24,7 +24,6 @@ import net.firedevops.firemud.common.world.WorldPublishedSpawnRequirementsEviden
 import net.firedevops.firemud.common.world.WorldPublishedSpawnRequirementsEvidence.SpawnRequirement;
 import net.firedevops.firemud.common.world.WorldPublishedSpawnRequirementsGrpcCodec;
 import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
-import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredGraphSnapshot.CaptureRequest;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalAuthoredGraph.Family;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalAuthoredGraph.Row;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDraftTopologyInputGraph.FreshGraphDeclaration;
@@ -93,8 +92,8 @@ final class WorldPublishedSpawnRequirementsReadOwner {
           "Authenticated Game Design release differs from the exact published selector");
     }
 
-    CaptureRequest captureRequest = captureRequest(release.worldStartLocationEvidence());
-    Optional<WorldPublishedStartLocationSource> stored = readInOwnedSnapshot(captureRequest);
+    Optional<WorldPublishedStartLocationSource> stored =
+        readInOwnedSnapshot(release.worldStartLocationEvidence().request());
     if (stored.isEmpty()) {
       throw rejected(Status.Code.NOT_FOUND, "No exact frozen World source matches the release");
     }
@@ -149,14 +148,14 @@ final class WorldPublishedSpawnRequirementsReadOwner {
   }
 
   private Optional<WorldPublishedStartLocationSource> readInOwnedSnapshot(
-      CaptureRequest captureRequest) {
+      WorldPublishedStartLocationEvidence.Request selection) {
     TransactionTemplate transaction = new TransactionTemplate(transactionManager);
     transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     transaction.setReadOnly(true);
     try {
       return Objects.requireNonNull(
-          transaction.execute(status -> publishedSources.readInOwnedSnapshot(captureRequest)),
+          transaction.execute(status -> publishedSources.readInOwnedSnapshot(selection)),
           "World published source transaction result");
     } catch (WorldDesignPublicationFenceRepository.ConflictException conflict) {
       throw rejected(
@@ -349,30 +348,6 @@ final class WorldPublishedSpawnRequirementsReadOwner {
     }
 
     var selector = release.worldStartLocationEvidence();
-    var expected =
-        new WorldPublishedStartLocationEvidence.Request(
-            freeze.targetNamespace(),
-            freeze.canonicalTenantId(),
-            freeze.canonicalVersionId(),
-            freeze.intakeRequestId(),
-            freeze.publicationFence(),
-            freeze.publicationRequestId(),
-            freeze.requestDigest(),
-            freeze.versionStateEpoch(),
-            freeze.publishWorkflowId(),
-            freeze.appliedCommitId(),
-            freeze.contentDigest(),
-            freeze.digestSchemaVersion(),
-            freeze.suppliedOwnedAffectedTuples().stream()
-                .map(tuple ->
-                    new WorldPublishedStartLocationEvidence.OwnedAffectedTuple(
-                        tuple.owner(),
-                        tuple.aggregateType(),
-                        tuple.aggregateId(),
-                        tuple.scopeType(),
-                        tuple.scopeId(),
-                        tuple.expectedEpoch()))
-                .toList());
     var receipt = WorldDraftStartLocationEvidence.fromStored(selector.selectorReceiptBytes());
     FreshGraphDeclaration declaration =
         plan.graph()
@@ -380,7 +355,7 @@ final class WorldPublishedSpawnRequirementsReadOwner {
             .orElseThrow(() ->
                 new IllegalArgumentException(
                     "Selected World graph has no original fresh declaration"));
-    if (!selector.request().equals(expected)
+    if (!selector.request().equals(freeze.selection())
         || !declaration.startLocation().equals(receipt.startLocation())
         || !receipt.bindingDigest().equals(binding.digest())
         || frozenTopology.graph().family(Family.ROOM).stream()
@@ -391,33 +366,6 @@ final class WorldPublishedSpawnRequirementsReadOwner {
       throw new IllegalArgumentException(
           "Release selector differs from the exact frozen request, declaration or ROOM");
     }
-  }
-
-  private static CaptureRequest captureRequest(WorldPublishedStartLocationEvidence selector) {
-    var request = selector.request();
-    return new CaptureRequest(
-        request.targetNamespace(),
-        request.canonicalTenantId(),
-        request.canonicalVersionId(),
-        request.intakeRequestId(),
-        request.publicationFence(),
-        request.publicationRequestId(),
-        request.requestDigest(),
-        request.versionStateEpoch(),
-        request.publishWorkflowId(),
-        request.appliedCommitId(),
-        request.contentDigest(),
-        request.digestSchemaVersion(),
-        request.worldAffectedTuples().stream()
-            .map(tuple ->
-                new WorldAuthoredGraphSnapshot.OwnedAffectedTuple(
-                    tuple.owner(),
-                    tuple.aggregateType(),
-                    tuple.aggregateId(),
-                    tuple.scopeType(),
-                    tuple.scopeId(),
-                    tuple.expectedEpoch()))
-            .toList());
   }
 
   private static WorldPublishedStartLocationEvidence actualSelectorEvidence(
@@ -436,7 +384,7 @@ final class WorldPublishedSpawnRequirementsReadOwner {
             receipt.startLocation(),
             receipt.graphDigest(),
             receipt.receiptDigest());
-    return new WorldPublishedStartLocationEvidence(
+    return WorldPublishedStartLocationEvidence.fromOwnerBytes(
         selectorRequest,
         receiptEvidence.canonicalBytes(),
         source.appliedResult().application().operation().accountBindingBytes(),

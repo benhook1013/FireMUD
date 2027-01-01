@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.region;
 import static net.firedevops.firemud.gamesession.region.CommandSql.*;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.HexFormat;
@@ -15,7 +16,11 @@ import net.firedevops.firemud.common.command.BatchTransitions.Progress;
 import net.firedevops.firemud.common.command.BatchTransitions.Sealed;
 import net.firedevops.firemud.common.command.CommandTransitions;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
+import net.firedevops.firemud.common.command.ItemBatchContract;
 import net.firedevops.firemud.common.command.MoveBatchContract;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatch;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
+import net.firedevops.firemud.entitymanagement.v1.SealedItem;
 import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
@@ -65,6 +70,10 @@ final class RegionBatch {
     var ids = pick.getMovesList().stream().map(PickedMove::getCommandId).toList();
     var waiting = new HashMap<String, PickedMove>();
     var effects = new HashMap<String, String>();
+    var unavailable = new java.util.HashSet<String>();
+    for (var plan : plans.getPlansList())
+      if ("ITEM_UNAVAILABLE".equals(plan.getRefusalReason()))
+        unavailable.add(plan.getMove().getCommandId());
     for (var r :
         tx.fetch(
             """
@@ -95,11 +104,25 @@ final class RegionBatch {
             writer.getRegionEpoch(),
             turn.getTickId())) {
       var current = move(r);
+      if (unavailable.contains(current.getCommandId())) {
+        require(r.get("is_item", Boolean.class));
+        continue;
+      }
+      if (r.get("is_item", Boolean.class))
+        require(region.get("entity_ready", Boolean.class) && !r.get("place_stale", Boolean.class));
       waiting.put(current.getCommandId(), current);
       effects.put(current.getCommandId(), text(r, "allocation"));
     }
+    if (!unavailable.isEmpty()) {
+      tx.execute(
+          "update gs_command_region set entity_ready=false where " + REGION,
+          scope.getTenantId(),
+          scope.getGameInstanceId(),
+          scope.getRegionId());
+    }
     String id = tx.fetchSingle("select uuidv7()").get(0, String.class);
     var world = MoveBatch.newBuilder().setTurn(turn).setBatchId(id);
+    var entity = ItemBatch.newBuilder().setTurn(turn).setBatchId(id);
     var included = new ArrayList<MovePlan>();
     var members = new ArrayList<Member>();
     var listeners = RegionAudience.atSeal(tx, writer, plans.getPlansList());
@@ -109,13 +132,20 @@ final class RegionBatch {
       if (!move.equals(waiting.get(key))) continue;
       int ordinal = included.size();
       included.add(plan);
-      String effect = plan.hasRoute() ? effects.get(key) : null;
+      String effect = plan.hasRoute() || plan.hasItem() ? effects.get(key) : null;
       if (plan.hasRoute())
         world.addMembers(
             SealedMove.newBuilder()
                 .setOrdinal(ordinal)
                 .setMove(move)
                 .setRoute(plan.getRoute())
+                .setEffectId(effect));
+      if (plan.hasItem())
+        entity.addMembers(
+            SealedItem.newBuilder()
+                .setOrdinal(ordinal)
+                .setMove(move)
+                .setMutation(plan.getItem())
                 .setEffectId(effect));
       // Reconstitute the input from normalized_request. Keep the sealed place,
       // the typed decision and the listener IDs without a second copy of speech.
@@ -141,28 +171,32 @@ final class RegionBatch {
         world.getMembersCount() == 0
             ? Optional.empty()
             : Optional.of(world.setDigest(MoveBatchContract.digest(world.build())).build());
+    Optional<ItemBatch> items =
+        entity.getMembersCount() == 0
+            ? Optional.empty()
+            : Optional.of(entity.setDigest(ItemBatchContract.digest(entity.build())).build());
     var candidate =
         included.isEmpty()
             ? Optional.<Sealed>empty()
-            : Optional.of(new Sealed(id, turn, included, subset));
+            : Optional.of(new Sealed(id, turn, included, subset, items));
     var verdict = BatchTransitions.seal(pick, plans, turn, false, waiting, candidate);
     require(verdict != BatchTransitions.Seal.REJECT);
     if (verdict == BatchTransitions.Seal.RECHECK_ELIGIBILITY) return Optional.empty();
-    // Reserve the first World send in the seal transaction. A crash after commit is ambiguous.
+    // Reserve the first dispatch round in the seal transaction. A crash after commit is ambiguous.
     require(
         tx.execute(
                 """
                 insert into gs_command_batch(tenant_id,game_instance_id,region_id,region_epoch,tick_id,batch_id,
                   executor_fence,owner_count,member_count,world_count,world_manifest,world_digest,sealed_at,
-                  attempts,last_attempt_at)
+                  entity_count,entity_manifest,entity_digest,attempts,last_attempt_at)
                 values (?::uuid,?::uuid,?::uuid,?,?,?::uuid,?,?,?,?,?::bytea,?::bytea,statement_timestamp(),
-                  ?,case when ? then statement_timestamp() end)
+                  ?,?::bytea,?::bytea,?,case when ? then statement_timestamp() end)
                 on conflict(tenant_id,game_instance_id,region_id) do update
                   set (region_epoch,tick_id,batch_id,executor_fence,owner_count,member_count,world_count,world_manifest,
-                       world_digest,sealed_at,attempts,last_attempt_at,finished_at,retry_state)=
+                       world_digest,entity_count,entity_manifest,entity_digest,sealed_at,attempts,last_attempt_at,finished_at,retry_state)=
                       (excluded.region_epoch,excluded.tick_id,excluded.batch_id,excluded.executor_fence,excluded.owner_count,
                        excluded.member_count,excluded.world_count,excluded.world_manifest,excluded.world_digest,
-                       excluded.sealed_at,excluded.attempts,excluded.last_attempt_at,null,null)
+                       excluded.entity_count,excluded.entity_manifest,excluded.entity_digest,excluded.sealed_at,excluded.attempts,excluded.last_attempt_at,null,null)
                   where gs_command_batch.finished_at is not null
                 """,
                 scope.getTenantId(),
@@ -177,8 +211,11 @@ final class RegionBatch {
                 world.getMembersCount(),
                 subset.map(MoveBatchContract::manifest).orElse(null),
                 subset.map(b -> HexFormat.of().parseHex(b.getDigest().substring(7))).orElse(null),
-                subset.isPresent() ? 1 : 0,
-                subset.isPresent())
+                entity.getMembersCount(),
+                items.map(ItemBatchContract::manifest).orElse(null),
+                items.map(b -> HexFormat.of().parseHex(b.getDigest().substring(7))).orElse(null),
+                subset.isPresent() || items.isPresent() ? 1 : 0,
+                subset.isPresent() || items.isPresent())
             == 1);
 
     require(
@@ -251,6 +288,7 @@ final class RegionBatch {
       require(moves.getBatchId().equals(id) && moves.getTurn().equals(turn));
       world = Optional.of(moves);
     }
+    var entity = ItemBatch.newBuilder().setTurn(turn).setBatchId(id);
     var plans = new ArrayList<MovePlan>();
     var listeners = new HashMap<String, Address>();
     int sent = 0;
@@ -267,6 +305,13 @@ final class RegionBatch {
                 && java.util.Objects.equals(
                     action.hasRefusalReason() ? action.getRefusalReason() : null,
                     text(row, "plan_refusal")));
+        if (action.hasItem())
+          entity.addMembers(
+              SealedItem.newBuilder()
+                  .setOrdinal(ordinal)
+                  .setMove(picked)
+                  .setMutation(action.getItem())
+                  .setEffectId(text(row, "effect_id")));
         plans.add(action);
         continue;
       }
@@ -290,11 +335,29 @@ final class RegionBatch {
     require(
         sent == number(header, "world_count")
             && sent == world.map(MoveBatch::getMembersCount).orElse(0));
-    return new Open(new Sealed(id, turn, plans, world), rows, listeners);
+    require(entity.getMembersCount() == number(header, "entity_count"));
+    Optional<ItemBatch> items = Optional.empty();
+    if (entity.getMembersCount() > 0) {
+      var part =
+          entity
+              .setDigest(
+                  "sha256:" + HexFormat.of().formatHex(header.get("entity_digest", byte[].class)))
+              .build();
+      require(
+          ItemBatchContract.valid(part)
+              && Arrays.equals(
+                  ItemBatchContract.manifest(part), header.get("entity_manifest", byte[].class)));
+      items = Optional.of(part);
+    }
+    return new Open(new Sealed(id, turn, plans, world, items), rows, listeners);
   }
 
   static List<Outcome> finish(
-      DSLContext tx, RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers) {
+      DSLContext tx,
+      RegionOwner writer,
+      Sealed batch,
+      Optional<MoveBatchAnswers> answers,
+      Optional<ItemBatchAnswers> items) {
     var region = lockForWork(tx, writer.getRegion());
     var scope = writer.getRegion();
     require(batch.turn().getOwner().getRegion().equals(scope));
@@ -327,7 +390,7 @@ final class RegionBatch {
     }
     require(
         List.of("ACTIVE", "SETTLING", "CLOSING").contains(text(region, "state"))
-            && BatchTransitions.finish(progress, writer, batch, false, answers)
+            && BatchTransitions.finish(progress, writer, batch, false, answers, items)
                 == BatchTransitions.Finish.COMMIT);
     // A step saved during this finish must be paced or dropped by it, so wait for its intake first.
     lockSessionsAndActors(
@@ -338,6 +401,7 @@ final class RegionBatch {
     var outcomes = new ArrayList<Outcome>();
     var steps = new ArrayList<Step>();
     int sent = 0;
+    int itemIndex = 0;
     for (var row : open.rows()) {
       var plan = batch.plans().get(outcomes.size());
       State state = State.REFUSED;
@@ -354,6 +418,12 @@ final class RegionBatch {
         else reason = answer.getRefusedReason();
       }
       if (plan.hasSpeech()) state = State.APPLIED;
+      if (plan.hasItem()) {
+        var answer = items.orElseThrow().getAnswers(itemIndex++);
+        if (answer.hasApplied()) state = State.APPLIED;
+        else if (answer.hasNever()) state = State.NEVER;
+        else reason = answer.getRefusedReason();
+      }
       long broken = 0;
       if (row.get("is_step", Boolean.class)) {
         require(state != State.APPLIED || version != null);
@@ -397,7 +467,8 @@ final class RegionBatch {
     CommandCompletion.archive(tx, ends, tick, true, List.of(), lines);
     require(
         tx.execute(
-                "update gs_command_batch set finished_at=statement_timestamp(),world_manifest=null"
+                "update gs_command_batch set"
+                    + " finished_at=statement_timestamp(),world_manifest=null,entity_manifest=null"
                     + " where batch_id=?::uuid",
                 batch.id())
             == 1);
@@ -405,12 +476,15 @@ final class RegionBatch {
         tx.execute(
                 """
                 update gs_command_region set open_batch_id=null,last_finished_batch_id=?::uuid,last_tick=?,last_batch_tick=?,
-                  world_work_tick=case when ? then ? else world_work_tick end where open_batch_id=?::uuid
+                  world_work_tick=case when ? then ? else world_work_tick end,
+                  entity_work_tick=case when ? then ? else entity_work_tick end where open_batch_id=?::uuid
                 """,
                 batch.id(),
                 tick,
                 tick,
                 batch.world().isPresent(),
+                tick,
+                batch.entity().isPresent(),
                 tick,
                 batch.id())
             == 1);

@@ -18,6 +18,7 @@ import net.firedevops.firemud.common.command.CommandTransitions.Disposition;
 import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
 import net.firedevops.firemud.common.command.MoveBatchContract;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamesession.region.CommandCompletion.End;
@@ -75,7 +76,33 @@ public final class PostgresRegionCommands
   @Override
   public List<Outcome> finish(
       RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers) {
-    return transaction(db, tx -> RegionBatch.finish(tx, writer, batch, answers));
+    return transaction(db, tx -> RegionBatch.finish(tx, writer, batch, answers, Optional.empty()));
+  }
+
+  @Override
+  public List<Outcome> finishItems(
+      RegionOwner writer,
+      Sealed batch,
+      Optional<MoveBatchAnswers> answers,
+      ItemBatchAnswers items) {
+    return transaction(
+        db, tx -> RegionBatch.finish(tx, writer, batch, answers, Optional.of(items)));
+  }
+
+  @Override
+  public void entityReady(RegionOwner owner) {
+    transaction(
+        db,
+        tx -> {
+          var row = lockForWork(tx, owner);
+          require("ACTIVE".equals(text(row, "state")));
+          var scope = owner.getRegion();
+          return tx.execute(
+              "update gs_command_region set entity_ready=true where " + REGION,
+              scope.getTenantId(),
+              scope.getGameInstanceId(),
+              scope.getRegionId());
+        });
   }
 
   @Override
@@ -149,7 +176,7 @@ public final class PostgresRegionCommands
             require(
                 tx.execute(
                         """
-                        update gs_command_region set state='SETTLING',region_epoch=?,executor_fence=?,owner_count=?,
+                        update gs_command_region set state='SETTLING',entity_ready=false,region_epoch=?,executor_fence=?,owner_count=?,
                           tick_interval_ms=?,owner_server=?,lease_token_correlation=?
                         where (tenant_id,game_instance_id,region_id)=(?::uuid,?::uuid,?::uuid)
                         """,
@@ -450,7 +477,7 @@ public final class PostgresRegionCommands
                   select attempts, retry_state, sealed_at + interval '24 hours' <= statement_timestamp() as expired,
                          floor(extract(epoch from statement_timestamp()-last_attempt_at)*1000)::bigint as elapsed
                     from gs_command_batch
-                   where batch_id=?::uuid and finished_at is null and world_count>0
+                   where batch_id=?::uuid and finished_at is null and (world_count>0 or entity_count>0)
                    for update
                   """,
                   batchId);

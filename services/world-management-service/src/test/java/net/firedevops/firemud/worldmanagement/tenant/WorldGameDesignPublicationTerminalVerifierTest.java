@@ -314,7 +314,7 @@ public class WorldGameDesignPublicationTerminalVerifierTest {
             3,
             tuples);
     var world =
-        new WorldPublishedStartLocationEvidence(
+        WorldPublishedStartLocationEvidence.fromOwnerBytes(
             worldRequest,
             Base64.getDecoder().decode(result.get("startLocationReceiptBase64").textValue()),
             applied.fullBinding(),

@@ -15,6 +15,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
+import net.firedevops.firemud.entitymanagement.v1.ItemFact;
+import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
@@ -212,6 +214,52 @@ class RegionLookResolverTest {
               assertThat(failure.getStatus().getCode()).isEqualTo(code);
               assertThat(failure.getStatus().getDescription()).isNull();
             });
+  }
+
+  @Test
+  void listsTheThingsLyingHere() {
+    var lamp =
+        ItemFact.newBuilder()
+            .setKind(ItemKind.newBuilder().setName("a brass lamp").setPlural("brass lamps"))
+            .setHolder(ItemFact.Holder.HOLDER_GROUND)
+            .setQuantity(1)
+            .build();
+    var coins =
+        lamp.toBuilder()
+            .setKind(ItemKind.newBuilder().setName("a copper coin").setPlural("copper coins"))
+            .setQuantity(12)
+            .build();
+    var resolver =
+        new RegionLookResolver(
+            (query, limit) -> completedFuture(room(query.getRead())),
+            (query, limit) ->
+                completedFuture(
+                    entities(query.getRead()).toBuilder().addItems(lamp).addItems(coins).build()),
+            projection);
+    assertThat(resolver.resolve(LOOK).getLook().getLongDescription()).isEqualTo("Still water.");
+    assertThat(resolver.resolve(LOOK).getLook().getGround())
+        .isEqualTo("On the ground: a brass lamp and 12 copper coins.");
+  }
+
+  @Test
+  void privatePossessionsNeverAppearOnTheGround() {
+    var privateItem =
+        new RegionLookResolver(
+            (query, limit) -> completedFuture(room(query.getRead())),
+            (query, limit) ->
+                completedFuture(
+                    entities(query.getRead()).toBuilder()
+                        .addItems(
+                            ItemFact.newBuilder()
+                                .setHolder(ItemFact.Holder.HOLDER_CARRIED)
+                                .setQuantity(1)
+                                .setKind(
+                                    ItemKind.newBuilder()
+                                        .setName("a brass lamp")
+                                        .setPlural("brass lamps")))
+                        .build()),
+            projection);
+    refused(privateItem, LOOK, Status.Code.FAILED_PRECONDITION);
   }
 
   private static LookRead read(ResolveRegionLookRequest request) {

@@ -10,9 +10,7 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAsso
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationReadEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.operator.StartSessionPreAuthorizationReservationTuple;
-import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 import net.firedevops.firemud.gamedesign.v1.GetLaunchDescriptorRequest;
-import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredGraphSnapshot.CaptureRequest;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
@@ -110,10 +108,9 @@ public final class WorldCanonicalInstancePreparationAssemblyService {
           "World Version identity differs from the exact committed launch source and release");
     }
 
-    CaptureRequest captureRequest = captureRequest(release.worldStartLocationEvidence());
     WorldCanonicalFrozenTopology frozen =
         frozenTopologies
-            .readCommitted(captureRequest)
+            .readCommitted(release.worldStartLocationEvidence().request())
             .orElseThrow(() ->
                 new AssemblyRejectedException(
                     "Published release selector has no exact committed frozen World topology"));
@@ -171,33 +168,6 @@ public final class WorldCanonicalInstancePreparationAssemblyService {
         launchBinding,
         versionIdentity,
         topologyPlan);
-  }
-
-  private static CaptureRequest captureRequest(WorldPublishedStartLocationEvidence selector) {
-    var request = Objects.requireNonNull(selector, "World release selector").request();
-    return new CaptureRequest(
-        request.targetNamespace(),
-        request.canonicalTenantId(),
-        request.canonicalVersionId(),
-        request.intakeRequestId(),
-        request.publicationFence(),
-        request.publicationRequestId(),
-        request.requestDigest(),
-        request.versionStateEpoch(),
-        request.publishWorkflowId(),
-        request.appliedCommitId(),
-        request.contentDigest(),
-        request.digestSchemaVersion(),
-        request.worldAffectedTuples().stream()
-            .map(tuple ->
-                new WorldAuthoredGraphSnapshot.OwnedAffectedTuple(
-                    tuple.owner(),
-                    tuple.aggregateType(),
-                    tuple.aggregateId(),
-                    tuple.scopeType(),
-                    tuple.scopeId(),
-                    tuple.expectedEpoch()))
-            .toList());
   }
 
   private GetLaunchDescriptorRequest gameDesignReadRequest(

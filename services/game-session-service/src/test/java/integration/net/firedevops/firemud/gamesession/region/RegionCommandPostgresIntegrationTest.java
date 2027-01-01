@@ -8,6 +8,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.protobuf.Empty;
 import com.zaxxer.hikari.HikariDataSource;
 import io.grpc.Status;
 import java.nio.file.Path;
@@ -42,6 +43,8 @@ import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
 import net.firedevops.firemud.common.command.RegionalWords;
+import net.firedevops.firemud.entitymanagement.v1.ItemAnswer;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
 import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
@@ -1662,6 +1665,8 @@ class RegionCommandPostgresIntegrationTest {
     var result = PlanMovesResponse.newBuilder().setTurn(pick.getTurn());
     for (var move : pick.getMovesList()) {
       if (!move.hasAction()) result.addPlans(ROUTE.toBuilder().setMove(move));
+      else if (move.getAction().getKind() == PlayerAction.Kind.KIND_GET)
+        result.addPlans(PICKUP.toBuilder().setMove(move));
       else {
         var speech = SpeechPlan.newBuilder();
         var line = RegionalLine.newBuilder().setKind("SAY");
@@ -1679,7 +1684,7 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
-  void returningPlayCannotReplaceNewerPlace() {
+  void returningPlayCannotReplaceNewerPlaceAndStaleRouteBlocksItemsUntilReconfirmed() {
     var c = player(OWNER, 4);
     place(c, "Ash", 101, 5);
     save(c);
@@ -1687,6 +1692,36 @@ class RegionCommandPostgresIntegrationTest {
     store.finish(OWNER, batch, answers(batch));
     assertThat(place(c, "Ash", 101, 5).room()).isEqualTo(102L);
     assertThat(scalar("select location_version from gs_command_actor")).isEqualTo(6);
+    var later = next(c, 2);
+    save(later);
+    for (int tick = 1; tick < 4; tick++) assertThat(pick(OWNER, tick).getMovesList()).isEmpty();
+    var pick = pick(OWNER, 4);
+    var onward = plan(pick, false).toBuilder();
+    onward
+        .getPlansBuilder(0)
+        .getRouteBuilder()
+        .setFromRoomInstanceId(102)
+        .setFromLocationVersion(6)
+        .setToRoomInstanceId(103);
+    var second = store.seal(pick, onward.build()).orElseThrow();
+    var refused = answers(second).orElseThrow();
+    store.finish(
+        OWNER,
+        second,
+        Optional.of(
+            refused.toBuilder()
+                .setAnswers(0, refused.getAnswers(0).toBuilder().setRefusedReason("STALE_ROUTE"))
+                .build()));
+    store.entityReady(OWNER);
+    store.save(
+        List.of(action(next(c, 3).toBuilder().setPathNumber(2).build(), GET_LAMP.getAction())));
+    assertThat(pick(OWNER, 5).getMovesList()).isEmpty();
+    assertThat(scalar("select count(*) from gs_command_history where reason='PLACE_UNCONFIRMED'"))
+        .isOne();
+    place(c, "Ash", 102, 6);
+    var last = next(c, 4).toBuilder().setPathNumber(2).build();
+    store.save(List.of(action(last, GET_LAMP.getAction())));
+    assertThat(pick(OWNER, 6).getMovesCount()).isOne();
   }
 
   @ParameterizedTest
@@ -1759,23 +1794,96 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
-  void mixedBatchRecoversSpeechAndStepsAcrossMissingAnswersAndLostFinish() {
+  void unavailableItemsHoldOnlyTheirOwnPlaceOrderAndNeverBreakThePath() {
     var ash = player(OWNER, 4);
+    var bryn = player(OWNER, 4);
+    place(ash, "Ash", 101, 5);
+    place(bryn, "Bryn", 101, 5);
+    store.save(List.of(action(ash, GET_LAMP.getAction()), step(next(ash, 2)), say(bryn)));
+    var pick = pick(OWNER, 0);
+    assertThat(pick.getMovesCount()).isOne();
+    assertThat(pick.getMoves(0).getAction().getKind()).isEqualTo(PlayerAction.Kind.KIND_SAY);
+    store.finish(OWNER, store.seal(pick, mixed(pick)).orElseThrow(), Optional.empty());
+    assertThat(scalar("select count(*) from gs_region_command")).isEqualTo(2);
+    db.execute("update gs_region_command set accepted_at=now()-interval '6 seconds' where is_item");
+    assertThat(pick(OWNER, 1).getMovesCount()).isZero();
+    assertThat(scalar("select count(*) from gs_command_history where reason='ITEM_UNAVAILABLE'"))
+        .isOne();
+    assertThat(scalar("select max(broken_path) from gs_command_actor")).isZero();
+    store.entityReady(OWNER);
+    store.save(List.of(action(next(bryn, 2), GET_LAMP.getAction())));
+    var resumed = pick(OWNER, 2);
+    assertThat(resumed.getMovesCount()).isEqualTo(2);
+    assertThat(resumed.getMovesList()).anyMatch(m -> !m.hasAction()).anyMatch(m -> m.hasAction());
+  }
+
+  @Test
+  void anItemTimeoutWaitsForBusyIntakeWithoutLosingTheNextStep() throws Exception {
+    var ash = player(OWNER, 4);
+    place(ash, "Ash", 101, 5);
+    store.save(List.of(action(ash, GET_LAMP.getAction())));
+    db.execute("update gs_region_command set accepted_at=now()-interval '6 seconds' where is_item");
+    try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+      var intake = hold(workers, tx -> admit(tx, step(next(ash, 2))));
+      assertThat(pick(OWNER, 0).getMovesList()).isEmpty();
+      assertThat(scalar("select count(*) from gs_command_history")).isZero();
+      assertThat(intake.commit().getFirst().orElseThrow().decision()).isEqualTo(Admission.ACCEPT);
+    }
+    assertThat(pick(OWNER, 1).getMovesList()).isEmpty();
+    assertThat(scalar("select count(*) from gs_command_history where reason='ITEM_UNAVAILABLE'"))
+        .isOne();
+    assertThat(scalar("select places_used from gs_command_session")).isOne();
+    var batch = seal(pick(OWNER, 2), false);
+    store.finish(OWNER, batch, answers(batch));
+    assertThat(scalar("select places_used from gs_command_session")).isZero();
+  }
+
+  @Test
+  void mixedBatchRecoversExactSubsetsAcrossMissingAnswersAndLostFinish() {
+    var ash = player(OWNER, 4);
+    var bryn = player(OWNER, 4);
     var other = player(OWNER, 4);
     place(ash, "Ash", 101, 5);
+    place(bryn, "Bryn", 101, 5);
     place(other, "Speaker", 101, 5);
-    store.save(List.of(step(ash), say(other)));
+    store.entityReady(OWNER);
+    store.save(List.of(step(ash), action(bryn, GET_LAMP.getAction()), say(other)));
     var pick = pick(OWNER, 0);
     var sealed = store.seal(pick, mixed(pick)).orElseThrow();
+    var subset = sealed.entity().orElseThrow();
+    var member = subset.getMembers(0);
+    var entity =
+        ItemBatchAnswers.newBuilder()
+            .setBatchId(sealed.id())
+            .setDigest(subset.getDigest())
+            .addAnswers(
+                ItemAnswer.newBuilder()
+                    .setOrdinal(member.getOrdinal())
+                    .setCommandId(bryn.getCommandId())
+                    .setEffectId(member.getEffectId())
+                    .setApplied(Empty.getDefaultInstance()))
+            .build();
     var recovery = connect();
     var next = installNext(recovery, sealed);
-    assertThatThrownBy(() -> recovery.finish(next, sealed, Optional.empty()))
+    assertThatThrownBy(() -> recovery.finish(next, sealed, answers(sealed)))
+        .isInstanceOf(RuntimeException.class);
+    assertThatThrownBy(() -> recovery.finishItems(next, sealed, Optional.empty(), entity))
         .isInstanceOf(RuntimeException.class);
     assertThat(scalar("select count(*) from gs_command_history")).isZero();
-    var outcomes = recovery.finish(next, sealed, answers(sealed));
-    assertThat(outcomes).hasSize(2).allMatch(o -> o.state() == State.APPLIED);
-    assertThat(connect().finish(next, sealed, answers(sealed))).isEqualTo(outcomes);
+    var outcomes = recovery.finishItems(next, sealed, answers(sealed), entity);
+    assertThat(outcomes).hasSize(3).allMatch(o -> o.state() == State.APPLIED);
+    assertThat(connect().finishItems(next, sealed, answers(sealed), entity)).isEqualTo(outcomes);
     assertThat(scalar("select count(*) from gs_command_history where effect_id is null and speech"))
+        .isOne();
+    assertThat(
+            scalar(
+                "select count(*) from gs_command_region where entity_work_tick=0 and"
+                    + " world_work_tick=0"))
+        .isOne();
+    assertThat(
+            scalar(
+                "select count(*) from gs_command_batch where world_manifest is null and"
+                    + " entity_manifest is null"))
         .isOne();
     assertThat(scalar("select count(*) from gs_tick_notice")).isOne();
     assertThat(scalar("select count(*) from gs_region_command")).isZero();
@@ -1793,7 +1901,7 @@ class RegionCommandPostgresIntegrationTest {
     var pick = pick(OWNER, 0);
     assertThat(pick.getActorsCount()).isEqualTo(100);
     var sealed = store.seal(pick, mixed(pick)).orElseThrow();
-    assertThat(sealed.world()).isEmpty();
+    assertThat(sealed.entity()).isEmpty();
     store.finish(OWNER, sealed, Optional.empty());
     var payload =
         TickNoticePayload.parseFrom(
@@ -2421,7 +2529,10 @@ class RegionCommandPostgresIntegrationTest {
     var batch = seal(pick(OWNER, 0), false);
     try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
       var intake = hold(workers, tx -> admit(tx, step(next(c, 2))));
-      var finish = blocked(workers, tx -> RegionBatch.finish(tx, OWNER, batch, answers(batch)));
+      var finish =
+          blocked(
+              workers,
+              tx -> RegionBatch.finish(tx, OWNER, batch, answers(batch), Optional.empty()));
       intake.commit();
       assertThat(finish.get(10, TimeUnit.SECONDS).getFirst().state()).isEqualTo(State.APPLIED);
     }
@@ -2436,7 +2547,10 @@ class RegionCommandPostgresIntegrationTest {
     var batch = seal(pick(OWNER, 0), true);
     try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
       var intake = hold(workers, tx -> admit(tx, step(next(c, 2))));
-      var finish = blocked(workers, tx -> RegionBatch.finish(tx, OWNER, batch, Optional.empty()));
+      var finish =
+          blocked(
+              workers,
+              tx -> RegionBatch.finish(tx, OWNER, batch, Optional.empty(), Optional.empty()));
       intake.commit();
       assertThat(finish.get(10, TimeUnit.SECONDS).getFirst().state()).isEqualTo(State.REFUSED);
       assertThat(
