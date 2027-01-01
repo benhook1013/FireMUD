@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.websocket;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -1005,12 +1006,14 @@ class AuthenticatedDirectTextSessionsTest {
     var now = new AtomicLong();
     var timed = new AuthenticatedDirectTextSessions(null, null, now::get);
     var stuck = new CountDownLatch(1);
+    var entered = new CountDownLatch(2);
     try {
       for (var id : List.of("42", "43")) {
         var blocked = socket(id);
         doAnswer(
                 call -> {
-                  await(stuck);
+                  entered.countDown();
+                  stuck.await();
                   return null;
                 })
             .when(blocked)
@@ -1019,13 +1022,18 @@ class AuthenticatedDirectTextSessionsTest {
       }
       assertThat(timed.closeIdle()).isEmpty();
       now.addAndGet(AuthenticatedDirectTextSessions.SIGNED_OUT_QUIET.toNanos());
-      assertThat(timed.closeIdle()).hasSize(2);
+      assertTimeoutPreemptively(
+          Duration.ofSeconds(5),
+          () -> {
+            assertThat(timed.closeIdle()).hasSize(2);
+            await(entered);
 
-      var later = socket("44");
-      timed.open(later);
-      now.addAndGet(AuthenticatedDirectTextSessions.SIGNED_OUT_QUIET.toNanos());
-      closeIdle(timed);
-      verify(later).close(new CloseStatus(1001, "idle_timeout"));
+            var later = socket("44");
+            timed.open(later);
+            now.addAndGet(AuthenticatedDirectTextSessions.SIGNED_OUT_QUIET.toNanos());
+            closeIdle(timed);
+            verify(later).close(new CloseStatus(1001, "idle_timeout"));
+          });
     } finally {
       stuck.countDown();
     }
@@ -1059,12 +1067,12 @@ class AuthenticatedDirectTextSessionsTest {
               started.complete(false);
             }
           });
-      try {
-        // Long enough for a command that nothing holds back.
-        typing.join(Duration.ofMillis(300));
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
-      }
+      // The command has either been answered or is held back by the idle check.
+      assertTimeoutPreemptively(
+          Duration.ofSeconds(5),
+          () -> {
+            while (!started.isDone() && typing.getState() != Thread.State.BLOCKED) Thread.sleep(1);
+          });
     });
     closeIdle(timed);
     assertThat(started.get(5, TimeUnit.SECONDS)).isFalse();
