@@ -12950,7 +12950,7 @@ Game Design accepts HELP, things, and zone parts. A things part is required. Zon
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
-| canonical_draft_binding | [bytes](#bytes) |  | HELP and the first zone part open their respective receiver&#39;s upload. |
+| canonical_draft_binding | [bytes](#bytes) |  | HELP, things and the first zone part carry it, to open their receiver&#39;s upload. |
 | digest | [string](#string) |  |  |
 | canonical_part | [bytes](#bytes) |  |  |
 | commit_id | [string](#string) |  |  |
