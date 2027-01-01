@@ -136,6 +136,7 @@ import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionCanonicalInitialAdmissionOwnerClient;
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.Database;
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.PublishedWorld;
+import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
@@ -652,7 +653,11 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           world = signIn(player, first);
           assertThat(player.type("JOIN " + world)).startsWith("OK");
           assertThat(cluster.assign(order, first.accountId(), "Ash")).isEqualTo(ASSIGNED);
-          assertThat(player.type("PLAY " + world)).startsWith("OK");
+          if (rooms == 100) {
+            playAfterAnInterruptedFirstStart(launch.gameSession.dsl(), player, world);
+          } else {
+            assertThat(player.type("PLAY " + world)).startsWith("OK");
+          }
           assertThat(player.type("LOOK"))
               .contains(FIRST_ROOM, "EAST", "On the ground: ")
               .contains("a brass lamp", "10 copper coins", "a canvas bag", "a wool cloak");
@@ -1069,6 +1074,44 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     }
   }
 
+  /**
+   * The region's first start fails at its last step, after its one claim was used and its baseline
+   * was written. The player who began it only types on, on the same connection.
+   */
+  private static void playAfterAnInterruptedFirstStart(
+      DSLContext gameSession, OrdinaryFirstWalkCluster.Connection player, String world)
+      throws Exception {
+    gameSession.execute(
+        "CREATE FUNCTION cut_off_first_start() RETURNS trigger LANGUAGE plpgsql AS"
+            + " $$ BEGIN RAISE EXCEPTION 'Controlled end of the first start'; END $$");
+    gameSession.execute(
+        "CREATE TRIGGER cut_off_first_start BEFORE INSERT ON game_session_region_runtime_status"
+            + " FOR EACH ROW EXECUTE FUNCTION cut_off_first_start()");
+    try {
+      assertThat(player.type("PLAY " + world)).doesNotStartWith("OK");
+    } finally {
+      gameSession.execute("DROP FUNCTION cut_off_first_start() CASCADE");
+    }
+    var starts = "SELECT phase FROM game_session_region_timeline_preparation ORDER BY created_at";
+    assertThat(gameSession.fetch(starts).getValues(0, String.class))
+        .containsExactly("REDIS_INITIALIZED");
+    long end = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
+    while (true) {
+      var answer = player.type("PLAY " + world);
+      if (answer.startsWith("OK")) break;
+      // The attempt may outlive its JOIN. This connection can then choose the world again.
+      if (answer.contains("Run JOIN")) {
+        assertThat(player.type("JOIN " + world)).startsWith("OK");
+        continue;
+      }
+      assertThat(System.nanoTime()).as("PLAY stayed refused: %s", answer).isLessThan(end);
+      TimeUnit.SECONDS.sleep(5);
+    }
+    assertThat(gameSession.fetch(starts).getValues(0, String.class))
+        .startsWith("SUPERSEDED")
+        .hasSize(2);
+  }
+
   /** Five players enter in the same moment and walk off in the same moment. Nobody types twice. */
   private static void severalJoinAtOnce(OrdinaryFirstWalkCluster cluster, String world)
       throws Exception {
@@ -1085,9 +1128,19 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         var answers =
             together.invokeAll(
                 players.stream()
-                    .<Callable<String>>map(player -> () -> player.type(typed))
+                    .<Callable<String>>map(player ->
+                        () ->
+                            typed.equals("MOVE EAST")
+                                ? readsUntil(player, typed, "OK")
+                                : player.type(typed))
                     .toList());
-        for (var answer : answers) assertThat(answer.get()).startsWith("OK");
+        for (var answer : answers) {
+          if (typed.equals("MOVE EAST")) {
+            assertThat(answer.get()).containsSubsequence("You move east.", SECOND_ROOM);
+          } else {
+            assertThat(answer.get()).startsWith("OK");
+          }
+        }
       }
       // Those who walk a moment later may arrive before this answer.
       for (var player : players) {

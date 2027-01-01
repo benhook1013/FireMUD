@@ -47,7 +47,7 @@ import org.springframework.web.socket.WebSocketHttpHeaders;
 import reactor.core.publisher.Mono;
 
 class GatewayGameplayBridgeIntegrationTest {
-  private static final Duration SILENCE_LIMIT = Duration.ofSeconds(2);
+  private static final Duration SILENCE_LIMIT = Duration.ofSeconds(3);
 
   private static volatile UpstreamHolder UPSTREAM;
   private static volatile ReactiveTestApplicationSupport.ReactiveAppHolder GATEWAY;
@@ -219,10 +219,17 @@ class GatewayGameplayBridgeIntegrationTest {
           Duration.ofSeconds(5),
           () -> state.connectionCount() == 1);
 
+      // The last thing it says falls between two pings, and the limit counts from there.
+      Thread.sleep(SILENCE_LIMIT.dividedBy(3).plusMillis(100).toMillis());
+      byte[] emptyMaskedPong = {(byte) 0x8A, (byte) 0x80, 0, 0, 0, 0};
+      socket.getOutputStream().write(emptyMaskedPong);
+      long lastHeard = System.nanoTime();
       TestAsyncAssertions.assertEventually(
           "upstream close after the client fell silent",
           SILENCE_LIMIT.multipliedBy(3),
           () -> !state.closedUpstreamSessions().isEmpty());
+      assertThat(Duration.ofNanos(System.nanoTime() - lastHeard))
+          .isBetween(SILENCE_LIMIT.minusMillis(100), SILENCE_LIMIT.plusMillis(600));
       assertThat(state.connectionCount()).isEqualTo(1);
     }
   }

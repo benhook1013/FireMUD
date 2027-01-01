@@ -116,7 +116,6 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
   private final ObjectProvider<AdmittedGameplayTeardown> teardowns;
   private final ObjectProvider<AdmittedSessions> admissions;
   private final LongSupplier nanos;
-  private final AtomicBoolean closingIdle = new AtomicBoolean();
   private boolean shuttingDown;
   private volatile boolean running;
   private RegionalPlay regional;
@@ -435,39 +434,36 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
   }
 
   /**
-   * Runs beside the shared scheduler, because closing a connection can wait for its last command.
+   * Each close runs on its own, because it can wait for a command that is ending or for a client
+   * that stopped reading. Returns the closes it started.
    */
   @Scheduled(fixedDelayString = "${firemud.game-session.idle-connections.sweep-ms:15000}")
-  void startClosingIdle() {
-    if (!closingIdle.compareAndSet(false, true)) return;
-    Thread.ofVirtual()
-        .name("idle-connections-sweep")
-        .start(() -> {
-          try {
-            closeIdle();
-          } finally {
-            closingIdle.set(false);
-          }
-        });
-  }
-
-  void closeIdle() {
-    for (var connection : current.values()) {
-      if (!connection.isIdle()) continue;
-      try {
-        close(connection.socket, IDLE);
-      } catch (RuntimeException unresolved) {
-        LOG.warn("An idle connection could not be closed and will be tried again", unresolved);
-      }
-    }
+  java.util.List<Thread> closeIdle() {
+    return current.values().stream()
+        .filter(Connection::beginIdleClose)
+        .map(connection ->
+            Thread.ofVirtual()
+                .name("idle-connection-close")
+                .start(() -> {
+                  try {
+                    connection.finishClose(IDLE);
+                  } catch (RuntimeException unresolved) {
+                    LOG.warn("An idle connection did not close cleanly", unresolved);
+                  }
+                }))
+        .toList();
   }
 
   @Override
   public Set<UUID> transitionIds() {
     var connected = new HashSet<UUID>();
     for (var connection : current.values()) {
+      if (!connection.isCurrent()) continue;
       var admitted = connection.admittedOrdinary;
-      if (admitted != null && connection.isCurrent()) connected.add(admitted.transitionId());
+      var attempt = connection.ordinaryAttempt;
+      if (admitted != null) connected.add(admitted.transitionId());
+      // Admitted, but its PLAY did not finish. The next PLAY on this connection resumes it.
+      else if (attempt != null) attempt.admittedTransition().ifPresent(connected::add);
     }
     return connected;
   }
@@ -619,7 +615,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     volatile InstalledFixtureFinalAdmission.Admitted admittedFixture;
     PendingBrowserJoin pendingBrowserJoin;
     JoinedOrdinary joinedOrdinary;
-    OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
+    volatile OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
     volatile OrdinaryGameplayAdmissionOwner.Admitted admittedOrdinary;
     private final Object registration = new Object();
     private AdmittedSessions.Session served;
@@ -635,8 +631,11 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     private volatile boolean logoutUnfinished;
     String ordinaryPlaySelector;
     private volatile long signedOutSinceNanos = nanos.getAsLong();
-    private volatile long lastCommandNanos = signedOutSinceNanos;
-    // When the whole allowance is back. Only guarded by touch().
+    // Decides between a new command and an idle close.
+    private final Object activity = new Object();
+    // Guarded by activity.
+    private long lastCommandNanos = signedOutSinceNanos;
+    // When the whole allowance is back. Guarded by activity.
     private long allowanceFullNanos = signedOutSinceNanos;
     // LOGINs since the last one that succeeded.
     private final AtomicInteger refusedLogins = new AtomicInteger();
@@ -877,17 +876,33 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
      * Called for every command, whatever becomes of it. False when this connection sends commands
      * faster than its own allowance, which no other connection shares.
      */
-    synchronized boolean touch() {
-      long now = nanos.getAsLong();
-      lastCommandNanos = now;
-      long used = Math.max(0, allowanceFullNanos - now);
-      if (used > (COMMAND_BURST - 1) * COMMAND_NANOS) return false;
-      allowanceFullNanos = now + used + COMMAND_NANOS;
-      return true;
+    boolean touch() {
+      synchronized (activity) {
+        long now = nanos.getAsLong();
+        lastCommandNanos = now;
+        long used = Math.max(0, allowanceFullNanos - now);
+        if (used > (COMMAND_BURST - 1) * COMMAND_NANOS) return false;
+        allowanceFullNanos = now + used + COMMAND_NANOS;
+        return true;
+      }
     }
 
-    private boolean isIdle() {
-      if (!isCurrent() || command.isLocked()) return false;
+    /**
+     * Takes the close of a connection that is quiet and runs no command. A command that came first
+     * keeps the connection, and one that comes later finds it closing.
+     */
+    private boolean beginIdleClose() {
+      if (!command.tryLock()) return false;
+      try {
+        synchronized (activity) {
+          return isCurrent() && isQuiet() && closing.compareAndSet(false, true);
+        }
+      } finally {
+        command.unlock();
+      }
+    }
+
+    private boolean isQuiet() {
       long now = nanos.getAsLong();
       long quiet = now - lastCommandNanos;
       if (outcome != null) return quiet >= SIGNED_IN_QUIET.toNanos();

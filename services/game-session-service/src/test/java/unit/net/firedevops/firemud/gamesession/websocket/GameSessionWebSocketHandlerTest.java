@@ -248,7 +248,7 @@ class GameSessionWebSocketHandlerTest {
     now.set(Duration.ofMinutes(14).toNanos());
     handler.handleMessage(session, new TextMessage("LOOK"));
     now.set(Duration.ofMinutes(15).toNanos());
-    sessions.closeIdle();
+    AuthenticatedDirectTextSessionsTest.closeIdle(sessions);
     verify(session, never()).close(any());
 
     now.set(Duration.ofMinutes(16).toNanos());
@@ -269,10 +269,10 @@ class GameSessionWebSocketHandlerTest {
 
     now.set(Duration.ofMinutes(30).toNanos());
     handler.handleMessage(session, new TextMessage(" "));
-    sessions.closeIdle();
+    AuthenticatedDirectTextSessionsTest.closeIdle(sessions);
     verify(session, never()).close(any());
     now.set(Duration.ofMinutes(31).toNanos());
-    sessions.closeIdle();
+    AuthenticatedDirectTextSessionsTest.closeIdle(sessions);
     verify(session).close(new CloseStatus(1001, "idle_timeout"));
   }
 

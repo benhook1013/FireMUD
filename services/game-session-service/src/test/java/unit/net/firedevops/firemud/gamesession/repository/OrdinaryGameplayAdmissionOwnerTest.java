@@ -1325,8 +1325,10 @@ class OrdinaryGameplayAdmissionOwnerTest {
       assertThatThrownBy(p::recover)
           .isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class)
           .hasCause(stillUncertain);
+      assertThat(p.attempt.admittedTransition()).isEmpty();
       when(p.clock.millis()).thenReturn(PreparedFixture.LEASE_EXPIRY - 1L);
       var recovered = p.recover().orElseThrow();
+      assertThat(p.attempt.admittedTransition()).isEqualTo(p.attempt.possiblyAdmittedTransition());
       assertThat(
               p.owner
                   .requireAdmitted(

@@ -50,7 +50,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from kind_coordination_live_readback import expected_installed_configuration
-from kind_coordination_tls import installed_issuer_partition_key
+from kind_coordination_tls import REDIS_MAXMEMORY, installed_issuer_partition_key
 from kind_play_check_window import RECEIPT
 
 A, B, C, D, E = (f"{n}{n}{n}{n}{n}{n}{n}{n}-1111-4111-8111-111111111111" for n in "abcde")
@@ -363,6 +363,14 @@ class KeysTest(unittest.TestCase):
             lines = shared_keys().redis_files(member, base_config())["redis.conf"].decode().splitlines()
             self.assertEqual([line for line in lines if line.startswith("maxmemory")],
                              ["maxmemory 536870912", "maxmemory-policy noeviction"])
+
+    def test_a_full_coordination_redis_refuses_writes_before_its_container_is_killed(self):
+        import yaml
+        documents = yaml.safe_load_all((layout.OVERLAY / "backing.yaml").read_text())
+        workloads = {document["metadata"]["name"]: document for document in documents if document["kind"] == "Deployment"}
+        for member in ("redis-coord", "redis-coord-replica"):
+            container = workloads[member]["spec"]["template"]["spec"]["containers"][0]
+            self.assertEqual(container["resources"]["limits"]["memory"], f"{2 * REDIS_MAXMEMORY // 1024 ** 3}Gi")
 
     def test_the_names_of_the_people_differ_in_every_installation(self):
         keys = shared_keys()

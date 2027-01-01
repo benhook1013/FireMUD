@@ -640,7 +640,8 @@ public final class OrdinaryGameplayAdmissionOwner {
     private boolean bridgeObserved;
     private boolean leaseObserved;
     private long latestPossibleContinuityExpiry;
-    private CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result;
+    private volatile CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult
+        result;
 
     // Only an exact actually committed original lease supplies this temporal upper bound.
     // It proves expiration, not durable cleanup, lack of admission or an Account rollback.
@@ -741,6 +742,11 @@ public final class OrdinaryGameplayAdmissionOwner {
      */
     public synchronized Optional<UUID> possiblyAdmittedTransition() {
       return finalDispatchStarted ? Optional.of(transitionId) : Optional.empty();
+    }
+
+    /** The binding that this attempt is known to have been admitted to. Never waits for a PLAY. */
+    public Optional<UUID> admittedTransition() {
+      return result == null ? Optional.empty() : Optional.of(transitionId);
     }
 
     /**

@@ -843,13 +843,13 @@ class AuthenticatedDirectTextSessionsTest {
     for (int minute = 1; minute < 10; minute++) {
       now.addAndGet(Duration.ofMinutes(1).toNanos());
       timed.require(typing).touch();
-      timed.closeIdle();
+      closeIdle(timed);
       verify(quiet, times(minute < 2 ? 0 : 1)).close(idle);
       verify(typing, never()).close(any());
     }
     now.addAndGet(Duration.ofMinutes(1).toNanos());
     timed.require(typing).touch();
-    timed.closeIdle();
+    closeIdle(timed);
     verify(typing).close(idle);
   }
 
@@ -867,7 +867,7 @@ class AuthenticatedDirectTextSessionsTest {
     connection.touch();
     connection.login(fixture().owner(), "other@example.test", "secret".toCharArray());
     now.addAndGet(Duration.ofMinutes(11).toNanos());
-    timed.closeIdle();
+    closeIdle(timed);
     assertThat(connection.isLoggedIn()).isTrue();
 
     var refused = mock(InitialGameplayLoginOwner.class);
@@ -887,7 +887,7 @@ class AuthenticatedDirectTextSessionsTest {
         }
         assertThat(connection.isLoggedIn()).isFalse();
       }
-      timed.closeIdle();
+      closeIdle(timed);
       if (minute < 10) verify(socket, never()).close(any());
       now.addAndGet(Duration.ofMinutes(1).toNanos());
     }
@@ -972,7 +972,7 @@ class AuthenticatedDirectTextSessionsTest {
     connection.admittedOrdinary = admitted;
     for (int minute = 0; minute < 3 * 60; minute += 14) {
       now.addAndGet(Duration.ofMinutes(14).toNanos());
-      timed.closeIdle();
+      closeIdle(timed);
       connection.touch();
     }
     assertThat(timed.transitionIds()).containsExactly(transition);
@@ -989,15 +989,103 @@ class AuthenticatedDirectTextSessionsTest {
             connection.endCommand();
           });
       await(held);
-      timed.closeIdle();
+      closeIdle(timed);
       assertThat(timed.transitionIds()).containsExactly(transition);
       release.countDown();
       command.get(5, TimeUnit.SECONDS);
     }
-    timed.closeIdle();
+    closeIdle(timed);
     verify(socket).close(new CloseStatus(1001, "idle_timeout"));
     assertThat(timed.transitionIds()).isEmpty();
     verify(teardown, org.mockito.Mockito.timeout(5_000)).end(transition);
+  }
+
+  @Test
+  void anIdleConnectionThatCannotCloseDoesNotDelayAnother() throws Exception {
+    var now = new AtomicLong();
+    var timed = new AuthenticatedDirectTextSessions(null, null, now::get);
+    var stuck = new CountDownLatch(1);
+    try {
+      for (var id : List.of("42", "43")) {
+        var blocked = socket(id);
+        doAnswer(
+                call -> {
+                  await(stuck);
+                  return null;
+                })
+            .when(blocked)
+            .close(any());
+        timed.open(blocked);
+      }
+      assertThat(timed.closeIdle()).isEmpty();
+      now.addAndGet(AuthenticatedDirectTextSessions.SIGNED_OUT_QUIET.toNanos());
+      assertThat(timed.closeIdle()).hasSize(2);
+
+      var later = socket("44");
+      timed.open(later);
+      now.addAndGet(AuthenticatedDirectTextSessions.SIGNED_OUT_QUIET.toNanos());
+      closeIdle(timed);
+      verify(later).close(new CloseStatus(1001, "idle_timeout"));
+    } finally {
+      stuck.countDown();
+    }
+  }
+
+  @Test
+  void aCommandThatArrivesWhileItsConnectionIsFoundIdleDoesNotStart() throws Exception {
+    var now = new AtomicLong();
+    var onRead = new AtomicReference<Runnable>();
+    var timed =
+        new AuthenticatedDirectTextSessions(
+            null,
+            null,
+            () -> {
+              var arrives = onRead.getAndSet(null);
+              if (arrives != null) arrives.run();
+              return now.get();
+            });
+    var socket = socket();
+    timed.open(socket);
+    var connection = timed.require(socket);
+    now.addAndGet(AuthenticatedDirectTextSessions.SIGNED_OUT_QUIET.toNanos());
+    var started = new CompletableFuture<Boolean>();
+    onRead.set(() -> {
+      var typing =
+          Thread.startVirtualThread(() -> {
+            connection.touch();
+            try {
+              started.complete(connection.beginCommand());
+            } catch (RuntimeException closing) {
+              started.complete(false);
+            }
+          });
+      try {
+        // Long enough for a command that nothing holds back.
+        typing.join(Duration.ofMillis(300));
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    closeIdle(timed);
+    assertThat(started.get(5, TimeUnit.SECONDS)).isFalse();
+    verify(socket).close(new CloseStatus(1001, "idle_timeout"));
+  }
+
+  @Test
+  void anAdmissionWhosePlayDidNotFinishCountsAsConnectedUntilTheConnectionEnds() throws Exception {
+    var socket = socket();
+    sessions.open(socket);
+    var connection = sessions.require(socket);
+    var transition = UUID.randomUUID();
+    var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    connection.ordinaryAttempt = attempt;
+    when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.of(transition));
+    when(attempt.admittedTransition()).thenReturn(Optional.empty());
+    assertThat(sessions.transitionIds()).isEmpty();
+    when(attempt.admittedTransition()).thenReturn(Optional.of(transition));
+    assertThat(sessions.transitionIds()).containsExactly(transition);
+    sessions.close(socket, CloseStatus.NORMAL);
+    assertThat(sessions.transitionIds()).isEmpty();
   }
 
   @Test
@@ -2551,6 +2639,13 @@ class AuthenticatedDirectTextSessionsTest {
     var owner = mock(InitialGameplayLoginOwner.class);
     when(owner.receive(any())).thenReturn(outcome);
     return new Fixture(owner, original, result, cleanup);
+  }
+
+  /** One idle sweep, and every close it started. */
+  static void closeIdle(AuthenticatedDirectTextSessions sessions) throws InterruptedException {
+    for (var closing : sessions.closeIdle()) {
+      assertThat(closing.join(Duration.ofSeconds(5))).isTrue();
+    }
   }
 
   static void await(CountDownLatch latch) {

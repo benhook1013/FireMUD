@@ -675,7 +675,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
               UUID.fromString(request.getCallerContextId()),
               requestId,
               expired ? Disposition.EXPIRED : Disposition.PENDING,
-              expired ? ProofKind.GUARD_WINDOW_ELAPSED : null);
+              expired ? ProofKind.GUARD_WINDOW_ELAPSED : ProofKind.NONE);
         });
     var contexts =
         client(
@@ -686,11 +686,13 @@ class InitialGameplayLoginContextRedisIntegrationTest {
     var owner = new InitialGameplayLoginOwner(contexts, cleanup, account);
     int before = admin.keys(CONTEXT_KEYS).size();
     for (int login = 0; login < logins; login++) {
-      owner
-          .receive(
+      try (var outcome =
+          owner.receive(
               new InitialGameplayLoginCredentialPresentation(
-                  "player@example.test", "203.0.113.10", "wrong".toCharArray()))
-          .close();
+                  "player@example.test", "203.0.113.10", "wrong".toCharArray()))) {
+        assertThat(outcome.status())
+            .isEqualTo(InitialGameplayLoginOwner.Status.CLEANUP_ACCOUNT_PENDING);
+      }
     }
     var kept = admin.keys(CONTEXT_KEYS);
     kept.forEach(key -> ownedKeys.add(new String(key, StandardCharsets.US_ASCII)));

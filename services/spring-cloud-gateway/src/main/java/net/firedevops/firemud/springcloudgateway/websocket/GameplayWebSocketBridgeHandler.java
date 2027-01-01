@@ -266,22 +266,27 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
    */
   private Disposable watchForSilence(BridgeState state) {
     WebSocketSession downstream = state.downstream;
-    Flux<Long> beat =
-        Flux.interval(silenceLimit.dividedBy(PINGS_PER_SILENCE_LIMIT)).onBackpressureDrop();
     // Apart, so that a ping stuck behind a full socket can't hold up the close.
     Disposable pings =
-        beat.concatMap(tick ->
+        Flux.interval(silenceLimit.dividedBy(PINGS_PER_SILENCE_LIMIT))
+            .onBackpressureDrop()
+            .concatMap(tick ->
                 downstream.send(
                     Mono.fromSupplier(
                         () -> downstream.pingMessage(factory -> factory.wrap(new byte[0])))))
             .subscribe(ignored -> {}, failure -> LOG.debug("A gameplay ping was not sent"));
     Disposable close =
-        beat.filter(tick -> System.nanoTime() - state.lastHeardNanos >= silenceLimit.toNanos())
-            .next()
-            .flatMap(
-                tick -> closeDownstream(state, gameplayWebSocketObservability.silentClientClose()))
+        Mono.defer(() -> Mono.delay(Duration.ofNanos(silenceLeftNanos(state))))
+            .repeat(() -> silenceLeftNanos(state) > 0)
+            .then(
+                Mono.defer(() ->
+                    closeDownstream(state, gameplayWebSocketObservability.silentClientClose())))
             .subscribe(ignored -> {}, failure -> LOG.debug("A silent client's socket stayed open"));
     return Disposables.composite(pings, close);
+  }
+
+  private long silenceLeftNanos(BridgeState state) {
+    return silenceLimit.toNanos() - (System.nanoTime() - state.lastHeardNanos);
   }
 
   @Override
