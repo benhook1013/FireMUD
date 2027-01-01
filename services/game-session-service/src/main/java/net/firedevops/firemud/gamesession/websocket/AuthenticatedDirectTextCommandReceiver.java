@@ -187,7 +187,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
       // Ordinary admission already uses its exact per-connection fail-fast command lease.
       return receiveCurrent(socket, command, connection, ordinary, true);
     }
-    // The fixture and non-admitting route serialize commands, not the connection lifecycle.
+    // Fixture and non-admitting routes keep their monitor serialization. All local
+    // commands also take the command lease used by the idle sweep.
     // External close and generation replacement can still invalidate and drain borrowed LOGIN.
     synchronized (connection) {
       return receiveCurrent(socket, command, connection, ordinary, false);
@@ -206,7 +207,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
       if (ordinary != null && !connection.isOrdinaryTransport()) {
         return failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
       }
-      if (serialize && !connection.beginCommand()) {
+      if (!connection.beginCommand()) {
         return failure("UNAVAILABLE", "Another gameplay command is still running");
       }
       try {
@@ -365,7 +366,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
           default -> failure("FEATURE_UNAVAILABLE", "Command unavailable");
         };
       } finally {
-        if (serialize) connection.endCommand();
+        connection.endCommand();
       }
     } catch (OrdinaryGameplayAdmissionOwner.RegionStartingException starting) {
       return failure("UNAVAILABLE", "The region is still starting. Try PLAY again shortly.");
