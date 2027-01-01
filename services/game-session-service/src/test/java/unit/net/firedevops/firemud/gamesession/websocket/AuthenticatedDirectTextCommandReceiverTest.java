@@ -88,6 +88,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var sessions = mock(AuthenticatedDirectTextSessions.class);
     var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
     when(connection.touch()).thenReturn(true);
+    when(connection.beginCommand()).thenReturn(true);
     when(sessions.require(socket)).thenReturn(connection);
     ObjectProvider<InitialGameplayLoginOwner> logins = mock(ObjectProvider.class);
     ObjectProvider<DirectTextWorldSelectionService> selections = mock(ObjectProvider.class);
@@ -848,8 +849,21 @@ class AuthenticatedDirectTextCommandReceiverTest {
     }
   }
 
+  @Test
+  void fixtureHelpUsesTheCommonCommandLease() {
+    var fixture = fixture();
+    var result =
+        fixture.receiver.receive(
+            fixture.socket, new TextCommand(TextCommandType.HELP, List.of(), "HELP"));
+    assertThat(result.commandResult().accepted()).isTrue();
+    verify(fixture.connection).beginCommand();
+    verify(fixture.connection).endCommand();
+  }
+
   private static void verifyOnlyTransportRead(AuthenticatedDirectTextSessions.Connection value) {
     verify(value).touch();
+    verify(value).beginCommand();
+    verify(value).endCommand();
     verify(value, atLeast(0)).connectContext();
     verifyNoMoreInteractions(value);
   }
@@ -859,6 +873,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var sessions = mock(AuthenticatedDirectTextSessions.class);
     var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
     when(connection.touch()).thenReturn(true);
+    when(connection.beginCommand()).thenReturn(true);
     when(sessions.require(socket)).thenReturn(connection);
     when(connection.withLogin(any()))
         .thenAnswer(invocation -> {
