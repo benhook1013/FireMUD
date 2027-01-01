@@ -1349,6 +1349,30 @@ class OpenForPlayersTest(unittest.TestCase):
         self.assertFalse((self.folder / "sign-ins.txt").exists())
 
 
+class InteractivePagePortTest(unittest.TestCase):
+    def test_only_private_play_opens_the_local_page(self):
+        folder = Path("/not-used-by-fake-ports")
+        cluster = SimpleNamespace(folder=folder)
+        stop = threading.Event()
+        stop.set()
+        for origin in (None, "https://game.example:8443"):
+            with self.subTest(origin=origin):
+                telnet, gateway, web = object(), object(), object()
+                page = Mock(return_value=web)
+                with patch.object(opened, "PublicAddress", return_value=SimpleNamespace(origin=origin)), \
+                     patch.object(opened, "pod_port", side_effect=[telnet, gateway]), \
+                     patch.object(opened, "_open_ports", return_value=nullcontext(None)) as open_ports, \
+                     patch.object(Path, "unlink"):
+                    opened.keep_open(cluster, None, None, signals=lambda: nullcontext(stop),
+                                     page=page, out=lambda _: None)
+                expected_ports = [telnet, gateway, web] if origin is None else [telnet, gateway]
+                open_ports.assert_called_once_with(cluster, expected_ports, stop, public=origin is not None)
+                if origin is None:
+                    page.assert_called_once_with(folder)
+                else:
+                    page.assert_not_called()
+
+
 class LoopbackOperatorTest(unittest.TestCase):
     def test_real_mutual_tls_and_no_blind_repeat(self):
         try:

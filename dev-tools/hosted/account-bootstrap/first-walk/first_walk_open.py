@@ -315,13 +315,13 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
 def keep_open(cluster, keys, attestor, *, before_play=lambda: None, out=print, signals=stop_signals,
               page=play_page):
     """``before_play`` runs once every port is open and before anything answers a PLAY."""
+    public_origin = PublicAddress(cluster.folder).origin
     ports = [pod_port(cluster, layout.TCP_PROXY, "Telnet", TELNET_PORT),
              pod_port(cluster, layout.GATEWAY, "The Gateway", WEBSOCKET_PORT)]
-    web = page(cluster.folder)
+    web = page(cluster.folder) if public_origin is None else None
     ports += [web] if web else []
     sign_ins = cluster.folder / _SIGN_INS
 
-    public_origin = PublicAddress(cluster.folder).origin
     with signals() as stop, _open_ports(cluster, ports, stop, public=public_origin is not None) as check:
         def stopped(seconds):
             if stop.is_set():
