@@ -158,6 +158,35 @@ class WorldContentTest {
   }
 
   @Test
+  void refusesMoreThingsThanTheWholeLaunchCanTake() {
+    String source = WorldContentFixture.regional(51).canonicalJson();
+    var starts = new java.util.StringJoiner(",");
+    for (int room = 0; room < 50; room++) {
+      starts.add("\"r-" + room + "\":200");
+    }
+    String things =
+        "{\"things\":{\"lamp\":{\"name\":\"a brass lamp\","
+            + "\"names\":[\"lamp\"],\"carry\":true,\"starts\":{";
+    String suffix = "}}},";
+    String atLimit = source.replaceFirst("\\{", things + starts + suffix);
+    assertThat(
+            WorldContent.parse(atLimit)
+                .things()
+                .things()
+                .get("lamp")
+                .starts()
+                .values()
+                .stream()
+                .mapToInt(Integer::intValue)
+                .sum())
+        .isEqualTo(10_000);
+    starts.add("\"r-50\":1");
+    assertRefused(
+        source.replaceFirst("\\{", things + starts + suffix),
+        "things: more than 10000 start in this world");
+  }
+
+  @Test
   void aZoneBelongsToExactlyOneNamedOrDefaultRegion() {
     assertThat(WorldContentFixture.twoRooms().regions()).containsOnlyKeys("region");
     String declaration = "\"regions\":{\"ridge\":{\"name\":\"Test\",\"zones\":[\"house\"]}},";
