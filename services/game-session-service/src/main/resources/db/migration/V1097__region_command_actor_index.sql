@@ -1,11 +1,12 @@
 -- LOOK, intake, sealing and finish all look up one character's commands. Without this index the
 -- planner can choose any index of a nearly empty queue and then read the whole region's commands.
--- Nothing looks commands up by due tick alone, so this replaces that index.
+-- Nothing looks commands up by due tick alone, so this replaces that index. Lead with the actor:
+-- leading with the world would also tempt the planner to use it for lookups by command ID.
 
 -- [jooq ignore start]
 DROP INDEX gs_waiting_due;
 CREATE INDEX gs_actor_work ON gs_region_command
-    (tenant_id, game_instance_id, region_id, region_epoch, namespace_id, actor_id);
+    (actor_id, namespace_id, tenant_id, game_instance_id);
 
 DO $migration$
 DECLARE definition text; original text; replacement text;

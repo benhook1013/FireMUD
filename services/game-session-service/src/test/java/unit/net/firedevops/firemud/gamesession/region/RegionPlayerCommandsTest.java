@@ -536,7 +536,7 @@ class RegionPlayerCommandsTest {
             Optional.empty());
     var change = notice(failed, path);
     assertThat(connections.probe(FIRST_SOCKET)).isEqualTo(HolderEvidence.NOT_SERVED);
-    assertThat(one.result(failed)).isFalse();
+    assertThat(one.result(failed, null)).isFalse();
     assertThat(connections.deliver(change)).isFalse();
     assertThat(replies).isEmpty();
     next.receive(step("east"), replies::add);

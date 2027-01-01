@@ -128,7 +128,10 @@ public final class RegionPlayerLook {
    * read here and one call to Game Logic. Nothing is tried again.
    */
   public List<Arriving> arrivals(List<Arrival> arrivals) {
-    var deadline = Deadline.after(1, TimeUnit.SECONDS);
+    return arrivals(arrivals, Deadline.after(1, TimeUnit.SECONDS));
+  }
+
+  List<Arriving> arrivals(List<Arrival> arrivals, Deadline deadline) {
     var views = new ArrayList<Arriving>(arrivals.size());
     for (int from = 0; from < arrivals.size(); from += RegionLookEvidence.MAX_BATCH) {
       var group =

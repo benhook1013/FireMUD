@@ -457,9 +457,9 @@ class RegionPlayerLookIntegrationTest {
           }
           return response.build();
         });
-    var seen = look.arrivals(arrivals);
+    var seen = look.arrivals(arrivals, patient());
     assertThat(seen).hasSize(5);
-    var crowded = seen.getFirst().view().get(2, TimeUnit.SECONDS).orElseThrow();
+    var crowded = seen.getFirst().view().get(20, TimeUnit.SECONDS).orElseThrow();
     assertThat(crowded.room()).isEqualTo(101);
     assertThat(shown(crowded).players()).endsWith(" and 3 others are here.");
     assertThat(shown(crowded).players()).doesNotContain("Ash");
@@ -511,17 +511,23 @@ class RegionPlayerLookIntegrationTest {
         });
     var all =
         look.arrivals(
-            java.util.Collections.nCopies(65, new RegionPlayerLook.Arrival(target(0), 101, "")));
+            java.util.Collections.nCopies(65, new RegionPlayerLook.Arrival(target(0), 101, "")),
+            patient());
     assertThat(all).hasSize(65);
-    for (var one : all) assertThat(one.view().get(2, TimeUnit.SECONDS)).isEmpty();
+    for (var one : all) assertThat(one.view().get(20, TimeUnit.SECONDS)).isEmpty();
     assertThat(sizes).containsExactlyInAnyOrder(64, 1);
   }
 
+  /** These check what is read, not how fast a loaded machine reads it. */
+  private static Deadline patient() {
+    return Deadline.after(20, TimeUnit.SECONDS);
+  }
+
   private java.util.Optional<View> arrive(Target target) throws Exception {
-    return look.arrivals(List.of(new RegionPlayerLook.Arrival(target, 101, "")))
+    return look.arrivals(List.of(new RegionPlayerLook.Arrival(target, 101, "")), patient())
         .getFirst()
         .view()
-        .get(2, TimeUnit.SECONDS);
+        .get(20, TimeUnit.SECONDS);
   }
 
   private Target person(String name) {

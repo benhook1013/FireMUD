@@ -36,15 +36,18 @@ public final class RegionLookRoom implements RegionMovesGrpcService.LookRoomHand
       """
       WITH world AS MATERIALIZED (
         SELECT w.id, w.tenant_id, w.game_instance_id, w.lifecycle_epoch, w.canonical_tenant_id,
-               w.canonical_game_instance_id, m.region_id, m.last_batch_tick
+               w.canonical_game_instance_id, region.id AS region_row_id, m.last_batch_tick
         FROM world_instance w
         JOIN world_move_region m ON m.tenant_id = w.canonical_tenant_id
           AND m.game_instance_id = w.canonical_game_instance_id
+        JOIN region_instance region ON region.world_instance_id = w.id
+          AND region.tenant_id = w.tenant_id AND region.game_instance_id = w.game_instance_id
+          AND region.operational_region_id = m.region_id
         WHERE w.canonical_tenant_id = ? AND w.canonical_game_instance_id = ? AND w.status = 'ACTIVE'
           AND m.region_id = ? AND m.region_epoch = ? AND m.last_batch_tick >= ?
       ), actor AS MATERIALIZED (
         SELECT q.n, l.runtime_room_instance_id, l.row_version, l.active_lifecycle_epoch,
-               w.id AS world_id, w.tenant_id, w.game_instance_id, w.region_id, w.last_batch_tick,
+               w.tenant_id, w.game_instance_id, w.region_row_id, w.last_batch_tick,
                min(q.n) OVER (PARTITION BY l.runtime_room_instance_id) AS lead
         FROM jsonb_to_recordset(?::jsonb)
           q(n int, ns uuid, actor uuid, scope text, account uuid, realm uuid)
@@ -72,13 +75,9 @@ public final class RegionLookRoom implements RegionMovesGrpcService.LookRoomHand
                e.cost, dest.room_instance_row_id AS target, dest.name AS target_name,
                dest.name_localized_variants_json AS target_name_variants
         FROM (
-          SELECT room.* FROM room_instance room
-          JOIN region_instance region ON region.id = room.region_instance_id
-          WHERE room.room_instance_row_id = a.runtime_room_instance_id
-            AND room.tenant_id = a.tenant_id AND room.game_instance_id = a.game_instance_id
-            AND region.world_instance_id = a.world_id AND region.tenant_id = a.tenant_id
-            AND region.game_instance_id = a.game_instance_id
-            AND region.operational_region_id = a.region_id
+          SELECT * FROM room_instance
+          WHERE room_instance_row_id = a.runtime_room_instance_id AND tenant_id = a.tenant_id
+            AND game_instance_id = a.game_instance_id AND region_instance_id = a.region_row_id
           OFFSET 0
         ) r
         LEFT JOIN room_instance_exit e ON e.from_room_instance_record_id = r.id
