@@ -7,7 +7,7 @@ One server follows `develop` for playtesting. It keeps its world, accounts and c
 ## How it works
 
 1. GitHub: after a `develop` commit's images pass Smoke, [`publish-release.sh`](publish-release.sh) publishes a release that names the exact image digests for that commit. The workflow signs it and then makes it the current one, `firemud-playable-release:develop`.
-2. Every ten minutes a timer runs [`playtest_server.py tick`](server/playtest_server.py). It takes the daily backup and installs a newer release. Both close the game for some minutes, so both wait until nobody is connected, for at most a day. Every stop ends that wait. Players who connect after a restart get a fresh day. The timer also gives HAProxy a renewed certificate, which disturbs nobody and goes on while updates wait for a person.
+2. Every ten minutes a timer runs [`playtest_server.py tick`](server/playtest_server.py). It takes the daily backup and installs a newer release. Both close the game for some minutes, so both wait until nobody is connected, for at most a day. A stop ordinarily ends that wait. A daily backup does not restart the deadline of an update that was already waiting. The timer also gives HAProxy a renewed certificate, which disturbs nobody and goes on while updates wait for a person.
 3. Entrance: [HAProxy](server/haproxy.cfg) is the only way in, and ends the TLS. Players reach it directly, not through k3s, so it sees their addresses and limits each one. It passes a Telnet player's address on to TCP Proxy, which believes it only with the client certificate that the install tool keeps in `telnet-edge` in the installation's folder. The game's internal certificates all last a year from `install`, and nothing renews them yet. The timer's service fails with a message during their last 60 days.
    - Telnet, port 32016: it passes the player's address on to TCP Proxy's [PROXY listener](../../../design/architecture/microservices/tcp-proxy-service/configuration.md) ([ADR 0033](../../../design/architecture/decisions/adr-0033-public-player-facing-telnet-requires-tls.md), edge mode).
    - Browsers, `https://dev.preview.firedevops.net:8443/play`: it lets in only that page and the few paths it uses. Registration, password reset, every other API path and everything private are refused.
@@ -21,9 +21,9 @@ One server follows `develop` for playtesting. It keeps its world, accounts and c
 | The login store (Coordination Redis) has lost data | The game stays closed until a person has [restored a backup](#backups). |
 | Anything else, or the server restarted in the middle | The game stays closed until a person has looked. |
 
-`https://dev.preview.firedevops.net:8443/server-status/status.json` shows the running commit, the last backup and `state`: `ok`, `starting`, `update-failed`, `needs-new-world`, `needs-restore` or `needs-a-person`. After dealing with the cause, run `playtest_server.py retry` as root. It also starts the game, which takes a few minutes.
+`https://dev.preview.firedevops.net:8443/server-status/status.json` shows the running commit, the last backup and `state`: `ok`, `starting`, `update-failed`, `needs-new-world`, `needs-restore` or `needs-a-person`. After dealing with the cause, run `/usr/bin/python3 /opt/firemud-playtest/playtest_server.py retry` as root. It also starts the game, which takes a few minutes.
 
-`needs-new-world` means the updater refused a release and kept the installed version running. It never resets the world. For a kept world, the usual fix is a release that preserves migration history and [converts the data once](../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md#decision) during the update. Run `playtest_server.py retry` when that release is available. [Start a new world](#start-a-new-world) only as a fallback with the owner's agreement.
+`needs-new-world` means the updater refused a release and kept the installed version running. It never resets the world. For a kept world, the usual fix is a release that preserves migration history and [converts the data once](../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md#decision) during the update. Run `/usr/bin/python3 /opt/firemud-playtest/playtest_server.py retry` when that release is available. [Start a new world](#start-a-new-world) only as a fallback with the owner's agreement.
 
 `needs-restore` means that Coordination Redis is empty or older than PostgreSQL, so nobody can play. The install tool also notices this when the game starts and before a backup. systemd then leaves the game stopped and the timer's service fails at each run. No new backup is made and no old one is deleted, here or in OneDrive. Restore the last good one.
 
@@ -90,15 +90,15 @@ Use [the manual command](#run-the-install-tool-by-hand) with the extracted backu
 run_first_walk /var/lib/firemud-playtest/current restore --from "$backup_dir" --to "$save_dir"
 ```
 
-Only if the present world can be lost for good, replace `--to "$save_dir"` with `--discard-current`. If a restore was cut off, follow [the recovery instructions](../account-bootstrap/first-walk/README.md#backup). Accounts also go back to how they were. Repeat every block and password change made since the backup before you open the game. Once it has finished, run `systemctl enable firemud-playtest`, `playtest_server.py retry`, which starts the game, and `systemctl enable --now firemud-playtest-tick.timer`.
+Only if the present world can be lost for good, replace `--to "$save_dir"` with `--discard-current`. If a restore was cut off, follow [the recovery instructions](../account-bootstrap/first-walk/README.md#backup). Accounts also go back to how they were. Repeat every block and password change made since the backup before you open the game. Once it has finished, run `systemctl enable firemud-playtest`, `/usr/bin/python3 /opt/firemud-playtest/playtest_server.py retry`, which starts the game, and `systemctl enable --now firemud-playtest-tick.timer`.
 
 ## Start a new world
 
 This deletes the world, its accounts and its characters for good, and its backups can't be put back into the new one. Do it only when the owner has agreed.
 
 1. Close the game with the three commands under [Backups](#backups).
-2. Delete the cluster as `firemud`, with the command from the [install tool's guide](../account-bootstrap/first-walk/README.md#when-a-step-was-cut-off), and move `/var/lib/firemud-playtest/world` aside. Create it again as in step 3 below.
-3. Install the new version with step 6 below. Then run `playtest_server.py adopt <commit>`, `systemctl enable firemud-playtest`, `playtest_server.py retry` and `systemctl enable --now firemud-playtest-tick.timer`. After a change of release, `retry` starts the game and restarts the page on that same release.
+2. Complete the independent [ADR 0185 reset-safety checks](../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md#decision). Stop if any required outcome is unresolved or uncertain. Only after the owner's agreement and those checks pass, delete the cluster as `firemud`, with the command from the [install tool's guide](../account-bootstrap/first-walk/README.md#when-a-step-was-cut-off), and move `/var/lib/firemud-playtest/world` aside. Create it again as in step 3 below.
+3. Install the new version with step 6 below. Then run `/usr/bin/python3 /opt/firemud-playtest/playtest_server.py adopt <commit>`, `systemctl enable firemud-playtest`, `/usr/bin/python3 /opt/firemud-playtest/playtest_server.py retry` and `systemctl enable --now firemud-playtest-tick.timer`. After a change of release, `retry` starts the game and restarts the page on that same release.
 4. Once players can get in and a new backup has arrived, delete the folder that you moved aside. It holds the old world's keys.
 
 ## Install
@@ -134,7 +134,7 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
     "backupRemote": "onedrive:FireMUD playtest backups"}
    ```
 
-   `dockerGid` is the number from `getent group docker`. Make the backup key with `age-keygen` on another computer, protect it with a passphrase (`age --passphrase`) and keep it in two places, never on this server or in OneDrive. Then make the key that signs the backups, and keep the line that this prints beside the backup key, as `backup-signers.txt`:
+   The example `uid` and `gid` are placeholders; use the installed `firemud` account's actual values from `id -u firemud` and `id -g firemud`. `dockerGid` is the number from `getent group docker`. Make the backup key with `age-keygen` on another computer, protect it with a passphrase (`age --passphrase`) and keep it in two places, never on this server or in OneDrive. Then make the key that signs the backups, and keep the line that this prints beside the backup key, as `backup-signers.txt`:
 
    ```bash
    ssh-keygen -t ed25519 -N "" -C "" -f /etc/firemud-playtest/backup-signing-key
@@ -142,7 +142,7 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
    ```
 
 6. Install the game:
-   - Run `playtest_server.py prepare` with the variables from `firemud-playtest-tick.service`. It prints the release's folder.
+   - Run `/usr/bin/python3 /opt/firemud-playtest/playtest_server.py prepare` with the variables from `firemud-playtest-tick.service`. It prints the release's folder.
    - **Check that this version holds** [PR 3662](https://github.com/benhook1013/FireMUD/pull/3662) (limits at the entrance), [PR 3664](https://github.com/benhook1013/FireMUD/pull/3664) and [PR 3665](https://github.com/benhook1013/FireMUD/pull/3665) (`update`, `play --service`, `public`, `backup`, `restore`), [PR 3666](https://github.com/benhook1013/FireMUD/pull/3666) and [PR 3667](https://github.com/benhook1013/FireMUD/pull/3667) (worlds from a content file). A world published before 3667 can't go on with it. 3666 raises the number of times a world can be entered in its life from 4,096 to 10,000, which is fixed when the world is created.
    - **Before installing the kept world**, check that the release includes all [publication migrations](../account-bootstrap/first-walk/README.md#update), including the item header even for a world without items. An older trial world cannot take that update. It stays open on the installed version and the status says `needs-new-world`. Only [start a new world](#start-a-new-world) with the owner's agreement.
    - Give the server its own read-only deploy key for the private FireMUD-games repository and clone it as `firemud` into `/var/lib/firemud-playtest/home`. Its text must never get into this repository, an image or a package.
@@ -152,11 +152,16 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
      run_first_walk "$release" install --kind /usr/local/bin/kind-0.33.0 --release "$release/release.json" \
          --creator-terms "$terms" --creator-terms-document "$document" \
          --world-content "$content" --characters "$first" "$second"
+     ```
+
+     The first install presents the creator terms and stops. The operator must read and personally agree to the terms before repeating the installation with the documented `--accept-creator-terms` option. Do not continue until the installation has completed successfully and all existing public-opening conditions have been met.
+
+     ```bash
      run_first_walk "$release" public --origin https://dev.preview.firedevops.net:8443
      ```
 
-7. Run `playtest_server.py adopt <commit>`, then `systemctl enable --now firemud-playtest firemud-playtest-web`.
-8. Try the entrance while it is closed: `kubectl apply -f certificate.yaml`, wait for the certificate, then `systemctl enable --now firemud-playtest-tick.timer`. When its first run has written `/var/lib/firemud-playtest/entrance.pem`, run `systemctl enable --now haproxy`. Forward ports 8443 and 32016 through SSH, point `dev.preview.firedevops.net` at `127.0.0.1` in your own `hosts` file, and play in the browser and over Telnet. Then check:
+7. Run `/usr/bin/python3 /opt/firemud-playtest/playtest_server.py adopt <commit>`, then `systemctl enable --now firemud-playtest firemud-playtest-web`.
+8. Try the entrance while it is closed: `kubectl apply -f "$release/checkout/dev-tools/hosted/playtest/server/certificate.yaml"`, wait for the certificate, then `systemctl enable --now firemud-playtest-tick.timer`. When its first run has written `/var/lib/firemud-playtest/entrance.pem`, run `systemctl enable --now haproxy`. Forward ports 8443 and 32016 through SSH, point `dev.preview.firedevops.net` at `127.0.0.1` in your own `hosts` file, and play in the browser and over Telnet. Then check:
    - `sshd -T` shows `passwordauthentication no`.
    - Gateway's allowed origins hold only the public one.
    - From another machine only ports 22, 80 and 443 answer.

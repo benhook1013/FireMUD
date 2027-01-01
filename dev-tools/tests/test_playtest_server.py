@@ -251,9 +251,14 @@ class Tick(unittest.TestCase):
 
         self.clock += 25 * 3600
         self.broken = self.start
-        with self.assertRaisesRegex(playtest.Stopped, "systemctl failed"):
-            self.server.tick()
-        self.assertEqual([], list(self.server.backups.iterdir()))
+        stamp = self.server.stamp()
+        with mock.patch.object(self.server, "seal", side_effect=self.leave_sealed) as seal:
+            with self.assertRaisesRegex(playtest.Stopped, "systemctl failed"):
+                self.server.tick()
+            seal.assert_called_once_with(stamp)
+        self.assertEqual({f"firemud-playtest-{stamp}.tar.age", f"firemud-playtest-{stamp}.tar.age.sig"},
+                         {path.name for path in self.server.backups.iterdir()})
+        self.assertEqual(self.clock, self.server.state["takenTime"])
         self.broken = None
         self.calls.clear()
         self.server.tick()

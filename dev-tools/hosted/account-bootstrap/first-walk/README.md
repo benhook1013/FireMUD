@@ -252,7 +252,7 @@ A backup returns only to the installation it came from. World's launch is tied t
       KIND_EXPERIMENTAL_PROVIDER=docker /path/to/kind-0.33.0 delete cluster --name firemud-playable-dev
   ```
 
-- **After `publish`**, never delete the cluster by hand: it holds the world.
+- **After `publish`**, never delete the cluster by hand: it holds the world. The separately documented [owner-approved new-world procedure](../../playtest/README.md#start-a-new-world) is subject to its explicit confirmation and reset-safety checks.
 
 ## Stuck moves
 

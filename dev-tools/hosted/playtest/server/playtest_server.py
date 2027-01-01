@@ -488,12 +488,16 @@ class Server:
         try:
             if code == LOST_DATA:
                 self.stop_for_restore()
-            self.start_services()
+            try:
+                self.start_services()
+            finally:
+                # A completed backup remains useful even if the game fails to restart.
+                if code == 0:
+                    self.seal(stamp)
+                    self.save(takenTime=self.now())
             require(code == 0, f"The backup ended with {code}")
-            self.seal(stamp)
         finally:
             shutil.rmtree(folder)
-        self.save(takenTime=self.now())
         for old in outdated((item.name for item in self.backups.iterdir()), _KEEP_LOCAL):
             (self.backups / old).unlink()
 
