@@ -247,8 +247,7 @@ class WorldContentTest {
                     .exits()
                     .forEach((way, to) ->
                         exits.put(
-                            way.word(),
-                            new WorldManifest.Destination(regionOf(content, to), to)));
+                            way.word(), new WorldManifest.Destination(regionOf(content, to), to)));
                 assertThat(room.exits()).isEqualTo(exits);
               });
           bytes[0] ^= 1;
