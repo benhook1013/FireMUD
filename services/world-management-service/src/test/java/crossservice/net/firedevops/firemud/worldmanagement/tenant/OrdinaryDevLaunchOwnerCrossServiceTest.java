@@ -175,7 +175,10 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
   @Container
   static final PostgreSQLContainer<?> WORLD =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
+      // WorldWork counts the rows of a fresh, unanalyzed world. If statistics arrive partway,
+      // PostgreSQL scans the smallest world's few pages for each exit, which looks like a fault.
+      new PostgreSQLContainer<>(TestContainerImages.postgres())
+          .withCommand("postgres", "-c", "fsync=off", "-c", "autovacuum=off");
 
   @Container
   static final PostgreSQLContainer<?> GS =
@@ -716,6 +719,10 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         }
         try (var returning = playing(cluster, first, world, null)) {
           assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
+          // The room to the east is in the other region. Its exit exists but can't be used yet.
+          assertThat(content.rooms().get("r-1").exits()).containsKey(WorldContent.Direction.EAST);
+          assertThat(returning.type("MOVE EAST")).contains("MOVE_NOT_APPLIED");
+          assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
           var onward = content.rooms().get("r-51");
           assertThat(returning.type("MOVE SOUTH")).contains(onward.name());
           assertThat(returning.type("LOOK")).contains(onward.name(), onward.description().strip());
@@ -990,7 +997,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                 new OrdinaryFirstWalkPlayer("Cyd", world, () -> joined(cluster, accounts.get(2)));
             var ashAgain = new OrdinaryFirstWalkPlayer("Ash again", world, ashOverTelnet)) {
           try {
-            var walk = new OrdinaryFirstWalkThings(ash, bryn, cyd);
+            var walk =
+                new OrdinaryFirstWalkThings(ash, bryn, cyd, launch.world, launch.gameSession.dsl());
             for (var player : List.of(ash, bryn, cyd)) player.enter();
             for (var player : List.of(ash, bryn, cyd)) player.forget();
             walk.walk();
