@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
-from threading import Event
+from threading import Event, Thread
 
 import first_walk_layout as layout
 from first_walk_clock import single_host, watch_clock
@@ -22,6 +22,7 @@ _SIGN_INS = "sign-ins.txt"
 _LOOK_SECONDS, _LOOKS = 15, 4
 _RESTARTED = "A service restarted, so World must register it again"
 _REOPEN_SECONDS = 180  # A replaced Pod is usually ready within a minute.
+_STOP_SECONDS = 0.5  # How soon a stop closes the ports during a read that takes long.
 
 
 class LocalPort:
@@ -85,14 +86,15 @@ class LocalPort:
             return False
 
     def stop(self):
-        if self._process is None or self._process.poll() is not None:
+        process = self._process  # The main thread may replace it while a stop closes the port.
+        if process is None or process.poll() is not None:
             return
-        self._process.terminate()
+        process.terminate()
         try:
-            self._process.wait(timeout=5)
+            process.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            self._process.kill()
-            self._process.wait(timeout=5)
+            process.kill()
+            process.wait(timeout=5)
 
 
 def pod_port(cluster, deployment, name, port, local=None):
@@ -195,10 +197,31 @@ def _closing(ports, stopped):
 
 
 @contextmanager
+def _closed_by_a_stop(ports, stop):
+    """Closes the ports also while the main thread waits for Kubernetes. ``_closing`` then finds any opened since."""
+    done = Event()
+
+    def watch():
+        while not done.wait(_STOP_SECONDS):
+            if stop.is_set():
+                for port in reversed(ports):
+                    port.stop()
+                return
+
+    watcher = Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        done.set()
+        watcher.join()
+
+
+@contextmanager
 def _open_ports(cluster, ports, stop, *, public):
     """After a stop it opens nothing more, and the caller must look at ``stop`` before it goes on."""
     # HAProxy can use a forward as soon as kubectl binds it, even before READY=1.
-    with watch_clock(cluster) if public else nullcontext() as watch:
+    with watch_clock(cluster) if public else nullcontext() as watch, _closed_by_a_stop(ports, stop):
         checked = time.monotonic()
 
         def check():
@@ -260,6 +283,8 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
                 try:
                     require(processes() == registered, _RESTARTED)
                 except (RuntimeError, subprocess.SubprocessError) as failure:
+                    if stop.is_set():
+                        return True
                     # A busy Kubernetes may miss an answer or two. Another process is no such thing.
                     missed += 1
                     if str(failure) == _RESTARTED or missed == _LOOKS:
@@ -267,6 +292,8 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
                 else:
                     missed = 0
                     check()
+                    if stop.is_set():
+                        return True  # A service that is stopping must not be announced as ready.
                     if not closed and not ready:
                         # Only now every port is open, PLAY is answered and the registered processes still run.
                         ready = True
