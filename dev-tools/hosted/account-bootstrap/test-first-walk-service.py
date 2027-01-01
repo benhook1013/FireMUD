@@ -1287,8 +1287,9 @@ while [ ! -e {root}/go ]; do sleep 0.05; done
         waits = []
 
         def sleep(_seconds):
-            waits.append((root / "snapshot").read_text(encoding="ascii"))
-            (root / "go").touch()
+            if not waits:  # Once let go, the first removes its snapshot shortly before it frees the lock.
+                waits.append((root / "snapshot").read_text(encoding="ascii"))
+                (root / "go").touch()
             time.sleep(0.05)
 
         with patch.object(clusters, "_IDENTITY", str(root / "snapshot")), \
