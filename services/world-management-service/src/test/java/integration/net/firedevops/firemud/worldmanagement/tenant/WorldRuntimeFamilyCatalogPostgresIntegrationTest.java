@@ -118,6 +118,9 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
                   && fact.identity().equals("catalog-installation:1081"))
           .anyMatch(fact ->
               fact.kind() == FactKind.MIGRATION
+                  && fact.identity().equals("catalog-installation:1082"))
+          .anyMatch(fact ->
+              fact.kind() == FactKind.MIGRATION
                   && fact.identity().equals("catalog-installation:1083"));
       assertThat(
               catalog.schemaFacts().stream()

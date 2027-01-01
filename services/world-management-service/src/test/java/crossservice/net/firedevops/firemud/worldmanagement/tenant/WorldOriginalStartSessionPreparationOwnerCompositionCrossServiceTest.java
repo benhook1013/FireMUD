@@ -5139,6 +5139,21 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               .fetch(
                   "SELECT template_id,private_row_key FROM world_draft_part_place ORDER BY template_id");
       assertThat(prepared).isNotEmpty();
+      // Between upload and application nobody can swap a prepared room for one with other text.
+      assertThatThrownBy(
+              () -> world.dsl().execute("DELETE FROM world_draft_part_place WHERE family='ROOM'"))
+          .hasStackTraceContaining("Only its own activation clears a prepared World part");
+      assertThatThrownBy(() ->
+              world
+                  .dsl()
+                  .execute(
+                      """
+                      INSERT INTO world_draft_part_place
+                      SELECT commit_id,digest,family,gen_random_uuid(),region_key,private_row_key,
+                          mapping_id,epoch_id,'Swapped',description
+                      FROM world_draft_part_place WHERE family='ROOM' LIMIT 1
+                      """))
+          .hasStackTraceContaining("Only a pinned World part prepares its places");
       assertThatThrownBy(() -> service.apply(application))
           .hasStackTraceContaining("Incomplete world part set");
       assertThat(

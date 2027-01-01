@@ -128,6 +128,27 @@ ALTER TABLE world_draft_part ADD CONSTRAINT ck_world_draft_part_digest
 
 CREATE TRIGGER immutable_world_part_place BEFORE UPDATE OR TRUNCATE ON world_draft_part_place
     FOR EACH STATEMENT EXECUTE FUNCTION world_reject_authored_source_history_mutation();
+-- The pinned bytes stay the source. Without these guards the service role could swap a
+-- prepared row for one with other text between the upload and its application.
+CREATE FUNCTION world_guard_part_place() RETURNS TRIGGER
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, "${serviceSchema}" AS $$
+BEGIN
+    IF TG_OP='INSERT' THEN
+        IF pg_trigger_depth()<2 THEN
+            RAISE EXCEPTION 'Only a pinned World part prepares its places' USING ERRCODE='23514';
+        END IF;
+    ELSIF EXISTS (SELECT 1 FROM removed r WHERE NOT EXISTS (SELECT 1 FROM world_draft_part_activation a
+        WHERE a.commit_id=r.commit_id AND a.transaction_id=txid_current())) THEN
+        RAISE EXCEPTION 'Only its own activation clears a prepared World part' USING ERRCODE='23514';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+REVOKE ALL ON FUNCTION world_guard_part_place() FROM PUBLIC;
+CREATE TRIGGER guard_world_part_place_insert BEFORE INSERT ON world_draft_part_place
+    FOR EACH STATEMENT EXECUTE FUNCTION world_guard_part_place();
+CREATE TRIGGER guard_world_part_place_delete AFTER DELETE ON world_draft_part_place
+    REFERENCING OLD TABLE AS removed FOR EACH STATEMENT EXECUTE FUNCTION world_guard_part_place();
 CREATE TRIGGER immutable_world_part BEFORE UPDATE OR DELETE OR TRUNCATE ON world_draft_part
     FOR EACH STATEMENT EXECUTE FUNCTION world_reject_authored_source_history_mutation();
 CREATE TRIGGER immutable_world_upload BEFORE UPDATE OR DELETE OR TRUNCATE ON world_draft_upload
