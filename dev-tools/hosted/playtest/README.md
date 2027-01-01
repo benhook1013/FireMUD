@@ -84,6 +84,8 @@ flock /var/lib/firemud-playtest/lock true   # Waits for a run that is still busy
 systemctl disable --now firemud-playtest
 ```
 
+Keep the game closed for at least one hour after all its services stop, before restoring. If any Account sign-in or connection token that could still be outstanding was issued with a longer configured lifetime, wait for that full lifetime instead. Check the applicable configuration, including any earlier longer-lived tokens; if you cannot establish the maximum, keep the game closed. This ensures that restored and discarded sign-ins have expired and players must sign in again.
+
 Use [the manual command](#run-the-install-tool-by-hand) with the extracted backup directory in `backup_dir` and a new private directory in `save_dir` where `firemud` can first save the present world.
 
 ```bash
