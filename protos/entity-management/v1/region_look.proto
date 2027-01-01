@@ -13,7 +13,6 @@ option java_outer_classname = "RegionLookProto";
 // Entity owns this read. Only Game Logic may request it.
 service RegionLookService {
   rpc ReadLookEntities(ReadLookEntitiesRequest) returns (ReadLookEntitiesResponse);
-  rpc ReadLookContents(ReadLookContentsRequest) returns (ReadLookContentsResponse);
 }
 
 message ReadLookEntitiesRequest {
@@ -25,26 +24,4 @@ message ReadLookEntitiesResponse {
   repeated RoomEntity entities = 2;
   repeated RoomGroundInventoryItem ground = 3;
   repeated ItemFact items = 4;
-}
-
-// 1 to 64 players of one region, at one tick.
-message ReadLookContentsRequest {
-  repeated game_session.v1.LookRead reads = 1;
-}
-
-message ReadLookContentsResponse {
-  // One per read, in request order. Without a proof, Entity has no answer for that player.
-  repeated LookContents answers = 1;
-  // Each room's ground once, however many of these players stand there.
-  repeated LookGround grounds = 2;
-}
-
-message LookContents {
-  game_session.v1.LookProof proof = 1;
-  // Position in grounds, from zero.
-  int32 ground = 2;
-}
-
-message LookGround {
-  repeated ItemFact items = 1;
 }

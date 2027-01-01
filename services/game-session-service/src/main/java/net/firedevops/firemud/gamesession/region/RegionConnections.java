@@ -1,9 +1,7 @@
 package net.firedevops.firemud.gamesession.region;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -15,8 +13,6 @@ import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
 import net.firedevops.firemud.gamesession.region.RegionCommands.RecipientKind;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Result;
-import net.firedevops.firemud.gamesession.region.RegionPlayerLook.Arrival;
-import net.firedevops.firemud.gamesession.region.RegionPlayerLook.Arriving;
 import net.firedevops.firemud.gamesession.v1.ForwardedCommand;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.gamesession.v1.RegionalLine;
@@ -158,7 +154,6 @@ public final class RegionConnections implements RegionSessions {
         group.others.add(line.line());
       }
     }
-    var views = views(groups);
     for (var entry : groups.entrySet()) {
       var address = entry.getKey();
       var outputs = entry.getValue();
@@ -169,10 +164,9 @@ public final class RegionConnections implements RegionSessions {
           if (!superseded(address)) confirmed = false;
         } else if (player != null && player.served()) {
           if (notice.source() == null) {
-            for (var result : outputs.own)
-              if (!player.result(result, views.get(address))) confirmed = false;
-          } else if (!player.results(
-              outputs.own, notice.source(), outputs.others, views.get(address))) confirmed = false;
+            for (var result : outputs.own) if (!player.result(result)) confirmed = false;
+          } else if (!player.results(outputs.own, notice.source(), outputs.others))
+            confirmed = false;
         } else {
           var status = localEvidence(address);
           if (status != HolderEvidence.GONE && status != HolderEvidence.REPLACED) confirmed = false;
@@ -182,28 +176,6 @@ public final class RegionConnections implements RegionSessions {
       }
     }
     return confirmed;
-  }
-
-  /** One shared read, started before any answer is written, shows every mover their new room. */
-  private Map<Address, Arriving> views(Map<Address, Outputs> groups) {
-    var addresses = new ArrayList<Address>();
-    var arrivals = new ArrayList<Arrival>();
-    RegionPlayerLook look = null;
-    for (var entry : groups.entrySet()) {
-      var player = live.get(entry.getKey());
-      if (player == null) continue;
-      var arrival = player.arrival(entry.getValue().own);
-      if (arrival.isEmpty()) continue;
-      addresses.add(entry.getKey());
-      arrivals.add(arrival.get());
-      // Every connection of this process has the same reader.
-      look = player.look();
-    }
-    var views = new HashMap<Address, Arriving>();
-    if (look == null) return views;
-    var reads = look.arrivals(arrivals);
-    for (int i = 0; i < addresses.size(); i++) views.put(addresses.get(i), reads.get(i));
-    return views;
   }
 
   @Override

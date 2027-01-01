@@ -13,17 +13,13 @@ import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
 import io.grpc.stub.StreamObserver;
 import java.nio.file.Path;
-import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import net.firedevops.firemud.common.command.RegionLookEvidence;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.gamelogic.v1.RegionPlanningServiceGrpc;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
-import net.firedevops.firemud.gamelogic.v1.ResolveRegionLooksRequest;
-import net.firedevops.firemud.gamelogic.v1.ResolveRegionLooksResponse;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import org.junit.jupiter.api.Test;
@@ -44,21 +40,6 @@ class RegionLookClientMtlsTest {
           assertThat(client.look(LOOK, deadline())).isEqualTo(answer);
           assertThat(received.get()).isEqualTo(LOOK);
         });
-  }
-
-  @Test
-  void aFullBatchFitsInOneCall() throws Exception {
-    var look = LOOK.toBuilder().setPreferredLocale("x".repeat(128)).build();
-    var batch =
-        ResolveRegionLooksRequest.newBuilder()
-            .addAllLooks(Collections.nCopies(RegionLookEvidence.MAX_BATCH, look))
-            .build();
-    withClient(
-        "game-logic-service",
-        client ->
-            assertThat(client.looks(batch, deadline()).getAnswersList())
-                .containsOnly(answer)
-                .hasSize(RegionLookEvidence.MAX_BATCH));
   }
 
   @Test
@@ -95,17 +76,6 @@ class RegionLookClientMtlsTest {
                       StreamObserver<ResolveRegionLookResponse> observer) {
                     received.set(request);
                     observer.onNext(answer);
-                    observer.onCompleted();
-                  }
-
-                  @Override
-                  public void resolveRegionLooks(
-                      ResolveRegionLooksRequest request,
-                      StreamObserver<ResolveRegionLooksResponse> observer) {
-                    observer.onNext(
-                        ResolveRegionLooksResponse.newBuilder()
-                            .addAllAnswers(Collections.nCopies(request.getLooksCount(), answer))
-                            .build());
                     observer.onCompleted();
                   }
                 })

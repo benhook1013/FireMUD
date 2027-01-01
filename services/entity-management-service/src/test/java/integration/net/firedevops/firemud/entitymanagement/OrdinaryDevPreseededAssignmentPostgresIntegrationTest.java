@@ -44,8 +44,6 @@ import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssig
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentCorePayload;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentOutcome;
-import net.firedevops.firemud.entitymanagement.v1.ReadLookContentsRequest;
-import net.firedevops.firemud.entitymanagement.v1.ReadLookContentsResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesResponse;
 import net.firedevops.firemud.entitymanagement.v1.RegionLookServiceGrpc;
@@ -253,14 +251,6 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
         .run(
             () -> new RegionLookRpc(method -> session, service).readLookEntities(request, refused));
     assertThat(refused.refusal).isEqualTo(Status.Code.PERMISSION_DENIED);
-    var refusedBatch = new Recorded<ReadLookContentsResponse>();
-    Context.current()
-        .withValue(GrpcPeerIdentity.CONTEXT_KEY, session)
-        .run(() ->
-            new RegionLookRpc(method -> session, service)
-                .readLookContents(
-                    ReadLookContentsRequest.newBuilder().addReads(read).build(), refusedBatch));
-    assertThat(refusedBatch.refusal).isEqualTo(Status.Code.PERMISSION_DENIED);
     assertThat(count.get()).isZero();
     var seen = new Recorded<ReadLookEntitiesResponse>();
     Context.current()

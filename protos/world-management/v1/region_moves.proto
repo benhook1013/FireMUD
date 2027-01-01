@@ -17,7 +17,6 @@ service RegionMovesService {
   rpc ApplyMoveBatch(ApplyMoveBatchRequest) returns (ApplyMoveBatchResponse);
   rpc SettleRegion(SettleRegionRequest) returns (SettleRegionResponse);
   rpc ReadLookRoom(ReadLookRoomRequest) returns (ReadLookRoomResponse);
-  rpc ReadLookRooms(ReadLookRoomsRequest) returns (ReadLookRoomsResponse);
 }
 
 message ReadMoveRoutesRequest {
@@ -119,16 +118,6 @@ message ReadLookRoomResponse {
     LookRoomSnapshot room = 1;
     int64 corrected_room_instance_id = 2;
   }
-}
-
-// 1 to 64 players of one region, at one tick.
-message ReadLookRoomsRequest {
-  repeated ReadLookRoomRequest reads = 1;
-}
-
-// One answer per read, in request order. Without an outcome, World has none for that player.
-message ReadLookRoomsResponse {
-  repeated ReadLookRoomResponse answers = 1;
 }
 
 message LookRoomSnapshot {

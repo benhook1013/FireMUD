@@ -29,7 +29,6 @@ import net.firedevops.firemud.gamelogic.region.MovePlanner;
 import net.firedevops.firemud.gamelogic.region.RegionPlanningRpc;
 import net.firedevops.firemud.gamelogic.service.LookAggregationService;
 import net.firedevops.firemud.gamelogic.service.LookResultRenderer;
-import net.firedevops.firemud.gamelogic.service.RegionLookResolver;
 import net.firedevops.firemud.gamelogic.v1.RegionPlanningServiceGrpc;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.RegionLookClient;
@@ -328,8 +327,7 @@ public final class RegionalSpeedServices implements AutoCloseable {
       var sources = new RegionLookSources(endpoints, tls, factory);
       cleanup.push(sources);
       var reads =
-          new RegionLookResolver(
-              sources, new LookAggregationService(null, null, new LookResultRenderer()));
+          sources.resolver(new LookAggregationService(null, null, new LookResultRenderer()));
       var access =
           new PrivateMethodAccess(
               Map.of(
@@ -337,12 +335,13 @@ public final class RegionalSpeedServices implements AutoCloseable {
                   Set.of(
                       RegionPlanningServiceGrpc.getPlanMovesMethod().getFullMethodName(),
                       RegionPlanningServiceGrpc.getResolveInventoryMethod().getFullMethodName(),
-                      RegionPlanningServiceGrpc.getResolveRegionLookMethod().getFullMethodName(),
-                      RegionPlanningServiceGrpc.getResolveRegionLooksMethod()
-                          .getFullMethodName())));
+                      RegionPlanningServiceGrpc.getResolveRegionLookMethod().getFullMethodName())));
       var logic =
           new RegionPlanningRpc(
-              NS, access::requireCaller, new MovePlanner(routes, items, NS, region -> 1000), reads);
+              NS,
+              access::requireCaller,
+              new MovePlanner(routes, items, NS, region -> 1000),
+              reads::resolve);
       endpoints.setGameLogicService(
           start(LOGIC, access.bind(logic.bindService()), GrpcRequestBytePolicy.ordinary()));
 

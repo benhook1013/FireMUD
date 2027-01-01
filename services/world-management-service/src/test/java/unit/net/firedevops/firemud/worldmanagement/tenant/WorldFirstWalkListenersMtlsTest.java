@@ -48,8 +48,6 @@ import net.firedevops.firemud.worldmanagement.v1.ReadCurrentFirstWalkIssuerCohor
 import net.firedevops.firemud.worldmanagement.v1.ReadFirstWalkInstallationRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomResponse;
-import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomsRequest;
-import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomsResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomRequest;
@@ -103,7 +101,6 @@ class WorldFirstWalkListenersMtlsTest {
     try {
       var read = ReadMoveRoutesRequest.getDefaultInstance();
       var room = ReadLookRoomRequest.getDefaultInstance();
-      var rooms = ReadLookRoomsRequest.getDefaultInstance();
       var send = ApplyMoveBatchRequest.getDefaultInstance();
       var settle = SettleRegionRequest.getDefaultInstance();
       var token = new Metadata();
@@ -118,15 +115,11 @@ class WorldFirstWalkListenersMtlsTest {
           .isEqualTo(Status.Code.PERMISSION_DENIED);
       assertThat(refusal(pki, "game-session", server, c -> moves(c).readLookRoom(room)))
           .isEqualTo(Status.Code.PERMISSION_DENIED);
-      assertThat(refusal(pki, "game-session", server, c -> moves(c).readLookRooms(rooms)))
-          .isEqualTo(Status.Code.PERMISSION_DENIED);
       for (String denied :
           java.util.List.of("account", "other-namespace", "other-namespace-logic")) {
         assertThat(refusal(pki, denied, server, c -> moves(c).readMoveRoutes(read)))
             .isEqualTo(Status.Code.PERMISSION_DENIED);
         assertThat(refusal(pki, denied, server, c -> moves(c).readLookRoom(room)))
-            .isEqualTo(Status.Code.PERMISSION_DENIED);
-        assertThat(refusal(pki, denied, server, c -> moves(c).readLookRooms(rooms)))
             .isEqualTo(Status.Code.PERMISSION_DENIED);
       }
       assertThat(
@@ -145,11 +138,8 @@ class WorldFirstWalkListenersMtlsTest {
           .thenReturn(ApplyMoveBatchResponse.getDefaultInstance());
       when(repository.settle(settle)).thenReturn(SettleRegionResponse.getDefaultInstance());
       when(look.read(room)).thenReturn(ReadLookRoomResponse.getDefaultInstance());
-      when(look.readAll(rooms)).thenReturn(ReadLookRoomsResponse.getDefaultInstance());
       call(pki, "game-logic", server, c -> moves(c).readMoveRoutes(read));
       call(pki, "game-logic", server, c -> moves(c).readLookRoom(room));
-      call(pki, "game-logic", server, c -> moves(c).readLookRooms(rooms));
-      org.mockito.Mockito.verify(look).readAll(rooms);
       call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send));
       call(pki, "game-session", server, c -> moves(c).settleRegion(settle));
       org.mockito.Mockito.verify(look).read(room);

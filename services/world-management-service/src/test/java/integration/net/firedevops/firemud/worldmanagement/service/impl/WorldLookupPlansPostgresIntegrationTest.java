@@ -89,30 +89,23 @@ class WorldLookupPlansPostgresIntegrationTest {
     var tenant = player.get("tenant");
     var instance = player.get("inst");
     var region = player.get("region");
-    for (int count : List.of(1, 64)) {
-      String readers =
-          sql.fetchSingle(
-                  """
-                  SELECT jsonb_agg(jsonb_build_object('n',player,'ns',ns,'actor',actor,'scope','SHARED',
-                    'account',account,'realm',realm) ORDER BY player)::text
-                  FROM players WHERE id=? AND player<?
-                  """,
-                  world,
-                  count)
-              .get(0, String.class);
-      checkPlans(
-          sql,
-          worlds,
-          "LOOK",
-          RegionLookRoom.ROOM_QUERY,
-          count,
-          tenant,
-          instance,
-          region,
-          1L,
-          0L,
-          readers);
-    }
+    checkPlans(
+        sql,
+        worlds,
+        "LOOK",
+        RegionLookRoom.ROOM_QUERY,
+        1,
+        tenant,
+        player.get("ns"),
+        instance,
+        player.get("actor"),
+        player.get("actor"),
+        "SHARED",
+        player.get("account"),
+        player.get("realm"),
+        region,
+        1L,
+        0L);
     for (int count : List.of(1, 100)) {
       String picks =
           sql.fetchSingle(
@@ -161,7 +154,9 @@ class WorldLookupPlansPostgresIntegrationTest {
       var root = JSON.readTree(sql.fetchSingle(explain).get(0, String.class)).get(0).get("Plan");
       assertThat(root.get("Actual Rows").asDouble()).as(label).isEqualTo(count);
       int expansions = checkScans(root, label);
-      assertThat(expansions).as(label + " pick expansions").isOne();
+      assertThat(expansions)
+          .as(label + " pick expansions")
+          .isEqualTo(operation.equals("LOOK") ? 0 : 1);
     }
     sql.execute("DEALLOCATE lookup");
   }
@@ -169,7 +164,7 @@ class WorldLookupPlansPostgresIntegrationTest {
   private static int checkScans(JsonNode node, String label) {
     double loops = node.get("Actual Loops").asDouble();
     int expansions = 0;
-    // The sole table function is jsonb_to_recordset.
+    // The sole table function in MOVE is jsonb_to_recordset. LOOK has none.
     if ("Function Scan".equals(node.get("Node Type").asString())) {
       assertThat(loops).as(label + " pick loops").isEqualTo(1);
       expansions++;

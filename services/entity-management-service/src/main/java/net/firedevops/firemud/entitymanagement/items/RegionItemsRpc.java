@@ -54,7 +54,6 @@ public final class RegionItemsRpc extends RegionItemsServiceGrpc.RegionItemsServ
                 PrivateMethodAccess.workload(FirstWalkWorkload.NAMESPACE, "game-logic-service"),
                     Set.of(
                         RegionLookServiceGrpc.getReadLookEntitiesMethod().getFullMethodName(),
-                        RegionLookServiceGrpc.getReadLookContentsMethod().getFullMethodName(),
                         RegionItemsServiceGrpc.getReadItemFactsMethod().getFullMethodName(),
                         RegionItemsServiceGrpc.getReadCarriedMethod().getFullMethodName()),
                 PrivateMethodAccess.workload(FirstWalkWorkload.NAMESPACE, "game-session-service"),

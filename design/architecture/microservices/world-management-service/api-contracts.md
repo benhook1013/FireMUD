@@ -32,11 +32,9 @@ Canonical source intake and Version association revalidate the fixed Game Sessio
 
 ## Regional LOOK
 
-World registers `ReadLookRoom` and `ReadLookRooms` alongside `ReadMoveRoutes` on the private first-walk listener at port 17614. Game Logic can call these reads. Only Game Session can apply or settle move batches on that listener.
+World registers `ReadLookRoom` alongside `ReadMoveRoutes` on the private first-walk listener at port 17614. Game Logic can call these reads. Only Game Session can apply or settle move batches on that listener.
 
 World answers Game Logic's `ReadLookRoom` from one statement snapshot. It matches the player, active world and lifecycle, room topology, operational region and installed region epoch. The regional batch watermark must cover the last World work tick in the [requested span](../../system-architecture-ticks.md#look-and-contract-checks). A stale room hint returns only the current room ID. Otherwise the response includes the localized room, exits in stored order, and a component version based on lifecycle, room, location version and applied tick. This presentation read takes no player or region write lock.
-
-`ReadLookRooms` answers 1 to 64 players of one region at one tick from one statement. It reads each room once but checks every player's own place. A player World cannot confirm has no outcome in the answer.
 
 ## gRPC APIs
 

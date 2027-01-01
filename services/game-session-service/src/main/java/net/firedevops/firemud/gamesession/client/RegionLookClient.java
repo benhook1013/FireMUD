@@ -16,15 +16,11 @@ import net.firedevops.firemud.gamelogic.v1.ResolveInventoryRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveInventoryResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
-import net.firedevops.firemud.gamelogic.v1.ResolveRegionLooksRequest;
-import net.firedevops.firemud.gamelogic.v1.ResolveRegionLooksResponse;
 
 /** Asks Game Logic's private first-walk listener what one admitted player sees. */
 public class RegionLookClient
     extends AbstractReloadingBlockingGrpcClient<RegionPlanningServiceBlockingStub> {
   private static final String PEER = "spiffe://firemud/ns/playable-dev/sa/game-logic-service";
-  // 64 players, each with their IDs, place and language.
-  private static final int BATCH_BYTES = 128 * 1024;
   private static final String UNAVAILABLE = "Regional LOOK is unavailable";
 
   public RegionLookClient(
@@ -44,17 +40,6 @@ public class RegionLookClient
     var deadline = socketDeadline.minimum(Deadline.after(2, TimeUnit.SECONDS));
     return withPublishedInitializedStub(
         UNAVAILABLE, stub -> stub.withDeadline(deadline).resolveRegionLook(request));
-  }
-
-  /** One Game Logic call for everyone a batch moved, still one read each of World and Entity. */
-  public ResolveRegionLooksResponse looks(ResolveRegionLooksRequest request, Deadline deadline) {
-    requireNoAmbientSql("Regional LOOK requires no ambient transaction");
-    return withPublishedInitializedStub(
-        UNAVAILABLE,
-        stub ->
-            stub.withDeadline(deadline)
-                .withMaxOutboundMessageSize(BATCH_BYTES)
-                .resolveRegionLooks(request));
   }
 
   public ResolveInventoryResponse inventory(ResolveInventoryRequest request, Deadline deadline) {

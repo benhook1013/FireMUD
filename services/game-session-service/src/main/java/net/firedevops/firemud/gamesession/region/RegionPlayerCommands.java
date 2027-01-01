@@ -17,6 +17,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -643,53 +644,13 @@ public final class RegionPlayerCommands {
   }
 
   /** Serializes the acknowledgment with duplicate deliveries, without blocking typed input. */
-  boolean result(Result result, RegionPlayerLook.Arriving view) {
-    return results(List.of(result), null, List.of(), view);
+  boolean result(Result result) {
+    return results(List.of(result), null, List.of());
   }
 
-  RegionPlayerLook look() {
-    return look;
-  }
+  private record Destination(Step step, Result result, int afterLine) {}
 
-  /** The room these results leave the player in, unless an earlier answer is still missing. */
-  Optional<RegionPlayerLook.Arrival> arrival(List<Result> own) {
-    if (own.isEmpty() || !look.postMoveLookEnabled() || !served()) return Optional.empty();
-    var results = new HashMap<String, Result>();
-    for (var result : own) results.put(result.commandId(), result);
-    Step moved = null;
-    Result arrived = null;
-    synchronized (inputLock) {
-      for (var typed : unanswered.entrySet()) {
-        if (results.isEmpty()) break;
-        var result = results.remove(typed.getKey());
-        if (result == null) {
-          if (refusals.containsKey(typed.getKey())) continue;
-          break;
-        }
-        if (result.state() == State.APPLIED && !typed.getValue().direction().isEmpty()) {
-          moved = typed.getValue();
-          arrived = result;
-        }
-      }
-      if (arrived == null
-          || arrived.room().orElse(0L) < 1
-          || arrived.appliedVersion().orElse(0L) < Math.max(1, roomVersion))
-        return Optional.empty();
-    }
-    var command = moved.command();
-    return Optional.of(
-        new RegionPlayerLook.Arrival(
-            lookTarget(
-                command.getExpectedOwner().getRegionEpoch(), command.getSessionSequence(), true),
-            arrived.room().get(),
-            moved.locale()));
-  }
-
-  private record Destination(
-      long room, long version, int afterLine, RegionPlayerLook.Arriving view) {}
-
-  boolean results(
-      List<Result> own, Source source, List<RegionalLine> others, RegionPlayerLook.Arriving view) {
+  boolean results(List<Result> own, Source source, List<RegionalLine> others) {
     synchronized (delivery) {
       var output = new ArrayList<PlayerOutput>();
       var answered = new ArrayList<String>();
@@ -740,12 +701,7 @@ public final class RegionPlayerCommands {
           var refused = result == null ? refusals.get(id) : null;
           if (result == null && refused == null) break;
           if (result != null && result.state() == State.APPLIED && !step.direction().isEmpty())
-            arrival =
-                new Destination(
-                    result.room().orElseThrow(),
-                    result.appliedVersion().orElseThrow(),
-                    output.size() + 1,
-                    view);
+            arrival = new Destination(step, result, output.size() + 1);
           var response = result == null ? refusal(step, refused) : response(step, result);
           // The status is shown with the first line only. A later refusal has its own line.
           if (answered.isEmpty()) {
@@ -782,7 +738,7 @@ public final class RegionPlayerCommands {
         var response = new TextCommandInterpretationResult(status, output);
         var move = arrival;
         if (!served()
-            || !(move != null && move.view() != null
+            || !(move != null && look.postMoveLookEnabled()
                 ? reply.prepare(() -> withDestination(move, response))
                 : reply.write(response))) return false;
         if (!slow) missed = false;
@@ -843,24 +799,33 @@ public final class RegionPlayerCommands {
 
   // The move has already committed. One bounded snapshot may enrich its answer. Nothing
   // about a missed, corrected or late LOOK can turn it into a refusal or resubmit it.
-  // Others wait for the same read, so never cancel it here. It ends by its own deadline.
   private Prepared withDestination(Destination arrival, TextCommandInterpretationResult moved) {
-    long destination = arrival.room();
-    long version = arrival.version();
+    var step = arrival.step();
+    var result = arrival.result();
+    long destination = result.room().orElseThrow();
+    long version = result.appliedVersion().orElseThrow();
     if (!currentRoom(destination, version)) return () -> moved;
+    var command = step.command();
+    var target =
+        lookTarget(command.getExpectedOwner().getRegionEpoch(), command.getSessionSequence(), true);
+    var deadline = Deadline.after(1, TimeUnit.SECONDS);
+    var read =
+        new FutureTask<>(() ->
+            look.attempt(
+                target,
+                destination,
+                step.locale(),
+                deadline,
+                () -> currentRoom(destination, version)));
     try {
-      var deadline = arrival.view().deadline();
-      var view =
-          arrival
-              .view()
-              .view()
-              .get(deadline.timeRemaining(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS);
-      if (view.isPresent()
+      Thread.startVirtualThread(read);
+      if (read.get(deadline.timeRemaining(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS)
+              instanceof RegionPlayerLook.View view
           && !deadline.isExpired()
-          && view.get().room() == destination
+          && view.room() == destination
           && currentRoom(destination, version)) {
         var outputs = new ArrayList<>(moved.outputs());
-        outputs.add(arrival.afterLine(), view.get().output());
+        outputs.add(arrival.afterLine(), view.output());
         var enriched = new TextCommandInterpretationResult(moved.commandResult(), outputs);
         return () -> currentRoom(destination, version) ? enriched : moved;
       }
@@ -868,6 +833,8 @@ public final class RegionPlayerCommands {
       Thread.currentThread().interrupt();
     } catch (ExecutionException | TimeoutException | RuntimeException unavailable) {
       // The original move line is still due.
+    } finally {
+      read.cancel(true);
     }
     return () -> moved;
   }

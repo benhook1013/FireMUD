@@ -22,9 +22,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Function;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.command.CommandIntake;
 import net.firedevops.firemud.common.command.CommandIntake.Admission;
@@ -94,27 +92,6 @@ class RegionPlayerCommandsTest {
     return commands;
   }
 
-  /** What the shared read answers for each player a notice moves. Later arrivals see the last. */
-  @SafeVarargs
-  private void arrivals(Function<RegionPlayerLook.Arrival, RegionPlayerLook.View>... views) {
-    var next = new AtomicInteger();
-    when(look.postMoveLookEnabled()).thenReturn(true);
-    when(look.arrivals(any()))
-        .thenAnswer(call -> {
-          List<RegionPlayerLook.Arrival> players = call.getArgument(0);
-          var deadline = io.grpc.Deadline.after(1, TimeUnit.SECONDS);
-          return players.stream()
-              .map(player -> {
-                var view = views[Math.min(next.getAndIncrement(), views.length - 1)];
-                return new RegionPlayerLook.Arriving(
-                    deadline,
-                    CompletableFuture.supplyAsync(
-                        () -> Optional.of(view.apply(player)), Thread::startVirtualThread));
-              })
-              .toList();
-        });
-  }
-
   private List<Optional<Reply>> save(List<Input> inputs) {
     saved.addAll(inputs);
     return inputs.stream()
@@ -162,16 +139,19 @@ class RegionPlayerCommandsTest {
   void moveAndDestinationShareOneAnswerOnTheOriginalSocket() throws Exception {
     var player = open(FIRST_SOCKET, this::save);
     var room = PlayerOutput.message("The grove", "message.gameplay.received");
-    arrivals(arrival -> {
-      var target = arrival.target();
-      assertThat(target.holder()).isEqualTo(FIRST_SOCKET.holder());
-      assertThat(target.postMove()).isTrue();
-      assertThat(target.epoch()).isEqualTo(SEVEN.getRegionEpoch());
-      assertThat(target.lastStepSequence()).isOne();
-      assertThat(arrival.room()).isEqualTo(102L);
-      assertThat(arrival.locale()).isEqualTo("mi");
-      return new RegionPlayerLook.View(102, room, 1);
-    });
+    when(look.postMoveLookEnabled()).thenReturn(true);
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          RegionPlayerLook.Target target = call.getArgument(0);
+          assertThat(target.holder()).isEqualTo(FIRST_SOCKET.holder());
+          assertThat(target.postMove()).isTrue();
+          assertThat(Thread.currentThread().isVirtual()).isTrue();
+          assertThat(target.epoch()).isEqualTo(SEVEN.getRegionEpoch());
+          assertThat(target.lastStepSequence()).isOne();
+          assertThat((long) call.getArgument(1)).isEqualTo(102L);
+          assertThat((String) call.getArgument(2)).isEqualTo("mi");
+          return new RegionPlayerLook.View(102, room, 1);
+        });
     player.receive(step("north"), "mi", replies::add, () -> {});
     var done = notice(applied(take(), 102));
     assertThat(connections.deliver(done)).isTrue();
@@ -180,46 +160,7 @@ class RegionPlayerCommandsTest {
     assertThat(replies.remove().outputs())
         .containsExactly(
             PlayerOutput.message("You move north.", "message.gameplay.received"), room);
-    verify(look).arrivals(any());
-  }
-
-  @Test
-  void everyoneOneNoticeMovesSharesOneReadAndKeepsTheirOwnAnswer() throws Exception {
-    var others = new LinkedBlockingQueue<TextCommandInterpretationResult>();
-    var first = open(FIRST_SOCKET, this::save);
-    first.receive(step("north"), "mi", replies::add, () -> {});
-    var north = take();
-    var second = open(SECOND_SOCKET, this::save);
-    second.receive(step("south"), others::add);
-    var south = take();
-    var room = PlayerOutput.message("The grove", "message.gameplay.received");
-    arrivals(
-        arrival -> new RegionPlayerLook.View(102, room, 1),
-        arrival -> {
-          throw new IllegalStateException("No view");
-        });
-    var moved =
-        new Result(
-            Optional.of(SECOND_SOCKET),
-            south.command().getCommandId(),
-            State.APPLIED,
-            Optional.empty(),
-            "",
-            Optional.of(1L),
-            Optional.of(103L));
-    assertThat(connections.deliver(notice(applied(north, 102), moved))).isTrue();
-    assertThat(replies.remove().outputs())
-        .containsExactly(
-            PlayerOutput.message("You move north.", "message.gameplay.received"), room);
-    assertThat(others.remove().outputs())
-        .containsExactly(PlayerOutput.message("You move south.", "message.gameplay.received"));
-    verify(look)
-        .arrivals(
-            org.mockito.ArgumentMatchers.argThat(players ->
-                players.stream()
-                    .map(RegionPlayerLook.Arrival::locale)
-                    .toList()
-                    .equals(List.of("mi", ""))));
+    verify(look).attempt(any(), anyLong(), any(), any(), any());
   }
 
   @Test
@@ -243,24 +184,24 @@ class RegionPlayerCommandsTest {
             Optional.empty());
     assertThat(connections.deliver(notice(refusal))).isTrue();
     assertThat(replies.remove().commandResult().accepted()).isFalse();
-    verify(look, never()).arrivals(any());
+    verify(look, never()).attempt(any(), anyLong(), any(), any(), any());
   }
 
   @Test
   void failedLateOrCorrectedLookCannotChangeOrRepeatTheMove() throws Exception {
     var player = open(FIRST_SOCKET, this::save);
+    when(look.postMoveLookEnabled()).thenReturn(true);
     var stale =
         new RegionPlayerLook.View(
             999, PlayerOutput.message("Elsewhere", "message.gameplay.received"), 1);
     var late = new CompletableFuture<RegionPlayerLook.View>();
     var lateReader = new CompletableFuture<Thread>();
-    arrivals(
-        offline -> {
-          throw new IllegalStateException("offline");
-        },
-        corrected -> stale,
-        slow -> {
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenThrow(new IllegalStateException("offline"))
+        .thenReturn(stale)
+        .thenAnswer(call -> {
           lateReader.complete(Thread.currentThread());
+          // Keep the lookup pending through the move timeout's cancellation interrupt.
           return late.orTimeout(4, TimeUnit.SECONDS).join();
         });
     try {
@@ -296,8 +237,10 @@ class RegionPlayerCommandsTest {
     var player = open(FIRST_SOCKET, this::save);
     var output = new LinkedBlockingQueue<Supplier<RegionPlayerCommands.Prepared>>();
     RegionPlayerCommands.QueuedAnswer socket = output::add;
+    when(look.postMoveLookEnabled()).thenReturn(true);
     var room = PlayerOutput.message("Arrival", "message.gameplay.received");
-    arrivals(arrival -> new RegionPlayerLook.View(103, room, 2));
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenReturn(new RegionPlayerLook.View(103, room, 2));
     player.receive(step("north"), socket);
     player.receive(step("east"), socket);
     var first = notice(applied(take(), 102));
@@ -307,13 +250,13 @@ class RegionPlayerCommandsTest {
     assertThat(connections.deliver(first)).isTrue();
     assertThat(output.remove().get().atWrite().outputs())
         .containsExactly(PlayerOutput.message("You move north.", "message.gameplay.received"));
-    verify(look, never()).arrivals(any());
+    verify(look, never()).attempt(any(), anyLong(), any(), any(), any());
     assertThat(connections.deliver(last)).isTrue();
     assertThat(connections.deliver(first)).isTrue();
     assertThat(output).hasSize(1);
     assertThat(output.remove().get().atWrite().outputs())
         .containsExactly(PlayerOutput.message("You move east.", "message.gameplay.received"), room);
-    verify(look).arrivals(any());
+    verify(look).attempt(any(), anyLong(), any(), any(), any());
   }
 
   @Test
@@ -321,8 +264,10 @@ class RegionPlayerCommandsTest {
     var player = open(FIRST_SOCKET, this::save);
     var output = new LinkedBlockingQueue<Supplier<RegionPlayerCommands.Prepared>>();
     RegionPlayerCommands.QueuedAnswer socket = output::add;
+    when(look.postMoveLookEnabled()).thenReturn(true);
     var room = PlayerOutput.message("First room", "message.gameplay.received");
-    arrivals(arrival -> new RegionPlayerLook.View(102, room, 1));
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenReturn(new RegionPlayerLook.View(102, room, 1));
     player.receive(step("north"), socket);
     player.receive(step("east"), socket);
     assertThat(connections.deliver(notice(applied(take(), 102)))).isTrue();
@@ -536,7 +481,7 @@ class RegionPlayerCommandsTest {
             Optional.empty());
     var change = notice(failed, path);
     assertThat(connections.probe(FIRST_SOCKET)).isEqualTo(HolderEvidence.NOT_SERVED);
-    assertThat(one.result(failed, null)).isFalse();
+    assertThat(one.result(failed)).isFalse();
     assertThat(connections.deliver(change)).isFalse();
     assertThat(replies).isEmpty();
     next.receive(step("east"), replies::add);
@@ -689,7 +634,7 @@ class RegionPlayerCommandsTest {
       assertThat(writing.await(2, TimeUnit.SECONDS)).isTrue();
       player.receive(step("north"), answer -> order.add("move"));
       var move = applied(take(), 102);
-      var sender = Thread.startVirtualThread(() -> delivered.complete(player.result(move, null)));
+      var sender = Thread.startVirtualThread(() -> delivered.complete(player.result(move)));
       org.awaitility.Awaitility.await()
           .atMost(2, TimeUnit.SECONDS)
           .until(() -> sender.getState() == Thread.State.BLOCKED || delivered.isDone());
@@ -1029,7 +974,9 @@ class RegionPlayerCommandsTest {
     for (var way : List.of("north", "east")) player.receive(step(way), replies::add);
     var first = applied(take(), 102);
     var room = PlayerOutput.message("North room", "message.gameplay.received");
-    arrivals(arrival -> new RegionPlayerLook.View(102, room, 1));
+    when(look.postMoveLookEnabled()).thenReturn(true);
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenReturn(new RegionPlayerLook.View(102, room, 1));
     var refused =
         new Result(
             Optional.of(FIRST_SOCKET),

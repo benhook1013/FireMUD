@@ -71,8 +71,7 @@ public class RegionalPlanningConfiguration {
                 Set.of(
                     RegionPlanningServiceGrpc.getPlanMovesMethod().getFullMethodName(),
                     RegionPlanningServiceGrpc.getResolveInventoryMethod().getFullMethodName(),
-                    RegionPlanningServiceGrpc.getResolveRegionLookMethod().getFullMethodName(),
-                    RegionPlanningServiceGrpc.getResolveRegionLooksMethod().getFullMethodName())));
+                    RegionPlanningServiceGrpc.getResolveRegionLookMethod().getFullMethodName())));
     var rpc =
         new RegionPlanningRpc(FirstWalkWorkload.NAMESPACE, access::requireCaller, planner, look);
     var policy = GrpcRequestBytePolicy.ordinary();

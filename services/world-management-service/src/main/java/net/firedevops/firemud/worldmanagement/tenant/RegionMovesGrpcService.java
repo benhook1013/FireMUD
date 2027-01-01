@@ -17,8 +17,6 @@ import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchRequest;
 import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomResponse;
-import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomsRequest;
-import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomsResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesResponse;
 import net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc;
@@ -32,10 +30,9 @@ public final class RegionMovesGrpcService
     extends RegionMovesServiceGrpc.RegionMovesServiceImplBase {
   private static final Logger LOG = LoggerFactory.getLogger(RegionMovesGrpcService.class);
 
+  @FunctionalInterface
   public interface LookRoomHandler {
     ReadLookRoomResponse read(ReadLookRoomRequest request);
-
-    ReadLookRoomsResponse readAll(ReadLookRoomsRequest request);
   }
 
   private final PrivateMethodAccess access;
@@ -57,8 +54,7 @@ public final class RegionMovesGrpcService
                 PrivateMethodAccess.workload(namespace, "game-logic-service"),
                 Set.of(
                     RegionMovesServiceGrpc.getReadMoveRoutesMethod().getFullMethodName(),
-                    RegionMovesServiceGrpc.getReadLookRoomMethod().getFullMethodName(),
-                    RegionMovesServiceGrpc.getReadLookRoomsMethod().getFullMethodName()),
+                    RegionMovesServiceGrpc.getReadLookRoomMethod().getFullMethodName()),
                 PrivateMethodAccess.workload(namespace, "game-session-service"),
                 Set.of(
                     RegionMovesServiceGrpc.getApplyMoveBatchMethod().getFullMethodName(),
@@ -94,15 +90,6 @@ public final class RegionMovesGrpcService
         RegionMovesServiceGrpc.getReadLookRoomMethod(),
         response,
         () -> look.orElseThrow(Status.UNIMPLEMENTED::asRuntimeException).read(request));
-  }
-
-  @Override
-  public void readLookRooms(
-      ReadLookRoomsRequest request, StreamObserver<ReadLookRoomsResponse> response) {
-    handle(
-        RegionMovesServiceGrpc.getReadLookRoomsMethod(),
-        response,
-        () -> look.orElseThrow(Status.UNIMPLEMENTED::asRuntimeException).readAll(request));
   }
 
   // Rebuild the detail locally. A dependency's description and trailers can contain player data.
