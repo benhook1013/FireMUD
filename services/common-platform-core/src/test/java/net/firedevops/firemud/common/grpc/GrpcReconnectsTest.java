@@ -1,0 +1,47 @@
+package net.firedevops.firemud.common.grpc;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+
+import io.grpc.ConnectivityState;
+import io.grpc.ManagedChannelBuilder;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+
+class GrpcReconnectsTest {
+  @Test
+  void aChannelReconnectsSoonAfterALongOutage() throws Exception {
+    int port;
+    try (var free = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+      port = free.getLocalPort();
+    }
+    var channel =
+        GrpcReconnects.capWait(
+            ManagedChannelBuilder.forAddress("127.0.0.1", port).usePlaintext().build());
+    try {
+      channel.getState(true);
+      // Long enough for gRPC's own waits of about 1, 1.6, 2.6 and 4 seconds.
+      await()
+          .pollDelay(Duration.ofSeconds(8))
+          .atMost(Duration.ofSeconds(10))
+          .until(() -> channel.getState(false) == ConnectivityState.TRANSIENT_FAILURE);
+      var server =
+          NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", port)).build().start();
+      try {
+        await()
+            .atMost(GrpcReconnects.MAX_WAIT.plusSeconds(1))
+            .until(() -> channel.getState(false) == ConnectivityState.READY);
+      } finally {
+        server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+      }
+    } finally {
+      channel.shutdownNow();
+      assertThat(channel.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+}

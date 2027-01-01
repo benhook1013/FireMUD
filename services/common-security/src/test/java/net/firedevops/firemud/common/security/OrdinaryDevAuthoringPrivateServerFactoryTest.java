@@ -259,7 +259,9 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc
                   .getSettleRegionMethod(),
               net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc
-                  .getReadLookRoomMethod());
+                  .getReadLookRoomMethod(),
+              net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc
+                  .getReadLookRoomsMethod());
       case WORLD_FIRST_WALK_PLAYER ->
           List.of(
               CanonicalInitialPlayerLocationServiceGrpc.getPlaceInitialPlayerMethod(),

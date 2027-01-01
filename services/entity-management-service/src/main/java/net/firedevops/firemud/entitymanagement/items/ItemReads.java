@@ -4,26 +4,35 @@ import io.grpc.Context;
 import io.grpc.Status;
 import java.sql.SQLException;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
+import net.firedevops.firemud.entitymanagement.v1.LookContents;
+import net.firedevops.firemud.entitymanagement.v1.LookGround;
 import net.firedevops.firemud.entitymanagement.v1.ReadCarriedRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadCarriedResponse;
+import net.firedevops.firemud.entitymanagement.v1.ReadLookContentsResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesResponse;
+import net.firedevops.firemud.gamesession.v1.LookProof;
 import net.firedevops.firemud.gamesession.v1.LookRead;
 import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
 import org.jooq.DSLContext;
 import org.jooq.ExecuteListener;
 import org.jooq.Record;
+import org.jooq.Result;
 import org.postgresql.jdbc.PgStatement;
 import tools.jackson.databind.node.JsonNodeFactory;
 import tools.jackson.databind.node.ObjectNode;
 
-/** Read only the projected actor, the exact region and one holder from the same snapshot. */
+/** Read only the projected actors, the exact region and their holders from the same snapshot. */
 public final class ItemReads {
+  private static final int MAX_ITEMS = 200;
   private static final String ACTOR_QUERY =
       """
       SELECT a.canonical_version_uuid, p.runtime_entity_id, p.projection_generation, p.projection_fence
@@ -64,7 +73,8 @@ public final class ItemReads {
       """;
   private static final String ACTORS =
       """
-      FROM jsonb_to_recordset(?::jsonb) q(tenant uuid,world uuid,ns uuid,actor uuid,account uuid,realm uuid,scope text)
+      FROM jsonb_to_recordset(?::jsonb) q(tenant uuid,world uuid,ns uuid,actor uuid,account uuid,realm uuid,scope text,
+        n int,room bigint)
       CROSS JOIN LATERAL (
       """
           + ACTOR_QUERY
@@ -111,8 +121,9 @@ public final class ItemReads {
   private static final String SNAPSHOT =
       """
       WITH h AS MATERIALIZED (
-        SELECT a.*, q.tenant,q.ns,q.actor,q.world,?::bigint AS room,
-               coalesce(r.last_batch_tick,-1) AS applied
+        SELECT a.*, q.tenant,q.ns,q.actor,q.world,q.room,q.n,
+               coalesce(r.last_batch_tick,-1) AS applied,
+               min(q.n) OVER (PARTITION BY q.room,a.canonical_version_uuid) AS lead
       """
           + PLAYERS
           + """
@@ -129,12 +140,15 @@ public final class ItemReads {
                  UNION ALL SELECT 1 FROM item_instances WHERE game_instance_id=q.world::text
                  UNION ALL SELECT 1 FROM item_stacks WHERE game_instance_id=q.world::text)
           )
-          SELECT h.runtime_entity_id, h.projection_generation, h.projection_fence, h.applied,
+          SELECT h.n, h.lead, h.runtime_entity_id, h.projection_generation, h.projection_fence, h.applied,
                  h.canonical_version_uuid, f.*
           FROM h LEFT JOIN LATERAL (
           """
           + DETAILS;
-  private static final String END = KIND + ") f ON true ORDER BY f.item_id";
+  private static final String END = KIND + ") f ON true ORDER BY h.n, f.item_id";
+  // The first player in each room brings its ground for everyone else there.
+  private static final String SHARED_GROUND =
+      "SELECT * FROM (" + GROUND + ") ground WHERE h.n=h.lead";
 
   private ItemReads() {}
 
@@ -167,33 +181,72 @@ public final class ItemReads {
   }
 
   public static ReadLookEntitiesResponse ground(DSLContext dsl, LookRead read) {
-    var snapshot = snapshot(dsl, read, Holder.HOLDER_GROUND);
+    var contents = ground(dsl, List.of(read));
+    var answer = contents.getAnswers(0);
+    if (!answer.hasProof()) throw Status.FAILED_PRECONDITION.asRuntimeException();
     return ReadLookEntitiesResponse.newBuilder()
-        .setProof(snapshot.getProof())
-        .addAllItems(snapshot.getItemsList())
+        .setProof(answer.getProof())
+        .addAllItems(contents.getGrounds(answer.getGround()).getItemsList())
         .build();
+  }
+
+  public static ReadLookContentsResponse ground(DSLContext dsl, List<LookRead> reads) {
+    var rows = snapshot(dsl, reads, Holder.HOLDER_GROUND);
+    var response = ReadLookContentsResponse.newBuilder();
+    var grounds = new HashMap<Integer, Integer>();
+    for (int n = 0; n < reads.size(); n++) {
+      var own = rows.get(n);
+      int lead = own == null ? n : own.getFirst().get("lead", Integer.class);
+      if (own == null || rows.get(lead).size() > MAX_ITEMS) {
+        response.addAnswers(LookContents.getDefaultInstance());
+        continue;
+      }
+      Integer ground = grounds.get(lead);
+      if (ground == null) {
+        ground = response.getGroundsCount();
+        grounds.put(lead, ground);
+        response.addGrounds(
+            LookGround.newBuilder().addAllItems(facts(rows.get(lead), Holder.HOLDER_GROUND)));
+      }
+      response.addAnswers(
+          LookContents.newBuilder().setProof(proof(reads.get(n), own)).setGround(ground));
+    }
+    return response.build();
   }
 
   static ReadCarriedResponse carried(DSLContext dsl, ReadCarriedRequest request) {
     if (!request.getUnknownFields().asMap().isEmpty())
       throw Status.INVALID_ARGUMENT.asRuntimeException();
-    return snapshot(dsl, request.getRead(), Holder.HOLDER_CARRIED);
+    var rows = snapshot(dsl, List.of(request.getRead()), Holder.HOLDER_CARRIED).get(0);
+    if (rows == null || rows.size() > MAX_ITEMS)
+      throw Status.FAILED_PRECONDITION.asRuntimeException();
+    return ReadCarriedResponse.newBuilder()
+        .setProof(proof(request.getRead(), rows))
+        .addAllItems(facts(rows, Holder.HOLDER_CARRIED))
+        .build();
   }
 
-  private static ReadCarriedResponse snapshot(DSLContext dsl, LookRead read, Holder holder) {
-    RegionLookEvidence.requireRead(read);
-    var floor = read.getFloor();
+  /** Each player's rows by position. A player who can't be confirmed has none. */
+  private static Map<Integer, Result<Record>> snapshot(
+      DSLContext dsl, List<LookRead> reads, Holder holder) {
+    RegionLookEvidence.requireReads(reads);
+    var floor = reads.getFirst().getFloor();
     var players = JsonNodeFactory.instance.arrayNode();
-    player(players.addObject(), read.getPlayer());
-    var rows =
-        dsl.resultQuery(
-                SNAPSHOT + (holder == Holder.HOLDER_GROUND ? GROUND : CARRIED) + END,
-                floor.getRoomInstanceId(),
-                players.toString(),
-                UUID.fromString(floor.getRegion().getRegionId()),
-                floor.getRegionEpoch())
-            .fetch();
-    if (rows.isEmpty() || rows.size() > 200) throw Status.FAILED_PRECONDITION.asRuntimeException();
+    for (int n = 0; n < reads.size(); n++) {
+      var q = players.addObject().put("n", n);
+      q.put("room", reads.get(n).getFloor().getRoomInstanceId());
+      player(q, reads.get(n).getPlayer());
+    }
+    return dsl.resultQuery(
+            SNAPSHOT + (holder == Holder.HOLDER_GROUND ? SHARED_GROUND : CARRIED) + END,
+            players.toString(),
+            UUID.fromString(floor.getRegion().getRegionId()),
+            floor.getRegionEpoch())
+        .fetch()
+        .intoGroups(row -> row.get("n", Integer.class));
+  }
+
+  private static LookProof proof(LookRead read, List<Record> rows) {
     var first = rows.getFirst();
     long applied = first.get("applied", Long.class);
     String version =
@@ -204,16 +257,17 @@ public final class ItemReads {
             + ":"
             + first.get("projection_fence", Long.class)
             + ":"
-            + floor.getRegionEpoch()
+            + read.getFloor().getRegionEpoch()
             + ":"
             + applied;
-    var result =
-        ReadCarriedResponse.newBuilder().setProof(RegionLookEvidence.proof(read, applied, version));
-    for (var row : rows) {
-      if (row.get("item_id") == null) continue;
-      result.addItems(fact(row, holder));
-    }
-    return result.build();
+    return RegionLookEvidence.proof(read, applied, version);
+  }
+
+  private static List<ItemFact> facts(List<Record> rows, Holder holder) {
+    return rows.stream()
+        .filter(row -> row.get("item_id") != null)
+        .map(row -> fact(row, holder))
+        .toList();
   }
 
   static ItemKind kind(Record row) {

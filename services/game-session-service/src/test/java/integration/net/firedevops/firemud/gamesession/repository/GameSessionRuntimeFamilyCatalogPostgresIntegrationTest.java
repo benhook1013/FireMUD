@@ -287,7 +287,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1093",
               "catalog-installation:1094",
               "catalog-installation:1095",
-              "catalog-installation:1096")
+              "catalog-installation:1096",
+              "catalog-installation:1097")
           .noneMatch(identity ->
               identity.contains(":1057:")
                   || identity.contains(":1058:")
@@ -322,7 +323,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1093:")
                   || identity.contains(":1094:")
                   || identity.contains(":1095:")
-                  || identity.contains(":1096:"));
+                  || identity.contains(":1096:")
+                  || identity.contains(":1097:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -646,7 +648,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1093",
               "1094",
               "1095",
-              "1096")) {
+              "1096",
+              "1097")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =

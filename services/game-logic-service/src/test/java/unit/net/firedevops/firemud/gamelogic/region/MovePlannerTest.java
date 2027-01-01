@@ -263,9 +263,7 @@ class MovePlannerTest {
               return GrpcPeerIdentity.current();
             },
             planner,
-            ignored -> {
-              throw new AssertionError();
-            });
+            org.mockito.Mockito.mock(RegionPlanningRpc.RegionLook.class));
     var result = new java.util.ArrayList<Status.Code>();
     StreamObserver<PlanMovesResponse> observer =
         new StreamObserver<>() {
