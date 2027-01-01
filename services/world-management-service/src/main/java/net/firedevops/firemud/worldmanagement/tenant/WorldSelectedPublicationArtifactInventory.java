@@ -244,10 +244,10 @@ public final class WorldSelectedPublicationArtifactInventory {
         || !accountBinding
             .input()
             .selection()
-            .selectedCommit()
+            .selectedCommitContent()
             .equals(captured.application().application().operation().binding())
         || !Arrays.equals(
-            accountBinding.input().selection().selectedCommit().canonicalBytes(),
+            accountBinding.input().selection().selectedCommitContent().canonicalBytes(),
             captured.application().application().operation().binding().canonicalBytes())) {
       throw new ConflictException(
           "World artifact inventory source differs from exact APPLIED selection and freeze checkpoint");
@@ -563,7 +563,7 @@ public final class WorldSelectedPublicationArtifactInventory {
     var owner = request.ownerBinding();
     var identity = envelope.ownerScope();
     var selected = accountBinding.input().selection();
-    var selectedCommit = selected.selectedCommit();
+    var selectedCommit = selected.selectedCommitContent();
     var checkpoint = attempt.checkpoint();
     var freeze = envelope.freeze();
     var account = envelope.accountOrder();

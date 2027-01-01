@@ -241,7 +241,7 @@ public final class BrandingSourceRepository {
       return prior.orElseThrow();
     }
     open(binding.target());
-    requireFence(binding);
+    requireFence(binding.reference());
     var head = head(binding.target());
     UUID inherited = head.get("visible_commit_id", UUID.class);
     var applied = application(binding);
@@ -337,7 +337,7 @@ public final class BrandingSourceRepository {
     var snapshot =
         readSnapshot(selection.target(), selection.selectedCommit().commitId()).orElseThrow();
     var head = head(selection.target());
-    if (!snapshot.binding().equals(selection.selectedCommit())
+    if (!selection.selectedCommit().names(snapshot.binding())
         || !snapshot.sourceEpoch().equals(head.get("source_epoch", String.class))
         || !snapshot.binding().commitId().equals(head.get("visible_commit_id", UUID.class)))
       throw new IllegalStateException("BRANDING_SOURCE_NOT_SYNCHRONIZED");
@@ -474,7 +474,7 @@ public final class BrandingSourceRepository {
       throw new IllegalStateException("BRANDING_SOURCE_PREVIOUS_FENCE_CHANGED");
   }
 
-  private void requireFence(DraftCommitBinding binding) {
+  private void requireFence(DraftCommitBinding.Reference binding) {
     var fence = coordinator.readVisibilityFence(binding.target()).orElseThrow();
     if (!binding.commitId().equals(fence.commitId())
         || !binding.requestId().equals(fence.requestId())

@@ -151,12 +151,8 @@ final class WorldSelectedDraftPublicationFreezeService {
     WorldDraftTopologyCommitPlan selectedPlan = application.plan();
     WorldDraftTerminalOperation operation = application.operation();
     WorldDesignPublicationFenceEvidence.OwnerBinding owner = operation.ownerBinding();
-    if (!selection.selectedCommit().equals(selectedPlan.binding())
-        || !Arrays.equals(
-            selection.selectedCommit().canonicalBytes(), selectedPlan.binding().canonicalBytes())
-        || !selection.selectedCommit().equals(operation.binding())
-        || !Arrays.equals(
-            selection.selectedCommit().canonicalBytes(), operation.binding().canonicalBytes())
+    if (!selection.selectedCommit().names(selectedPlan.binding())
+        || !selection.selectedCommit().names(operation.binding())
         || !selectedPlan.graph().freshGraphDeclaration().isPresent()
         || !workloadNamespace.equals(owner.targetNamespace())
         || !request.canonicalTenantId().equals(operation.canonicalTenantId())
@@ -447,9 +443,7 @@ final class WorldSelectedDraftPublicationFreezeService {
                 evidence.publicationRequestId())
             .derivedWorkflowIdentity()
             .equals(evidence.publishWorkflowId())
-        || !selection.selectedCommit().equals(plan.binding())
-        || !Arrays.equals(
-            selection.selectedCommit().canonicalBytes(), plan.binding().canonicalBytes())) {
+        || !selection.selectedCommit().names(plan.binding())) {
       throw conflict("World freeze, selected Draft, and Account publication order are not exact");
     }
   }
@@ -475,7 +469,7 @@ final class WorldSelectedDraftPublicationFreezeService {
       WorldDraftTopologyCommitPlan plan,
       AuthoredDraftPublishSelectionBinding selection) {
     if (!attempt.request().ownerBinding().equals(plan.ownerBinding())
-        || !selection.selectedCommit().equals(plan.binding())
+        || !selection.selectedCommit().names(plan.binding())
         || !attempt.checkpoint().appliedCommitId().equals(plan.binding().commitId().toString())
         || !attempt
             .checkpoint()

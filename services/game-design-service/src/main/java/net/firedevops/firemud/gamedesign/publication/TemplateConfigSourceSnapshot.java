@@ -134,7 +134,7 @@ public record TemplateConfigSourceSnapshot(
     public Capture {
       Objects.requireNonNull(operation);
       Objects.requireNonNull(snapshot);
-      if (!operation.account().input().selection().selectedCommit().equals(snapshot.binding()))
+      if (!operation.account().input().selection().selectedCommit().names(snapshot.binding()))
         throw new IllegalArgumentException(
             "Template source differs from exact publication selection");
     }

@@ -17,7 +17,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
-import net.firedevops.firemud.common.publication.GameDesignPublicationOperationBinding;
 import net.firedevops.firemud.common.world.CanonicalGameplayRosterReferenceEvidence;
 import net.firedevops.firemud.common.world.CanonicalPlayerCreatedRosterEvidence;
 import net.firedevops.firemud.entitymanagement.charactercreate.EntityPlayerCreatedRosterReadService.AuthenticatedAccountSelector;
@@ -139,9 +138,9 @@ class EntityPlayerCreatedRosterSnapshotPostgresIntegrationTest {
     var source = authenticated.source();
     UUID targetFence = UUID.randomUUID();
     UUID retirementId = UUID.randomUUID();
-    var empty = inputs(source, accountId, targetFence);
-    var populated = inputs(source, accountId, targetFence);
-    var delayed = inputs(source, accountId, targetFence);
+    var empty = inputs(source, authenticated.selectedCommit(), accountId, targetFence);
+    var populated = inputs(source, authenticated.selectedCommit(), accountId, targetFence);
+    var delayed = inputs(source, authenticated.selectedCommit(), accountId, targetFence);
     assertThat(populated.request().getExpectedTarget())
         .isEqualTo(empty.request().getExpectedTarget());
     assertThat(populated.request().getExpectedSource())
@@ -172,13 +171,7 @@ class EntityPlayerCreatedRosterSnapshotPostgresIntegrationTest {
     assertThat(rosterRowCounts()).isEqualTo(beforeMismatch);
 
     UUID delayedAdmission = reserveAdmission(delayed.request());
-    DraftCommitBinding selectedCommit =
-        GameDesignPublicationOperationBinding.fromStored(
-                source.publishedPolicySet().operationBytes())
-            .account()
-            .input()
-            .selection()
-            .selectedCommit();
+    DraftCommitBinding selectedCommit = authenticated.selectedCommit();
     var entitySource =
         EntityCharacterCreatePostgresIntegrationTest.retainControlledSource(dsl, selectedCommit);
     var creationProof =
@@ -412,7 +405,9 @@ class EntityPlayerCreatedRosterSnapshotPostgresIntegrationTest {
                 delayed.request(), source, delayed.original(), delayedAdmission))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("CANONICAL_ROSTER_LOCAL_ADMISSION_FENCE_CLOSED");
-    assertThatThrownBy(() -> reserveAdmission(inputs(source, accountId, targetFence).request()))
+    assertThatThrownBy(() ->
+            reserveAdmission(
+                inputs(source, authenticated.selectedCommit(), accountId, targetFence).request()))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("CANONICAL_ROSTER_LOCAL_ADMISSION_FENCE_CLOSED");
     assertThat(transaction.<Integer>execute(ignored -> delayedBinding.purgeRetiredTargets(8)))
@@ -540,13 +535,7 @@ class EntityPlayerCreatedRosterSnapshotPostgresIntegrationTest {
   void actualCreatedActorWriterFeedsAuthenticatedBoundedSnapshotCapture() throws Exception {
     UUID accountId = UUID.randomUUID();
     var inputs = authenticatedCaptureInputs(accountId, null);
-    DraftCommitBinding selectedCommit =
-        GameDesignPublicationOperationBinding.fromStored(
-                inputs.source().publishedPolicySet().operationBytes())
-            .account()
-            .input()
-            .selection()
-            .selectedCommit();
+    DraftCommitBinding selectedCommit = inputs.selectedCommit();
     var projection = inputs.source().authored().projections().getFirst();
     assertThat(selectedCommit.target().canonicalTenantId())
         .isEqualTo(inputs.source().target().tenantUuid());
@@ -717,7 +706,7 @@ class EntityPlayerCreatedRosterSnapshotPostgresIntegrationTest {
     var originalReceiptReplay =
         snapshotRepository.capture(inputs.request(), inputs.source(), inputs.original(), admission);
     assertThat(originalReceiptReplay.toByteArray()).containsExactly(snapshot.toByteArray());
-    var freshInputs = inputs(inputs.source(), accountId);
+    var freshInputs = inputs(inputs.source(), inputs.selectedCommit(), accountId);
     UUID freshAdmission = reserveAdmission(freshInputs.request());
     var actorBeforeFreshCapture =
         dsl.fetchSingle(
@@ -1063,12 +1052,14 @@ class EntityPlayerCreatedRosterSnapshotPostgresIntegrationTest {
       assertThat(owner.receivedRequests()).containsExactly(wire.request());
       assertThat(owner.observedPeerUri())
           .isEqualTo("spiffe://firemud/ns/test/sa/entity-management-service");
-      return inputs(source, account);
+      return inputs(source, wire.selectedCommit(), account);
     }
   }
 
   private static CaptureInputs inputs(
-      EntityPlayerCreatedRosterSourceClient.AuthenticatedSource source, UUID account) {
+      EntityPlayerCreatedRosterSourceClient.AuthenticatedSource source,
+      DraftCommitBinding selectedCommit,
+      UUID account) {
     UUID operation = UUID.randomUUID();
     UUID session = UUID.randomUUID();
     var sourceIdentity = sourceIdentity(source);
@@ -1084,21 +1075,22 @@ class EntityPlayerCreatedRosterSnapshotPostgresIntegrationTest {
     var original =
         CanonicalGameplayRosterReferenceEvidence.playerCreatedResponse(
             originalRequest, 1L, UUID.randomUUID(), null);
-    return new CaptureInputs(request, source, original);
+    return new CaptureInputs(request, source, selectedCommit, original);
   }
 
   private static CaptureInputs inputs(
       EntityPlayerCreatedRosterSourceClient.AuthenticatedSource source,
+      DraftCommitBinding selectedCommit,
       UUID account,
       UUID targetFence) {
-    var original = inputs(source, account);
+    var original = inputs(source, selectedCommit, account);
     var owner =
         CanonicalGameplayRosterReferenceEvidence.playerCreatedResponse(
             original.original().getRequest(),
             original.original().getOwnerFence(),
             targetFence,
             null);
-    return new CaptureInputs(original.request(), original.source(), owner);
+    return new CaptureInputs(original.request(), original.source(), selectedCommit, owner);
   }
 
   private static GetCanonicalGameplayRosterReferenceResponse createdRetirementProof(
@@ -1180,6 +1172,7 @@ class EntityPlayerCreatedRosterSnapshotPostgresIntegrationTest {
   private record CaptureInputs(
       CanonicalPlayerCreatedRosterRequest request,
       EntityPlayerCreatedRosterSourceClient.AuthenticatedSource source,
+      DraftCommitBinding selectedCommit,
       GetCanonicalGameplayRosterReferenceResponse original) {}
 
   private static DriverManagerDataSource dataSource(String schema) {

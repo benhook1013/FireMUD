@@ -240,6 +240,7 @@ public final class SelectedDraftTemplateWorldSourceAssociation {
         || !capture
             .snapshot()
             .binding()
+            .reference()
             .equals(operation.account().input().selection().selectedCommit())
         || !capture.snapshot().entries().contains(entry)) {
       throw new IllegalArgumentException("Association requires the exact captured template entry");

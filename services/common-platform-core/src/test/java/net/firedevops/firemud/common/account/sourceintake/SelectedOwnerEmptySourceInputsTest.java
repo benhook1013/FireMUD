@@ -617,7 +617,7 @@ class SelectedOwnerEmptySourceInputsTest {
     var acknowledgement = freezeEvidence.acknowledgement();
     var account = request.accountBinding();
     var selection = account.input().selection();
-    var selected = selection.selectedCommit();
+    var selected = selection.selectedCommitContent();
     boolean closureProfile = profile != WorldProfile.LEGACY_V1;
     InboundSourceClosureDeclaration closure =
         profile == WorldProfile.INBOUND_CLOSURE_V2 ? emptyInboundClosure() : null;

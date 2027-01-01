@@ -57,6 +57,7 @@ import net.firedevops.firemud.common.authoring.GameDesignDraftTerminalReadClient
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityClient;
 import net.firedevops.firemud.common.authoring.WorldContent;
 import net.firedevops.firemud.common.authoring.WorldDraftTerminalReadClient;
+import net.firedevops.firemud.common.authoring.WorldHelpTopics;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateClient;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalClient;
@@ -79,6 +80,8 @@ import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.entitymanagement.sourceintake.OrdinaryDevEntityPublicationRegistration;
 import net.firedevops.firemud.gamedesign.model.VersionLifecycleState;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
+import net.firedevops.firemud.gamedesign.publication.RealmPolicyPublicationRepository;
+import net.firedevops.firemud.gamedesign.publication.RealmPolicyPublicationService;
 import net.firedevops.firemud.gamedesign.publication.TemplateReferenceRepository;
 import net.firedevops.firemud.gamedesign.repository.AccountAuthorizedTenantCreationRepository;
 import net.firedevops.firemud.gamedesign.repository.DevInitialDraftCreationRepository;
@@ -563,6 +566,16 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     assertThat(published.outcome()).isEqualTo(PublishOutcome.PUBLISHED);
     assertPublished();
 
+    // Game Design started afresh still answers HELP from what was published.
+    var help =
+        new RealmPolicyPublicationService(
+                new RealmPolicyPublicationRepository(gameDesign.dsl()), gameDesign.transactions())
+            .readPublishedHelpTopics(
+                initial.target().canonicalTenantId(), initial.target().canonicalVersionId())
+            .orElseThrow();
+    assertThat(help.digest()).isEqualTo(WorldHelpTopics.of(CONTENT).digest());
+    assertThat(help.topics().get("garden").aliases()).containsExactly("lawn");
+
     // A settled publication is read back, even without a usable sign-in.
     assertThat(phase.publish("not-a-current-creator", initial, commit, publish))
         .isEqualTo(published);
@@ -627,19 +640,19 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
         .isEqualTo(PublishOutcome.PUBLISHED);
 
     assertPublished();
-    // Game Session reads HELP topics from this evidence.
+    // Game Session reads the topics whose digest this evidence carries.
     var published =
         gameDesign
             .dsl()
             .fetchSingle("SELECT request_bytes FROM game_design_publication_operation")
             .get(0, byte[].class);
+    var selection =
+        GameDesignPublicationOperationBinding.fromStored(published).account().input().selection();
     var selected =
-        GameDesignPublicationOperationBinding.fromStored(published)
-            .account()
-            .input()
-            .selection()
-            .selectedCommit();
+        net.firedevops.firemud.gamedesign.draft.IsolatedPublicationOwnerSetup.selectedCommit(
+            gameDesign.dsl(), selection.selectedCommit());
     assertThat(TemplateConfigSourceValues.content(selected)).contains(content);
+    assertThat(selection.helpTopicsDigest()).isEqualTo(WorldHelpTopics.of(selected).digest());
   }
 
   private void commit(UUID operation) {

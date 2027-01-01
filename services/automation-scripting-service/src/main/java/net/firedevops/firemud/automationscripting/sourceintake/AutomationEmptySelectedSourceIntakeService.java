@@ -159,6 +159,7 @@ public final class AutomationEmptySelectedSourceIntakeService {
         || !binding.versionId().equals(freeze.canonicalVersionId())
         || !binding
             .selected()
+            .reference()
             .equals(freeze.accountBinding().input().selection().selectedCommit())) {
       throw new IllegalArgumentException(
           "Automation owner binding differs from the exact selected World freeze");
