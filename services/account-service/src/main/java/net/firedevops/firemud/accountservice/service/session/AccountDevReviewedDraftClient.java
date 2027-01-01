@@ -29,8 +29,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  */
 final class AccountDevReviewedDraftClient {
   private static final String GDS = "spiffe://firemud/ns/playable-dev/sa/game-design-service";
-  // Covers Game Design's own three bounded five-second owner calls and its short transactions.
-  private static final long COMMIT_DEADLINE_SECONDS = 45;
+  // Covers Game Design's own bounded owner calls, of which World's save may take 30 seconds and the
+  // others five each, and its short transactions.
+  private static final long COMMIT_DEADLINE_SECONDS = 70;
   private static final long PROPOSAL_DEADLINE_SECONDS = 20;
   // A publication calls every owner in turn, each with its own bounded deadline.
   private static final long PUBLISH_DEADLINE_SECONDS = 180;

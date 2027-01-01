@@ -261,7 +261,7 @@ class WorldOriginalDraftGraphApplyClientTest {
           mock(
               WorldOriginalDraftGraphApplyServiceGrpc
                   .WorldOriginalDraftGraphApplyServiceBlockingStub.class);
-      when(stub.withDeadlineAfter(5L, TimeUnit.SECONDS)).thenReturn(stub);
+      when(stub.withDeadlineAfter(30L, TimeUnit.SECONDS)).thenReturn(stub);
       var request = WorldOriginalDraftGraphApplyGrpcCodecTest.request("test");
       when(stub.applyOriginalDraftGraph(any()))
           .thenReturn(
@@ -335,7 +335,7 @@ class WorldOriginalDraftGraphApplyClientTest {
           mock(
               WorldOriginalDraftGraphApplyServiceGrpc
                   .WorldOriginalDraftGraphApplyServiceBlockingStub.class);
-      when(stub.withDeadlineAfter(5L, TimeUnit.SECONDS)).thenReturn(stub);
+      when(stub.withDeadlineAfter(30L, TimeUnit.SECONDS)).thenReturn(stub);
       field.set(client, stub);
       var request = WorldOriginalDraftGraphApplyGrpcCodecTest.request("test");
       var response =
