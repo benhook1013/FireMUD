@@ -12945,7 +12945,7 @@ Acknowledgement only. Account settles from the independent durable owner readbac
 <a name="gamedesign-v1-StageWorldPartRequest"></a>
 
 ### StageWorldPartRequest
-Game Design accepts HELP and zone parts. Zone fields match the World staging call.
+Game Design accepts HELP, things, and zone parts. A things part is required. Zone fields match the World staging call.
 
 
 | Field | Type | Label | Description |
@@ -17775,9 +17775,10 @@ guessed or stale counters. This source read is not Account membership, JOIN, PLA
 <a name="game_session-v1-GetPreseededActorAssignmentOwnerReadResponse"></a>
 
 ### GetPreseededActorAssignmentOwnerReadResponse
-Successful responses echo the selector request and carry the complete canonical bytes of the
-existing Game Session World-hold-bound COMMITTED proof and Game Design sealed policy set, plus
-the Game Session-owned current-pointer snapshot digest.
+Successful responses echo the selector request. Schema 1 carries the complete canonical bytes
+of the existing Game Session World-hold-bound COMMITTED proof and Game Design sealed policy set,
+plus the Game Session-owned current-pointer snapshot digest. Schema 2 instead carries the
+distinct fixture evidence described below.
 
 
 | Field | Type | Label | Description |

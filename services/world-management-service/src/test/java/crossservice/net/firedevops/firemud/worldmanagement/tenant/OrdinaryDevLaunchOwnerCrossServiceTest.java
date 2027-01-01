@@ -175,8 +175,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
   @Container
   static final PostgreSQLContainer<?> WORLD =
-      // WorldWork counts the rows of a fresh, unanalyzed world. If statistics arrive partway,
-      // PostgreSQL scans the smallest world's few pages for each exit, which looks like a fault.
+      // WorldWork counts rows, and the plans depend on when statistics arrive. The composition
+      // takes them at fixed points instead: while the tables are empty and before the launch.
       new PostgreSQLContainer<>(TestContainerImages.postgres())
           .withCommand("postgres", "-c", "fsync=off", "-c", "autovacuum=off");
 
@@ -611,6 +611,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           .isEqualTo(content.manifest().parts().size());
       launch.work.report("published", rooms);
       verifyRegionRead(launch.world, binding);
+      launch.world.dsl().execute("VACUUM ANALYZE");
       OrdinaryFirstWalkLaunchResult launched;
       try (var sample = new WorldContentFixture.Sample("launch", content)) {
         launched = launch.owner().launch(launch.claim, launch.request);
@@ -1273,7 +1274,12 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                     true));
         world = open(database(WORLD, WORLD_SERVICE, true, true));
         work = new WorldWork(world);
-        if (further.isPresent()) world.manager().addListener(work);
+        if (further.isPresent()) {
+          world.manager().addListener(work);
+          // A live server has usually analyzed the transient tables after the last world emptied
+          // them. Plans made for an empty table must still not scan it for each place.
+          world.dsl().execute("VACUUM ANALYZE");
+        }
         gameSession = open(database(GS, GAME_SESSION, true));
         entity = open(database(WORLD, ENTITY_SERVICE, true));
         issuer =
