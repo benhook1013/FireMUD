@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.repository;
 
+import static net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile.ISSUER;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
@@ -24,6 +25,7 @@ import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAut
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository.VerifiedTenantProvenance;
 import net.firedevops.firemud.accountservice.service.AccountCanonicalFirstJoinTerminalCoordinator;
 import net.firedevops.firemud.accountservice.service.AccountMembershipAuthorityEventProducer;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.authority.MembershipAuthorityEventV1Codec;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
@@ -42,6 +44,7 @@ import org.springframework.transaction.TransactionDefinition;
 class AccountLeaveConsumerPostgresIntegrationTest {
   private static final String PREFIX = "leave_consumer_";
   private static final String CALLER = "controlled-paid-join-caller";
+  private static final String GAME_SESSION = "spiffe://firemud/ns/test/sa/game-session-service";
   private static final AccountPostgresIntegrationFixture POSTGRES =
       new AccountPostgresIntegrationFixture();
   private final Set<String> schemas = ConcurrentHashMap.newKeySet();
@@ -217,6 +220,19 @@ class AccountLeaveConsumerPostgresIntegrationTest {
                     intent.requestId())
                 .intoMap())
         .isEqualTo(pendingBefore);
+  }
+
+  @Test
+  void leavingTheTenantEndsAConnectedPlayerEvenAfterRejoining() {
+    Context c = context(false);
+    c.commit(c.observed);
+    var connected = c.admitConnectedPlayer();
+    assertThat(c.check(connected).active()).containsExactly(connected);
+    c.leave();
+    assertThat(c.check(connected).ended()).containsExactly(connected);
+    // The restored membership is for future admissions.
+    c.restore();
+    assertThat(c.check(connected).ended()).containsExactly(connected);
   }
 
   private Context context(boolean wrongPolicy) {
@@ -403,11 +419,19 @@ class AccountLeaveConsumerPostgresIntegrationTest {
     }
 
     private void leaveAndRestore() {
+      leave();
+      restore();
+    }
+
+    private void leave() {
       var binding =
           new net.firedevops.firemud.accountservice.dto.AccountLeaveMembershipBinding(
               UUID.randomUUID().toString(), scope.accountId(), scope.tenantId(), CALLER);
       var result = in(status -> leave.leave(binding));
       assertThat(result.terminal().outcome()).isEqualTo("LEFT");
+    }
+
+    private void restore() {
       String next = UUID.randomUUID().toString();
       hosting
           .transaction()
@@ -430,13 +454,102 @@ class AccountLeaveConsumerPostgresIntegrationTest {
       assertThat(restored.membershipVersion()).isEqualTo(4L);
     }
 
+    private AccountOriginalNewLineageCheckRepository.Result check(OriginalNewLineage lineage) {
+      return new AccountOriginalNewLineageCheckRepository(hosting.dsl())
+          .check(List.of(lineage), GAME_SESSION);
+    }
+
+    /** Store only the admission rows the check reads, at the player's real current authority. */
+    private OriginalNewLineage admitConnectedPlayer() {
+      var operation = UUID.randomUUID();
+      var lease = UUID.randomUUID();
+      var digest = "a".repeat(64);
+      var dsl = hosting.dsl();
+      hosting
+          .transaction()
+          .executeWithoutResult(status -> {
+            dsl.execute("SET LOCAL session_replication_role = replica");
+            dsl.execute(
+                """
+                INSERT INTO account_original_new_bound_gameplay_issuances(
+                  operation_id, request_id, account_uuid, caller_workload, request_digest, lease_id,
+                  lease_fence, binding_decision_id, binding_scope_sha256,
+                  original_lease_evidence_sha256, original_ack_receipt_xid,
+                  original_ack_evidence_sha256, binding_scope_canonical_bytes,
+                  authority_tuple_canonical_bytes, membership_baseline_canonical_bytes,
+                  membership_version_canonical_bytes, outbox_checkpoints_canonical_bytes,
+                  issuance_fence, token_jti, issued_at_epoch_second, not_before_epoch_second,
+                  expires_at_epoch_second, status, token_hash, signer_kid, signer_generation,
+                  pending_registry_record_bytes, rebind_handle_sha256,
+                  encrypted_result_envelope_sha256, encrypted_result_envelope_bytes,
+                  committed_registry_receipt_sha256, confirmed_admission_at_ms,
+                  confirmed_continuity_expires_at_ms, confirmation_readback_sha256, committed_at)
+                SELECT ?, gen_random_uuid(), player, ?, digest, ?, 1, gen_random_uuid(),
+                  encode(sha256(scope), 'hex'), digest, '1', digest, scope,
+                  convert_to(jsonb_build_object(
+                    'issuerAuthGeneration', (SELECT generation::text
+                      FROM account_authority_generations
+                      WHERE scope_kind = 'ISSUER' AND issuer_id = ?),
+                    'accountAuthorityGeneration', (SELECT generation::text
+                      FROM account_authority_generations
+                      WHERE scope_kind = 'ACCOUNT' AND account_uuid = player),
+                    'tenantAuthorityGeneration', jsonb_build_object(tenant,
+                      (SELECT generation::text FROM account_authority_generations
+                       WHERE scope_kind = 'TENANT' AND tenant_uuid = tenant)),
+                    'membershipAuthorityGeneration', jsonb_build_object(tenant,
+                      (SELECT generation::text FROM account_authority_generations
+                       WHERE scope_kind = 'MEMBERSHIP' AND account_uuid = player
+                         AND tenant_uuid = tenant)))::text, 'UTF8'),
+                  '{}'::bytea,
+                  convert_to(jsonb_build_object(tenant, '1')::text, 'UTF8'),
+                  convert_to((SELECT jsonb_agg(jsonb_build_object(
+                    'outboxStreamKey', stream, 'outboxSequence', coalesce((
+                      SELECT last_sequence FROM account_authority_outbox_streams
+                      WHERE outbox_stream_key = stream), 0)::text))
+                    FROM (SELECT 'account:auth-authority:v1:' || unnest(ARRAY[
+                      'account/' || player, 'issuer/' || ?::text,
+                      'membership/' || player || '/' || tenant, 'tenant/' || tenant]) AS stream)
+                      streams)::text, 'UTF8'),
+                  (SELECT issuance_fence FROM account_authority_issuance_fences
+                   WHERE account_uuid = player),
+                  gen_random_uuid(), issued, issued, issued + 300, 'COMMITTED', digest, 'test',
+                  '1', 'test', digest, digest, 'test', digest, issued * 1000,
+                  (issued + 300) * 1000, digest, now()
+                FROM (SELECT ?::uuid AS player, ?::uuid AS tenant, ?::text AS digest,
+                  extract(epoch FROM now())::bigint AS issued,
+                  convert_to(jsonb_build_object('tenantId', ?::uuid)::text, 'UTF8') AS scope) admitted
+                """,
+                operation,
+                GAME_SESSION,
+                lease,
+                ISSUER,
+                ISSUER,
+                scope.accountId(),
+                scope.tenantId(),
+                digest,
+                scope.tenantId());
+            dsl.execute(
+                """
+                INSERT INTO account_gameplay_token_identity_fences(operation_id, account_uuid,
+                  issuance_request_id, token_hash, token_jti, not_before_epoch_second,
+                  token_generation, issuance_fence, source_kind)
+                SELECT operation_id, account_uuid, request_id, token_hash, token_jti,
+                  not_before_epoch_second, 1, issuance_fence, 'ORIGINAL_NEW'
+                FROM account_original_new_bound_gameplay_issuances WHERE operation_id = ?
+                """,
+                operation);
+          });
+      return new OriginalNewLineage(
+          operation, lease, 1, digest, digest, 1, currentSources().issuanceFence().value());
+    }
+
     private AccountGameplayDelegationIssuanceRepository.PendingIntent intent(
         AccountAuthoritySourceEvidenceRepository.IssuerAccountSourceSnapshot source) {
       long now = hosting.clock().instant().getEpochSecond();
       return new AccountGameplayDelegationIssuanceRepository.PendingIntent(
           UUID.randomUUID(),
           UUID.randomUUID(),
-          "spiffe://firemud/ns/test/sa/game-session-service",
+          GAME_SESSION,
           UUID.randomUUID(),
           UUID.randomUUID(),
           now,
