@@ -73,6 +73,20 @@ class RegionalInputTest {
   }
 
   @ParameterizedTest
+  @CsvSource({
+    "TAKE from FROM bag, from",
+    "TAKE 1 from FROM bag, from",
+    "PUT in INTO bag, in",
+    "PUT into IN bag, into",
+    "PUT 1 in IN bag, in"
+  })
+  void containerSeparatorsCanBeItemNames(String line, String item) {
+    var action = parse(line);
+    assertThat(action.getItem()).isEqualTo(item);
+    assertThat(action.getContainer()).isEqualTo("bag");
+  }
+
+  @ParameterizedTest
   @CsvSource(
       delimiter = '|',
       value = {
