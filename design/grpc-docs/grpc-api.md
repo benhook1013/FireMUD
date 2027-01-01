@@ -12945,7 +12945,7 @@ Acknowledgement only. Account settles from the independent durable owner readbac
 <a name="gamedesign-v1-StageWorldPartRequest"></a>
 
 ### StageWorldPartRequest
-Game Design accepts HELP and zone parts. Zone fields match the World staging call.
+Game Design accepts HELP, things, and zone parts. A things part is required. Zone fields match the World staging call.
 
 
 | Field | Type | Label | Description |
