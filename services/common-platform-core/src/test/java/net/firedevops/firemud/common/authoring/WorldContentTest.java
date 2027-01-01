@@ -240,7 +240,7 @@ class WorldContentTest {
               .rooms()
               .forEach((key, room) -> {
                 assertThat(keys.add(key)).isTrue();
-                assertThat(room.exits()).hasSize(content.rooms().get(key).exits().size());
+                assertThat(room.exits()).isEqualTo(content.rooms().get(key).exits());
               });
           bytes[0] ^= 1;
           assertThatThrownBy(() -> ref.verify(bytes))
