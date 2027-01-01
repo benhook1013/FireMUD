@@ -1031,7 +1031,7 @@ class BackupTest(unittest.TestCase):
                 self.events.clear()
                 checked = []
 
-                def enough_space(_bytes):
+                def enough_space(_bytes, checked=checked, inactive=inactive):
                     checked.append(dict(self.staged))
                     return inactive not in self.staged
 
