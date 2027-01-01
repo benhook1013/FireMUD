@@ -297,10 +297,13 @@ class Server:
             return
         if commit == self.state.get("fixable") and self.now() < self.state.get("fixableUntil", 0):
             return
+        # Retire only unneeded candidates before the space check, keeping the installed and waiting releases.
+        self.discard_old_releases()
         target = self.prepare(release, text, web)
         if self.playing():
             print("A newer version is ready and waits until nobody is playing")
             self.save(waiting=commit)
+            self.discard_old_releases()
             return
         # A restart of the box in the middle leaves this mark, and the next tick then stops for a person.
         self.save(waiting=commit, changing="update")
@@ -476,10 +479,12 @@ class Server:
         folder = self.backups / stamp
         folder.mkdir(mode=0o700)
         os.chown(folder, self.uid, self.gid)
+        # A waiting update retains its existing deadline across this temporary backup interruption.
+        update_wait_since = self.state.get("busySince") if self.state.get("waiting") else None
         self.save(changing="backup", backupTried=self.now())
         self.stop_game()
         code = self.tool(self.current / "checkout", "backup", "--to", folder).returncode
-        self.save(changing=None, starting="game")
+        self.save(changing=None, starting="game", busySince=update_wait_since)
         try:
             if code == LOST_DATA:
                 self.stop_for_restore()

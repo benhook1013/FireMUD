@@ -154,8 +154,12 @@ class Tick(unittest.TestCase):
             else:
                 text = "container"
         elif name == "gh":
-            playtest.require(self.signed and f"oci://{playtest.REGISTRY}/firemud-playable-release@{DIGEST}" in command,
-                             "gh failed (1)")
+            self.assertEqual(command, ["gh", "attestation", "verify",
+                                      f"oci://{playtest.REGISTRY}/firemud-playable-release@{DIGEST}",
+                                      "--repo", "benhook1013/FireMUD", "--bundle-from-oci",
+                                      "--signer-workflow", playtest.PUBLISHER, "--source-ref", "refs/heads/develop",
+                                      "--predicate-type", "https://slsa.dev/provenance/v1", "--deny-self-hosted-runners"])
+            playtest.require(self.signed, "gh failed (1)")
         elif name == "k3s":
             crt, key = (base64.b64encode(part.encode()).decode() for part in self.secret)
             text = json.dumps({"data": {"tls.crt": crt, "tls.key": key}})
@@ -300,6 +304,34 @@ class Tick(unittest.TestCase):
         self.server.tick()
         self.assertEqual(self.calls, [])
         self.assertEqual(self.server.state["busySince"], self.clock)
+
+    def test_a_daily_backup_does_not_restart_a_waiting_updates_deadline(self):
+        self.publish(self.commits[1])
+        self.players = 1
+        self.server.save(takenTime=self.clock)
+        self.server.tick()
+        self.assertEqual(self.commits[1], self.server.state["waiting"])
+        self.clock += 25 * 3600
+        self.server = self.new_server()
+        with mock.patch.object(playtest.Server, "seal"):
+            self.server.tick()
+        self.assertEqual((self.commits[1],) * 2, self.installed())
+        self.assertIn(f"tool backup {self.commits[0][:7]}", self.calls)
+        self.assertIn(f"tool update {self.commits[1][:7]}", self.calls)
+
+    def test_waiting_releases_reclaim_only_superseded_candidates(self):
+        old, middle, new = self.commits
+        self.players = 1
+        self.publish(middle)
+        self.server.tick()
+        self.assertTrue((self.server.releases / old).exists())
+        self.assertTrue((self.server.releases / middle).exists())
+        self.publish(new)
+        self.server.tick()
+        self.assertEqual(new, self.server.state["waiting"])
+        self.assertTrue((self.server.releases / old).exists())
+        self.assertTrue((self.server.releases / new).exists())
+        self.assertFalse((self.server.releases / middle).exists())
 
     def test_a_backup_ends_the_wait_for_the_old_connections(self):
         self.players = 1
