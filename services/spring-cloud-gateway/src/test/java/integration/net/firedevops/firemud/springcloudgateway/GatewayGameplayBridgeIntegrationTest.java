@@ -240,8 +240,7 @@ class GatewayGameplayBridgeIntegrationTest {
       // Game Session's side accepts the connection and then reads nothing.
       upstream.setReceiveBufferSize(4_096);
       upstream.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
-      GATEWAY = startGateway("ws://localhost:" + upstream.getLocalPort() + "/ws/game").app();
-      var gateway = URI.create(GATEWAY.websocketUrl());
+      var gateway = startGatewayTo("ws://localhost:" + upstream.getLocalPort() + "/ws/game");
       try (var socket = new Socket(gateway.getHost(), gateway.getPort())) {
         openGameplay(socket, gateway);
         upstream.setSoTimeout(5_000);
@@ -322,6 +321,11 @@ class GatewayGameplayBridgeIntegrationTest {
                     + "X-Proxy-Tenant-Id: 22\r\n"
                     + "X-Proxy-Connection-Id: bridge-test-conn\r\n\r\n")
                 .getBytes(StandardCharsets.US_ASCII));
+  }
+
+  private static synchronized URI startGatewayTo(String upstreamUrl) {
+    GATEWAY = startGateway(upstreamUrl).app();
+    return URI.create(GATEWAY.websocketUrl());
   }
 
   private static synchronized void ensureStarted() {
