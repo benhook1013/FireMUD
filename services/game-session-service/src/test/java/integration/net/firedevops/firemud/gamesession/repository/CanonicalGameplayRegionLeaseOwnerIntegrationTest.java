@@ -2491,6 +2491,25 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   }
 
   @Test
+  void delayedReplacementOfABaselineThatAnotherStartReplacedChangesNothing() throws Exception {
+    try (FirstStarts starts = FirstStarts.open()) {
+      var first = starts.begin(starts.world, StartCutOff.REDIS_WRITE);
+      starts.endLease();
+      // The second start names the first one's baseline, and a third replaces that baseline.
+      var second = starts.begin(starts.world, StartCutOff.ROW);
+      var third = starts.play(starts.world);
+      starts.assertInstalled(third);
+      starts.endLease();
+      byte[] baseline = starts.redis.admin().dump(starts.metaKey);
+
+      assertThat(starts.lateWrite(second, first)).isZero();
+
+      assertThat(starts.redis.admin().type(starts.leaseKey)).isEqualTo("none");
+      assertThat(starts.redis.admin().dump(starts.metaKey)).containsExactly(baseline);
+    }
+  }
+
+  @Test
   void secondStartAlsoReplacesADelayedWriteThatLandedAfterItsOwnRow() throws Exception {
     try (FirstStarts starts = FirstStarts.open()) {
       var first = starts.begin(starts.world, StartCutOff.CLAIM);
@@ -2558,7 +2577,9 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     "region_epoch,2",
     "current_tick_id,0",
     "current_tick_state,STAGED",
-    "current_tick_terminal_at_ms,1"
+    "current_tick_terminal_at_ms,1",
+    "current_tick_batch_id,99999999-9999-4999-8999-999999999999",
+    "current_tick_effect_count,1"
   })
   void onlyTheUntouchedBaselineOfAnUnfinishedStartIsReplaced(String field, String value)
       throws Exception {
@@ -2737,6 +2758,10 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
     /** The write that a timed-out first call may still deliver, inside its own cut-off. */
     long lateWrite(UnfinishedStart start) throws Exception {
+      return lateWrite(start, null);
+    }
+
+    long lateWrite(UnfinishedStart start, UnfinishedStart replaced) throws Exception {
       try (InputStream input =
           getClass()
               .getClassLoader()
@@ -2756,8 +2781,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 ascii(start.preparation().sourceDigest()),
                 ascii("30000"),
                 ascii("-1"),
-                ascii(""),
-                ascii(""),
+                ascii(replaced == null ? "" : replaced.preparation().operationId().toString()),
+                ascii(replaced == null ? "" : replaced.preparation().sourceDigest()),
                 ascii(Long.toString(now + 20_000L)),
                 ascii("1"),
                 ascii(Long.toString(now + 30_000L)));
