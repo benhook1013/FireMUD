@@ -1150,7 +1150,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
     own(original);
     var replacement =
         new InitialGameplayLoginAttemptCoordinates(
-            UUID.randomUUID(),
+            condition.equals("newer-attempt") ? original.requestId() : UUID.randomUUID(),
             original.callerContextId(),
             condition.equals("newer-attempt") ? 8 : 7);
     byte[] before = InitialGameplayLoginContextState.pending(replacement).encode();
