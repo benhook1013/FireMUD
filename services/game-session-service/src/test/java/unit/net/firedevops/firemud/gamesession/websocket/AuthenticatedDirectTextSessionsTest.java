@@ -1006,12 +1006,14 @@ class AuthenticatedDirectTextSessionsTest {
     var now = new AtomicLong();
     var timed = new AuthenticatedDirectTextSessions(null, null, now::get);
     var stuck = new CountDownLatch(1);
+    var entered = new CountDownLatch(2);
     try {
       for (var id : List.of("42", "43")) {
         var blocked = socket(id);
         doAnswer(
                 call -> {
-                  await(stuck);
+                  entered.countDown();
+                  stuck.await();
                   return null;
                 })
             .when(blocked)
@@ -1020,13 +1022,18 @@ class AuthenticatedDirectTextSessionsTest {
       }
       assertThat(timed.closeIdle()).isEmpty();
       now.addAndGet(AuthenticatedDirectTextSessions.SIGNED_OUT_QUIET.toNanos());
-      assertThat(timed.closeIdle()).hasSize(2);
+      assertTimeoutPreemptively(
+          Duration.ofSeconds(5),
+          () -> {
+            assertThat(timed.closeIdle()).hasSize(2);
+            await(entered);
 
-      var later = socket("44");
-      timed.open(later);
-      now.addAndGet(AuthenticatedDirectTextSessions.SIGNED_OUT_QUIET.toNanos());
-      closeIdle(timed);
-      verify(later).close(new CloseStatus(1001, "idle_timeout"));
+            var later = socket("44");
+            timed.open(later);
+            now.addAndGet(AuthenticatedDirectTextSessions.SIGNED_OUT_QUIET.toNanos());
+            closeIdle(timed);
+            verify(later).close(new CloseStatus(1001, "idle_timeout"));
+          });
     } finally {
       stuck.countDown();
     }
