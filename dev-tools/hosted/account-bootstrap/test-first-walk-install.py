@@ -1319,6 +1319,19 @@ class OpenForPlayersTest(unittest.TestCase):
         self.assertFalse((self.folder / "sign-ins.txt").exists())
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
+    def test_the_browser_instructions_use_the_configured_origin(self):
+        sign_ins = self.folder / "sign-ins.txt"
+        local = opened.instructions(self.keys, sign_ins, object())
+        self.assertIn("Browser: open http://localhost:5173/play,", local)
+        self.assertIn("npm ci", opened.instructions(self.keys, sign_ins, None))
+
+        for page in (None, object()):
+            with self.subTest(page=page):
+                public = opened.instructions(self.keys, sign_ins, page, "https://game.example:8443")
+                self.assertIn("Browser: open https://game.example:8443/play,", public)
+                self.assertNotIn("http://localhost:5173/play", public)
+                self.assertNotIn("npm ci", public)
+
     def test_the_shown_commands_work_in_a_folder_with_a_space(self):
         text = opened.instructions(SimpleNamespace(root=Path("/tmp/first walk/keys")), Path("/tmp/first walk/s.txt"), None)
         shown = text.replace("\\\n", " ").splitlines()

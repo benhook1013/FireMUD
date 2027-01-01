@@ -102,13 +102,17 @@ def restore(tool, source, *, keep=None):
                                   image_migrations(images["local"][service], tool.runner)),
                     f"The installed version can't run on this backup, because {service}'s migrations differ")
     require(_only_data(source / _DATA), "The backup's data holds something that a backup never has")
-    require(tool.cluster.data_can_be_copied(facts["bytes"]), "The node has too little free disk space for the backup")
+    slot = 1 if tool.journal.restore_slot() == 0 else 0
+    if not tool.cluster.data_can_be_copied(facts["bytes"]):
+        # An interrupted staging attempt may have filled the inactive slot without recording it.
+        # Reclaim only that slot under the existing node writer lock, keeping any journaled copy.
+        tool.cluster.forget_restore(slot)
+        require(tool.cluster.data_can_be_copied(facts["bytes"]), "The node has too little free disk space for the backup")
     if keep is not None:
         tool.out("restore: saving the present world first")
         backup(tool, keep, before_restore=True)
     tool.out(f"restore: putting back the world of {facts['at']}")
     tool.out("restore: old passwords, accounts blocked since then and sign-ins ended since then come back with it")
-    slot = 1 if tool.journal.restore_slot() == 0 else 0
     tool.cluster.load_copy(source / _DATA, slot)
     if not tool.cluster.copy_is_whole(slot):
         tool.cluster.forget_restore(slot)
