@@ -23845,9 +23845,7 @@ These RPCs are not exposed through Spring Cloud Gateway and are intended for use
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | Ping | [PingRequest](#tcp_proxy-v1-PingRequest) | [PingResponse](#tcp_proxy-v1-PingResponse) | Simple connectivity check used by operators and tests. |
-| NotifyDisconnect | [NotifyDisconnectRequest](#tcp_proxy-v1-NotifyDisconnectRequest) | [NotifyDisconnectResponse](#tcp_proxy-v1-NotifyDisconnectResponse) | Emits a best-effort, at-least-once lifecycle event whenever a Telnet connection closes.
-
-Semantics and failure expectations: - Events may be delivered more than once; the Game Session Service must treat them as idempotent. - The primary idempotency key is {proxy_connection_id, disconnect_sequence}. - session_id and tenant_id may be omitted when the proxy did not receive the canonical Telnet SESSION envelope; when present, they are proxy-owned hidden transport metadata, not player attach input. - The proxy does not buffer or replay gameplay commands; it only signals disconnects. Command queues remain owned by Game Session and Redis. - Transport-level failures surface as standard gRPC statuses; logical failures are reported via the ErrorDetail in NotifyDisconnectResponse. - Lost or delayed events must not cause stuck or &#34;ghost&#34; sessions: Game Session is responsible for independently detecting liveness via its own mechanisms (for example, WebSocket/TCP close and Redis timeouts). In the worst case, losing a NotifyDisconnect should only slow down cleanup, not leave players incorrectly logged in or unable to resume. |
+| NotifyDisconnect | [NotifyDisconnectRequest](#tcp_proxy-v1-NotifyDisconnectRequest) | [NotifyDisconnectResponse](#tcp_proxy-v1-NotifyDisconnectResponse) | Emits a best-effort, at-least-once lifecycle event whenever a Telnet connection closes. Semantics and failure expectations: - Events may be delivered more than once; the Game Session Service must treat them as idempotent. - The primary idempotency key is {proxy_connection_id, disconnect_sequence}. - session_id and tenant_id may be omitted when the proxy did not receive the canonical Telnet SESSION envelope; when present, they are proxy-owned hidden transport metadata, not player attach input. - The proxy does not buffer or replay gameplay commands; it only signals disconnects. Command queues remain owned by Game Session and Redis. - Transport-level failures surface as standard gRPC statuses; logical failures are reported via the ErrorDetail in NotifyDisconnectResponse. - Lost or delayed events must not cause stuck or &#34;ghost&#34; sessions: Game Session is responsible for independently detecting liveness via its own mechanisms (for example, WebSocket/TCP close and Redis timeouts). In the worst case, losing a NotifyDisconnect should only slow down cleanup, not leave players incorrectly logged in or unable to resume. |
 
 
 
@@ -27843,3 +27841,15 @@ retained APPLIED graph and derives its private owner binding locally.
 ## google.protobuf.Empty
 
 An empty message with no fields.
+
+<a name="google-protobuf-Timestamp"></a>
+
+## google.protobuf.Timestamp
+
+A point in time represented by seconds and nanosecond fractions relative to the
+Unix epoch in UTC.
+
+| Field | Type | Description |
+| ----- | ---- | ----------- |
+| seconds | [int64](#int64) | Seconds before or after the Unix epoch. |
+| nanos | [int32](#int32) | Nonnegative nanosecond fractions of a second. |
