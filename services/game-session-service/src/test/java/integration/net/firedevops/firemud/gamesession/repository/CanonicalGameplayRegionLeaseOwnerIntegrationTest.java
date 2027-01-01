@@ -2798,10 +2798,15 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       String before = schema.dsl().fetch(rows).formatJSON();
       byte[] baseline = redis.admin().dump(metaKey);
       byte[] lease = redis.admin().dump(leaseKey);
+      // DUMP leaves out when a key expires.
+      long baselineExpiry = redis.admin().pexpiretime(metaKey);
+      long leaseExpiry = redis.admin().pexpiretime(leaseKey);
       assertThatThrownBy(() -> play(player)).isInstanceOf(IllegalStateException.class);
       assertThat(schema.dsl().fetch(rows).formatJSON()).isEqualTo(before);
       assertThat(redis.admin().dump(metaKey)).isEqualTo(baseline);
       assertThat(redis.admin().dump(leaseKey)).isEqualTo(lease);
+      assertThat(redis.admin().pexpiretime(metaKey)).isEqualTo(baselineExpiry);
+      assertThat(redis.admin().pexpiretime(leaseKey)).isEqualTo(leaseExpiry);
     }
 
     @Override
