@@ -87,6 +87,9 @@ def require_whole(cluster, keys, *, tries=10, sleep=time.sleep):
     PostgreSQL notes a change first, then Redis gets it, then PostgreSQL confirms it. So Redis may have the confirmed
     revision or the noted one. Players may come and go meanwhile, so an answer counts only if PostgreSQL still says
     the same afterwards.
+
+    Moves need no check of their own: commands, results and positions are only in PostgreSQL. Redis holds just the
+    region's short lease, and an older one grants nothing, because PostgreSQL decides who owns the region.
     """
     redis = RedisReader(cluster, keys, "redis-coord", OPS_PRINCIPAL)
     for turn in range(tries):

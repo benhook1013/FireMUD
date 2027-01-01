@@ -1350,7 +1350,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
