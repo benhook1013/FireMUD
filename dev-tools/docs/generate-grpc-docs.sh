@@ -60,6 +60,20 @@ awk '
     print
   }
 ' "$TEMP_OUTPUT" > "$TEMP_NORMALIZED"
+
+# protoc-gen-doc links imported well-known types without always emitting their definitions.
+if grep -Fq '](#google-protobuf-Empty)' "$TEMP_NORMALIZED" &&
+  ! grep -Fq '<a name="google-protobuf-Empty"' "$TEMP_NORMALIZED"; then
+  cat >> "$TEMP_NORMALIZED" <<'EOF'
+
+<a name="google-protobuf-Empty"></a>
+
+## google.protobuf.Empty
+
+An empty message with no fields.
+EOF
+fi
+
 mv "$TEMP_NORMALIZED" "$TEMP_OUTPUT"
 mv "$TEMP_OUTPUT" "$OUT_DIR/grpc-api.md"
 
