@@ -2451,13 +2451,12 @@ class AccountApplicationIntegrationTest {
         var login =
             HTTP_CLIENT.sendAsync(
                 webSignInRequest(player, false), HttpResponse.BodyHandlers.ofString());
-        // These otherwise well-formed reset requests must refuse before making password work.
+        // An unknown token is refused by the lookup alone, while the anonymous place is taken.
         // A correct login's actual password check still succeeds before the holder releases.
         for (var response :
             List.of(firstReset.get(8, TimeUnit.SECONDS), secondReset.get(8, TimeUnit.SECONDS))) {
-          assertThat(response.statusCode()).isEqualTo(429);
-          assertThat(response.body()).contains("\"code\":\"AUTH_RETRY_LATER\"");
-          assertThat(response.headers().firstValue(HttpHeaders.RETRY_AFTER)).contains("2");
+          assertThat(response.statusCode()).isEqualTo(400);
+          assertThat(response.body()).contains("Invalid token");
         }
         assertThat(login.get(8, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
         assertThat(admitted.isDone()).isFalse();

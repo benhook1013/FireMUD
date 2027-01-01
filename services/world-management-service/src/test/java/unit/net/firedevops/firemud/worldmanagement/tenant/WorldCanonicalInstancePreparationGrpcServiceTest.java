@@ -2,11 +2,13 @@ package unit.net.firedevops.firemud.worldmanagement.tenant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import io.grpc.Context;
@@ -52,6 +54,8 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingR
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingService;
 import net.firedevops.firemud.worldmanagement.v1.PrepareCanonicalWorldInstanceRequest;
 import net.firedevops.firemud.worldmanagement.v1.PrepareCanonicalWorldInstanceResponse;
+import net.firedevops.firemud.worldmanagement.v1.ReadPreparedRoomsRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadPreparedRoomsResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessException;
@@ -81,6 +85,47 @@ class WorldCanonicalInstancePreparationGrpcServiceTest {
   void clearAmbientState() {
     SessionContext.clear();
     TransactionSynchronizationManager.clear();
+  }
+
+  @Test
+  void preparedRoomsArePrivateToGameSessionInThisNamespaceAndUnknownInstancesAreAbsent() {
+    var harness = new Harness("STARTING");
+    var request =
+        ReadPreparedRoomsRequest.newBuilder()
+            .setTargetNamespace(NAMESPACE)
+            .setCanonicalTenantId(TENANT_ID.toString())
+            .setCanonicalGameInstanceId(INSTANCE_ID.toString())
+            .setCanonicalVersionId(VERSION_ID.toString())
+            .build();
+    var session = peer("game-session-service", NAMESPACE);
+    assertRoomsRefused(harness, request, null, Status.Code.UNAUTHENTICATED);
+    assertRoomsRefused(
+        harness, request, peer("game-logic-service", NAMESPACE), Status.Code.PERMISSION_DENIED);
+    assertRoomsRefused(
+        harness, request, peer("game-session-service", "other"), Status.Code.PERMISSION_DENIED);
+    assertRoomsRefused(
+        harness,
+        request.toBuilder().setTargetNamespace("other").build(),
+        session,
+        Status.Code.INVALID_ARGUMENT);
+    verifyNoInteractions(harness.lifecycleRepository);
+    // The mock has no prepared rooms for this instance.
+    assertRoomsRefused(harness, request, session, Status.Code.NOT_FOUND);
+  }
+
+  private static void assertRoomsRefused(
+      Harness harness,
+      ReadPreparedRoomsRequest request,
+      GrpcPeerIdentity caller,
+      Status.Code expected) {
+    StreamObserver<ReadPreparedRoomsResponse> response = mock();
+    var context =
+        caller == null
+            ? Context.ROOT
+            : Context.ROOT.withValue(GrpcPeerIdentity.CONTEXT_KEY, caller);
+    context.run(() -> harness.service.readPreparedRooms(request, response));
+    verify(response).onError(argThat(error -> Status.fromThrowable(error).getCode() == expected));
+    verifyNoMoreInteractions(response);
   }
 
   @Test

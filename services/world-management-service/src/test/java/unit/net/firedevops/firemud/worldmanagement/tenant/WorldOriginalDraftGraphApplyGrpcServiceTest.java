@@ -18,17 +18,25 @@ import io.grpc.stub.StreamObserver;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 import net.firedevops.firemud.common.authoring.WorldOriginalDraftGraphApplyEvidence;
 import net.firedevops.firemud.common.authoring.WorldOriginalDraftGraphApplyGrpcCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
+import net.firedevops.firemud.common.testing.DevInitialDraftReceiptFixture;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDraftGraphAppliedResult;
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalDraftGraphApplicationService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalDraftGraphApplyGrpcService;
 import net.firedevops.firemud.worldmanagement.v1.ApplyOriginalDraftGraphRequest;
 import net.firedevops.firemud.worldmanagement.v1.ApplyOriginalDraftGraphResponse;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartResponse;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 
@@ -143,6 +151,90 @@ class WorldOriginalDraftGraphApplyGrpcServiceTest {
       assertThat(response.value).isNull();
       assertThat(response.completed).isFalse();
     }
+  }
+
+  @Test
+  void aStagedPartTellsStorageFailureFromConflictAndMalformedInput() {
+    var content = WorldContentFixture.twoRooms();
+    var initial = DevInitialDraftReceiptFixture.create();
+    var reviewed =
+        DraftCommitBinding.create(
+            initial.target(),
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            "genesis:" + UUID.randomUUID(),
+            List.of(
+                new DraftCommitBinding.RevisionPayload(
+                    "0", UUID.randomUUID(), DraftCommitBinding.Owner.WORLD_MANAGEMENT, "{}")),
+            List.of(
+                new DraftCommitBinding.AffectedUnit(
+                    DraftCommitBinding.Owner.WORLD_MANAGEMENT,
+                    "REGION",
+                    "region",
+                    "AGGREGATE",
+                    "region",
+                    "0")),
+            content.manifest());
+    WorldManifest.split(
+        content,
+        (ref, bytes) -> {
+          var wire =
+              DevReviewedDraftGrpcCodec.toWorldRequest(
+                  DevReviewedDraftGrpcCodec.stage(reviewed, ref.digest(), bytes));
+          assertThat(stage(wire, null)).isNull();
+          assertThat(stage(wire.toBuilder().setDigest("other").build(), null))
+              .isEqualTo(Status.Code.INVALID_ARGUMENT);
+          assertThat(stage(wire, new IllegalStateException("Unlisted zone part")))
+              .isEqualTo(Status.Code.FAILED_PRECONDITION);
+          for (RuntimeException lost :
+              List.of(
+                  new org.jooq.exception.DataAccessException("lost"),
+                  new org.springframework.transaction.CannotCreateTransactionException("lost"))) {
+            assertThat(stage(wire, lost)).isEqualTo(Status.Code.UNAVAILABLE);
+          }
+        });
+  }
+
+  private static Status.Code stage(StageWorldPartRequest wire, RuntimeException failure) {
+    var owner =
+        mock(
+            WorldOriginalDraftGraphApplicationService.class,
+            ignored -> {
+              if (failure != null) throw failure;
+              return null;
+            });
+    var refused = new AtomicReference<Status.Code>();
+    var responses = new AtomicInteger();
+    var completions = new AtomicInteger();
+    var errors = new AtomicInteger();
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer("game-design-service", "test"))
+        .run(() ->
+            new WorldOriginalDraftGraphApplyGrpcService(owner, "test")
+                .stageWorldPart(
+                    wire,
+                    new StreamObserver<>() {
+                      @Override
+                      public void onNext(StageWorldPartResponse value) {
+                        responses.incrementAndGet();
+                      }
+
+                      @Override
+                      public void onError(Throwable error) {
+                        errors.incrementAndGet();
+                        refused.set(Status.fromThrowable(error).getCode());
+                      }
+
+                      @Override
+                      public void onCompleted() {
+                        completions.incrementAndGet();
+                      }
+                    }));
+    boolean succeeded = refused.get() == null;
+    assertThat(responses.get()).isEqualTo(succeeded ? 1 : 0);
+    assertThat(completions.get()).isEqualTo(succeeded ? 1 : 0);
+    assertThat(errors.get()).isEqualTo(succeeded ? 0 : 1);
+    return refused.get();
   }
 
   @Test

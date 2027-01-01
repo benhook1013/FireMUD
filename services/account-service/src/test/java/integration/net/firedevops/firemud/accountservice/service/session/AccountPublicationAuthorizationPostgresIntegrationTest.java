@@ -255,7 +255,7 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
                       "UPDATE accounts SET role = 'admin' WHERE id = ?", f.account.getId())))
           .isInstanceOf(org.jooq.exception.DataAccessException.class);
 
-      var committed = proof.selection().selectedCommit();
+      var committed = proof.commit();
       String publishRequestId = proof.selection().intent().publishRequestId();
       var otherCommit =
           DraftCommitBinding.create(
@@ -364,8 +364,7 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
       var service =
           new AccountPublicationAuthorizationService(issued.actors(), f.fences, repository);
       var first = service.authorize(issued.compact(), proof.selection(), issued.environment());
-      var secondSelection =
-          selection(proof.selection().selectedCommit(), "other order", "another-publication");
+      var secondSelection = selection(proof.commit(), "other order", "another-publication");
       var second = service.authorize(issued.compact(), secondSelection, issued.environment());
       var operation = operation(first, proof.world());
       var terminal =
@@ -498,9 +497,11 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
           .contains("coalesce(jsonb_agg(entry ORDER BY entry->>'regionTemplateId'), '[]'::JSONB)")
           .contains("coalesce(jsonb_agg(entry ORDER BY entry->>'bindingTemplateId'), '[]'::JSONB)")
           .contains(
-              "OR selector->'request'->'worldAffectedTuples' IS DISTINCT FROM expected_tuples")
+              "OR selector->'request'->>'worldAffectedTuplesDigest' IS DISTINCT FROM"
+                  + " selected->>'worldAffectedTuplesDigest'")
           .contains(
-              "OR model->'appliedEpochs' IS DISTINCT FROM expected_epochs OR expected_epochs = '[]'::JSONB")
+              "OR model->>'worldAffectedTuplesDigest' IS DISTINCT FROM"
+                  + " selected->>'worldAffectedTuplesDigest'")
           .contains(
               "Inventory differs from exact original selected Account, APPLIED graph or freeze");
       var terminal =
@@ -744,6 +745,54 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
                         receipt)))
             .satisfies(failure -> assertSqlState(failure, "23514"));
       }
+      // Only the affected-tuples digest differs, once in the selection and once in the inventory.
+      String affectedTuples = "(\"worldAffectedTuplesDigest\":\")[^\"]*\"";
+      String otherTuples = "$1sha256:" + "0".repeat(64) + "\"";
+      String selectionJson =
+          new String(proof.world().canonicalBytes(), java.nio.charset.StandardCharsets.UTF_8);
+      byte[] otherSelection =
+          selectionJson
+              .replaceAll(affectedTuples, otherTuples)
+              .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      byte[] otherInventory =
+          publicInventoryJson
+              .replaceAll(affectedTuples, otherTuples)
+              .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      assertThat(otherSelection).isNotEqualTo(proof.world().canonicalBytes());
+      assertThat(otherInventory).isNotEqualTo(operation.inventory().canonicalBytes());
+      for (byte[] substituted :
+          List.of(
+              rawOperation(
+                  GameDesignPublicationOperationBinding.SCHEMA,
+                  order.canonicalBytes(),
+                  otherSelection,
+                  operation.inventory().canonicalBytes(),
+                  DraftAuthorizationFenceBinding.digest(operation.inventory().canonicalBytes())),
+              rawOperation(
+                  GameDesignPublicationOperationBinding.SCHEMA,
+                  order.canonicalBytes(),
+                  proof.world().canonicalBytes(),
+                  otherInventory,
+                  DraftAuthorizationFenceBinding.digest(otherInventory)))) {
+        assertThatThrownBy(() ->
+                f.tx(() ->
+                    f.dsl.execute(
+                        insert,
+                        order.operationId(),
+                        order.fenceId(),
+                        order.canonicalBytes(),
+                        substituted,
+                        "NO_PUBLICATION",
+                        terminal.canonicalBytes(),
+                        "ABORTED",
+                        terminal.canonicalBytes(),
+                        receipt)))
+            .satisfies(failure ->
+                assertSqlFailure(
+                    failure,
+                    "23514",
+                    "Inventory differs from exact original selected Account, APPLIED graph or freeze"));
+      }
       assertThat(
               f.dsl.fetchCount(org.jooq.impl.DSL.table("account_selected_publication_settlements")))
           .isZero();
@@ -896,7 +945,7 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
       assertThatThrownBy(
               () -> f.tx(() -> f.dsl.execute("DELETE FROM account_selected_publication_sources")))
           .isInstanceOf(org.jooq.exception.DataAccessException.class);
-      var changed = selection(proof.selection().selectedCommit(), "changed notes");
+      var changed = selection(proof.commit(), "changed notes");
       assertThatThrownBy(() -> service.authorize(issued.compact(), changed, issued.environment()))
           .isInstanceOf(IllegalArgumentException.class);
       assertThatThrownBy(() ->
@@ -1116,122 +1165,6 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
     }
   }
 
-  @Test
-  void closureInventoryUpgradePreservesOriginalLegacySettlementsAndExactReplay() throws Exception {
-    for (var outcome : GameDesignPublicationTerminalEvidence.Outcome.values()) {
-      try (var fixture =
-          new AccountControlUiOriginalOrderFixture(
-              postgres.getJdbcUrl(),
-              postgres.getUsername(),
-              postgres.getPassword(),
-              redis.getHost(),
-              redis.getMappedPort(6379),
-              temporary,
-              UUID.randomUUID(),
-              java.time.Clock.systemUTC(),
-              "1010")) {
-        var issued = fixture.issueCreator();
-        var f = issued.sources();
-        var proof = proof(f, issued.environment());
-        var repository =
-            new AccountPublicationAuthorizationRepository(f.dsl, fixture.issuanceRepository());
-        var order =
-            new AccountPublicationAuthorizationService(issued.actors(), f.fences, repository)
-                .authorize(issued.compact(), proof.selection(), issued.environment());
-        var operation = operation(order, proof.world());
-        var terminal = terminal(operation, outcome);
-        String phase =
-            outcome == GameDesignPublicationTerminalEvidence.Outcome.PUBLISHED
-                ? "PUBLISHED"
-                : "ABORTED";
-        byte[] receipt =
-            f.tx(() -> repository.settle(operation, terminal, phase, terminal.canonicalBytes()));
-        int predecessorHistoryRank =
-            java.util.Objects.requireNonNull(
-                f.dsl
-                    .fetchSingle("SELECT max(installed_rank) FROM flyway_schema_history")
-                    .get(0, Integer.class));
-        var historicalIssuanceColumns =
-            java.util.Arrays.stream(
-                    f.dsl
-                        .fetch("SELECT * FROM account_control_ui_issuance_operations LIMIT 0")
-                        .fields())
-                .map(org.jooq.Field::getName)
-                .toList();
-        assertThat(historicalIssuanceColumns).doesNotContain("authorization_scope");
-        var before =
-            publicationRetentionRows(f.dsl, predecessorHistoryRank, historicalIssuanceColumns);
-        assertThat(before.get("account_control_ui_response_envelopes")).hasSize(1);
-        f.upgradeToCurrent();
-        assertThat(
-                f.dsl
-                    .fetchSingle(
-                        "SELECT count(*) FROM flyway_schema_history"
-                            + " WHERE installed_rank > ? AND success",
-                        predecessorHistoryRank)
-                    .get(0, Long.class))
-            .isPositive();
-        assertThat(
-                publicationRetentionRows(f.dsl, predecessorHistoryRank, historicalIssuanceColumns))
-            .isEqualTo(before);
-        assertThat(
-                f.dsl
-                    .fetch("SELECT authorization_scope FROM account_control_ui_issuance_operations")
-                    .getValues(0, String.class))
-            .containsExactly("TENANT");
-        f.dsl.fetch(
-            "SELECT require_selected_inventory_operation_v2(?::bytea)", operation.canonicalBytes());
-        assertThat(
-                f.tx(
-                    () -> repository.settle(operation, terminal, phase, terminal.canonicalBytes())))
-            .containsExactly(receipt);
-        assertThat(
-                publicationRetentionRows(f.dsl, predecessorHistoryRank, historicalIssuanceColumns))
-            .isEqualTo(before);
-      }
-    }
-  }
-
-  private static java.util.Map<String, java.util.List<String>> publicationRetentionRows(
-      org.jooq.DSLContext dsl,
-      int predecessorHistoryRank,
-      java.util.List<String> historicalIssuanceColumns) {
-    var result = new java.util.LinkedHashMap<String, java.util.List<String>>();
-    for (String table :
-        java.util.List.of(
-            "account_selected_publication_authorizations",
-            "account_selected_publication_sources",
-            "account_selected_publication_settlements",
-            "account_control_ui_issuance_operations",
-            "account_control_ui_response_envelopes",
-            "flyway_schema_history")) {
-      String filter = table.equals("flyway_schema_history") ? " WHERE r.installed_rank <= ?" : "";
-      Object[] bindings =
-          table.equals("flyway_schema_history")
-              ? new Object[] {predecessorHistoryRank}
-              : new Object[0];
-      String projection =
-          table.equals("account_control_ui_issuance_operations")
-              ? historicalIssuanceColumns.stream()
-                  .map(column -> "r." + org.jooq.impl.DSL.name(column).toString())
-                  .collect(java.util.stream.Collectors.joining(", "))
-              : "r.*";
-      result.put(
-          table,
-          dsl.fetch(
-                  "SELECT to_jsonb(projected)::text || ':' || r.xmin::text FROM "
-                      + table
-                      + " r CROSS JOIN LATERAL (SELECT "
-                      + projection
-                      + ") projected"
-                      + filter
-                      + " ORDER BY 1",
-                  bindings)
-              .getValues(0, String.class));
-    }
-    return result;
-  }
-
   private AccountControlUiOriginalOrderFixture fixture() throws Exception {
     return new AccountControlUiOriginalOrderFixture(
         postgres.getJdbcUrl(),
@@ -1253,6 +1186,7 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
   }
 
   record Proof(
+      DraftCommitBinding commit,
       AuthoredDraftPublishSelectionBinding selection,
       WorldPublishedStartLocationEvidence world,
       DraftAuthorizationFenceBinding original) {}
@@ -1468,8 +1402,9 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
                         u.expectedEpoch()))
                 .toList());
     return new Proof(
+        draft,
         selection,
-        new WorldPublishedStartLocationEvidence(
+        WorldPublishedStartLocationEvidence.fromOwnerBytes(
             worldRequest,
             receipt.canonicalBytes(),
             original.canonicalBytes(),

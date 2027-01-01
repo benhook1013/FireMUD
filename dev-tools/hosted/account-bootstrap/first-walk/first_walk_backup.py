@@ -11,7 +11,7 @@ from pathlib import PurePosixPath
 
 import first_walk_layout as layout
 import first_walk_update as updates
-from first_walk_clock import preserve_clock_hold
+from first_walk_clock import keep_issuance, preserve_clock_hold
 from first_walk_keys import lifecycle_objects
 from first_walk_release import applied_migrations, image_migrations
 from kind_native_backing import require, write_private
@@ -51,6 +51,7 @@ def backup(tool, target, *, before_restore=False):
     }
     _save_installation(tool, target / _INSTALLATION)
     tool.cluster.save_identity(target / _IDENTITY)
+    keep_issuance(tool.cluster)  # A restore may take the place of a backup that was cut off and left Account's store stopped.
     updates.write_before(tool)
     tool.journal.attempt_backup()  # If this is cut off, the next command puts the untouched copy back.
     tool.out("backup: stopping the game to copy its data")
@@ -104,18 +105,24 @@ def restore(tool, source, *, keep=None):
                 raise RuntimeError(f"The installed version can't run on this backup, because {service}'s migrations differ. "
                                    + ", ".join(reasons))
     require(_only_data(source / _DATA), "The backup's data holds something that a backup never has")
-    require(tool.cluster.data_can_be_copied(facts["bytes"]), "The node has too little free disk space for the backup")
+    slot = 1 if tool.journal.restore_slot() == 0 else 0
+    if not tool.cluster.data_can_be_copied(facts["bytes"]):
+        # An interrupted staging attempt may have filled the inactive slot without recording it.
+        # Reclaim only that slot under the existing node writer lock, keeping any journaled copy.
+        tool.cluster.forget_restore(slot)
+        require(tool.cluster.data_can_be_copied(facts["bytes"]), "The node has too little free disk space for the backup")
     if keep is not None:
         tool.out("restore: saving the present world first")
         backup(tool, keep, before_restore=True)
     tool.out(f"restore: putting back the world of {facts['at']}")
     tool.out("restore: old passwords, accounts blocked since then and sign-ins ended since then come back with it")
-    slot = 1 if tool.journal.restore_slot() == 0 else 0
     tool.cluster.load_copy(source / _DATA, slot)
     if not tool.cluster.copy_is_whole(slot):
         tool.cluster.forget_restore(slot)
         raise RuntimeError("The backup misses a part of the data. Nothing was changed")
-    preserve_clock_hold(tool.cluster, tool.out)
+    if tool.journal.restore_slot() is None and not tool.journal.backup_attempted():
+        # What this one replaces kept the time already, and may have left Account's store stopped.
+        preserve_clock_hold(tool.cluster, tool.out)
     tool.journal.attempt_restore(slot)
     finish_restore(tool)
     tool.reregister()

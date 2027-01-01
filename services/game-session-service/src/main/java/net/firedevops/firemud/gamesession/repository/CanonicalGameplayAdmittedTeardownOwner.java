@@ -56,6 +56,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       CanonicalGameplayTenantGameplayTagRepository tags,
       CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource issuerSource,
       ReceiptDelivery account,
+      ConnectedAdmissions connected,
       Clock clock) {
     this.teardowns = new CanonicalGameplayAdmittedTeardownRepository(dsl);
     this.intents = new CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository(dsl);
@@ -75,10 +76,13 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
         new CanonicalGameplayIssuerBindingLocalRetirementRedisOwner(
             redis, scripts, projections, retirements, issuerSource);
     this.account = Objects.requireNonNull(account);
+    Objects.requireNonNull(connected);
     this.clock = Objects.requireNonNull(clock);
     this.sweep =
         new AdmittedTeardownSweep(
-            duty -> teardowns.claim(duty, clock.millis()), this::resume, SWEEP_SLICE);
+            duty -> teardowns.claim(duty, clock.millis(), connected.transitionIds()),
+            this::resume,
+            SWEEP_SLICE);
   }
 
   @Override

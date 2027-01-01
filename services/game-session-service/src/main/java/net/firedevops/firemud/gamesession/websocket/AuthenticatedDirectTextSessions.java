@@ -5,6 +5,7 @@ import jakarta.websocket.CloseReason;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -16,12 +17,14 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
@@ -36,6 +39,7 @@ import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionPlayerCommands;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions;
+import net.firedevops.firemud.gamesession.repository.ConnectedAdmissions;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
@@ -53,6 +57,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.SmartLifecycle;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
@@ -64,11 +69,34 @@ import org.springframework.web.socket.handler.WebSocketSessionDecorator;
  * Exact live backend-generation custody. Numeric session IDs and SQL observations cannot mint it.
  */
 @Component
-public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
+public final class AuthenticatedDirectTextSessions implements SmartLifecycle, ConnectedAdmissions {
   private static final Logger LOG = LoggerFactory.getLogger(AuthenticatedDirectTextSessions.class);
   private static final String ATTRIBUTE = AuthenticatedDirectTextSessions.class.getName();
   private static final CloseStatus GENERATION_CLOSED =
       new CloseStatus(1012, "backend_generation_closed");
+  private static final CloseStatus IDLE = new CloseStatus(1001, "idle_timeout");
+
+  /** How long a signed-out connection may send nothing. */
+  static final Duration SIGNED_OUT_QUIET = Duration.ofMinutes(2);
+
+  /** How long a connection may stay signed out at all. */
+  static final Duration SIGNED_OUT_LIMIT = Duration.ofMinutes(10);
+
+  /**
+   * Long enough to read or think. It also frees a character whose player vanished without the
+   * network noticing, so it can't be hours.
+   */
+  static final Duration SIGNED_IN_QUIET = Duration.ofMinutes(15);
+
+  /**
+   * Each refused LOGIN costs a password check and a durable attempt; a new connection may retry.
+   */
+  static final int REFUSED_LOGINS = 3;
+
+  /** Commands a connection may send at once, and how fast that allowance comes back. */
+  static final int COMMAND_BURST = 20;
+
+  private static final long COMMAND_NANOS = Duration.ofMillis(100).toNanos();
 
   /** Account ended this player's authority, or could not confirm it for too long. */
   private static final CloseStatus ADMISSION_ENDED =
@@ -87,6 +115,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
   private long shutdownDeadline;
   private final ObjectProvider<AdmittedGameplayTeardown> teardowns;
   private final ObjectProvider<AdmittedSessions> admissions;
+  private final LongSupplier nanos;
   private boolean shuttingDown;
   private volatile boolean running;
   private RegionalPlay regional;
@@ -210,16 +239,32 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
   public AuthenticatedDirectTextSessions(
       ObjectProvider<AdmittedGameplayTeardown> teardowns,
       ObjectProvider<AdmittedSessions> admissions) {
-    this(teardowns, admissions, TEARDOWN_WAIT);
+    this(teardowns, admissions, TEARDOWN_WAIT, System::nanoTime);
   }
 
   AuthenticatedDirectTextSessions(
       ObjectProvider<AdmittedGameplayTeardown> teardowns,
       ObjectProvider<AdmittedSessions> admissions,
       Duration teardownWait) {
+    this(teardowns, admissions, teardownWait, System::nanoTime);
+  }
+
+  AuthenticatedDirectTextSessions(
+      ObjectProvider<AdmittedGameplayTeardown> teardowns,
+      ObjectProvider<AdmittedSessions> admissions,
+      LongSupplier nanos) {
+    this(teardowns, admissions, TEARDOWN_WAIT, nanos);
+  }
+
+  private AuthenticatedDirectTextSessions(
+      ObjectProvider<AdmittedGameplayTeardown> teardowns,
+      ObjectProvider<AdmittedSessions> admissions,
+      Duration teardownWait,
+      LongSupplier nanos) {
     this.teardowns = teardowns;
     this.admissions = admissions;
     this.teardownWait = teardownWait;
+    this.nanos = nanos;
   }
 
   private AdmittedGameplayTeardown teardown() {
@@ -372,6 +417,13 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     return connection;
   }
 
+  /** Whether this connection used up its refused LOGINs and must be closed after its answer. */
+  boolean refusedTooManyLogins(WebSocketSession socket) {
+    return socket.getAttributes().get(ATTRIBUTE) instanceof Connection connection
+        && connection.socket == socket
+        && connection.refusedLogins.get() >= REFUSED_LOGINS;
+  }
+
   public void close(WebSocketSession socket, CloseStatus status) {
     Objects.requireNonNull(status, "Close status required");
     Object value = socket.getAttributes().get(ATTRIBUTE);
@@ -379,6 +431,41 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       connection.requireExternalLifecycle();
       connection.close(status);
     }
+  }
+
+  /**
+   * Each close runs on its own, because it can wait for a command that is ending or for a client
+   * that stopped reading. Returns the closes it started.
+   */
+  @Scheduled(fixedDelayString = "${firemud.game-session.idle-connections.sweep-ms:15000}")
+  java.util.List<Thread> closeIdle() {
+    return current.values().stream()
+        .filter(Connection::beginIdleClose)
+        .map(connection ->
+            Thread.ofVirtual()
+                .name("idle-connection-close")
+                .start(() -> {
+                  try {
+                    connection.finishClose(IDLE);
+                  } catch (RuntimeException unresolved) {
+                    LOG.warn("An idle connection did not close cleanly", unresolved);
+                  }
+                }))
+        .toList();
+  }
+
+  @Override
+  public Set<UUID> transitionIds() {
+    var connected = new HashSet<UUID>();
+    for (var connection : current.values()) {
+      if (!connection.isCurrent()) continue;
+      var admitted = connection.admittedOrdinary;
+      var attempt = connection.ordinaryAttempt;
+      if (admitted != null) connected.add(admitted.transitionId());
+      // Admitted, but its PLAY did not finish. The next PLAY on this connection resumes it.
+      else if (attempt != null) attempt.admittedTransition().ifPresent(connected::add);
+    }
+    return connected;
   }
 
   private static AuthenticatedDirectTextIngress ingress(WebSocketSession socket) {
@@ -528,8 +615,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     volatile InstalledFixtureFinalAdmission.Admitted admittedFixture;
     PendingBrowserJoin pendingBrowserJoin;
     JoinedOrdinary joinedOrdinary;
-    OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
-    OrdinaryGameplayAdmissionOwner.Admitted admittedOrdinary;
+    volatile OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
+    volatile OrdinaryGameplayAdmissionOwner.Admitted admittedOrdinary;
     private final Object registration = new Object();
     private AdmittedSessions.Session served;
     private OrdinaryGameplayAdmissionOwner.Admitted servedAdmission;
@@ -543,6 +630,15 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     // Output has stopped, but the end is not confirmed. Changed only while a command is held.
     private volatile boolean logoutUnfinished;
     String ordinaryPlaySelector;
+    private volatile long signedOutSinceNanos = nanos.getAsLong();
+    // Decides between a new command and an idle close.
+    private final Object activity = new Object();
+    // Guarded by activity.
+    private long lastCommandNanos = signedOutSinceNanos;
+    // When the whole allowance is back. Guarded by activity.
+    private long allowanceFullNanos = signedOutSinceNanos;
+    // LOGINs since the last one that succeeded.
+    private final AtomicInteger refusedLogins = new AtomicInteger();
 
     private Connection(
         WebSocketSession socket, AuthenticatedDirectTextIngress ingress, Connection predecessor) {
@@ -619,6 +715,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         stopServing();
         if (outcome != null) {
           outcome.close();
+          signedOutSinceNanos = nanos.getAsLong();
           outcome = null;
         }
         menu = null;
@@ -634,6 +731,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         fixtureAttemptMayHaveEffects = false;
         credentials = presentation.get();
         requireLive();
+        refusedLogins.incrementAndGet();
         InitialGameplayLoginOwner.Outcome received =
             Objects.requireNonNull(owner).receive(credentials);
         credentials = null;
@@ -643,6 +741,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
           throw new LoginRejectedException(failureCode);
         }
         outcome = received;
+        refusedLogins.set(0);
         requireLive();
       } finally {
         if (credentials != null) {
@@ -666,6 +765,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         if (admittedFixture != null) throw new GameplayLogoutUnavailableException();
         requireNoUnresolvedFixtureAttempt();
         var owned = outcome;
+        if (owned != null) signedOutSinceNanos = nanos.getAsLong();
         outcome = null;
         menu = null;
         selectedScope = null;
@@ -772,6 +872,44 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       return ingress.connectContext();
     }
 
+    /**
+     * Called for every command, whatever becomes of it. False when this connection sends commands
+     * faster than its own allowance, which no other connection shares.
+     */
+    boolean touch() {
+      synchronized (activity) {
+        long now = nanos.getAsLong();
+        lastCommandNanos = now;
+        long used = Math.max(0, allowanceFullNanos - now);
+        if (used > (COMMAND_BURST - 1) * COMMAND_NANOS) return false;
+        allowanceFullNanos = now + used + COMMAND_NANOS;
+        return true;
+      }
+    }
+
+    /**
+     * Takes the close of a connection that is quiet and runs no command. A command that came first
+     * keeps the connection, and one that comes later finds it closing.
+     */
+    private boolean beginIdleClose() {
+      if (!command.tryLock()) return false;
+      try {
+        synchronized (activity) {
+          return isCurrent() && isQuiet() && closing.compareAndSet(false, true);
+        }
+      } finally {
+        command.unlock();
+      }
+    }
+
+    private boolean isQuiet() {
+      long now = nanos.getAsLong();
+      long quiet = now - lastCommandNanos;
+      if (outcome != null) return quiet >= SIGNED_IN_QUIET.toNanos();
+      return quiet >= SIGNED_OUT_QUIET.toNanos()
+          || now - signedOutSinceNanos >= SIGNED_OUT_LIMIT.toNanos();
+    }
+
     boolean beginCommand() {
       if (!command.tryLock()) return false;
       if (!isCurrent()) {
@@ -857,7 +995,6 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
           switch (reason) {
             case ENDED_BY_ACCOUNT -> EndReason.ENDED_BY_ACCOUNT;
             case UNCONFIRMED -> EndReason.UNCONFIRMED;
-            case CONTINUITY_OVER -> EndReason.CONTINUITY_OVER;
             case NOT_SERVED -> throw unavailable();
           };
       // An end can race an unfinished PLAY or a later LOGIN. Check the exact registration

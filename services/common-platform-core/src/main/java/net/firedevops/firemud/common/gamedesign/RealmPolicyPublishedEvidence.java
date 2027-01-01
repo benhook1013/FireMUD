@@ -92,11 +92,10 @@ public final class RealmPolicyPublishedEvidence {
       if (!Arrays.equals(capturedOperationBytes, operationBytes)) {
         throw new IllegalArgumentException("Policy capture differs from exact operation bytes");
       }
-      var snapshot = RealmPolicySnapshot.fromStored(snapshotJson);
+      var snapshot = PublishedRealmPolicySource.fromStored(snapshotJson);
       var selectedCommit = operation.account().input().selection().selectedCommit();
-      if (!snapshot.binding().equals(selectedCommit)
-          || !snapshot.binding().target().equals(target)
-          || !snapshot.binding().commitId().equals(sourceCommitId)
+      if (!snapshot.bindingDigest().equals(selectedCommit.digest())
+          || !selectedCommit.commitId().equals(sourceCommitId)
           || !snapshot.sourceEpoch().equals(sourceEpoch)) {
         throw new IllegalArgumentException("Policy capture differs from complete published source");
       }

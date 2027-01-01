@@ -2,8 +2,13 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -11,8 +16,10 @@ import com.google.protobuf.Empty;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisFuture;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.api.StatefulRedisConnection;
+import io.lettuce.core.api.async.RedisAsyncCommands;
 import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.codec.ByteArrayCodec;
 import io.lettuce.core.protocol.CommandKeyword;
@@ -34,6 +41,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
@@ -49,8 +57,10 @@ import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
@@ -502,7 +512,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         String deadline = Long.toString(frozenExpiry);
         for (String action : java.util.List.of("PROBE", "INITIALIZE")) {
           byte[][] args = {
-            ascii("gs_region_timeline_init/v4"),
+            ascii("gs_region_timeline_init/v5"),
             ascii(action),
             ascii(token),
             ascii("1"),
@@ -511,6 +521,8 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             // Request a TTL longer than the remaining deadline so the cap is observable.
             ascii("120000"),
             ascii("-1"),
+            ascii(""),
+            ascii(""),
             ascii(Long.toString(frozenExpiry)),
             ascii("1"),
             ascii(deadline)
@@ -531,8 +543,8 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             assertThat(redis.admin().pttl(keys[1])).isEqualTo(-1L);
 
             args[1] = ascii("VERIFY");
-            args[8] = ascii("0");
-            args[9] = ascii("0");
+            args[10] = ascii("0");
+            args[11] = ascii("0");
             assertThat(
                     commands.<Long>evalsha(
                         sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))
@@ -905,6 +917,80 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
       assertThat(redis.admin().get(leaseKey)).containsExactly(token);
       assertThat(redis.admin().pexpiretime(leaseKey)).isEqualTo(expiry);
       assertThat(redis.admin().pttl(leaseKey)).isPositive();
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"1,false", "0,false", "-1,false", "none,true"})
+  @SuppressWarnings("unchecked")
+  void aRenewalReplyJustBeforeTheDeadlineIsStillAnAnswer(String reply, boolean unconfirmed) {
+    try (RedisFixture redis = RedisFixture.open()) {
+      var source = source(GAME_INSTANCE_ID_A);
+      seedMeta(redis.admin(), source);
+      var elapsedNanos = new AtomicLong();
+      var client = mock(RedisClient.class, delegatesTo(redis.ownerClient()));
+      doAnswer(call ->
+              redis
+                  .ownerClient()
+                  .connectAsync(ByteArrayCodec.INSTANCE, call.<RedisURI>getArgument(1))
+                  .thenApply(connection -> {
+                    var commands =
+                        (RedisAsyncCommands<byte[], byte[]>)
+                            mock(RedisAsyncCommands.class, delegatesTo(connection.async()));
+                    doAnswer(
+                            sent -> {
+                              var answer = (RedisFuture<Long>) mock(RedisFuture.class);
+                              when(answer.get(anyLong(), any()))
+                                  .thenAnswer(wait -> {
+                                    // The reply is here, and the deadline passes before it is
+                                    // checked.
+                                    elapsedNanos.set(Duration.ofMinutes(1).toNanos());
+                                    if (unconfirmed)
+                                      throw new java.util.concurrent.TimeoutException();
+                                    return Long.valueOf(reply);
+                                  });
+                              return answer;
+                            })
+                        .when(commands)
+                        .<Long>evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
+                    var observed =
+                        (StatefulRedisConnection<byte[], byte[]>)
+                            mock(StatefulRedisConnection.class, delegatesTo(connection));
+                    doReturn(commands).when(observed).async();
+                    return observed;
+                  }))
+          .when(client)
+          .connectAsync(eq(ByteArrayCodec.INSTANCE), any(RedisURI.class));
+      var uri = RedisFixture.redisUri(PRINCIPAL, PASSWORD);
+      var grant =
+          new CanonicalGameplayRegionLeaseRedisOwner(redis.ownerClient(), uri, redis.catalog())
+              .acquire(source, 7L, Duration.ofSeconds(30), identity("late-reply"));
+      OperationDeadline deadline =
+          Objects.requireNonNull(
+              ReflectionTestUtils.invokeMethod(
+                  OperationDeadline.class,
+                  "testing",
+                  new io.grpc.Deadline.Ticker() {
+                    @Override
+                    public long nanoTime() {
+                      return elapsedNanos.get();
+                    }
+                  }));
+      var owner =
+          new CanonicalGameplayRegionLeaseRedisOwner(client, uri, redis.catalog())
+              .forHandoffDeadline(
+                  Clock.systemUTC(), deadline.withElapsedLimit(Duration.ofSeconds(10)));
+
+      assertThatThrownBy(() -> owner.renew(grant, Duration.ofSeconds(30)))
+          .isInstanceOf(IllegalStateException.class);
+
+      assertThat(elapsedNanos).hasPositiveValue();
+      Awaitility.await()
+          .atMost(5, TimeUnit.SECONDS)
+          .untilAsserted(
+              () -> assertThat(ReflectionTestUtils.getField(grant, "renewing")).isEqualTo(0));
+      // Without an answer the lease may have been extended, so it can never be handed on.
+      assertThat(ReflectionTestUtils.getField(grant, "renewalUnconfirmed")).isEqualTo(unconfirmed);
     }
   }
 

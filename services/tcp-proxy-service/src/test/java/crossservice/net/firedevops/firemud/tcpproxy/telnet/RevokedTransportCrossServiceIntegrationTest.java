@@ -29,6 +29,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -43,7 +44,7 @@ import net.firedevops.firemud.tcpproxy.service.TcpProxyEventService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.http.server.reactive.ReactorHttpHandlerAdapter;
 import org.springframework.http.server.reactive.ServerHttpRequestDecorator;
 import org.springframework.web.reactive.socket.WebSocketHandler;
@@ -59,6 +60,7 @@ import reactor.netty.http.server.HttpServer;
  */
 class RevokedTransportCrossServiceIntegrationTest {
   private static final String LOOPBACK = "127.0.0.1";
+  private static final String GAME_TEXT = "You see a lantern swinging in the doorway.";
 
   @Test
   void tomcatDropsTheSocketWhileTheCloseCallbackAndPeerReplyAreBlocked(@TempDir Path directory)
@@ -73,19 +75,20 @@ class RevokedTransportCrossServiceIntegrationTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void blockedPlayerWriteCannotKeepTheRevokedSocketOpen(boolean telnet, @TempDir Path directory)
-      throws Exception {
+  @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+  void blockedPlayerWriteCannotKeepTheRevokedSocketOpen(
+      boolean telnet, boolean gameText, @TempDir Path directory) throws Exception {
     var blocked = new BlockedWrite();
     try (var game = new RevocableGameSession()) {
       var gateway = gateway(game.start(directory), telnet, blocked);
       try {
         var uri = URI.create("ws://" + LOOPBACK + ":" + gateway.port() + "/game");
         if (telnet) {
-          checkTelnet(game, uri, blocked);
+          checkTelnet(game, uri, blocked, gameText);
         } else {
           try (var peer = browser(uri)) {
             blocked.enabled.set(true);
+            if (gameText) blockGameText(game, blocked);
             long start = game.revoke();
             assertThat(peer.getInputStream().read()).isEqualTo(-1);
             assertWithinBudget(game, start);
@@ -96,6 +99,13 @@ class RevokedTransportCrossServiceIntegrationTest {
         gateway.disposeNow();
       }
     }
+  }
+
+  /** The game's own answer is stuck in the player's transport before the session is revoked. */
+  private static void blockGameText(RevocableGameSession game, BlockedWrite blocked)
+      throws Exception {
+    game.sendText(GAME_TEXT);
+    assertThat(blocked.pending.await(5, TimeUnit.SECONDS)).isTrue();
   }
 
   private static void assertWithinBudget(RevocableGameSession game, long start) {
@@ -182,8 +192,8 @@ class RevokedTransportCrossServiceIntegrationTest {
         .bindNow();
   }
 
-  private static void checkTelnet(RevocableGameSession game, URI uri, BlockedWrite blocked)
-      throws Exception {
+  private static void checkTelnet(
+      RevocableGameSession game, URI uri, BlockedWrite blocked, boolean gameText) throws Exception {
     var group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
     var metrics = new SimpleMeterRegistry();
     try (var client = HttpClient.newHttpClient()) {
@@ -224,10 +234,11 @@ class RevokedTransportCrossServiceIntegrationTest {
       try (var peer = new Socket(LOOPBACK, ((InetSocketAddress) server.localAddress()).getPort())) {
         peer.setSoTimeout(5_000);
         peer.getOutputStream().write("LOOK\r\n".getBytes(StandardCharsets.US_ASCII));
+        if (gameText) blockGameText(game, blocked);
         long start = game.revoke();
         assertThat(new String(peer.getInputStream().readAllBytes(), StandardCharsets.UTF_8))
             .contains("OK CONNECTED")
-            .doesNotContain("DISCONNECT");
+            .doesNotContain("DISCONNECT", GAME_TEXT);
         assertWithinBudget(game, start);
       } finally {
         server.close().sync();
@@ -242,11 +253,15 @@ class RevokedTransportCrossServiceIntegrationTest {
   private static final class BlockedWrite extends ChannelOutboundHandlerAdapter {
     private final AtomicBoolean enabled = new AtomicBoolean();
     private final AtomicBoolean attempted = new AtomicBoolean();
+    private final CountDownLatch pending = new CountDownLatch(1);
 
     @Override
     public void write(ChannelHandlerContext ctx, Object message, ChannelPromise promise) {
-      if (enabled.get() || (message instanceof String text && text.startsWith("DISCONNECT "))) {
+      if (enabled.get()
+          || (message instanceof String text
+              && (text.startsWith("DISCONNECT ") || text.contains(GAME_TEXT)))) {
         attempted.set(true);
+        pending.countDown();
         ReferenceCountUtil.release(message);
         ctx.channel()
             .closeFuture()

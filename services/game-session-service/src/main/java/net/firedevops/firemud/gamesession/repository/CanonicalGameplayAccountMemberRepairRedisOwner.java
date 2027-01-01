@@ -45,7 +45,11 @@ public final class CanonicalGameplayAccountMemberRepairRedisOwner {
           new RedisScriptDescriptor.KeySpec(
               "accountIndex",
               ACCOUNT_KEY_PREFIX,
-              RedisScriptDescriptor.HashTagDeclaration.NOT_REQUIRED));
+              RedisScriptDescriptor.HashTagDeclaration.FULL_KEY_ANCHOR),
+          new RedisScriptDescriptor.KeySpec(
+              "retiredAccountMembers",
+              ACCOUNT_KEY_PREFIX + "retired:",
+              RedisScriptDescriptor.HashTagDeclaration.EXACT_FULL_KEY_ANCHOR_TAG));
   private static final List<RedisScriptDescriptor.ArgumentSpec> EXPECTED_ARGUMENTS =
       List.of(
           new RedisScriptDescriptor.ArgumentSpec("accountId"),
@@ -69,6 +73,10 @@ public final class CanonicalGameplayAccountMemberRepairRedisOwner {
           new RedisScriptDescriptor.OutcomeSpec(
               "MEMBER_ALREADY_PRESENT",
               RedisScriptDescriptor.OutcomeCategory.REPLAY,
+              RedisScriptDescriptor.MutationEffect.NON_MUTATING),
+          new RedisScriptDescriptor.OutcomeSpec(
+              "MEMBER_RETIRED",
+              RedisScriptDescriptor.OutcomeCategory.STALE,
               RedisScriptDescriptor.MutationEffect.NON_MUTATING),
           new RedisScriptDescriptor.OutcomeSpec(
               "WRONG_KEY_TYPE_OR_EXPIRY",
@@ -112,7 +120,7 @@ public final class CanonicalGameplayAccountMemberRepairRedisOwner {
           commands.evalsha(
               loadedSha,
               ScriptOutputType.INTEGER,
-              new byte[][] {key},
+              new byte[][] {key, retiredMembersKey(operation.accountId())},
               operation.accountId().toString().getBytes(StandardCharsets.US_ASCII),
               operation.tenantId().toString().getBytes(StandardCharsets.US_ASCII),
               operation.bindingRef().bytes(),
@@ -241,7 +249,7 @@ public final class CanonicalGameplayAccountMemberRepairRedisOwner {
               != RedisScriptDescriptor.CompatibilityLevel.REQUIRES_CLUSTER_RESET
           || !descriptor
               .supportedCoexistence()
-              .equals(List.of(new RedisScriptDescriptor.SupportedCoexistence("v1", "none")))
+              .equals(List.of(new RedisScriptDescriptor.SupportedCoexistence("v2", "none")))
           || descriptor.legacyPayloadShape() != null) throw unavailable();
       return descriptor;
     } catch (RuntimeException failure) {
@@ -265,7 +273,12 @@ public final class CanonicalGameplayAccountMemberRepairRedisOwner {
     }
   }
 
-  private static byte[] accountKey(UUID accountId) {
+  static byte[] retiredMembersKey(UUID accountId) {
+    return (ACCOUNT_KEY_PREFIX + "retired:{" + ACCOUNT_KEY_PREFIX + accountId + "}")
+        .getBytes(StandardCharsets.US_ASCII);
+  }
+
+  static byte[] accountKey(UUID accountId) {
     return (ACCOUNT_KEY_PREFIX + accountId).getBytes(StandardCharsets.US_ASCII);
   }
 

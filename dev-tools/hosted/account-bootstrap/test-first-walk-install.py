@@ -50,7 +50,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from kind_coordination_live_readback import expected_installed_configuration
-from kind_coordination_tls import installed_issuer_partition_key
+from kind_coordination_tls import REDIS_MAXMEMORY, installed_issuer_partition_key
 from kind_play_check_window import RECEIPT
 
 A, B, C, D, E = (f"{n}{n}{n}{n}{n}{n}{n}{n}-1111-4111-8111-111111111111" for n in "abcde")
@@ -318,6 +318,8 @@ class KeysTest(unittest.TestCase):
         execution = f"session:game:capacity-execution:{tag}:{one}"
         region_tag = "{r1-" + "-".join(("a" * 32,) * 3) + "}"
         region = f"tick:{region_tag}:session-binding:7"
+        retired_bindings = f"tick:{region_tag}:retired-session-bindings"
+        retired_members = f"session:game:index:account:retired:{{{account}}}"
         lease, meta = f"tick-executor-lease:{region_tag}", f"tick:{region_tag}:meta"
         move = f"tick:{region_tag}:pending-movement"
         issuer = installed_issuer_partition_key()
@@ -326,14 +328,21 @@ class KeysTest(unittest.TestCase):
             ("EVALSHA", "x", "4", *closing), ("EVALSHA", "x", "5", *closing, execution),
             ("EVALSHA_RO", "x", "5", *closing, execution), ("SET", session, "closed"), ("DEL", character),
             *(("SREM", key, one) for key in (*members, account)), ("SISMEMBER", account, one),
+            ("EVALSHA", "x", "2", account, retired_members),
+            ("EVALSHA", "x", "4", lease, meta, region, retired_bindings),
+            *(("SADD", key, one) for key in (retired_bindings, retired_members)),
+            *(("SISMEMBER", key, one) for key in (retired_bindings, retired_members)),
             ("EVALSHA", "x", "1", region), ("HLEN", region), ("HGET", region, "session_id"), ("DEL", region),
             ("EVALSHA", "x", "1", issuer), ("HGET", issuer, "x"), ("HDEL", issuer, "x"),
             ("EVALSHA", "x", "3", lease, meta, move), ("HSET", move, "x", "1"), ("HGET", move, "x"),
             ("HLEN", move), ("DEL", move), ("HDEL", meta, "x"),
+            ("DEL", f"session:game:initial-context:v1:{one}"),
         ):
             with self.subTest(command=command):
                 self.assertEqual(dry_run(*command), "OK")
         for command in (("DEL", session), ("DEL", execution), ("DEL", issuer), ("SREM", issuer, one),
+                        ("SREM", retired_members, one), ("SREM", retired_bindings, one),
+                        ("DEL", retired_members), ("DEL", retired_bindings),
                         ("HDEL", execution, "x"), ("DEL", lease), ("DEL", meta)):
             with self.subTest(refused=command):
                 self.assertIn("no permissions", dry_run(*command))
@@ -353,7 +362,15 @@ class KeysTest(unittest.TestCase):
         for member in ("redis-coord", "redis-coord-replica"):
             lines = shared_keys().redis_files(member, base_config())["redis.conf"].decode().splitlines()
             self.assertEqual([line for line in lines if line.startswith("maxmemory")],
-                             ["maxmemory 268435456", "maxmemory-policy noeviction"])
+                             ["maxmemory 536870912", "maxmemory-policy noeviction"])
+
+    def test_a_full_coordination_redis_refuses_writes_before_its_container_is_killed(self):
+        import yaml
+        documents = yaml.safe_load_all((layout.OVERLAY / "backing.yaml").read_text())
+        workloads = {document["metadata"]["name"]: document for document in documents if document["kind"] == "Deployment"}
+        for member in ("redis-coord", "redis-coord-replica"):
+            container = workloads[member]["spec"]["template"]["spec"]["containers"][0]
+            self.assertEqual(container["resources"]["limits"]["memory"], f"{2 * REDIS_MAXMEMORY // 1024 ** 3}Gi")
 
     def test_the_names_of_the_people_differ_in_every_installation(self):
         keys = shared_keys()
@@ -1320,6 +1337,19 @@ class OpenForPlayersTest(unittest.TestCase):
         self.assertFalse((self.folder / "sign-ins.txt").exists())
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
+    def test_the_browser_instructions_use_the_configured_origin(self):
+        sign_ins = self.folder / "sign-ins.txt"
+        local = opened.instructions(self.keys, sign_ins, object())
+        self.assertIn("Browser: open http://localhost:5173/play,", local)
+        self.assertIn("npm ci", opened.instructions(self.keys, sign_ins, None))
+
+        for page in (None, object()):
+            with self.subTest(page=page):
+                public = opened.instructions(self.keys, sign_ins, page, "https://game.example:8443")
+                self.assertIn("Browser: open https://game.example:8443/play,", public)
+                self.assertNotIn("http://localhost:5173/play", public)
+                self.assertNotIn("npm ci", public)
+
     def test_the_shown_commands_work_in_a_folder_with_a_space(self):
         text = opened.instructions(SimpleNamespace(root=Path("/tmp/first walk/keys")), Path("/tmp/first walk/s.txt"), None)
         shown = text.replace("\\\n", " ").splitlines()
@@ -1335,6 +1365,30 @@ class OpenForPlayersTest(unittest.TestCase):
             self.open(answering)
         self.assertEqual(self.ports[-1], "stop Telnet")
         self.assertFalse((self.folder / "sign-ins.txt").exists())
+
+
+class InteractivePagePortTest(unittest.TestCase):
+    def test_only_private_play_opens_the_local_page(self):
+        folder = Path("/not-used-by-fake-ports")
+        cluster = SimpleNamespace(folder=folder)
+        stop = threading.Event()
+        stop.set()
+        for origin in (None, "https://game.example:8443"):
+            with self.subTest(origin=origin):
+                telnet, gateway, web = object(), object(), object()
+                page = Mock(return_value=web)
+                with patch.object(opened, "PublicAddress", return_value=SimpleNamespace(origin=origin)), \
+                     patch.object(opened, "pod_port", side_effect=[telnet, gateway]), \
+                     patch.object(opened, "_open_ports", return_value=nullcontext(None)) as open_ports, \
+                     patch.object(Path, "unlink"):
+                    opened.keep_open(cluster, None, None, signals=lambda: nullcontext(stop),
+                                     page=page, out=lambda _: None)
+                expected_ports = [telnet, gateway, web] if origin is None else [telnet, gateway]
+                open_ports.assert_called_once_with(cluster, expected_ports, stop, public=origin is not None)
+                if origin is None:
+                    page.assert_called_once_with(folder)
+                else:
+                    page.assert_not_called()
 
 
 class LoopbackOperatorTest(unittest.TestCase):
@@ -1515,32 +1569,8 @@ def example_world():
     return json.loads(world_content.EXAMPLE.read_bytes())
 
 
-def prepared_draft(content, *, template=None):
-    """Game Design's template configJson and the separate World revision payloads."""
-    def place(kind, key):
-        return world_content.place_id(C, kind, key)
-
-    def revision(kind, key, **fields):
-        aggregate = "ROOM_EXIT" if kind == "exit" else kind.upper()
-        return {"owner": "WORLD_MANAGEMENT", "payload": json.dumps({
-            "aggregateType": "WORLD_DESIGN_AGGREGATE_TYPE_" + aggregate, "aggregateId": place(kind, key),
-            "operation": "WORLD_DESIGN_MUTATION_OPERATION_UPSERT", "logicalRevisionId": A, **fields})}
-
-    config = {"supportedSettings": [], "content": content if template is None else template}
-    rows = [{"owner": "GAME_DESIGN_CONTROL_PLANE", "payload": json.dumps({
-        "revisionKind": "TEMPLATE_CONFIG", "operation": "CREATE", "configJson": json.dumps(config)})}]
-    rows.append(revision("region", "region", region={"name": layout.WORLD_NAME}, freshGraphDeclaration={
-        "tenantId": C, "versionId": D, "startLocation": {
-            "tenantId": C, "versionId": D, "roomTemplateId": place("room", content["start"])}}))
-    for key, name in content["zones"].items():
-        rows.append(revision("zone", key, zone={"regionId": place("region", "region"), "name": name}))
-    for key, room in content["rooms"].items():
-        rows.append(revision("room", key, room={
-            "zoneId": place("zone", room["zone"]), "name": room["name"], "description": room["description"]}))
-        for direction, target in room["exits"].items():
-            rows.append(revision("exit", key + "/" + direction, roomExit={
-                "fromRoomId": place("room", key), "toRoomId": place("room", target), "direction": direction.upper()}))
-    return wire.canonical({"canonicalTenantId": C, "canonicalVersionId": D, "revisions": rows})
+def prepared_draft(content):
+    return wire.canonical({"world": {"sourceDigest": world_content.source_digest(content)}})
 
 
 TERMS = {
@@ -2115,58 +2145,14 @@ class InstallOrderTest(unittest.TestCase):
 
 
 class InstallRefusalTest(unittest.TestCase):
-    def test_place_id_matches_the_permanent_game_design_vector(self):
-        # PlayableDevWorldInputTest pins this same tenant and room.
-        self.assertEqual(world_content.place_id("11111111-1111-4111-8111-111111111111", "room", "hall"),
-                         "17e12c56-5543-855e-bede-5ef950b70577")
-        for invalid in ((None, "room", "hall"), ("tenant", 1, "hall"), ("tenant", "room", None)):
-            with self.assertRaises(TypeError):
-                world_content.place_id(*invalid)
-        with self.assertRaises(UnicodeEncodeError):
-            world_content.place_id("tenant", "room", "café")
-
-    def test_template_must_match_even_with_the_right_world_revisions(self):
-        world = example_world()
-        raw = example_world()
-        raw.update(step=2, people={}, things={}, defaults={})
-        raw["rooms"]["schoolroom"]["features"] = ["example"]
-        retained = json.dumps(raw).encode()
-        world_content.require_prepared(prepared_draft(world), retained)
-        other = example_world()
-        other["rooms"]["schoolroom"]["description"] = "Different text."
-        with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
-            world_content.require_prepared(prepared_draft(world, template=other), retained)
-        other = example_world()
-        other["zones"]["grounds"] = other["zones"].pop("school")
-        for room in other["rooms"].values():
-            room["zone"] = "grounds"
-        with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
-            world_content.require_prepared(prepared_draft(world, template=other), retained)
-
-    def test_a_matching_template_does_not_excuse_a_swapped_start_or_exit_between_namesakes(self):
-        world = example_world()
-        school = world["rooms"]["schoolroom"]
-        school["exits"]["north"] = "annex"
-        world["rooms"]["annex"] = {**school, "exits": {"south": "schoolroom"}}
-        retained = json.dumps(world).encode()
-        world_content.require_prepared(prepared_draft(world), retained)
-        other = json.loads(retained)
-        other["start"] = "annex"
-        with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
-            world_content.require_prepared(prepared_draft(other, template=world), retained)
-        other["start"] = "schoolroom"
-        other["rooms"]["forest-clearing"]["exits"]["west"] = "annex"
-        with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
-            world_content.require_prepared(prepared_draft(other, template=world), retained)
-
-    def test_missing_duplicate_and_malformed_revisions_are_refused_without_showing_content(self):
-        raw = world_content.EXAMPLE.read_bytes()
-        for alter in (lambda rows: rows.pop(), lambda rows: rows.append(rows[-1]),
-                      lambda rows: rows.append(rows[0]), lambda rows: rows[0].update(payload="private text")):
-            draft = json.loads(prepared_draft(example_world()))
-            alter(draft["revisions"])
-            with self.assertRaisesRegex(RuntimeError, "^The prepared Draft is not the world in your content file$"):
-                world_content.require_prepared(wire.canonical(draft), raw)
+    def test_item_counts_have_the_same_digest_as_the_prepared_world(self):
+        raw = (layout.REPO / "services/common-platform-core/src/test/resources/first-walk-things.json").read_bytes()
+        expected = "sha256:bc002b73c84c4ba53697966bee2aa99b010b46a7d45ec52df561125ad70d8f34"
+        draft = wire.canonical({"world": {"sourceDigest": expected}})
+        world_content.require_prepared(draft, raw)
+        world_content.require_prepared(draft, raw.replace(b"1.0", b"1").replace(b"5e0", b"5"))
+        with self.assertRaisesRegex(RuntimeError, "not the world"):
+            world_content.require_prepared(draft, raw.replace(b"1.0", b"1.5"))
 
     def test_json_examples_in_prose_are_not_revisions_or_template_configurations(self):
         world = example_world()
@@ -2176,6 +2162,9 @@ class InstallRefusalTest(unittest.TestCase):
 
     def test_only_the_world_in_the_content_file_is_committed(self):
         raw = world_content.EXAMPLE.read_bytes()
+        # WorldContentTest expects the same value from the owner's own code.
+        self.assertEqual(world_content.source_digest(example_world()),
+                         "sha256:d35a5f3138ec9579656edac8e3158a1a658653e7805237df7e46be5c31ac604c")
         world_content.require_prepared(prepared_draft(example_world()), raw)
         for change in (
             lambda world: world["zones"].update(school="Elsewhere"),
@@ -2184,11 +2173,30 @@ class InstallRefusalTest(unittest.TestCase):
             lambda world: world["rooms"].update(attic={**world["rooms"]["schoolroom"], "name": "Attic", "exits": {}}),
             lambda world: world.update(start="forest-clearing"),
             lambda world: world.update(topics={}),
+            lambda world: world.pop("things"),
+            lambda world: world["things"]["chalk"].update(starts={"schoolroom": 7}),
         ):
             world = example_world()
             change(world)
             with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
                 world_content.require_prepared(prepared_draft(world), raw)
+
+    def test_walk_stays_in_the_starting_region_and_can_return(self):
+        source = layout.REPO / "services/common-platform-core/src/test/resources/first-walk-regions.json"
+        raw = source.read_bytes()
+        world = json.loads(raw)
+        self.assertEqual(world_content.source_digest(world),
+                         "sha256:d073c5239fa27fb84dc1900a9cabe070225dc0c49ef81fe25ed38dda178393d0")
+        self.assertEqual(world_content.route(raw), ("Hall", "NORTH", "Gate", "SOUTH"))
+        folder, edited = private_temporary(self), private_temporary(self) / "edited.json"
+        crossing = json.loads(raw)
+        crossing["regions"] = {"hills": {"name": "Hills", "zones": ["ridge", "yard"]}}
+        world["rooms"]["gate"]["exits"] = {}
+        for refused in (crossing, world):
+            edited.write_text(json.dumps(refused))
+            with self.assertRaisesRegex(RuntimeError, "same region"):
+                world_content.retain(folder, edited)
+            self.assertFalse((folder / "world-content.json").exists())
 
     def test_the_content_file_is_copied_once_and_none_of_its_text_is_shown(self):
         folder, source = private_temporary(self), private_temporary(self) / "step-1.json"
@@ -2210,7 +2218,7 @@ class InstallRefusalTest(unittest.TestCase):
         for written, refusal in (
             (b"\xff", "not UTF-8 JSON"), (b"Secret Attic", "not UTF-8 JSON"), (b"[]", "not a built world"),
             (json.dumps(broken).encode(), "can't be read"), (json.dumps(alone).encode(), "walking proof"),
-            (b" " * (256 * 1024 + 1), "larger than 256 KiB"),
+            (b" " * (2 * 1024 * 1024 + 1), "larger than 2 MiB"),
         ):
             source.write_bytes(written)
             with self.assertRaisesRegex(RuntimeError, refusal) as refused:
@@ -2230,21 +2238,22 @@ class InstallRefusalTest(unittest.TestCase):
         world = example_world()
         world["rooms"]["schoolroom"].update(name="\u6e21", exits={"east": "forest-clearing", "north": "attic"})
         world["rooms"]["forest-clearing"]["name"] = "\u5ddd"
-        self.assertRaisesRegex(RuntimeError, "as Telnet shows it", world_content.route,
-                               json.dumps({**world, "rooms": {**world["rooms"], "attic": {"name": "\u5c71"}}}).encode())
-        self.assertEqual(world_content.route(json.dumps({**world, "rooms": {**world["rooms"], "attic": {"name": "\u5c71\u5c71"}}}).encode()),
-                         ("\u6e21", "NORTH", "\u5c71\u5c71", "SOUTH"))
+        attic = world["rooms"]["attic"] = {**world["rooms"]["forest-clearing"], "name": "\u5c71", "exits": {"south": "schoolroom"}}
+        self.assertRaisesRegex(RuntimeError, "as Telnet shows it", world_content.route, json.dumps(world).encode())
+        attic["name"] = "\u5c71\u5c71"
+        self.assertEqual(world_content.route(json.dumps(world).encode()), ("\u6e21", "NORTH", "\u5c71\u5c71", "SOUTH"))
 
     def test_the_walk_prefers_a_room_whose_name_no_other_room_has(self):
         world = example_world()
         rooms = world["rooms"]
         rooms["schoolroom"]["exits"] = {"east": "forest-clearing", "north": "attic"}
-        rooms["attic"] = {"name": "Attic"}
+        zone = rooms["schoolroom"]["zone"]
+        rooms["attic"] = {"name": "Attic", "zone": zone, "exits": {"south": "schoolroom"}}
         # Another pair with the same names and directions: a player there would seem to walk the first one.
-        rooms["old-school"] = {"name": "Schoolroom", "exits": {"east": "old-forest"}}
-        rooms["old-forest"] = {"name": "Forest Clearing"}
+        rooms["old-school"] = {"name": "Schoolroom", "zone": zone, "exits": {"east": "old-forest"}}
+        rooms["old-forest"] = {"name": "Forest Clearing", "zone": zone, "exits": {"west": "old-school"}}
         self.assertEqual(world_content.route(json.dumps(world).encode()), ("Schoolroom", "NORTH", "Attic", "SOUTH"))
-        rooms["loft"] = {"name": "Attic"}  # Names may repeat, so a world without such a room is still accepted.
+        rooms["loft"] = {"name": "Attic", "zone": zone, "exits": {}}  # Names may repeat, so a world without such a room is still accepted.
         self.assertEqual(world_content.route(json.dumps(world).encode()), ("Schoolroom", "EAST", "Forest Clearing", "WEST"))
 
     def test_a_content_file_in_git_is_named_by_its_commit_only_while_unchanged(self):

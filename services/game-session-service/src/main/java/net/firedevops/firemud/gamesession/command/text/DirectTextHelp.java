@@ -36,6 +36,16 @@ public final class DirectTextHelp {
     SAY("SAY <words>", "Speak to everyone here.", Place.WORLD),
     WHISPER("WHISPER <name> <words>", "Speak to one person here.", Place.WORLD),
     TELL("TELL <name> <words>", "Speak to one person anywhere in this world.", Place.WORLD),
+    INVENTORY("INVENTORY", "See what you carry and wear. INV or I works too.", Place.WORLD),
+    GET(
+        "GET <item>",
+        "Pick something up. Add a number for several, such as GET 3 COINS.",
+        Place.WORLD),
+    DROP("DROP <item>", "Put something down.", Place.WORLD),
+    PUT("PUT <item> IN <container>", "Put something you carry into a container.", Place.WORLD),
+    TAKE("TAKE <item> FROM <container>", "Take something out of a container.", Place.WORLD),
+    WEAR("WEAR <item>", "Put on something you carry.", Place.WORLD),
+    REMOVE("REMOVE <item>", "Take off something you wear.", Place.WORLD),
     AFK(
         "AFK [ON|OFF]",
         "Mark yourself as away. AFK OFF or your next action clears it.",

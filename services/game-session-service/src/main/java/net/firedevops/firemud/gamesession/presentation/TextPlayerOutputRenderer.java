@@ -276,6 +276,7 @@ public class TextPlayerOutputRenderer {
           .append(result.longDescription())
           .append("\n");
     }
+    if (!result.ground().isEmpty()) out.append(result.ground()).append("\n");
     if (!result.players().isEmpty()) out.append(result.players()).append("\n");
     out.append(
         colorizeLabel(

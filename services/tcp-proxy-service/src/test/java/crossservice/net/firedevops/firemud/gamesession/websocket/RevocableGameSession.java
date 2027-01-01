@@ -10,11 +10,13 @@ import jakarta.websocket.server.ServerEndpointConfig;
 import java.net.URI;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
@@ -26,6 +28,7 @@ import org.apache.tomcat.websocket.server.WsContextListener;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.http.HttpHeaders;
 import org.springframework.web.socket.CloseStatus;
+import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.adapter.standard.StandardWebSocketHandlerAdapter;
 import org.springframework.web.socket.adapter.standard.StandardWebSocketSession;
@@ -40,6 +43,7 @@ public final class RevocableGameSession implements AutoCloseable {
   private final CountDownLatch enteredClose = new CountDownLatch(1);
   private final CountDownLatch releaseClose = new CountDownLatch(1);
   private final AtomicInteger opened = new AtomicInteger();
+  private final AtomicReference<WebSocketSession> player = new AtomicReference<>();
 
   public RevocableGameSession() {
     var admissions = mock(AdmittedSessions.class);
@@ -98,6 +102,7 @@ public final class RevocableGameSession implements AutoCloseable {
           @Override
           public void afterConnectionEstablished(WebSocketSession socket) {
             sessions.open(socket);
+            player.set(socket);
             sessions.require(socket).serve(mock(OrdinaryGameplayAdmissionOwner.Admitted.class));
           }
 
@@ -112,6 +117,12 @@ public final class RevocableGameSession implements AutoCloseable {
           }
         },
         session);
+  }
+
+  /** Sends ordinary game text to the one admitted player, as a command's answer would. */
+  public void sendText(String text) throws Exception {
+    ended.get(10, TimeUnit.SECONDS);
+    Objects.requireNonNull(player.get()).sendMessage(new TextMessage(text));
   }
 
   public long revoke() throws Exception {

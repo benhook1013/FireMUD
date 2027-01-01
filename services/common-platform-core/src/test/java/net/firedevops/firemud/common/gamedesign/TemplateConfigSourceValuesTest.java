@@ -187,18 +187,16 @@ class TemplateConfigSourceValuesTest {
   }
 
   @Test
-  void keepsTheAuthoredWorldContentOnlyInItsCanonicalForm() {
+  void refusesEvenCanonicalWorldContentInsideATemplate() {
     var content = WorldContentFixture.twoRooms();
     String without = templateConfig("binding", "GLOBAL", "");
     String with =
         without.replaceFirst(
             "\\{", Matcher.quoteReplacement("{\"content\":" + content.canonicalJson() + ","));
 
-    assertThat(new TemplateConfigSourceValues.Config(without).content()).isEmpty();
-    assertThat(new TemplateConfigSourceValues.Config(with).content()).contains(content);
-    assertThatThrownBy(() ->
-            new TemplateConfigSourceValues.Config(
-                with.replaceFirst("\"start\"", "\"step\":1,\"start\"")))
+    assertThat(new TemplateConfigSourceValues.Config(without).canonicalJson())
+        .doesNotContain("\"content\"");
+    assertThatThrownBy(() -> new TemplateConfigSourceValues.Config(with))
         .isInstanceOf(IllegalArgumentException.class);
   }
 

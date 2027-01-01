@@ -26,6 +26,8 @@ import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalRequest;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalResponse;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.StageWorldPartRequest;
+import net.firedevops.firemud.gamedesign.v1.StageWorldPartResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -51,6 +53,12 @@ final class DevReviewedDraftGrpcServices {
 
     private Proposal(DevReviewedDraftService owner) {
       this.owner = owner;
+    }
+
+    @Override
+    public void stageWorldPart(
+        StageWorldPartRequest wire, StreamObserver<StageWorldPartResponse> observer) {
+      respond(observer, () -> owner.stage(wire));
     }
 
     @Override

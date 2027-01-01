@@ -5509,7 +5509,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
     Record active = findActiveController(transaction, candidate);
     if (expectedPriorRef == null) {
       if (active != null) {
-        throw conflict("First binding cannot proceed while an active controller exists");
+        throw new CanonicalGameplayBindingInventoryConflictException.CharacterInPlay();
       }
     } else {
       if (active == null

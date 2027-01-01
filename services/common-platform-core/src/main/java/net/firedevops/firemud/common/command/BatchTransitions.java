@@ -1,9 +1,13 @@
 package net.firedevops.firemud.common.command;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatch;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
 import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
@@ -66,7 +70,15 @@ public final class BatchTransitions {
       value = "EI_EXPOSE_REP",
       justification = "Generated protobuf messages are immutable values.")
   public record Sealed(
-      String id, CommandTurn turn, List<MovePlan> plans, Optional<MoveBatch> world) {
+      String id,
+      CommandTurn turn,
+      List<MovePlan> plans,
+      Optional<MoveBatch> world,
+      Optional<ItemBatch> entity) {
+    public Sealed(String id, CommandTurn turn, List<MovePlan> plans, Optional<MoveBatch> world) {
+      this(id, turn, plans, world, Optional.empty());
+    }
+
     public Sealed {
       plans = List.copyOf(plans);
     }
@@ -108,6 +120,16 @@ public final class BatchTransitions {
       Sealed sealed,
       boolean alreadyFinished,
       Optional<MoveBatchAnswers> answers) {
+    return finish(current, writer, sealed, alreadyFinished, answers, Optional.empty());
+  }
+
+  public static Finish finish(
+      Progress current,
+      RegionOwner writer,
+      Sealed sealed,
+      boolean alreadyFinished,
+      Optional<MoveBatchAnswers> answers,
+      Optional<ItemBatchAnswers> items) {
     if (alreadyFinished) {
       return Finish.RETURN_STORED;
     }
@@ -127,48 +149,67 @@ public final class BatchTransitions {
         || !exactSubset(sealed)) {
       return Finish.REJECT;
     }
-    if (sealed.world().isEmpty()) {
-      return answers.isEmpty() ? Finish.COMMIT : Finish.REJECT;
+    if (sealed.world().isPresent() != answers.isPresent()
+        || sealed.entity().isPresent() != items.isPresent()
+        || (answers.isPresent()
+            && !MoveBatchContract.answersMatch(sealed.world().orElseThrow(), answers.get()))
+        || (items.isPresent()
+            && !ItemBatchContract.answersMatch(sealed.entity().orElseThrow(), items.get()))) {
+      return Finish.REJECT;
     }
-    return answers.isPresent()
-            && MoveBatchContract.answersMatch(sealed.world().get(), answers.get())
-        ? Finish.COMMIT
-        : Finish.REJECT;
+    return Finish.COMMIT;
   }
 
-  /** Reject a different dispatch before it can be sealed, even with a valid digest of its own. */
+  /** Reject a different dispatch before seal, even with a valid digest of its own. */
   private static boolean exactSubset(Sealed sealed) {
     if (sealed.plans().isEmpty() || !MoveBatchContract.uuid(sealed.id())) {
       return false;
     }
-    if (sealed.world().isEmpty()) {
-      return sealed.plans().stream()
-          .allMatch(plan -> MovePlanChecks.validPlan(plan) && !plan.hasRoute());
-    }
-    var batch = sealed.world().get();
-    if (!sealed.id().equals(batch.getBatchId())
-        || !sealed.turn().equals(batch.getTurn())
-        || !MoveBatchContract.valid(batch)) {
+    var world = sealed.world().orElse(MoveBatch.getDefaultInstance());
+    var entity = sealed.entity().orElse(ItemBatch.getDefaultInstance());
+    if ((sealed.world().isPresent()
+            && (!sealed.id().equals(world.getBatchId())
+                || !sealed.turn().equals(world.getTurn())
+                || !MoveBatchContract.valid(world)))
+        || (sealed.entity().isPresent()
+            && (!sealed.id().equals(entity.getBatchId())
+                || !sealed.turn().equals(entity.getTurn())
+                || !ItemBatchContract.valid(entity)))) {
       return false;
     }
-    int member = 0;
+    int steps = 0;
+    int items = 0;
+    var effects = new HashSet<String>();
     for (int ordinal = 0; ordinal < sealed.plans().size(); ordinal++) {
       var plan = sealed.plans().get(ordinal);
-      if (!MovePlanChecks.validPlan(plan)) return false;
-      if (!plan.hasRoute()) {
-        continue;
-      }
-      if (member >= batch.getMembersCount()) {
+      if (!MovePlanChecks.validPlan(plan)) {
         return false;
       }
-      var sent = batch.getMembers(member++);
-      if (sent.getOrdinal() != ordinal
-          || !sent.getMove().equals(plan.getMove())
-          || !sent.getRoute().equals(plan.getRoute())) {
-        return false;
+      if (plan.hasRoute()) {
+        if (steps >= world.getMembersCount()) {
+          return false;
+        }
+        var sent = world.getMembers(steps++);
+        if (sent.getOrdinal() != ordinal
+            || !sent.getMove().equals(plan.getMove())
+            || !sent.getRoute().equals(plan.getRoute())
+            || !effects.add(sent.getEffectId())) {
+          return false;
+        }
+      } else if (plan.hasItem()) {
+        if (items >= entity.getMembersCount()) {
+          return false;
+        }
+        var sent = entity.getMembers(items++);
+        if (sent.getOrdinal() != ordinal
+            || !sent.getMove().equals(plan.getMove())
+            || !sent.getMutation().equals(plan.getItem())
+            || !effects.add(sent.getEffectId())) {
+          return false;
+        }
       }
     }
-    return member == batch.getMembersCount();
+    return steps == world.getMembersCount() && items == entity.getMembersCount();
   }
 
   /** The two answer sets of one locked World region. Only successful operations change them. */
@@ -186,6 +227,24 @@ public final class BatchTransitions {
 
     public WorldAnswers afterInstallation(Optional<MoveBatchAnswers> answers) {
       return new WorldAnswers(answers.or(() -> latest), answers);
+    }
+  }
+
+  /** The two answer sets of one locked Entity region. Only successful operations change them. */
+  public record EntityAnswers(
+      Optional<ItemBatchAnswers> latest, Optional<ItemBatchAnswers> settled) {
+    public Optional<ItemBatchAnswers> find(String batchId) {
+      return latest
+          .filter(a -> batchId.equals(a.getBatchId()))
+          .or(() -> settled.filter(a -> batchId.equals(a.getBatchId())));
+    }
+
+    public EntityAnswers afterApply(ItemBatchAnswers answers) {
+      return new EntityAnswers(Optional.of(answers), settled);
+    }
+
+    public EntityAnswers afterInstallation(Optional<ItemBatchAnswers> answers) {
+      return new EntityAnswers(answers.or(() -> latest), answers);
     }
   }
 
@@ -207,6 +266,25 @@ public final class BatchTransitions {
     }
     if (stored.isPresent()) {
       return MoveBatchContract.answersMatch(batch, stored.get())
+          ? Apply.RETURN_STORED
+          : Apply.CONFLICT;
+    }
+    if (installed.isEmpty() || !installed.get().equals(batch.getTurn().getOwner())) {
+      return Apply.NOT_OWNER;
+    }
+    return batch.getTurn().getTickId() > lastBatchTick ? Apply.CHECK_AND_APPLY : Apply.STALE_TICK;
+  }
+
+  public static Apply apply(
+      Optional<RegionOwner> installed,
+      long lastBatchTick,
+      ItemBatch batch,
+      Optional<ItemBatchAnswers> stored) {
+    if (!ItemBatchContract.valid(batch)) {
+      return Apply.CONFLICT;
+    }
+    if (stored.isPresent()) {
+      return ItemBatchContract.answersMatch(batch, stored.get())
           ? Apply.RETURN_STORED
           : Apply.CONFLICT;
     }
@@ -238,13 +316,67 @@ public final class BatchTransitions {
       Optional<SettleRegionRequest> installed,
       SettleRegionRequest request,
       Optional<MoveBatchAnswers> stored) {
-    var next = request.getInstalling();
-    if (!MoveBatchContract.validOwner(next)
-        || !(request.hasOpenBatch() || request.hasNothingForWorld())) {
+    var batch = request.getOpenBatch();
+    return settle(
+        installed.map(r ->
+            new Installation(
+                r.getInstalling(),
+                r.hasOpenBatch(),
+                r.getOpenBatch().getBatchId(),
+                r.getOpenBatch().getDigest())),
+        request.getInstalling(),
+        request.hasNothingForWorld(),
+        request.hasOpenBatch(),
+        batch.getBatchId(),
+        batch.getDigest(),
+        batch.getTurn().getOwner(),
+        request.hasOpenBatch() && MoveBatchContract.valid(batch),
+        stored.isPresent(),
+        stored.filter(a -> MoveBatchContract.answersMatch(batch, a)).isPresent());
+  }
+
+  public static Settle settle(
+      Optional<RegionItemsServiceSettleRegionRequest> installed,
+      RegionItemsServiceSettleRegionRequest request,
+      Optional<ItemBatchAnswers> stored) {
+    var batch = request.getOpenBatch();
+    return settle(
+        installed.map(r ->
+            new Installation(
+                r.getInstalling(),
+                r.hasOpenBatch(),
+                r.getOpenBatch().getBatchId(),
+                r.getOpenBatch().getDigest())),
+        request.getInstalling(),
+        request.hasNothingForEntity(),
+        request.hasOpenBatch(),
+        batch.getBatchId(),
+        batch.getDigest(),
+        batch.getTurn().getOwner(),
+        request.hasOpenBatch() && ItemBatchContract.valid(batch),
+        stored.isPresent(),
+        stored.filter(a -> ItemBatchContract.answersMatch(batch, a)).isPresent());
+  }
+
+  private record Installation(RegionOwner owner, boolean open, String id, String digest) {}
+
+  private static Settle settle(
+      Optional<Installation> installed,
+      RegionOwner next,
+      boolean empty,
+      boolean open,
+      String id,
+      String digest,
+      RegionOwner old,
+      boolean valid,
+      boolean found,
+      boolean matches) {
+    if (!MoveBatchContract.validOwner(next) || !(open || empty)) {
       return Settle.CONFLICT;
     }
     if (installed.isPresent()) {
-      var prior = installed.get().getInstalling();
+      var previous = installed.get();
+      var prior = previous.owner();
       if (!next.getRegion().equals(prior.getRegion())) {
         return Settle.CONFLICT;
       }
@@ -252,46 +384,33 @@ public final class BatchTransitions {
         return Settle.STALE;
       }
       if (next.getOwnerCount() == prior.getOwnerCount()) {
-        // Trace request IDs may change on retry. The stored batch ID and digest
-        // bind every semantic field of the original World subset.
-        var previous = installed.get();
         if (!prior.equals(next)
-            || previous.hasOpenBatch() != request.hasOpenBatch()
-            || !previous.getOpenBatch().getBatchId().equals(request.getOpenBatch().getBatchId())
-            || !previous.getOpenBatch().getDigest().equals(request.getOpenBatch().getDigest())) {
-          return Settle.CONFLICT;
-        }
-        if (request.hasOpenBatch()
-            && (request.getOpenBatch().getTurn().getOwner().getRegionEpoch()
-                    != next.getRegionEpoch()
-                || stored.isEmpty()
-                || !MoveBatchContract.answersMatch(request.getOpenBatch(), stored.get()))) {
+            || previous.open() != open
+            || !previous.id().equals(id)
+            || !previous.digest().equals(digest)
+            || (open && (old.getRegionEpoch() != next.getRegionEpoch() || !matches))) {
           return Settle.CONFLICT;
         }
         return Settle.REPLAY;
       }
       if (next.getRegionEpoch() < prior.getRegionEpoch()
-          || (next.getRegionEpoch() != prior.getRegionEpoch() && request.hasOpenBatch())
+          || (next.getRegionEpoch() != prior.getRegionEpoch() && open)
           || next.getExecutorFence().equals(prior.getExecutorFence())) {
         return Settle.CONFLICT;
       }
     }
-    if (request.hasNothingForWorld()) {
+    if (empty) {
       return Settle.INSTALL_EMPTY;
     }
-    var batch = request.getOpenBatch();
-    var old = batch.getTurn().getOwner();
-    if (!MoveBatchContract.valid(batch)
+    if (!valid
         || !old.getRegion().equals(next.getRegion())
         || old.getOwnerCount() >= next.getOwnerCount()
         || old.getRegionEpoch() != next.getRegionEpoch()
         || old.getExecutorFence().equals(next.getExecutorFence())) {
       return Settle.CONFLICT;
     }
-    if (stored.isPresent()) {
-      return MoveBatchContract.answersMatch(batch, stored.get())
-          ? Settle.KEEP_ANSWERS
-          : Settle.CONFLICT;
+    if (found) {
+      return matches ? Settle.KEEP_ANSWERS : Settle.CONFLICT;
     }
     return Settle.RECORD_NEVER;
   }

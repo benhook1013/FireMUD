@@ -41,6 +41,13 @@ public record RealmPolicySnapshot(
     return canonicalJson().getBytes(StandardCharsets.UTF_8);
   }
 
+  /** What a publication keeps of this snapshot. */
+  byte[] publishedBytes() {
+    return net.firedevops.firemud.common.gamedesign.RealmPolicySnapshot.fromStored(canonicalJson())
+        .published()
+        .canonicalBytes();
+  }
+
   public static RealmPolicySnapshot fromStored(String json) {
     var node = RealmPolicySource.tree(json);
     RealmPolicySource.fields(
@@ -64,7 +71,7 @@ public record RealmPolicySnapshot(
   public record Capture(GameDesignPublicationOperation operation, RealmPolicySnapshot snapshot) {
     public Capture {
       RealmPolicySource.ordered(snapshot.policies());
-      if (!operation.account().input().selection().selectedCommit().equals(snapshot.binding())) {
+      if (!operation.account().input().selection().selectedCommit().names(snapshot.binding())) {
         throw new IllegalArgumentException(
             "Frozen policy snapshot differs from original selected commit");
       }
@@ -74,7 +81,7 @@ public record RealmPolicySnapshot(
       var out = new ByteArrayOutputStream();
       DraftAuthorizationFenceBinding.frame(out, "game-design-realm-policy-source-capture/v1");
       DraftAuthorizationFenceBinding.frame(out, operation.canonicalBytes());
-      DraftAuthorizationFenceBinding.frame(out, snapshot.canonicalBytes());
+      DraftAuthorizationFenceBinding.frame(out, snapshot.publishedBytes());
       return out.toByteArray();
     }
   }

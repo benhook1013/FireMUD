@@ -11,7 +11,6 @@ import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.gamesession.CurrentPrivatePlaytestLifecycleReadEvidence.Scope;
 import net.firedevops.firemud.common.gamesession.PrivateWorldPreparationBuildGrpcCodec.Build;
 import net.firedevops.firemud.common.gamesession.PrivateWorldPreparationReadGrpcCodec;
-import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** Resolves the actual frozen World graph from exact retained build provenance; writes nothing. */
@@ -42,10 +41,10 @@ public final class WorldPrivatePreparationBuildAssembly {
     Build first = source.readBuild(scope, preparationRequestId, deadline).evidence();
     var frozen =
         topology
-            .readCommitted(capture(first.selectedWorld().request()), deadline)
+            .readCommitted(first.selectedWorld().request(), deadline)
             .orElseThrow(
                 () -> new IllegalStateException("Exact selected World frozen graph is absent"));
-    if (!frozen.request().freeze().equals(capture(first.selectedWorld().request())))
+    if (!frozen.request().freeze().selection().equals(first.selectedWorld().request()))
       throw new IllegalStateException("World owner returned a different frozen selection");
     var identity = frozen.sourceIdentity();
     var ownerSource = identity.sourceIntakeReceipt();
@@ -79,33 +78,6 @@ public final class WorldPrivatePreparationBuildAssembly {
   private static void live(Deadline deadline) {
     if (Context.current().isCancelled()) throw Status.CANCELLED.asRuntimeException();
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
-  }
-
-  static WorldAuthoredGraphSnapshot.CaptureRequest capture(
-      WorldPublishedStartLocationEvidence.Request request) {
-    return new WorldAuthoredGraphSnapshot.CaptureRequest(
-        request.targetNamespace(),
-        request.canonicalTenantId(),
-        request.canonicalVersionId(),
-        request.intakeRequestId(),
-        request.publicationFence(),
-        request.publicationRequestId(),
-        request.requestDigest(),
-        request.versionStateEpoch(),
-        request.publishWorkflowId(),
-        request.appliedCommitId(),
-        request.contentDigest(),
-        request.digestSchemaVersion(),
-        request.worldAffectedTuples().stream()
-            .map(tuple ->
-                new WorldAuthoredGraphSnapshot.OwnedAffectedTuple(
-                    tuple.owner(),
-                    tuple.aggregateType(),
-                    tuple.aggregateId(),
-                    tuple.scopeType(),
-                    tuple.scopeId(),
-                    tuple.expectedEpoch()))
-            .toList());
   }
 
   /**

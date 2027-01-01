@@ -1154,6 +1154,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     stubRedisTime(commands);
     when(connection.closeAsync()).thenReturn(close);
     RedisFuture<Long> probed = mock();
+    RedisFuture<byte[]> noEarlierStart = mock();
+    when(commands.hget(any(byte[].class), any(byte[].class))).thenReturn(noEarlierStart);
     when(commands.<Long>evalsha(any(), any(), any(byte[][].class), any(byte[][].class)))
         .thenReturn(probed);
     when(probed.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(4L);
@@ -1299,6 +1301,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
               "123456".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
         });
     when(connection.closeAsync()).thenReturn(close);
+    RedisFuture<byte[]> noEarlierStart = mock();
+    when(commands.hget(any(byte[].class), any(byte[].class))).thenReturn(noEarlierStart);
     when(commands.<Long>evalsha(any(), any(), any(byte[][].class), any(byte[][].class)))
         .thenReturn(probed)
         .thenReturn(initialized);
@@ -1400,9 +1404,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
             .isEqualTo("PROBE");
         assertThat(new String(arguments[1], java.nio.charset.StandardCharsets.US_ASCII))
             .isEqualTo("INITIALIZE");
-        int leaseExpiryIndex = 8;
-        int mayCreateIndex = 9;
-        int deadlineIndex = 10;
+        int leaseExpiryIndex = 10;
+        int mayCreateIndex = 11;
+        int deadlineIndex = 12;
         assertThat(new String(probe[mayCreateIndex], java.nio.charset.StandardCharsets.US_ASCII))
             .isEqualTo("0");
         assertThat(

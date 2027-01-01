@@ -821,13 +821,12 @@ class AuthoredWorldLaunchDescriptorGrpcCodecTest {
             original.appliedCommitId(),
             original.contentDigest(),
             4,
-            original.worldAffectedTuples());
+            original.worldAffectedTuplesDigest());
     var closureSelector =
         new WorldPublishedStartLocationEvidence(
             closureSelectorRequest,
             selected.selectorReceiptBytes(),
-            selected.originalAccountBindingBytes(),
-            selected.appliedResultBytes());
+            selected.appliedResultDigest());
     var participants =
         release.participantDigests().stream()
             .map(participant ->

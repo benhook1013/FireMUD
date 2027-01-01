@@ -21,6 +21,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -28,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
@@ -37,6 +39,7 @@ import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionBindingBridgeRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
+import org.jspecify.annotations.Nullable;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** Manually composed region lease using the exact full-scope key, registered Lua, and readback. */
@@ -68,8 +71,9 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
               RedisScriptDescriptor.HashTagDeclaration.REQUIRED),
           new RedisScriptDescriptor.KeySpec(
               "regionMeta", "tick:", RedisScriptDescriptor.HashTagDeclaration.REQUIRED));
-  private static final String TIMELINE_SCHEMA = "gs_region_timeline_init/v4";
+  private static final String TIMELINE_SCHEMA = "gs_region_timeline_init/v5";
   private static final long TIMELINE_ABSENT = 4L;
+  private static final long UNFINISHED_START_REPLACEABLE = 5L;
   // Read-only PROBE/VERIFY outside an installation budget pass the largest exact Lua integer.
   private static final String NO_TIMELINE_DEADLINE = "9007199254740991";
   private static final List<String> TIMELINE_ARGUMENTS =
@@ -82,10 +86,12 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           "preparationDigest",
           "leaseTtlMs",
           "minimumCommittedTickId",
+          "replacedOperationId",
+          "replacedSourceDigest",
           "absoluteLeaseExpiryMillis",
           "mayCreateFromAbsence",
           "absoluteDeadlineMillis");
-  private static final String BRIDGE_SCHEMA = "gs_region_binding_bridge/v2";
+  private static final String BRIDGE_SCHEMA = "gs_region_binding_bridge/v3";
   private static final List<String> BRIDGE_ARGUMENTS =
       List.of(
           "schema",
@@ -104,7 +110,11 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           new RedisScriptDescriptor.KeySpec(
               "regionMeta", "tick:", RedisScriptDescriptor.HashTagDeclaration.REQUIRED),
           new RedisScriptDescriptor.KeySpec(
-              "regionSessionBinding", "tick:", RedisScriptDescriptor.HashTagDeclaration.REQUIRED));
+              "regionSessionBinding", "tick:", RedisScriptDescriptor.HashTagDeclaration.REQUIRED),
+          new RedisScriptDescriptor.KeySpec(
+              "retiredSessionBindings",
+              "tick:",
+              RedisScriptDescriptor.HashTagDeclaration.REQUIRED));
 
   private static final String MOVEMENT_SCHEMA = "gs_region_movement_pending/v1";
   private static final List<String> MOVEMENT_ARGUMENTS =
@@ -318,6 +328,36 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         .equals(incarnation.scope())) {
       throw unavailable();
     }
+    requireStartable(source, incarnation, null);
+    return new TimelineAbsenceProof(source, incarnation, null, StartLineage.NONE);
+  }
+
+  /**
+   * Proves that a new start may take the place of an unfinished one: no lease is left, and Redis
+   * holds either nothing or the untouched baseline of a start in this lineage. Nothing is no proof
+   * once PostgreSQL has recorded that a baseline was there.
+   */
+  TimelineAbsenceProof requireReplaceableStart(
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionIncarnationSource.StableEvidence incarnation,
+      StartLineage lineage) {
+    requireNoAmbientTransaction();
+    Objects.requireNonNull(source, "source");
+    Objects.requireNonNull(incarnation, "incarnation");
+    if (lineage.starts().isEmpty()
+        || !CanonicalGameplayRegionIncarnationSource.RegionScope.from(source)
+            .equals(incarnation.scope())) {
+      throw unavailable();
+    }
+    var found = lineage.requireKnown(readStart(source));
+    requireStartable(source, incarnation, found);
+    return new TimelineAbsenceProof(source, incarnation, found, lineage);
+  }
+
+  private void requireStartable(
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      CanonicalGameplayRegionIncarnationSource.StableEvidence incarnation,
+      @Nullable Start replaced) {
     long outcome =
         executeTimeline(
             source,
@@ -327,29 +367,81 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
             UUID.randomUUID(),
             incarnation.digest(),
             1L,
-            -1L);
-    if (outcome != TIMELINE_ABSENT) throw unavailable();
-    return new TimelineAbsenceProof(
-        source,
-        incarnation.scopeBytes(),
-        incarnation.canonicalBytes(),
-        absenceProofDigest(source, incarnation));
+            -1L,
+            replaced);
+    if (outcome != (replaced == null ? TIMELINE_ABSENT : UNFINISHED_START_REPLACEABLE)) {
+      throw unavailable();
+    }
+  }
+
+  private @Nullable Start readStart(CanonicalGameplayRegionRuntimeStatusRepository.Source source) {
+    if (installationBudget != null) return readStart(source, installationBudget);
+    if (handoffClock != null) return withinHandoff(budget -> readStart(source, budget));
+    return readStart(source, null);
+  }
+
+  private @Nullable Start readStart(
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      @Nullable CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    var connection = openConnection(budget);
+    RuntimeException primary = null;
+    try {
+      var commands = connection.connection().async();
+      requirePrincipal(await(commands::aclWhoami, budget));
+      return readStart(
+          commands,
+          ascii(
+              CanonicalGameplayRegionRedisKeys.meta(
+                  source.tenantId(), source.gameInstanceId(), source.regionId())),
+          budget);
+    } catch (RuntimeException failure) {
+      primary = unavailable(failure);
+      throw primary;
+    } finally {
+      closeAfter(connection, budget, primary);
+    }
+  }
+
+  /** Which start wrote the baseline. The script checks it again with everything else. */
+  private static @Nullable Start readStart(
+      RedisAsyncCommands<byte[], byte[]> commands,
+      byte[] metaKey,
+      @Nullable CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    byte[] operation =
+        await(() -> commands.hget(metaKey, ascii("first_timeline_operation_id")), budget);
+    byte[] digest =
+        await(() -> commands.hget(metaKey, ascii("first_timeline_source_digest")), budget);
+    if (operation == null && digest == null) return null;
+    if (operation == null || digest == null) throw unavailable();
+    return new Start(
+        UUID.fromString(new String(operation, StandardCharsets.US_ASCII)),
+        new String(digest, StandardCharsets.US_ASCII));
   }
 
   PreparedTimelineInitialization prepareTimelineInitialization(
       CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
       Duration leaseTtl,
       RuntimeIdentity identity) {
+    return prepareTimelineInitialization(preparation, StartLineage.NONE, leaseTtl, identity);
+  }
+
+  /** The lineage names the earlier unfinished starts whose baseline this one may replace. */
+  PreparedTimelineInitialization prepareTimelineInitialization(
+      CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
+      StartLineage lineage,
+      Duration leaseTtl,
+      RuntimeIdentity identity) {
     if (installationBudget != null) {
       var session =
-          prepareTimelineInitialization(preparation, leaseTtl, identity, installationBudget);
+          prepareTimelineInitialization(
+              preparation, lineage, leaseTtl, identity, installationBudget);
       // The connection stays in use until the close starts; see closeBoundedConnection.
       installationBudget.retainUntilAsyncClose(session.disposal, false);
       return session;
     }
     if (handoffClock == null) {
       return forInstallation(Clock.systemUTC())
-          .prepareTimelineInitialization(preparation, leaseTtl, identity);
+          .prepareTimelineInitialization(preparation, lineage, leaseTtl, identity);
     }
     requireNoAmbientTransaction();
     Object handoffLock = new Object();
@@ -358,7 +450,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     try {
       return withinHandoff(budget -> {
         PreparedTimelineInitialization session =
-            prepareTimelineInitialization(preparation, leaseTtl, identity, budget);
+            prepareTimelineInitialization(preparation, lineage, leaseTtl, identity, budget);
         budget.retainUntilAsyncClose(session.disposal, false);
         synchronized (handoffLock) {
           prepared.set(session);
@@ -379,6 +471,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
 
   private PreparedTimelineInitialization prepareTimelineInitialization(
       CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
+      StartLineage lineage,
       Duration leaseTtl,
       RuntimeIdentity identity,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
@@ -422,6 +515,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           ascii(sourceDigest),
           ascii(Long.toString(ttlMillis)),
           ascii("-1"),
+          ascii(""),
+          ascii(""),
           null,
           ascii("0"),
           null
@@ -435,6 +530,14 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       requirePrincipal(await(commands::aclWhoami, budget));
       String loadedSha = await(() -> commands.scriptLoad(script), budget);
       if (!digest("SHA-1", script).equals(loadedSha)) throw unavailable();
+      var found = readStart(commands, keys[1], budget);
+      var own = new Start(operationId, sourceDigest);
+      var replaced = own.equals(found) ? null : lineage.requireKnown(found);
+      if (replaced != null) {
+        arguments[8] = ascii(replaced.operationId().toString());
+        arguments[9] = ascii(replaced.sourceDigest());
+      }
+      long startable = replaced == null ? TIMELINE_ABSENT : UNFINISHED_START_REPLACEABLE;
       // Keep one translated cutoff across the probe, source rechecks, SQL claim and dispatch.
       // The local claim gate uses the earlier frozen command cutoff or lease expiry,
       // less 1 ms for the discarded TIME fraction, measured from the TIME send instant.
@@ -451,10 +554,10 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       probe[1] = ascii("PROBE");
       Long result =
           await(() -> commands.evalsha(loadedSha, ScriptOutputType.INTEGER, keys, probe), budget);
-      // A PREPARED row may claim creation only after proved absence and create permission.
+      // A PREPARED row may claim creation only after proving that it can start, with permission.
       if (result == null
-          || (result != 0L && result != TIMELINE_ABSENT)
-          || (result != TIMELINE_ABSENT
+          || (result != 0L && result != startable)
+          || (result != startable
               && preparation.phase()
                   == CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
                       .PREPARED)) throw unavailable();
@@ -566,7 +669,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
             preparation.operationId(),
             preparation.sourceDigest(),
             1L,
-            minimumCommittedTickId);
+            minimumCommittedTickId,
+            null);
     if (outcome != 3L) throw unavailable();
   }
 
@@ -1047,7 +1151,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       UUID operationId,
       String sourceDigest,
       long ttlMillis,
-      long minimumCommittedTickId) {
+      long minimumCommittedTickId,
+      @Nullable Start replaced) {
     requireNoAmbientTransaction();
     boolean deadlineBound = handoffClock != null;
     RedisScriptDescriptor descriptor = timelineDescriptor();
@@ -1071,6 +1176,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           ascii(sourceDigest),
           ascii(Long.toString(ttlMillis)),
           ascii(Long.toString(minimumCommittedTickId)),
+          ascii(replaced == null ? "" : replaced.operationId().toString()),
+          ascii(replaced == null ? "" : replaced.sourceDigest()),
           ascii("0"), // Preliminary PROBE and VERIFY cannot create a lease.
           ascii("0"),
           ascii(NO_TIMELINE_DEADLINE)
@@ -1089,11 +1196,18 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
 
   private static String absenceProofDigest(
       CanonicalGameplayRegionRuntimeStatusRepository.Source source,
-      CanonicalGameplayRegionIncarnationSource.StableEvidence incarnation) {
+      CanonicalGameplayRegionIncarnationSource.StableEvidence incarnation,
+      @Nullable Start replaced) {
     return digest(
         "SHA-256",
         concat(
-            ascii("firemud.gs.region-timeline-absent/v1"),
+            ascii(
+                replaced == null
+                    ? "firemud.gs.region-timeline-absent/v1"
+                    : "firemud.gs.region-start-replaceable/v1/"
+                        + replaced.operationId()
+                        + "/"
+                        + replaced.sourceDigest()),
             incarnation.scopeBytes(),
             incarnation.canonicalBytes(),
             ascii(
@@ -1473,7 +1587,10 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
                   grant.source.tenantId(),
                   grant.source.gameInstanceId(),
                   grant.source.regionId(),
-                  runtimeEntityId.value()))
+                  runtimeEntityId.value())),
+          ascii(
+              CanonicalGameplayRegionRedisKeys.retiredSessionBindings(
+                  grant.source.tenantId(), grant.source.gameInstanceId(), grant.source.regionId()))
         };
     byte[][] arguments =
         new byte[][] {
@@ -1702,13 +1819,17 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
                 if (unansweredRenewal != null) unansweredRenewal.set(true);
                 return commands.evalsha(loadedSha, ScriptOutputType.INTEGER, keys, arguments);
               },
-              budget);
+              budget,
+              // The renewal script has three definite replies. Only 1 is success. Settle before
+              // the deadline is checked again: a late operation still fails, but was answered.
+              (Long reply) -> {
+                if (unansweredRenewal != null
+                    && reply != null
+                    && (reply == 1L || reply == 0L || reply == -1L)) {
+                  unansweredRenewal.set(false);
+                }
+              });
       if (result == null) throw unavailable();
-      // The renewal script has three definite replies. Only 1 is success. Settle
-      // before closeAfter, which can fail independently of the command.
-      if (unansweredRenewal != null && (result == 1L || result == 0L || result == -1L)) {
-        unansweredRenewal.set(false);
-      }
       return result;
     } catch (RuntimeException failure) {
       primary = unavailable(failure);
@@ -1883,12 +2004,21 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
   private <T> T awaitWithinHandoff(
       Supplier<RedisFuture<T>> operation,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    if (budget == null || handoffDeadline == null) return await(operation, budget);
+    return awaitWithinHandoff(operation, budget, reply -> {});
+  }
+
+  /** {@code onReply} sees every reply that arrived, also when the operation is then too late. */
+  private <T> T awaitWithinHandoff(
+      Supplier<RedisFuture<T>> operation,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      Consumer<T> onReply) {
+    if (budget == null || handoffDeadline == null) return await(operation, budget, onReply);
     long before = Math.min(COMMAND_TIMEOUT_MILLIS, remainingHandoffMillis(budget));
     RedisFuture<T> future = operation.get();
     if (future == null) throw unavailable();
     try {
       T result = await(future, Math.min(before, remainingHandoffMillis(budget)));
+      onReply.accept(result);
       remainingHandoffMillis(budget);
       return result;
     } catch (RuntimeException failure) {
@@ -2053,17 +2183,23 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     return Math.addExact(Math.multiplyExact(seconds, 1_000L), microseconds / 1_000L);
   }
 
-  private static <T> T await(RedisFuture<T> future) {
-    return await(future, COMMAND_TIMEOUT_MILLIS);
+  private static <T> T await(
+      Supplier<RedisFuture<T>> operation,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return await(operation, budget, reply -> {});
   }
 
   private static <T> T await(
       Supplier<RedisFuture<T>> operation,
-      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    if (budget == null) return await(operation.get());
-    long timeout = Math.min(COMMAND_TIMEOUT_MILLIS, budget.remainingMillis());
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      Consumer<T> onReply) {
+    long timeout =
+        budget == null
+            ? COMMAND_TIMEOUT_MILLIS
+            : Math.min(COMMAND_TIMEOUT_MILLIS, budget.remainingMillis());
     T result = await(operation.get(), timeout);
-    budget.check();
+    onReply.accept(result);
+    if (budget != null) budget.check();
     return result;
   }
 
@@ -2237,22 +2373,65 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     }
   }
 
-  /** Private result of the same-slot probe that observed no region meta or executor lease. */
+  /** One start of a region, as its baseline in Redis names it. */
+  record Start(UUID operationId, String sourceDigest) {
+    Start {
+      Objects.requireNonNull(operationId, "operationId");
+      if (!sourceDigest.matches("[0-9a-f]{64}")) throw unavailable();
+    }
+  }
+
+  /**
+   * Every start of one region that never got an owner, and whether PostgreSQL ever recorded that
+   * one of them reached Redis.
+   */
+  record StartLineage(Set<Start> starts, boolean acknowledged) {
+    static final StartLineage NONE = new StartLineage(Set.of(), false);
+
+    StartLineage {
+      starts = Set.copyOf(starts);
+    }
+
+    /** Refuses a start of nobody's, and an empty Redis that must have lost one. */
+    private @Nullable Start requireKnown(@Nullable Start found) {
+      if (found == null ? acknowledged : !starts.contains(found)) throw unavailable();
+      return found;
+    }
+  }
+
+  /**
+   * Private result of the probe that found no executor lease and no region meta, or only that of an
+   * unfinished start.
+   */
   static final class TimelineAbsenceProof {
     private final CanonicalGameplayRegionRuntimeStatusRepository.Source source;
     private final byte[] incarnationScopeBytes;
     private final byte[] incarnationSourceBytes;
+    private final @Nullable Start replaced;
+    private final StartLineage lineage;
     private final String proofDigest;
 
     private TimelineAbsenceProof(
         CanonicalGameplayRegionRuntimeStatusRepository.Source source,
-        byte[] incarnationScopeBytes,
-        byte[] incarnationSourceBytes,
-        String proofDigest) {
+        CanonicalGameplayRegionIncarnationSource.StableEvidence incarnation,
+        @Nullable Start replaced,
+        StartLineage lineage) {
       this.source = Objects.requireNonNull(source, "source");
-      this.incarnationScopeBytes = incarnationScopeBytes.clone();
-      this.incarnationSourceBytes = incarnationSourceBytes.clone();
-      this.proofDigest = Objects.requireNonNull(proofDigest, "proofDigest");
+      this.incarnationScopeBytes = incarnation.scopeBytes();
+      this.incarnationSourceBytes = incarnation.canonicalBytes();
+      this.replaced = replaced;
+      this.lineage = lineage;
+      this.proofDigest = absenceProofDigest(source, incarnation, replaced);
+    }
+
+    /** The unfinished starts that were known when Redis was read. Empty for a first start. */
+    StartLineage lineage() {
+      return lineage;
+    }
+
+    /** What the probe found: nothing, or an unfinished start's baseline. */
+    String preimageState() {
+      return replaced == null ? "ABSENT" : "STARTED";
     }
 
     boolean matches(
@@ -2261,7 +2440,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       return source.equals(expectedSource)
           && java.util.Arrays.equals(incarnationScopeBytes, incarnation.scopeBytes())
           && java.util.Arrays.equals(incarnationSourceBytes, incarnation.canonicalBytes())
-          && proofDigest.equals(absenceProofDigest(expectedSource, incarnation));
+          && proofDigest.equals(absenceProofDigest(expectedSource, incarnation, replaced));
     }
 
     String digest() {

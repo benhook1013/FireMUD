@@ -12,6 +12,8 @@ import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import net.firedevops.firemud.gamelogic.v1.RegionPlanningServiceGrpc;
 import net.firedevops.firemud.gamelogic.v1.RegionPlanningServiceGrpc.RegionPlanningServiceBlockingStub;
+import net.firedevops.firemud.gamelogic.v1.ResolveInventoryRequest;
+import net.firedevops.firemud.gamelogic.v1.ResolveInventoryResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
 
@@ -38,6 +40,12 @@ public class RegionLookClient
     var deadline = socketDeadline.minimum(Deadline.after(2, TimeUnit.SECONDS));
     return withPublishedInitializedStub(
         UNAVAILABLE, stub -> stub.withDeadline(deadline).resolveRegionLook(request));
+  }
+
+  public ResolveInventoryResponse inventory(ResolveInventoryRequest request, Deadline deadline) {
+    requireNoAmbientSql("Regional inventory requires no ambient transaction");
+    return withPublishedInitializedStub(
+        UNAVAILABLE, stub -> stub.withDeadline(deadline).resolveInventory(request));
   }
 
   @Override

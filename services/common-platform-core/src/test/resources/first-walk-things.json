@@ -1,0 +1,13 @@
+{
+  "start": "hall",
+  "zones": {"house": "House"},
+  "rooms": {
+    "hall": {"zone": "house", "name": "Hall", "description": "A hall.", "exits": {"east": "study"}},
+    "study": {"zone": "house", "name": "Study", "description": "A study.", "exits": {"west": "hall"}}
+  },
+  "things": {
+    "tile": {"name": "A", "names": ["tile"], "carry": true, "starts": {"hall": 1.0}},
+    "bag": {"name": "bag", "names": ["bag"], "carry": true, "holds": 5e0, "starts": {"study": 1}}
+  },
+  "topics": {}
+}

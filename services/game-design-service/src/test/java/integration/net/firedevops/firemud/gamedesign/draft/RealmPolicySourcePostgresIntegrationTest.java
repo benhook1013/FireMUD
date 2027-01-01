@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamedesign.draft;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -13,6 +14,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftBaseReference;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
@@ -725,6 +727,31 @@ class RealmPolicySourcePostgresIntegrationTest {
                 operation.account().input().selection().selectedCommit().commitId())
             .orElseThrow();
     assertThat(inherited.policies()).containsExactlyElementsOf(result.snapshot().policies());
+    var projection =
+        net.firedevops.firemud.common.gamedesign.RealmPolicySnapshot.fromStored(
+                inherited.canonicalJson())
+            .published()
+            .canonicalBytes();
+    var changed = new ByteArrayOutputStream();
+    DraftAuthorizationFenceBinding.frame(changed, "game-design-realm-policy-source-capture/v1");
+    DraftAuthorizationFenceBinding.frame(changed, operation.canonicalBytes());
+    DraftAuthorizationFenceBinding.frame(
+        changed, new String(projection, StandardCharsets.UTF_8) + " ");
+    assertThatThrownBy(() ->
+            fixture
+                .dsl()
+                .execute(
+                    "INSERT INTO game_design_realm_policy_capture (canonical_tenant_id,"
+                        + " canonical_version_id, publish_workflow_id, commit_id, operation_bytes,"
+                        + " capture_bytes) VALUES (?, ?, ?, ?, ?, ?)",
+                    fixture.target().canonicalTenantId(),
+                    fixture.target().canonicalVersionId(),
+                    operation.workflowId(),
+                    inherited.binding().commitId(),
+                    operation.canonicalBytes(),
+                    changed.toByteArray()))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class)
+        .hasMessageContaining("realm policy capture bytes differ from immutable source");
     var capture = fixture.tx(() -> fixture.policies().freeze(operation));
     assertThat(fixture.tx(() -> fixture.policies().freeze(operation)).canonicalBytes())
         .containsExactly(capture.canonicalBytes());
@@ -912,7 +939,8 @@ class RealmPolicySourcePostgresIntegrationTest {
         var operation = IsolatedPublicationOwnerSetup.retain(fixture.dsl(), fixture.target(), 1);
         fixture
             .policies()
-            .captureSynchronized(operation.account().input().selection().selectedCommit());
+            .captureSynchronized(
+                IsolatedPublicationOwnerSetup.selectedCommit(fixture.dsl(), operation));
         return operation;
       } catch (Exception failure) {
         throw new IllegalStateException(failure);

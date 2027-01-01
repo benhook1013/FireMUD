@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
-from threading import Event
+from threading import Event, Thread
 
 import first_walk_layout as layout
 from first_walk_clock import single_host, watch_clock
@@ -22,6 +22,7 @@ _SIGN_INS = "sign-ins.txt"
 _LOOK_SECONDS, _LOOKS = 15, 4
 _RESTARTED = "A service restarted, so World must register it again"
 _REOPEN_SECONDS = 180  # A replaced Pod is usually ready within a minute.
+_STOP_SECONDS = 0.5  # How soon a stop closes the ports during a read that takes long.
 
 
 class LocalPort:
@@ -85,14 +86,15 @@ class LocalPort:
             return False
 
     def stop(self):
-        if self._process is None or self._process.poll() is not None:
+        process = self._process  # The main thread may replace it while a stop closes the port.
+        if process is None or process.poll() is not None:
             return
-        self._process.terminate()
+        process.terminate()
         try:
-            self._process.wait(timeout=5)
+            process.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            self._process.kill()
-            self._process.wait(timeout=5)
+            process.kill()
+            process.wait(timeout=5)
 
 
 def pod_port(cluster, deployment, name, port, local=None):
@@ -124,11 +126,12 @@ def write_sign_ins(folder, keys):
     return path
 
 
-def instructions(keys, sign_ins, page):
+def instructions(keys, sign_ins, page, public_origin=None):
     host = layout.service_dns(layout.TCP_PROXY)
+    page_origin = public_origin or f"http://localhost:{PAGE_PORT}"
     browser = (
-        f"Browser: open http://localhost:{PAGE_PORT}/play, sign in with an email address and password from that\n"
-        f"file and choose the world. Then type PLAY {layout.WORLD_CHOICE}, LOOK, MOVE EAST." if page else
+        f"Browser: open {page_origin}/play, sign in with an email address and password from that\n"
+        f"file and choose the world. Then type PLAY {layout.WORLD_CHOICE}, LOOK, MOVE EAST." if page or public_origin else
         "Browser: not available, because the web client isn't installed. Stop this, run `npm ci` in\n"
         f"{_WEB_CLIENT}, and start again.")
     return f"""
@@ -195,10 +198,31 @@ def _closing(ports, stopped):
 
 
 @contextmanager
+def _closed_by_a_stop(ports, stop):
+    """Closes the ports also while the main thread waits for Kubernetes. ``_closing`` then finds any opened since."""
+    done = Event()
+
+    def watch():
+        while not done.wait(_STOP_SECONDS):
+            if stop.is_set():
+                for port in reversed(ports):
+                    port.stop()
+                return
+
+    watcher = Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        done.set()
+        watcher.join()
+
+
+@contextmanager
 def _open_ports(cluster, ports, stop, *, public):
     """After a stop it opens nothing more, and the caller must look at ``stop`` before it goes on."""
     # HAProxy can use a forward as soon as kubectl binds it, even before READY=1.
-    with watch_clock(cluster) if public else nullcontext() as watch:
+    with watch_clock(cluster) if public else nullcontext() as watch, _closed_by_a_stop(ports, stop):
         checked = time.monotonic()
 
         def check():
@@ -260,6 +284,8 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
                 try:
                     require(processes() == registered, _RESTARTED)
                 except (RuntimeError, subprocess.SubprocessError) as failure:
+                    if stop.is_set():
+                        return True
                     # A busy Kubernetes may miss an answer or two. Another process is no such thing.
                     missed += 1
                     if str(failure) == _RESTARTED or missed == _LOOKS:
@@ -267,6 +293,8 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
                 else:
                     missed = 0
                     check()
+                    if stop.is_set():
+                        return True  # A service that is stopping must not be announced as ready.
                     if not closed and not ready:
                         # Only now every port is open, PLAY is answered and the registered processes still run.
                         ready = True
@@ -287,14 +315,14 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
 def keep_open(cluster, keys, attestor, *, before_play=lambda: None, out=print, signals=stop_signals,
               page=play_page):
     """``before_play`` runs once every port is open and before anything answers a PLAY."""
+    public_origin = PublicAddress(cluster.folder).origin
     ports = [pod_port(cluster, layout.TCP_PROXY, "Telnet", TELNET_PORT),
              pod_port(cluster, layout.GATEWAY, "The Gateway", WEBSOCKET_PORT)]
-    web = page(cluster.folder)
+    web = page(cluster.folder) if public_origin is None else None
     ports += [web] if web else []
     sign_ins = cluster.folder / _SIGN_INS
 
-    public = PublicAddress(cluster.folder).origin is not None
-    with signals() as stop, _open_ports(cluster, ports, stop, public=public) as check:
+    with signals() as stop, _open_ports(cluster, ports, stop, public=public_origin is not None) as check:
         def stopped(seconds):
             if stop.is_set():
                 return True
@@ -307,7 +335,7 @@ def keep_open(cluster, keys, attestor, *, before_play=lambda: None, out=print, s
 
         try:
             if not stop.is_set():
-                out(instructions(keys, write_sign_ins(cluster.folder, keys), web))
+                out(instructions(keys, write_sign_ins(cluster.folder, keys), web, public_origin))
                 before_play()
                 # Every answer writes a line, which would soon push the instructions off the screen. Refusals still show.
                 log = os.open(cluster.folder / "play.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

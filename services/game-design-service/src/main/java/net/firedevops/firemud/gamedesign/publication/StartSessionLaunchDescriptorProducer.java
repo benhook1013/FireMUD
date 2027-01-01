@@ -402,7 +402,7 @@ public final class StartSessionLaunchDescriptorProducer {
             .templateConfig()
             .orElseThrow(
                 () -> conflict("Exact selected template configuration capture is unavailable"));
-    if (!templateCapture.snapshot().binding().equals(selection.selectedCommit())) {
+    if (!selection.selectedCommit().names(templateCapture.snapshot().binding())) {
       throw conflict("Selected template capture differs from the original committed source");
     }
     List<TemplateConfigSource.Entry> entries =
@@ -472,7 +472,7 @@ public final class StartSessionLaunchDescriptorProducer {
               operation.workflowId(),
               operation.canonicalBytes(),
               readback.terminalEvidenceBytes(),
-              selection.selectedCommit(),
+              templateCapture.snapshot().binding(),
               policySnapshot,
               gameplayRules);
     } catch (IllegalArgumentException invalidActorCoreSource) {
@@ -481,7 +481,7 @@ public final class StartSessionLaunchDescriptorProducer {
     return new CapturedTemplate(
         unsupported,
         selectedGameplayRules.receiptBinding(),
-        selection.selectedCommit(),
+        templateCapture.snapshot().binding(),
         policySnapshot,
         gameplayRules,
         operation.workflowId(),

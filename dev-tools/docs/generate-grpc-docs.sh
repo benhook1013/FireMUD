@@ -49,17 +49,79 @@ tail -n +2 "$TEMP_PROTO_DOC" >> "$TEMP_OUTPUT"
 awk '
   {
     sub(/[[:space:]]+$/, "")
+    if (continued_row != "") {
+      if ($0 == "") next
+      if ($0 ~ /^\|/) {
+        print "Unexpected table row while joining a multiline documentation row" > "/dev/stderr"
+        continued_row = ""
+        exit 1
+      }
+      sub(/^[[:space:]]+/, "")
+      continued_row = continued_row " " $0
+      if ($0 ~ /\|$/) {
+        print continued_row
+        continued_row = ""
+      }
+      next
+    }
     if ($0 == "") {
       pending_blank_lines++
+      in_table = 0
       next
     }
     while (pending_blank_lines > 0) {
       print ""
       pending_blank_lines--
     }
+    if ($0 ~ /^\|([[:space:]:-]+\|)+$/) {
+      in_table = 1
+    } else if ($0 !~ /^\|/) {
+      in_table = 0
+    } else if (in_table && $0 !~ /\|$/) {
+      continued_row = $0
+      next
+    }
     print
   }
+  END {
+    if (continued_row != "") {
+      print "Unterminated multiline documentation row" > "/dev/stderr"
+      exit 1
+    }
+  }
 ' "$TEMP_OUTPUT" > "$TEMP_NORMALIZED"
+
+# protoc-gen-doc links imported well-known types without always emitting their definitions.
+if grep -Fq '](#google-protobuf-Empty)' "$TEMP_NORMALIZED" &&
+  ! grep -Fq '<a name="google-protobuf-Empty"' "$TEMP_NORMALIZED"; then
+  cat >> "$TEMP_NORMALIZED" <<'EOF'
+
+<a name="google-protobuf-Empty"></a>
+
+## google.protobuf.Empty
+
+An empty message with no fields.
+EOF
+fi
+
+if grep -Fq '](#google-protobuf-Timestamp)' "$TEMP_NORMALIZED" &&
+  ! grep -Fq '<a name="google-protobuf-Timestamp"' "$TEMP_NORMALIZED"; then
+  cat >> "$TEMP_NORMALIZED" <<'EOF'
+
+<a name="google-protobuf-Timestamp"></a>
+
+## google.protobuf.Timestamp
+
+A point in time represented by seconds and nanosecond fractions relative to the
+Unix epoch in UTC.
+
+| Field | Type | Description |
+| ----- | ---- | ----------- |
+| seconds | [int64](#int64) | Seconds before or after the Unix epoch. |
+| nanos | [int32](#int32) | Nonnegative nanosecond fractions of a second. |
+EOF
+fi
+
 mv "$TEMP_NORMALIZED" "$TEMP_OUTPUT"
 mv "$TEMP_OUTPUT" "$OUT_DIR/grpc-api.md"
 

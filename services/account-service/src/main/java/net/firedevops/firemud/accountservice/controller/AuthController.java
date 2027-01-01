@@ -21,6 +21,7 @@ import net.firedevops.firemud.accountservice.dto.PlayerBootstrapRequest;
 import net.firedevops.firemud.accountservice.dto.PlayerBootstrapResult;
 import net.firedevops.firemud.accountservice.dto.UsernameRecoveryRequest;
 import net.firedevops.firemud.accountservice.dto.VerifyEmailRequest;
+import net.firedevops.firemud.accountservice.repository.AccountPasswordResetOperationRepository.OperationConflictException;
 import net.firedevops.firemud.accountservice.service.AccountService;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
 import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
@@ -163,11 +164,14 @@ public class AuthController {
   @PostMapping("/complete-password-reset")
   public ResponseEntity<ApiResponse<Void>> completePasswordReset(
       @Valid @RequestBody CompletePasswordResetRequest request) {
-    HttpPasswordWork.retryLockContention(() ->
-        signInLimits.boundedAnonymousPasswordWork(() -> {
-          accountService.completePasswordResetWithBoundedLockWait(request);
-          return null;
-        }));
+    try {
+      HttpPasswordWork.retryLockContention(() -> {
+        accountService.completePublicPasswordReset(request, signInLimits);
+        return null;
+      });
+    } catch (IllegalArgumentException | OperationConflictException rejected) {
+      throw new IllegalArgumentException("Invalid token");
+    }
     return ResponseEntity.ok(ApiResponse.success(null));
   }
 

@@ -59,7 +59,7 @@ public final class AuthoredDraftPublishSelection {
     return binding.target();
   }
 
-  public DraftCommitBinding selectedCommit() {
+  public DraftCommitBinding.Reference selectedCommit() {
     return binding.selectedCommit();
   }
 
@@ -75,8 +75,12 @@ public final class AuthoredDraftPublishSelection {
     return binding.fenceInputDigest();
   }
 
-  public String fenceResultVectorJson() {
-    return binding.fenceResultVectorJson();
+  public String worldAffectedTuplesDigest() {
+    return binding.worldAffectedTuplesDigest();
+  }
+
+  public String fenceResultVectorDigest() {
+    return binding.fenceResultVectorDigest();
   }
 
   public String fenceCreatedAt() {

@@ -15,6 +15,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
 import net.firedevops.firemud.common.account.sourceintake.AccountSelectedOwnerIntakeWorldClosureAuthorizationGrpcClient;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitOrderReadClient;
@@ -43,6 +44,7 @@ import net.firedevops.firemud.worldmanagement.v1.ReadSelectedOwnerWorldInventory
 import net.firedevops.firemud.worldmanagement.v1.ReadSelectedPublicationArtifactInventoryRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldDraftTerminalOutcomeRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldPublishedStartLocationRequest;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
 import org.jooq.DSLContext;
 import org.springframework.transaction.PlatformTransactionManager;
 import tools.jackson.databind.ObjectMapper;
@@ -237,9 +239,21 @@ public final class WorldPlayableDevAuthoringManualFactory {
             draftGraph,
             Set.of(GAME_DESIGN),
             raw ->
-                raw instanceof ApplyOriginalDraftGraphRequest r
-                    && target.matches(
-                        WorldOriginalDraftGraphApplyGrpcCodec.fromRequest(r).accountBinding())),
+                switch (raw) {
+                  case ApplyOriginalDraftGraphRequest r ->
+                      target.matches(
+                          WorldOriginalDraftGraphApplyGrpcCodec.fromRequest(r).accountBinding());
+                  case StageWorldPartRequest part -> {
+                    var upload = DevReviewedDraftGrpcCodec.stagedBinding(part);
+                    yield target.matchesIdentity(upload.tenantId(), upload.versionId())
+                        && target.gameDesignVersionRowId() == upload.versionRowId()
+                        && upload
+                            .header()
+                            .map(header -> target.matches(header.target()))
+                            .orElse(true);
+                  }
+                  default -> false;
+                }),
         scoped(
             draftTerminal,
             Set.of(ACCOUNT),

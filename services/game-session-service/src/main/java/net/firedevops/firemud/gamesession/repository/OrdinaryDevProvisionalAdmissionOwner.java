@@ -110,7 +110,7 @@ final class OrdinaryDevProvisionalAdmissionOwner {
             assignment.captureId(),
             assignment.graphSha256(),
             assignment.preparationInputDigest());
-    account.requireInitialOpen(join, login, registration);
+    attempt.inTurn(deadline, () -> account.requireInitialOpen(join, login, registration, deadline));
     requireCurrent(join, login, current, target, registration, deadline);
     var epoch = regionEpoch(source, deadline);
     requireCurrent(join, login, current, target, registration, deadline);
@@ -169,6 +169,7 @@ final class OrdinaryDevProvisionalAdmissionOwner {
         deadline, () -> localRedis.projectAndRead(operation));
     var prepared = operation.preparedTransition();
     if (!identity.equals(prepared.candidate())) throw unavailable();
+    attempt.keepTurn(deadline);
     requireCurrent(join, login, current, target, registration, deadline);
 
     byte[] credential = login.compactJwtBytes();
@@ -230,8 +231,8 @@ final class OrdinaryDevProvisionalAdmissionOwner {
         () -> capacityRequest(attempt, join, login, current, decision));
   }
 
-  boolean settledWithoutAdmission(UUID transitionId) {
-    return expired.isSettled(transitionId);
+  boolean excludesAdmission(UUID transitionId) {
+    return expired.excludesAdmission(transitionId);
   }
 
   /** An unknown region starts at 1. The region owner checks the epoch again when it installs. */

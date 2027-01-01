@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamelogic.service;
 import io.grpc.Context;
 import io.grpc.Deadline;
 import io.grpc.Status;
+import java.util.ArrayList;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
@@ -11,6 +12,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiFunction;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
+import net.firedevops.firemud.common.command.RegionalWords;
+import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ListRoomEntitiesResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesResponse;
@@ -112,7 +115,7 @@ public final class RegionLookResolver {
     }
     var entities = await(contents, deadline);
     RegionLookEvidence.requireProof(entityRead, entities.getProof());
-    // Ground has no presentation in this slice. Never silently hide a populated room.
+    // Numeric ground entries have no regional item identity.
     if (!entities.getUnknownFields().asMap().isEmpty() || entities.getGroundCount() != 0) {
       throw Status.FAILED_PRECONDITION.asRuntimeException();
     }
@@ -140,10 +143,27 @@ public final class RegionLookResolver {
             viewId);
     checkTime(deadline);
     return ResolveRegionLookResponse.newBuilder()
-        .setLook(result)
+        .setLook(result.toBuilder().setGround(ground(entities)))
         .setWorld(view.getProof())
         .setEntity(entities.getProof())
         .build();
+  }
+
+  private static String ground(ReadLookEntitiesResponse entities) {
+    var ground = new ArrayList<String>();
+    for (var item : entities.getItemsList()) {
+      var kind = item.getKind();
+      if (item.getHolder() != ItemFact.Holder.HOLDER_GROUND
+          || item.getQuantity() <= 0
+          || !item.getWornWhere().isEmpty()
+          || !item.getContainerId().isEmpty()
+          || !item.getUnknownFields().asMap().isEmpty()
+          || !kind.getUnknownFields().asMap().isEmpty()
+          || kind.getName().isBlank()
+          || kind.getPlural().isBlank()) throw Status.FAILED_PRECONDITION.asRuntimeException();
+      ground.add(RegionalWords.item(kind.getName(), kind.getPlural(), item.getQuantity()));
+    }
+    return ground.isEmpty() ? "" : "On the ground: " + RegionalWords.join(ground, "and") + ".";
   }
 
   private static void checkTime(Deadline deadline) {

@@ -8,7 +8,6 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.UUID;
-import net.firedevops.firemud.common.gamedesign.DraftSynchronizedVisibilityEvidence.AppliedEpoch;
 import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifactInventoryEvidence;
 import net.firedevops.firemud.gamedesign.v1.WorldDesignMutationRevision;
 import net.firedevops.firemud.worldmanagement.v1.EntityTemplateReferenceType;
@@ -424,7 +423,7 @@ class WorldSelectedPublicationArtifactInventoryTest {
             model.spawnBindingInputs(),
             model.generationRuleInputCount(),
             model.spawnBindingCount(),
-            model.appliedEpochs(),
+            model.worldAffectedTuplesDigest(),
             closure);
     return new WorldSelectedPublicationArtifactInventory.Envelope(
         WorldSelectedPublicationArtifactInventory.INBOUND_CLOSURE_SCHEMA,
@@ -503,7 +502,7 @@ class WorldSelectedPublicationArtifactInventoryTest {
                 spawnBinding("22222222-2222-4222-8222-222222222222")),
             0,
             2,
-            List.of(new AppliedEpoch("ROOM", "room-1", "ZONE", "zone-1", "1", "2")));
+            "sha256:" + "c".repeat(64));
     return new WorldSelectedPublicationArtifactInventory.Envelope(
         WorldSelectedPublicationArtifactInventory.SCHEMA,
         1,

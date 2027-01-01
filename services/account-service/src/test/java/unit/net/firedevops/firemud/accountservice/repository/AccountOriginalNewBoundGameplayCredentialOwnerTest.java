@@ -24,7 +24,6 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -95,28 +94,6 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
   }
 
   @Test
-  void expiryDuringFallbackEndsBothBatchAndExactAnswers() {
-    var fast = lineage();
-    var exact = lineage();
-    var current = lineage();
-    var clock = mock(Clock.class);
-    when(clock.millis()).thenReturn(1000L);
-    var result =
-        new AccountOriginalNewLineageCheckRepository.Result(
-            Set.of(fast, current),
-            Set.of(),
-            Set.of(exact),
-            Map.of(fast, 1100L, exact, 1100L, current, 1101L));
-
-    var answer =
-        AccountOriginalNewBoundGameplayCredentialOwner.completeLineageCheck(
-            result, clock, (candidate, cutoff) -> when(clock.millis()).thenReturn(1100L));
-
-    assertThat(answer.active()).containsExactly(current);
-    assertThat(answer.ended()).containsExactlyInAnyOrder(fast, exact);
-  }
-
-  @Test
   void blockedExactFallbackLeavesCollectedAnswersAndResponseMargin() throws Exception {
     var batchActive = lineage();
     var batchEnded = lineage();
@@ -128,8 +105,7 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
         new AccountOriginalNewLineageCheckRepository.Result(
             Set.of(batchActive),
             Set.of(batchEnded),
-            new LinkedHashSet<>(List.of(exactActive, exactEnded, blocked, notStarted)),
-            Map.of(batchActive, Long.MAX_VALUE, exactActive, Long.MAX_VALUE));
+            new LinkedHashSet<>(List.of(exactActive, exactEnded, blocked, notStarted)));
     var release = new Semaphore(0);
     var entered = new CountDownLatch(1);
     var exited = new CountDownLatch(1);
@@ -152,7 +128,6 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
           caller.call(() ->
               AccountOriginalNewBoundGameplayCredentialOwner.completeLineageCheck(
                   result,
-                  Clock.systemUTC(),
                   (candidate, cutoff) -> {
                     assertThat(cutoff.timeRemaining(TimeUnit.MILLISECONDS)).isEqualTo(700L);
                     if (candidate.equals(exactActive)) return;

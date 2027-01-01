@@ -4,6 +4,8 @@ import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.publication.PublishedRealmEntryPolicyReadGrpcCodec;
 import net.firedevops.firemud.common.publication.PublishedRealmEntryPolicySetEvidence;
@@ -11,6 +13,10 @@ import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.gamedesign.v1.ListPublishedRealmEntryPoliciesRequest;
 import net.firedevops.firemud.gamedesign.v1.ListPublishedRealmEntryPoliciesResponse;
 import net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.ReadPublishedHelpTopicsRequest;
+import net.firedevops.firemud.gamedesign.v1.ReadPublishedHelpTopicsResponse;
+import net.firedevops.firemud.gamedesign.v1.ReadPublishedThingsRequest;
+import net.firedevops.firemud.gamedesign.v1.ReadPublishedThingsResponse;
 import net.firedevops.firemud.gamedesign.v1.ResolvePublishedRealmEntryPolicyRequest;
 import net.firedevops.firemud.gamedesign.v1.ResolvePublishedRealmEntryPolicyResponse;
 import org.springframework.beans.factory.annotation.Value;
@@ -155,6 +161,79 @@ public final class RealmPolicyPublicationGrpcService
       return;
     }
     observer.onNext(response);
+    observer.onCompleted();
+  }
+
+  @Override
+  public void readPublishedHelpTopics(
+      ReadPublishedHelpTopicsRequest wire,
+      StreamObserver<ReadPublishedHelpTopicsResponse> observer) {
+    readPart(
+        observer,
+        "HELP topics",
+        () -> PublishedRealmEntryPolicyReadGrpcCodec.fromRequest(wire),
+        PublishedRealmEntryPolicyReadGrpcCodec.HelpTopicsRequest::targetNamespace,
+        request ->
+            owner
+                .readPublishedHelpTopics(request.canonicalTenantId(), request.canonicalVersionId())
+                .map(topics -> PublishedRealmEntryPolicyReadGrpcCodec.toResponse(request, topics)));
+  }
+
+  @Override
+  public void readPublishedThings(
+      ReadPublishedThingsRequest wire, StreamObserver<ReadPublishedThingsResponse> observer) {
+    readPart(
+        observer,
+        "things",
+        () -> PublishedRealmEntryPolicyReadGrpcCodec.fromRequest(wire),
+        PublishedRealmEntryPolicyReadGrpcCodec.ListRequest::targetNamespace,
+        request ->
+            owner
+                .readPublishedThings(request.canonicalTenantId(), request.canonicalVersionId())
+                .map(things -> PublishedRealmEntryPolicyReadGrpcCodec.toResponse(request, things)));
+  }
+
+  /** Reads one part of a published version for Game Session in this namespace. */
+  private <Q, R> void readPart(
+      StreamObserver<R> observer,
+      String part,
+      Supplier<Q> decode,
+      Function<Q, String> targetNamespace,
+      Function<Q, Optional<R>> read) {
+    if (!requireGameSessionPeer(observer)) return;
+
+    final Q request;
+    try {
+      request = decode.get();
+    } catch (RuntimeException malformed) {
+      fail(observer, Status.INVALID_ARGUMENT, "Canonical schema-1 " + part + " read required");
+      return;
+    }
+    if (!namespace.equals(targetNamespace.apply(request))) {
+      fail(observer, Status.PERMISSION_DENIED, part + " target namespace differs from peer");
+      return;
+    }
+
+    final Optional<R> response;
+    try {
+      response = read.apply(request);
+    } catch (DataAccessException
+        | org.jooq.exception.DataAccessException
+        | TransactionException unavailable) {
+      fail(observer, Status.UNAVAILABLE, "Published " + part + " owner storage unavailable");
+      return;
+    } catch (IllegalArgumentException | IllegalStateException inconsistent) {
+      fail(observer, Status.FAILED_PRECONDITION, "Published " + part + " are inconsistent");
+      return;
+    } catch (RuntimeException unexpected) {
+      fail(observer, Status.INTERNAL, "Published " + part + " read failed");
+      return;
+    }
+    if (response.isEmpty()) {
+      fail(observer, Status.NOT_FOUND, "Published " + part + " not found");
+      return;
+    }
+    observer.onNext(response.orElseThrow());
     observer.onCompleted();
   }
 

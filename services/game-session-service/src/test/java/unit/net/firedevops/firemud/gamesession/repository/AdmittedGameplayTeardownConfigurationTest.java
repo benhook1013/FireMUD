@@ -66,6 +66,7 @@ class AdmittedGameplayTeardownConfigurationTest {
                         CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource
                             .class),
                     mock(AccountTenantCapacityClient.class),
+                    java.util.Set::of,
                     Clock.systemUTC()))
         .run(context ->
             assertThat(context)

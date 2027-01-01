@@ -52,6 +52,7 @@ World answers Game Logic's `ReadLookRoom` from one statement snapshot. It matche
 - `CompleteVersionPublication` – **Target state:** exactly replays or terminalizes the same WMS freeze with a `PUBLISHED` or `ABORTED` outcome and matching bundle/digest evidence. The registered World runtime service does not expose this target operation; additive wire/client definitions and standalone owner components remain unregistered, with bounded component owner-chain proof under controlled fixtures and no genuine publication handoff.
 - `ValidateWorldUpgradeMappings` – validates world-owned durable references and approved remap sets for replacement-instance cutover to a target `(tenantId, versionId)`.
 - `PrepareWorldInstance` – creates or reuses the canonical `PREPARING` world lifecycle row for a resolved launch descriptor, validates release-bundle and `versionStateEpoch` proof against Game Design, and materializes first-cut instance topology rows without admitting gameplay yet.
+- `ReadPreparedRooms` – on the canonical preparation service, returns the runtime room number that one prepared instance has for every authored room. Only Game Session may call it.
 - `ActivatePreparedWorldInstance` – performs the fenced `PREPARING -> ACTIVE` lifecycle transition after Game Session has finished local start-up work for the same `gameInstanceId`.
 - `FailPreparedWorldInstance` – performs the fenced `PREPARING -> FAILED_PRE_ACTIVATION` transition when Game Session must roll back a prepared instance before admission opens.
 - `GetWorldInstanceLifecycle` – returns the current fenced lifecycle snapshot for an existing `(tenantId, gameInstanceId)` so stop/cutover consumers can retry against fresh lifecycle truth instead of cached guesses.
@@ -91,6 +92,8 @@ curl http://localhost:8080/ping
 Runtime/gameplay-facing requests to this service come from other internal services. Player identity is established by Game Session for those calls, so no JWT header is required on that runtime path. Design-time APIs are separate and must validate JWTs as described below. See [Security Architecture](../../system-architecture-security.md) for the shared trust model.
 
 ## Design-Time APIs
+
+For [first-world authoring](../game-design-service/api-contracts.md#world-content-file), the private `WorldOriginalDraftGraphApplyService.StageWorldPart` call accepts one canonical zone part from Game Design in the same namespace. The first part includes the reviewed Draft header. Later parts name its exact target, commit ID and digest. A receipt confirms World has stored that digest and prepared the part’s private rows in one transaction under the commit ID. It grants no authority to apply, publish or play. `ApplyOriginalDraftGraph` still requires the exact Account order. [Draft synchronization](../game-design-service/version-control.md#design-time-synchronization) defines the storage, epoch and retry rules.
 
 World Management exposes design-time APIs used by Game Design to write Draft template rows keyed by `(tenantId, versionId)`, such as creating or updating `room_template` rows and version-scoped topology bindings.
 

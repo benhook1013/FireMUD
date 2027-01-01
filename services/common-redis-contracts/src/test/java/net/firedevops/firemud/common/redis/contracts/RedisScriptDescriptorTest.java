@@ -113,6 +113,28 @@ class RedisScriptDescriptorTest {
   }
 
   @Test
+  void onlyTheAccountMemberScriptMayPairItsIndexWithRetirement() {
+    var keys =
+        List.of(
+            new RedisScriptDescriptor.KeySpec(
+                "accountIndex",
+                "session:game:index:account:",
+                RedisScriptDescriptor.HashTagDeclaration.FULL_KEY_ANCHOR),
+            new RedisScriptDescriptor.KeySpec(
+                "retiredAccountMembers",
+                "session:game:index:account:retired:",
+                RedisScriptDescriptor.HashTagDeclaration.EXACT_FULL_KEY_ANCHOR_TAG));
+    var role = RedisScriptDescriptor.RedisRole.COORDINATION;
+    var category = RedisScriptDescriptor.ScriptCategory.SESSION_ACCOUNT_INDEX;
+    String script = "game-session.account-member-repair-add.v2";
+    assertThat(fullKeyDescriptor(script, "game-session-service", role, category, keys).keys())
+        .isEqualTo(keys);
+    assertReservedPairRejected(script, "account-service", role, category, keys);
+    assertReservedPairRejected("other.v2", "game-session-service", role, category, keys);
+    assertReservedPairRejected(script, "game-session-service", role, keys);
+  }
+
+  @Test
   void acceptsValidDescriptorAndReturnsImmutableDeclarationCopies() {
     RedisScriptDescriptor descriptor = descriptor();
 
@@ -351,7 +373,7 @@ class RedisScriptDescriptorTest {
       List<RedisScriptDescriptor.KeySpec> keys) {
     assertThatThrownBy(() -> fullKeyDescriptor(scriptId, owner, role, category, keys))
         .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("reserved for the Account tenant-creation admission descriptor");
+        .hasMessageContaining("reserved for exact owner pairs");
   }
 
   private static RedisScriptDescriptor descriptorWithCoexistence(

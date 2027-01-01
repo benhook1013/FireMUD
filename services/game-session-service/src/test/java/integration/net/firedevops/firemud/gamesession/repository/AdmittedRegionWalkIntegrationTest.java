@@ -89,7 +89,7 @@ class AdmittedRegionWalkIntegrationTest
       var projection = DSL.using(world, SQLDialect.POSTGRES);
       try (var services =
               new RegionalSpeedServices(
-                  directory, world, projection, List.of(identity.gameInstanceId()));
+                  directory, world, world, List.of(identity.gameInstanceId()));
           var workers = Executors.newScheduledThreadPool(4, Thread.ofVirtual().factory())) {
         repairAccountMember();
         bridge();
@@ -137,9 +137,7 @@ class AdmittedRegionWalkIntegrationTest
           var receipt = reader().readActualOriginalFinalAdmission(proof, "test");
           assertThat(receipt.admissionAtMillis()).isEqualTo(actual.admissionAtMillis());
           var binding = new AdmittedSessions.Binding(identity, decision.bindingGeneration());
-          var session =
-              admissions.serve(
-                  binding, credential.lineage(), actual.continuityExpiresAtMillis(), ignored -> {});
+          var session = admissions.serve(binding, credential.lineage(), ignored -> {});
           regionBinding.installation().grant.handoffTo(leases);
           var region =
               CommandRegion.newBuilder()

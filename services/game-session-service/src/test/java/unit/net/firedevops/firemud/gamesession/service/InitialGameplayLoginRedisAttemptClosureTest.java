@@ -108,4 +108,18 @@ class InitialGameplayLoginRedisAttemptClosureTest {
     assertThat(calls).hasValue(1);
     verify(held).close();
   }
+
+  @Test
+  void forgettingRunsUnderTheSameExclusionAndDoesNothingWithoutIt() {
+    var client = mock(InitialGameplayLoginContextRedisClient.class);
+    var held = mock(HeldQualification.class);
+    when(client.acquireQualification()).thenReturn(Optional.empty(), Optional.of(held));
+    var adapter = new InitialGameplayLoginRedisAttemptClosure(client);
+    adapter.forget(ORIGINAL);
+    verify(client, never()).forgetClosed(ORIGINAL, held);
+    adapter.forget(ORIGINAL);
+    var order = inOrder(client, held);
+    order.verify(client).forgetClosed(ORIGINAL, held);
+    order.verify(held).close();
+  }
 }

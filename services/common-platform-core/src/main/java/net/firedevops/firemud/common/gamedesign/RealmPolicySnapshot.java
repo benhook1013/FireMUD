@@ -39,6 +39,11 @@ public record RealmPolicySnapshot(
     return canonicalJson().getBytes(StandardCharsets.UTF_8);
   }
 
+  /** What a publication keeps of this snapshot. */
+  public PublishedRealmPolicySource published() {
+    return new PublishedRealmPolicySource(binding.digest(), sourceEpoch, policies);
+  }
+
   public String digest() {
     return CommandSource.sha256(canonicalBytes());
   }

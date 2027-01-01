@@ -61,7 +61,7 @@ def coordination_data_resources(namespace, transport):
                 {"name": "data", "mountPath": "/data"},
                 {"name": "tls", "mountPath": str(REDIS_ROOT), "readOnly": True},
             ],
-            "resources": {"limits": {"memory": "512Mi"}},
+            "resources": {"requests": {"memory": "512Mi"}, "limits": {"memory": "1Gi"}},
         }
         if name == PRIMARY_HOST:
             container["ports"] = [{"name": REDIS_PORT_NAME, "containerPort": REDIS_PORT, "protocol": "TCP"}]

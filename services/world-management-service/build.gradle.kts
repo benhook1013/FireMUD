@@ -41,6 +41,7 @@ dependencies {
       project(mapOf("path" to ":game-logic-service", "configuration" to "gameLogicClassesProof"))
   )
   add("crossServiceTestImplementation", project(":spring-cloud-gateway"))
+  add("crossServiceTestImplementation", testFixtures(project(":tcp-proxy-service")))
   add("crossServiceTestImplementation", project(":common-redis-contracts"))
   add("crossServiceTestImplementation", testFixtures(project(":common-test-support")))
   add("crossServiceTestImplementation", libs.spring.boot.starter.test)

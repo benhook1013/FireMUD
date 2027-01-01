@@ -27,7 +27,6 @@ public final class RegionalAudience {
           ? speech(before, plan, plan.getPresentation().toBuilder().setObserver(true).build())
           : Map.of();
     String self = move.getPlayer().getCharacterId();
-    if (!plan.hasRoute()) return Map.of();
     // World's route says where the mover was, even if our own record of it was out of date.
     var actor = before.stream().filter(a -> a.getCharacterId().equals(self)).findFirst();
     if (actor.isEmpty()) return Map.of();
@@ -35,7 +34,16 @@ public final class RegionalAudience {
         plan.getPresentation().toBuilder()
             .setActor(playerName(actor.get().getName()))
             .setObserver(true);
-    return movement(before, after, plan, line);
+    if (plan.hasRoute()) return movement(before, after, plan, line);
+    var kind = move.getAction().getKind();
+    if (!plan.hasItem() || kind == Kind.KIND_CREATE || !commandName(kind).equals(line.getKind()))
+      return Map.of();
+    var occupants = room(before, move.getPlace().getRoomInstanceId());
+    occupants.remove(self);
+    var result = new HashMap<String, RegionalLine>();
+    var item = line.build();
+    for (String id : occupants) result.put(id, item);
+    return result;
   }
 
   private static Map<String, RegionalLine> speech(

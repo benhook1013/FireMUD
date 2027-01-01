@@ -6,6 +6,7 @@ import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
@@ -225,7 +226,8 @@ final class CanonicalGameplayAdmittedTeardownRepository {
       WHERE source.lifecycle IN ('ACTIVE', 'TERMINAL_UNRESOLVED')
         AND t.status = 'COMMITTED' AND t.admission_lease_kind = 'NEW_BINDING'
         AND t.original_new_capacity_execution_digest IS NOT NULL
-        AND ((source.lifecycle = 'ACTIVE' AND t.original_new_continuity_expires_at_ms <= ?)
+        AND ((source.lifecycle = 'ACTIVE' AND t.original_new_continuity_expires_at_ms <= ?
+              AND t.transition_id <> ALL (?::uuid[]))
              OR EXISTS (SELECT 1 FROM game_session_original_new_admitted_logout_intent intent
                         WHERE intent.transition_id = t.transition_id))
       """;
@@ -236,10 +238,14 @@ final class CanonicalGameplayAdmittedTeardownRepository {
       WHERE source.state = 'TERMINAL'
       """;
 
-  @Nullable UUID claim(Duty duty, long nowMillis) {
+  /**
+   * The end of an admission's continuity releases it only when its player is not connected. A
+   * retained logout intent releases it either way.
+   */
+  @Nullable UUID claim(Duty duty, long nowMillis, Set<UUID> connected) {
     return switch (duty) {
       case FINAL -> claimOne(duty, FINALS);
-      case RELEASE -> claimOne(duty, RELEASES, nowMillis);
+      case RELEASE -> claimOne(duty, RELEASES, nowMillis, connected.toArray(UUID[]::new));
       case RECEIPT -> claimOne(duty, RECEIPTS);
     };
   }

@@ -15,7 +15,7 @@ import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -585,6 +585,9 @@ class ServiceTest(unittest.TestCase):
     def setUp(self):
         self.folder, self.ports, self.said, self.now = private_temporary(self), [], [], 0
         self.running, self.closed = lambda: ["a"], set()
+        slow = patch.object(opened, "_STOP_SECONDS", 60)  # Only the test of a slow read needs the watcher.
+        slow.start()
+        self.addCleanup(slow.stop)
 
     def serve(self, answering, **options):
         def pod_port(_cluster, _deployment, name, port, local):
@@ -634,6 +637,28 @@ class ServiceTest(unittest.TestCase):
                 signals = SimpleNamespace(is_set=stop.is_set, wait=wait)
                 self.serve(answering, signals=lambda signals=signals: nullcontext(signals))
                 self.assertEqual(self.ports[2:5], ["stop The Gateway", "stop Telnet", "last checks"])
+
+    def test_a_stop_during_a_slow_read_closes_the_ports_and_announces_nothing(self):
+        for answer in ("same", "restarted", "none"):
+            with self.subTest(answer):
+                stop, self.ports = Event(), []
+
+                def running(stop=stop, answer=answer):
+                    stop.set()
+                    for _ in range(200):
+                        if "stop Telnet" in self.ports:
+                            break
+                        time.sleep(0.01)
+                    self.ports.append("read ends")
+                    if answer == "none":
+                        raise RuntimeError("no answer")
+                    return ["a"] if answer == "same" else ["b"]
+
+                self.running = running
+                with patch.object(opened, "_STOP_SECONDS", 0.01), patch.object(opened, "_tell_systemd") as notify:
+                    self.serve(lambda stopped: self.assertTrue(stopped(5)), signals=lambda stop=stop: nullcontext(stop))
+                self.assertEqual(self.ports[2:5], ["stop The Gateway", "stop Telnet", "read ends"])
+                notify.assert_called_once_with("STOPPING=1")
 
     def test_a_stop_starts_no_forward_again_and_reads_nothing(self):
         kept, waiting = [], Event()
@@ -690,13 +715,15 @@ class ServiceTest(unittest.TestCase):
             finally:
                 os._exit(1)
         port = opened.LocalPort("Telnet", number, None, None)
-        for _ in range(100):
-            if (self.folder / "open").exists():
-                break
-            time.sleep(0.1)
-        self.assertTrue(port._answers())
-        os.kill(child, signal.SIGKILL)
-        os.waitpid(child, 0)
+        try:
+            for _ in range(100):
+                if (self.folder / "open").exists():
+                    break
+                time.sleep(0.1)
+            self.assertTrue(port._answers())
+        finally:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
         for _ in range(50):
             if not port._answers():
                 break
@@ -900,6 +927,41 @@ class BackupTest(unittest.TestCase):
             clocks.clear_clock_hold(self.cluster)
         self.cluster.sql.assert_not_called()
 
+    def test_replacing_an_interrupted_backup_or_restore_keeps_the_latest_login(self):
+        for command in ("restore", "backup"):
+            with self.subTest(command):
+                good, issued = private_temporary(self), 4_000_000_000
+                backups.backup(self.tool, good)
+                clocks.PublicClock(self.cluster).save(True)
+                self.cluster.sql = Mock(return_value=str(issued))
+                self.tool.stop_services = Mock(side_effect=RuntimeError("cut off"))
+                with self.assertRaisesRegex(RuntimeError, "cut off"):
+                    if command == "restore":
+                        backups.restore(self.tool, good)
+                    else:
+                        backups.backup(self.tool, private_temporary(self))
+                # PostgreSQL is stopped now.
+                self.cluster.sql = Mock(side_effect=RuntimeError("unavailable"))
+                self.tool.stop_services = lambda: None
+                self.tool.journal = state.Journal(self.folder)
+                self.tool.options = SimpleNamespace(source=good, to=None, discard_current=True)
+                self.tool.restore()
+                clock = clocks.PublicClock(self.cluster)
+                self.assertEqual((clock.held, clock.high), (True, issued * 1_000_000_000))
+                (self.folder / "public-clock.json").unlink()
+
+    def test_a_backup_during_a_hold_stops_nothing_if_the_latest_login_is_unknown(self):
+        clocks.PublicClock(self.cluster).save(True)
+        record = (self.folder / "public-clock.json").read_bytes()
+        self.cluster.sql = Mock(side_effect=RuntimeError("unavailable"))
+        with self.assertRaisesRegex(RuntimeError, "LOGIN issuance"):
+            backups.backup(self.tool, private_temporary(self))
+        self.assertEqual((self.events, self.tool.journal.backup_attempted()), ([], False))
+        self.assertEqual((self.folder / "public-clock.json").read_bytes(), record)
+        # A record that is already lost can't get worse, so it doesn't stand in a backup's way.
+        clocks._save(self.folder, True, None)
+        backups.backup(self.tool, private_temporary(self))
+
     def test_failed_start_can_be_replaced_by_the_world_saved_before_restore(self):
         broken, saved = private_temporary(self), private_temporary(self)
         self.data = b"cannot start"
@@ -954,6 +1016,45 @@ class BackupTest(unittest.TestCase):
         journal = state.Journal(self.folder)
         self.assertEqual((journal.state("update"), journal.state("restore")), ("DONE", "DONE"))
         self.assertIsNone(self.copy)
+
+    def test_restore_retry_reclaims_only_the_inactive_slot_if_space_is_low(self):
+        target = private_temporary(self)
+        backups.backup(self.tool, target)
+        for active in (None, 0, 1):
+            with self.subTest(active=active):
+                self.tool.journal.finish("restore", {})
+                inactive = 1 if active == 0 else 0
+                self.staged = {inactive: b"unfinished"}
+                if active is not None:
+                    self.staged[active] = b"previous"
+                    self.tool.journal.attempt_restore(active)
+                self.events.clear()
+                checked = []
+
+                def enough_space(_bytes, checked=checked, inactive=inactive):
+                    checked.append(dict(self.staged))
+                    return inactive not in self.staged
+
+                self.cluster.data_can_be_copied = enough_space
+                with patch.object(backups, "finish_restore", side_effect=OSError("cut off")), self.assertRaises(OSError):
+                    backups.restore(self.tool, target)
+                retained = {} if active is None else {active: b"previous"}
+                self.assertEqual(checked, [{**retained, inactive: b"unfinished"}, retained])
+                self.assertEqual(self.staged, {**retained, inactive: b"world"})
+                self.assertEqual(self.tool.journal.restore_slot(), inactive)
+                self.assertEqual(self.events, [])
+
+    def test_restore_retry_refuses_if_reclaiming_inactive_slot_is_not_enough(self):
+        target = private_temporary(self)
+        backups.backup(self.tool, target)
+        self.staged = {0: b"previous", 1: b"unfinished"}
+        self.tool.journal.attempt_restore(0)
+        self.events.clear()
+        self.cluster.data_can_be_copied = Mock(return_value=False)
+        with self.assertRaisesRegex(RuntimeError, "too little free disk space"):
+            backups.restore(self.tool, target)
+        self.assertEqual(self.cluster.data_can_be_copied.call_count, 2)
+        self.assertEqual((self.events, self.staged, self.tool.journal.restore_slot()), ([], {0: b"previous"}, 0))
 
     def test_incomplete_replacement_leaves_the_interrupted_restore_resumable(self):
         target = private_temporary(self)
@@ -1073,6 +1174,12 @@ class BackupTest(unittest.TestCase):
              lambda: journal.finish("cluster", {"clusterUid": "c"})),
             ("migrations differ", lambda: (journal.finish("images", {**images, "head": "b"}), setattr(self, "packaged", {})),
              lambda: journal.finish("images", images)),
+            ("V1042 requires a new installation",
+             lambda: (journal.finish("images", {**images, "head": "b"}), setattr(self, "packaged", {**ROWS, (1042,): ROWS[(1,)]})),
+             lambda: journal.finish("images", images)),
+            ("V1082 requires a new installation",
+             lambda: (journal.finish("images", {**images, "head": "b"}), setattr(self, "packaged", {**ROWS, (1082,): ROWS[(1,)]})),
+             lambda: journal.finish("images", images)),
             ("misses a part", lambda: setattr(self, "whole", False), lambda: setattr(self, "whole", True)),
             ("installation.tar.gz is damaged", lambda: (target / "installation.tar.gz").rename(target / "away"),
              lambda: (target / "away").rename(target / "installation.tar.gz")),
@@ -1153,16 +1260,54 @@ class BackupTest(unittest.TestCase):
             (root / name).chmod(0o700)
         cluster = object.__new__(clusters.FirstWalkCluster)
         cluster.dock = ["env", f"PATH={root}:{os.environ['PATH']}"]
-        with patch.object(clusters, "_IDENTITY", str(kept)):
+        cluster._run = lambda argv, _body, **_k: installer.subprocess.run(
+            argv, check=True, capture_output=True, text=True).stdout
+        with patch.object(clusters, "_IDENTITY", str(kept)), patch.object(clusters, "_COPY", str(root / "copy")):
             with self.assertRaises(installer.subprocess.CalledProcessError):
                 cluster.save_identity(root / "file")
-            self.assertEqual(sorted(path.name for path in root.iterdir()), ["crictl", "file", "tar"])
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["copy.lock", "crictl", "file", "tar"])
             kept.touch()
-            cluster._run = lambda argv, _body, **_k: installer.subprocess.run(
-                argv, check=True, capture_output=True, text=True).stdout
-            with patch.object(clusters, "_COPY", str(root / "copy")):
-                cluster.forget_copy()
+            cluster.forget_copy()
             self.assertFalse(kept.exists())
+
+    def test_the_next_snapshot_waits_for_an_interrupted_one(self):
+        root = private_temporary(self)
+        # The tool that started it is gone. It goes on in the node until this test lets it end.
+        (root / "crictl").write_text(f"""#!/bin/sh
+[ "$1" = ps ] && exit
+echo whole > {root}/snapshot
+[ -e {root}/started ] && exit
+touch {root}/started
+while [ ! -e {root}/go ]; do sleep 0.05; done
+""", encoding="ascii")
+        (root / "tar").write_text(f"#!/bin/sh\ncat {root}/snapshot\n", encoding="ascii")
+        for name in ("crictl", "tar"):
+            (root / name).chmod(0o700)
+        cluster = object.__new__(clusters.FirstWalkCluster)
+        cluster.dock = ["env", f"PATH={root}:{os.environ['PATH']}"]
+        cluster._run = lambda argv, _body, **_k: installer.subprocess.run(
+            argv, check=True, capture_output=True, text=True).stdout
+        waits = []
+
+        def sleep(_seconds):
+            waits.append((root / "snapshot").read_text(encoding="ascii"))
+            (root / "go").touch()
+            time.sleep(0.05)
+
+        with patch.object(clusters, "_IDENTITY", str(root / "snapshot")), \
+                patch.object(clusters, "_COPY", str(root / "copy")):
+            first = Thread(target=cluster.save_identity, args=(root / "first",), daemon=True)
+            first.start()
+            for _ in range(200):
+                if (root / "started").exists():
+                    break
+                time.sleep(0.05)
+            with patch.object(clusters, "time", SimpleNamespace(monotonic=time.monotonic, sleep=sleep)):
+                cluster.save_identity(root / "second")
+            first.join(10)
+        self.assertEqual(waits[0], "whole\n")
+        self.assertEqual([(root / name).read_text(encoding="ascii") for name in ("first", "second")], ["whole\n"] * 2)
+        self.assertFalse((root / "snapshot").exists())
 
     def test_a_backup_never_overwrites_a_folder(self):
         target = private_temporary(self)

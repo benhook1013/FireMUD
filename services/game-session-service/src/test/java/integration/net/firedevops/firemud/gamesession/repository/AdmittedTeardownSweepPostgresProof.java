@@ -105,10 +105,10 @@ final class AdmittedTeardownSweepPostgresProof {
                       WHERE status='PROVISIONAL' ORDER BY created_at, transition_id LIMIT 1 FOR UPDATE
                       """)
                   .get(0, UUID.class);
-          assertThat(claims.claim(FINAL, 100)).isNotNull().isNotEqualTo(locked);
+          assertThat(claims.claim(FINAL, 100, Set.of())).isNotNull().isNotEqualTo(locked);
           return locked;
         });
-    assertThat(claims.claim(FINAL, 100)).isEqualTo(first);
+    assertThat(claims.claim(FINAL, 100, Set.of())).isEqualTo(first);
     sql.execute("DELETE FROM " + RETRY);
   }
 
@@ -116,7 +116,7 @@ final class AdmittedTeardownSweepPostgresProof {
     var seen = new ArrayList<UUID>();
     var sweep =
         new AdmittedTeardownSweep(
-            duty -> claims.claim(duty, 100),
+            duty -> claims.claim(duty, 100, Set.of()),
             (duty, id) -> {
               seen.add(id);
               return false;
@@ -148,7 +148,7 @@ final class AdmittedTeardownSweepPostgresProof {
           pool.submit(() -> {
             var sweep =
                 new AdmittedTeardownSweep(
-                    duty -> claims.claim(duty, 100),
+                    duty -> claims.claim(duty, 100, Set.of()),
                     (duty, id) -> {
                       assertThat(seen.add(id)).isTrue();
                       if (first.getCount() > 0) {
@@ -177,14 +177,14 @@ final class AdmittedTeardownSweepPostgresProof {
                       FOR UPDATE NOWAIT
                       """))
               .hasSize(1);
-          assertThatThrownBy(
-                  () -> new CanonicalGameplayAdmittedTeardownRepository(tx).claim(RELEASE, 100))
+          assertThatThrownBy(() ->
+                  new CanonicalGameplayAdmittedTeardownRepository(tx).claim(RELEASE, 100, Set.of()))
               .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
         });
         var two =
             pool.submit(() ->
                 new AdmittedTeardownSweep(
-                        duty -> other.claim(duty, 100),
+                        duty -> other.claim(duty, 100, Set.of()),
                         (duty, id) -> {
                           assertThat(seen.add(id)).isTrue();
                           return false;
@@ -206,11 +206,11 @@ final class AdmittedTeardownSweepPostgresProof {
     for (Duty duty : List.of(FINAL, RELEASE, RECEIPT)) {
       Set<UUID> held = new HashSet<>();
       for (int i = 0; i < 80; i++) {
-        UUID id = claims.claim(duty, 100);
+        UUID id = claims.claim(duty, 100, Set.of());
         assertThat(id).isNotNull();
         assertThat(held.add(id)).isTrue();
       }
-      assertThat(replacement.claim(duty, 100)).isNull();
+      assertThat(replacement.claim(duty, 100, Set.of())).isNull();
       UUID interrupted = held.iterator().next();
       int seconds = duty == RECEIPT ? 60 : 30;
       for (int attempt = 1; attempt <= 6; attempt++) {
@@ -225,11 +225,11 @@ final class AdmittedTeardownSweepPostgresProof {
         sql.execute(
             "UPDATE " + RETRY + " SET next_try_at=statement_timestamp() WHERE transition_id=?",
             interrupted);
-        assertThat(replacement.claim(duty, 100)).isEqualTo(interrupted);
+        assertThat(replacement.claim(duty, 100, Set.of())).isEqualTo(interrupted);
         seconds = Math.min(300, seconds * 2);
       }
       sql.execute("DELETE FROM " + RETRY + " WHERE transition_id=?", interrupted);
-      assertThat(replacement.claim(duty, 100)).isEqualTo(interrupted);
+      assertThat(replacement.claim(duty, 100, Set.of())).isEqualTo(interrupted);
     }
   }
 }

@@ -2,7 +2,7 @@
 local leaseKey = KEYS[1]
 local metaKey = KEYS[2]
 local bindingKey = KEYS[3]
-if #KEYS ~= 3 or #ARGV ~= 7 or ARGV[1] ~= 'gs_region_binding_bridge/v2' then
+if #KEYS ~= 4 or #ARGV ~= 7 or ARGV[1] ~= 'gs_region_binding_bridge/v3' then
   return -1
 end
 
@@ -46,6 +46,7 @@ local tag3, entityId = string.match(bindingKey, '^tick:{([^{}:]+)}:session%-bind
 local tagTenant, tagGame, tagRegion =
   string.match(tag1 or '', '^r1%-([0-9a-f]+)%-([0-9a-f]+)%-([0-9a-f]+)$')
 if not tag1 or tag1 ~= tag2 or tag1 ~= tag3
+  or KEYS[4] ~= 'tick:{' .. tag1 .. '}:retired-session-bindings'
   or string.len(tag1) ~= 101
   or not tagTenant or string.len(tagTenant) ~= 32
   or string.len(tagGame) ~= 32 or string.len(tagRegion) ~= 32
@@ -58,6 +59,13 @@ if not tag1 or tag1 ~= tag2 or tag1 ~= tag3
   or string.len(deadline) > 16
   or (string.len(deadline) == 16 and deadline > '9007199254740991')
   or (action ~= 'APPLY' and deadline ~= '0') then return -1 end
+
+-- An earlier APPLY can still hold the same live grant after the session ends.
+local retired = redis.call('TYPE', KEYS[4]).ok
+if retired ~= 'none' then
+  if retired ~= 'set' or redis.call('PTTL', KEYS[4]) ~= -1
+    or redis.call('SISMEMBER', KEYS[4], entityId .. ':' .. sessionId .. ':' .. generation) == 1 then return 0 end
+end
 
 local leaseType = redis.call('TYPE', leaseKey).ok
 if leaseType ~= 'string' or redis.call('PTTL', leaseKey) <= 0

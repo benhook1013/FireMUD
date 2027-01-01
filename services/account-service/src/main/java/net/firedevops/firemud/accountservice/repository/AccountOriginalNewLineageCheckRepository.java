@@ -1,9 +1,7 @@
 package net.firedevops.firemud.accountservice.repository;
 
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -19,8 +17,8 @@ import org.jooq.Record;
  * <p>Each admission kept the generations and event positions that it was granted on. Generations
  * only rise, and every authority change appends an event, so a lineage whose generations and
  * positions are all where they were is still ACTIVE. A tenant can also advance through a series of
- * billing changes that each preserve connected gameplay. Anything else is left to the exact
- * single-lineage read.
+ * billing changes that each preserve connected gameplay, including paid checkpoints that leave
+ * membership intact. Anything else is left to the exact single-lineage read.
  */
 final class AccountOriginalNewLineageCheckRepository {
   /** Issuer, account, tenant and membership. */
@@ -48,13 +46,21 @@ final class AccountOriginalNewLineageCheckRepository {
       ), continuing AS MATERIALIZED (
         -- One immutable authority event and its billing receipt per generation. A later
         -- restoration cannot hide an earlier suspension, cancellation or disabled demo.
-        SELECT tenant_id, original, cutoff, current_generation - original AS advances_by
+        SELECT tenant_id, original, cutoff, current_generation - original AS advances_by,
+          history.paid_checkpoints
         FROM advances
-        WHERE cutoff ->> 'outboxStreamKey' = 'account:auth-authority:v1:tenant/' || tenant_id
-          AND (cutoff ->> 'tenantAuthorityGeneration')::bigint = original
-          AND (cutoff ->> 'outboxSequence')::bigint = original - 1
-          AND current_generation - original = (
-            SELECT count(*)
+        CROSS JOIN LATERAL (
+            SELECT count(*) AS verified,
+              -- Only paid authority events may be cited by membership checkpoints.
+              jsonb_object_agg(event.outbox_sequence::text, jsonb_build_object(
+                'eventId', event.event_id,
+                'cutoff', jsonb_build_object(
+                  'tenantAuthorityGeneration', (event.outbox_sequence + 1)::text,
+                  'tenantBillingSequence', billing.tenant_billing_sequence::text,
+                  'outboxStreamKey', event.outbox_stream_key,
+                  'outboxSequence', event.outbox_sequence::text)))
+                FILTER (WHERE entitlement ->> 'schemaVersion' = 'account-hosting-subscription-event/v1')
+                AS paid_checkpoints
             FROM account_authority_outbox_events event
             JOIN account_tenant_entitlement_outbox_events billing
               ON billing.tenant_uuid = advances.tenant_id::uuid
@@ -80,18 +86,19 @@ final class AccountOriginalNewLineageCheckRepository {
                 WHEN 'account-tenant-entitlement-event/v1' THEN
                   entitlement -> 'gameplayAvailable' = 'true'::jsonb
                 ELSE false
-              END)
+              END
+        ) history
+        WHERE cutoff ->> 'outboxStreamKey' = 'account:auth-authority:v1:tenant/' || tenant_id
+          AND (cutoff ->> 'tenantAuthorityGeneration')::bigint = original
+          AND (cutoff ->> 'outboxSequence')::bigint = original - 1
+          AND current_generation - original = history.verified
       )
       SELECT admitted.operation_id, admitted.lease_id, admitted.lease_fence,
         admitted.original_lease_evidence_sha256, admitted.token_hash, admitted.token_generation,
         admitted.issuance_fence,
-        least(admitted.confirmed_continuity_expires_at_ms,
-              admitted.expires_at_epoch_second * 1000) AS until_ms,
         admitted.status <> 'COMMITTED'
           OR admitted.confirmation_readback_sha256 IS NULL
           OR admitted.caller_workload <> ?
-          OR admitted.confirmed_continuity_expires_at_ms <= ?
-          OR admitted.expires_at_epoch_second <= ?
           OR token.state <> 'ACTIVE'
           OR current_fence.issuance_fence > admitted.issuance_fence
           OR issuer.generation > (admitted.tuple ->> 'issuerAuthGeneration')::bigint
@@ -112,14 +119,63 @@ final class AccountOriginalNewLineageCheckRepository {
             = (admitted.tuple -> 'membershipAuthorityGeneration' ->> admitted.tenant_id)::bigint
           AND (
             SELECT count(*) = ? AND bool_and(
-              -- One index read each; as a join, PostgreSQL reads every account's streams.
-              coalesce((
-                SELECT stream.last_sequence FROM account_authority_outbox_streams stream
-                WHERE stream.outbox_stream_key = admitted_at.checkpoint ->> 'outboxStreamKey'), 0)
-                = (admitted_at.checkpoint ->> 'outboxSequence')::bigint
-                  + CASE WHEN admitted_at.checkpoint ->> 'outboxStreamKey'
-                      = continuing.cutoff ->> 'outboxStreamKey' THEN continuing.advances_by ELSE 0 END)
-            FROM jsonb_array_elements(admitted.checkpoints) admitted_at(checkpoint))
+              CASE
+                WHEN position.head = position.at_admission
+                  + CASE WHEN position.stream_key = continuing.cutoff ->> 'outboxStreamKey'
+                      THEN continuing.advances_by ELSE 0 END THEN true
+                -- A fresh paid acquisition may checkpoint this same membership. Some renewals
+                -- have no acquisition, so prove each extra event within the verified tenant span.
+                WHEN position.stream_key = 'account:auth-authority:v1:membership/'
+                    || admitted.account_uuid || '/' || admitted.tenant_id
+                  AND position.head - position.at_admission BETWEEN 1 AND continuing.advances_by
+                THEN position.head - position.at_admission = (
+                  SELECT count(*)
+                  FROM account_authority_outbox_events event
+                  JOIN account_authority_outbox_events prior
+                    ON prior.outbox_stream_key = event.outbox_stream_key
+                    AND prior.outbox_sequence = event.outbox_sequence - 1
+                  CROSS JOIN LATERAL (
+                    SELECT convert_from(event.payload, 'UTF8')::jsonb AS member,
+                      convert_from(prior.payload, 'UTF8')::jsonb AS previous OFFSET 0) evidence
+                  CROSS JOIN LATERAL (
+                    SELECT continuing.paid_checkpoints -> (member -> 'authorityTuple'
+                      -> 'tenantBillingCutoff' -> admitted.tenant_id ->> 'outboxSequence') AS paid) renewal
+                  WHERE event.outbox_stream_key = position.stream_key
+                    AND event.outbox_sequence > position.at_admission
+                    AND event.outbox_sequence <= position.head
+                    AND event.request_id = 'paid-membership-checkpoint:' || (paid ->> 'eventId')
+                        || ':' || prior.event_id
+                    AND (previous -> 'authorityTuple' -> 'tenantAuthorityGeneration'
+                        ->> admitted.tenant_id)::bigint
+                        < (paid #>> '{cutoff,tenantAuthorityGeneration}')::bigint
+                    -- Rebuild the checkpoint from the admitted baseline and that exact paid cutoff.
+                    AND member = convert_from(admitted.membership_baseline_canonical_bytes, 'UTF8')::jsonb
+                      || jsonb_build_object(
+                        'schemaVersion', 'account-auth-authority-event/v1',
+                        'eventType', 'MEMBERSHIP_AUTHORITY_CHECKPOINT',
+                        'eventId', event.event_id, 'eventDigest', event.event_digest,
+                        'requestId', event.request_id, 'outboxStreamKey', event.outbox_stream_key,
+                        'outboxSequence', event.outbox_sequence::text,
+                        'sourceScope', 'membership/' || admitted.account_uuid || '/' || admitted.tenant_id,
+                        'accountId', admitted.account_uuid::text, 'tenantId', admitted.tenant_id,
+                        'issuanceFence', admitted.issuance_fence::text,
+                        'membershipExists', true, 'gameplayAdmissionAllowed', true,
+                        'callerBoundAuthorityInvalidated', false, 'roles', previous -> 'roles',
+                        'authorityTuple', admitted.tuple || jsonb_build_object(
+                          'tenantAuthorityGeneration', jsonb_build_object(admitted.tenant_id,
+                            paid #> '{cutoff,tenantAuthorityGeneration}'),
+                          'tenantBillingCutoff', jsonb_build_object(admitted.tenant_id, paid -> 'cutoff'))))
+                ELSE false
+              END)
+            FROM jsonb_array_elements(admitted.checkpoints) admitted_at(checkpoint)
+            -- Keep one indexed stream lookup per position, including absent streams at zero.
+            CROSS JOIN LATERAL (
+              SELECT checkpoint ->> 'outboxStreamKey' AS stream_key,
+                (checkpoint ->> 'outboxSequence')::bigint AS at_admission,
+                coalesce((
+                  SELECT stream.last_sequence FROM account_authority_outbox_streams stream
+                  WHERE stream.outbox_stream_key = checkpoint ->> 'outboxStreamKey'), 0) AS head
+              OFFSET 0) position)
           AND NOT EXISTS (
             SELECT 1 FROM account_draft_authorization_changed_scopes scope
             JOIN account_draft_authorization_source_changes change
@@ -159,7 +215,7 @@ final class AccountOriginalNewLineageCheckRepository {
     this.dsl = Objects.requireNonNull(dsl);
   }
 
-  Result check(List<OriginalNewLineage> lineages, String callerWorkload, long nowMillis) {
+  Result check(List<OriginalNewLineage> lineages, String callerWorkload) {
     var remaining =
         lineages.stream()
             .collect(
@@ -172,29 +228,26 @@ final class AccountOriginalNewLineageCheckRepository {
     Set<OriginalNewLineage> active = new HashSet<>();
     Set<OriginalNewLineage> ended = new HashSet<>();
     Set<OriginalNewLineage> undecided = new HashSet<>();
-    Map<OriginalNewLineage, Long> expiresAtMillis = new HashMap<>();
     var rows =
         dsl.fetch(
             QUERY,
             remaining.keySet().toArray(UUID[]::new),
             callerWorkload,
-            nowMillis,
-            Math.floorDiv(nowMillis, 1_000L),
             CHECKPOINTS_PER_LINEAGE,
             GameSessionAccountDelegationProfile.ISSUER);
     for (Record row : rows) {
       OriginalNewLineage asked = remaining.remove(row.get("lease_id", UUID.class));
       if (Boolean.TRUE.equals(row.get("ended", Boolean.class)) || !asked.equals(stored(row))) {
         ended.add(asked);
-        continue;
+      } else if (Boolean.TRUE.equals(row.get("unchanged", Boolean.class))) {
+        active.add(asked);
+      } else {
+        undecided.add(asked);
       }
-      expiresAtMillis.put(asked, row.get("until_ms", Long.class));
-      if (Boolean.TRUE.equals(row.get("unchanged", Boolean.class))) active.add(asked);
-      else undecided.add(asked);
     }
     // Account never issued these, so no admission stands on them.
     ended.addAll(remaining.values());
-    return new Result(active, ended, undecided, expiresAtMillis);
+    return new Result(active, ended, undecided);
   }
 
   private static OriginalNewLineage stored(Record row) {
@@ -213,6 +266,5 @@ final class AccountOriginalNewLineageCheckRepository {
   record Result(
       Set<OriginalNewLineage> active,
       Set<OriginalNewLineage> ended,
-      Set<OriginalNewLineage> undecided,
-      Map<OriginalNewLineage, Long> expiresAtMillis) {}
+      Set<OriginalNewLineage> undecided) {}
 }

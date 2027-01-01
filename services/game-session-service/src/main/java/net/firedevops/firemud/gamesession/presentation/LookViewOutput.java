@@ -16,6 +16,7 @@ public record LookViewOutput(
     BriefRenderingHint briefRenderingHint,
     List<LookViewExit> exits,
     List<LookViewEntity> entities,
+    String ground,
     String players)
     implements PlayerOutputPayload {
   public LookViewOutput(
@@ -38,6 +39,7 @@ public record LookViewOutput(
         briefRenderingHint,
         exits,
         entities,
+        "",
         "");
   }
 
@@ -93,6 +95,7 @@ public record LookViewOutput(
     Objects.requireNonNull(briefRenderingHint, "briefRenderingHint must not be null");
     exits = List.copyOf(Objects.requireNonNull(exits, "exits must not be null"));
     entities = List.copyOf(Objects.requireNonNull(entities, "entities must not be null"));
+    Objects.requireNonNull(ground, "ground must not be null");
     Objects.requireNonNull(players, "players must not be null");
   }
 
@@ -143,7 +146,9 @@ public record LookViewOutput(
                     entity.getDisplayName(),
                     entity.getRole(),
                     entity.getStateFlagsList().stream().collect(Collectors.toList())))
-            .collect(Collectors.toList()));
+            .collect(Collectors.toList()),
+        result.getGround(),
+        "");
   }
 
   /** One finished line, shown in the full and the brief view. Empty when nobody else is there. */
@@ -158,6 +163,7 @@ public record LookViewOutput(
         briefRenderingHint,
         exits,
         entities,
+        ground,
         players);
   }
 

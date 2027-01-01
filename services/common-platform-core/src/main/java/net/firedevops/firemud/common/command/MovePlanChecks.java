@@ -104,14 +104,27 @@ public final class MovePlanChecks {
   }
 
   public static boolean validAction(PlayerAction action) {
-    if (!action.getUnknownFields().asMap().isEmpty()) {
+    if (!action.getUnknownFields().asMap().isEmpty()
+        || (action.hasQuantity() && action.getQuantity() <= 0)) {
       return false;
+    }
+    if (ItemBatchContract.isItem(action.getKind())) {
+      boolean container =
+          action.getKind() == PlayerAction.Kind.KIND_PUT
+              || action.getKind() == PlayerAction.Kind.KIND_TAKE;
+      return action.getText().isEmpty()
+          && action.getTarget().isEmpty()
+          && (action.getKind() == PlayerAction.Kind.KIND_CREATE || !action.getItem().isBlank())
+          && (container ? !action.getContainer().isBlank() : action.getContainer().isEmpty());
     }
     return (switch (action.getKind()) {
           case KIND_SAY -> action.getTarget().isEmpty();
           case KIND_WHISPER, KIND_TELL -> !action.getTarget().isBlank();
           default -> false;
         })
+        && !action.hasQuantity()
+        && action.getItem().isEmpty()
+        && action.getContainer().isEmpty()
         && !action.getText().isBlank()
         && action.getText().codePointCount(0, action.getText().length()) <= 512
         && action.getText().codePoints().noneMatch(Character::isISOControl);
@@ -139,6 +152,9 @@ public final class MovePlanChecks {
     }
     if (!plan.getRefusalReason().isBlank()) {
       return true;
+    }
+    if (ItemBatchContract.isItem(action.getKind())) {
+      return plan.hasItem() && ItemBatchContract.validMutation(action, plan.getItem());
     }
     var speech = plan.getSpeech();
     return plan.hasSpeech()

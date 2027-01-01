@@ -22,7 +22,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 class CanonicalGameplayAccountMemberRepairRedisOwnerTest {
   @Test
-  void installedDescriptorDeclaresOnlyTheGlobalAccountSetAndBoundLocalAction() {
+  void installedDescriptorPairsTheGlobalAccountSetWithItsRetiredMembers() {
     var descriptor =
         RedisScriptCatalog.loadInstalled(getClass().getClassLoader())
             .require(CanonicalGameplayAccountMemberRepairRedisScriptContribution.SCRIPT_ID);
@@ -35,7 +35,11 @@ class CanonicalGameplayAccountMemberRepairRedisOwnerTest {
             new RedisScriptDescriptor.KeySpec(
                 "accountIndex",
                 "session:game:index:account:",
-                RedisScriptDescriptor.HashTagDeclaration.NOT_REQUIRED));
+                RedisScriptDescriptor.HashTagDeclaration.FULL_KEY_ANCHOR),
+            new RedisScriptDescriptor.KeySpec(
+                "retiredAccountMembers",
+                "session:game:index:account:retired:",
+                RedisScriptDescriptor.HashTagDeclaration.EXACT_FULL_KEY_ANCHOR_TAG));
     assertThat(descriptor.category())
         .isEqualTo(RedisScriptDescriptor.ScriptCategory.SESSION_ACCOUNT_INDEX);
     assertThat(descriptor.arguments()).hasSize(12);
@@ -46,6 +50,7 @@ class CanonicalGameplayAccountMemberRepairRedisOwnerTest {
         .containsExactly(
             "MEMBER_ADDED",
             "MEMBER_ALREADY_PRESENT",
+            "MEMBER_RETIRED",
             "WRONG_KEY_TYPE_OR_EXPIRY",
             "INVALID_ARGUMENTS");
   }

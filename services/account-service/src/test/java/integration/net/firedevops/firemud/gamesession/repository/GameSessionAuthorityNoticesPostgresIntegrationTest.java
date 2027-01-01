@@ -530,7 +530,6 @@ final class GameSessionAuthorityNoticesPostgresIntegrationTest {
       sessions.serve(
           binding,
           lineage,
-          System.currentTimeMillis() + 300_000,
           reason -> {
             long now = System.nanoTime();
             if (reason == EndReason.ENDED_BY_ACCOUNT) {

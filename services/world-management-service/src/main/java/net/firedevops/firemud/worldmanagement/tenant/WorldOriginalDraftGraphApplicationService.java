@@ -6,6 +6,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Upload;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.Owner;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
@@ -104,6 +105,10 @@ public final class WorldOriginalDraftGraphApplicationService {
             originalBytes);
     WorldDraftTopologyCommitPlan plan = WorldDraftTopologyCommitPlan.create(binding, ownerBinding);
     return graphApplications.apply(new WorldDraftGraphApplication(operation, plan));
+  }
+
+  void stage(Upload upload, String digest, byte[] bytes) {
+    graphApplications.stage(upload, digest, bytes);
   }
 
   private static void requireSupportedOwnerVectors(

@@ -8,6 +8,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.util.JsonFormat;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.IntStream;
@@ -34,8 +35,8 @@ class PlayableDevWorldInputTest {
     var input = build("playable-dev", target, DraftBaseReference.Kind.GENESIS);
 
     assertThat(input).isEqualTo(build("playable-dev", target, DraftBaseReference.Kind.GENESIS));
-    assertThat(input.revisions()).hasSize(6);
-    assertThat(input.affectedUnits()).hasSize(12).doesNotHaveDuplicates();
+    assertThat(input.revisions()).hasSize(1);
+    assertThat(input.affectedUnits()).hasSize(2).doesNotHaveDuplicates();
     var mutations = mutations(input);
     var region = mutations.getFirst().getAggregateId();
     for (int i = 0; i < mutations.size(); i++) {
@@ -55,15 +56,12 @@ class PlayableDevWorldInputTest {
           .allMatch(unit -> unit.expectedEpoch().equals("0"));
     }
     String hall = PlayableDevWorldInput.roomId(target, "hall").toString();
-    String garden = PlayableDevWorldInput.roomId(target, "garden").toString();
-    assertThat(mutations.stream().filter(WorldDesignMutationRevision::hasRoom))
-        .extracting(WorldDesignMutationRevision::getAggregateId, value -> value.getRoom().getName())
-        .containsExactly(tuple(garden, "Test Garden"), tuple(hall, "Test Hall"));
-    assertThat(mutations.stream().filter(WorldDesignMutationRevision::hasRoomExit))
-        .extracting(WorldDesignMutationRevision::getRoomExit)
-        .extracting(
-            exit -> exit.getFromRoomId(), exit -> exit.getDirection(), exit -> exit.getToRoomId())
-        .containsExactly(tuple(garden, "WEST", hall), tuple(hall, "EAST", garden));
+    assertThat(content.manifest().parts())
+        .singleElement()
+        .satisfies(part -> {
+          assertThat(part.zone()).isEqualTo("house");
+          assertThat(part.region()).isEqualTo("region");
+        });
 
     assertThat(mutations.stream().filter(WorldDesignMutationRevision::hasFreshGraphDeclaration))
         .hasSize(1);
@@ -113,9 +111,28 @@ class PlayableDevWorldInputTest {
   }
 
   private List<String> places(TargetProof target) {
-    return mutations(build("playable-dev", target, DraftBaseReference.Kind.GENESIS)).stream()
-        .map(WorldDesignMutationRevision::getAggregateId)
-        .toList();
+    var places = new ArrayList<String>();
+    content.regions().keySet().forEach(key -> places.add(place(target, "region", key)));
+    content.zones().keySet().forEach(key -> places.add(place(target, "zone", key)));
+    content
+        .rooms()
+        .forEach((key, room) -> {
+          places.add(place(target, "room", key));
+          room.exits()
+              .keySet()
+              .forEach(way -> places.add(place(target, "exit", key + "/" + way.word())));
+        });
+    assertThat(places)
+        .hasSize(6)
+        .containsAll(
+            mutations(build("playable-dev", target, DraftBaseReference.Kind.GENESIS)).stream()
+                .map(WorldDesignMutationRevision::getAggregateId)
+                .toList());
+    return places;
+  }
+
+  private static String place(TargetProof target, String kind, String key) {
+    return PlayableDevWorldInput.placeId(target, kind, key).toString();
   }
 
   private PlayableDevWorldInput.Input build(
@@ -124,7 +141,7 @@ class PlayableDevWorldInputTest {
     when(base.target()).thenReturn(target);
     when(base.reference()).thenReturn(new DraftBaseReference(kind, UUID.randomUUID()));
     return PlayableDevWorldInput.build(
-        namespace, target, base, commit, 3, revisionIds::get, "Test World", content);
+        namespace, target, base, commit, 3, revisionIds::get, "Test World", content.manifest());
   }
 
   private static TargetProof target(UUID tenant) {

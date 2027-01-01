@@ -144,12 +144,13 @@ class TextPlayerOutputRendererTest {
   }
 
   @Test
-  void theOtherPlayersShowInTheFullAndTheBriefView() {
+  void theGroundAndTheOtherPlayersShowInTheFullAndTheBriefView() {
     var look =
         net.firedevops.firemud.gamelogic.v1.LookResult.newBuilder()
             .setRoomName("Mill Pond")
             .setShortDescription("Still water.")
             .setLongDescription("Reeds line the bank.")
+            .setGround("On the ground: a brass lamp.")
             .build();
     var renderer =
         new TextPlayerOutputRenderer(
@@ -167,9 +168,11 @@ class TextPlayerOutputRendererTest {
                 LookViewOutput.from(look, true, LookViewOutput.RefreshReason.MOVE_REFRESH)
                     .withPlayers("Bryn (away) is here.")));
 
-    assertThat(full).contains("Long: Reeds line the bank.\nBryn (away) is here.\nExits:");
+    assertThat(full)
+        .contains(
+            "Long: Reeds line the bank.\nOn the ground: a brass lamp.\nBryn (away) is here.\nExits:");
     assertThat(brief)
-        .contains("Short: Still water.\nBryn (away) is here.\nExits:")
+        .contains("Short: Still water.\nOn the ground: a brass lamp.\nBryn (away) is here.\nExits:")
         .doesNotContain("Reeds");
   }
 

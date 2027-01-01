@@ -141,10 +141,21 @@ message PlayerAction {
     KIND_SAY = 1;
     KIND_WHISPER = 2;
     KIND_TELL = 3;
+    KIND_GET = 4;
+    KIND_DROP = 5;
+    KIND_PUT = 6;
+    KIND_TAKE = 7;
+    KIND_WEAR = 8;
+    KIND_REMOVE = 9;
+    // Internal awards only. Never accept this action from a connection.
+    KIND_CREATE = 10;
   }
   Kind kind = 1;
   string text = 2;
   string target = 3;
+  string item = 4;
+  string container = 5;
+  optional int32 quantity = 6;
 }
 
 // Typed values. Only the recipient's Game Session renders prose.
@@ -154,9 +165,14 @@ message RegionalLine {
   string target = 3;
   bool away = 4;
   string text = 5;
+  string item = 6;
+  string container = 7;
   string direction = 8;
   string reason = 9;
+  repeated string choices = 10;
   bool observer = 11;
+  int32 quantity = 12;
+  string plural = 13;
 }
 
 // Game Session allocates both spans from one read. The participant must

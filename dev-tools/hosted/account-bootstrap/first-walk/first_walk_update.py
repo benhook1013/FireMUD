@@ -167,8 +167,13 @@ def _references(images):
     return {images["driver"], images["materializer"], *images["workloads"].values()}
 
 
-# V1039 changes the published policy evidence already kept in Game Session.
-_NEW_WORLD = {layout.GAME_DESIGN: {"V1039"}}
+# These migrations change how the services read an existing publication or its Draft.
+# Flyway can add the tables, but it cannot rewrite the installed world's records.
+_NEW_WORLD = {
+    layout.ACCOUNT: {"V1064"},
+    layout.GAME_DESIGN: {"V1039", "V1040", "V1041", "V1042"},
+    layout.WORLD: {"V1082", "V1083"},
+}
 
 
 def world_conflicts(service, applied, packaged):

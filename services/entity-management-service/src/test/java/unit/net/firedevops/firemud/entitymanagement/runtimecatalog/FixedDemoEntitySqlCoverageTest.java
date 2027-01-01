@@ -24,12 +24,14 @@ class FixedDemoEntitySqlCoverageTest {
     assertThat(installation.relationIds())
         .containsKeys(
             "entity_preseeded_actor_runtime_projections",
-                "entity_player_created_runtime_projections",
-            "npcs", "item_visible_ref_counters");
-    ids.remove("item_visible_ref_counters");
+            "entity_player_created_runtime_projections",
+            "npcs",
+            "item_visible_ref_counters",
+            "entity_item");
+    ids.remove("entity_item");
     assertThatIllegalArgumentException().isThrownBy(() -> installation(ids));
-    assertThat(installation.relationIds()).containsKey("item_visible_ref_counters");
-    ids.put("item_visible_ref_counters", ids.get("npcs"));
+    assertThat(installation.relationIds()).containsKey("entity_item");
+    ids.put("entity_item", ids.get("npcs"));
     assertThatIllegalArgumentException().isThrownBy(() -> installation(ids));
   }
 
@@ -60,6 +62,7 @@ class FixedDemoEntitySqlCoverageTest {
             "item_instances",
             "item_stacks",
             "room_ground_inventory",
+            "entity_item",
             "npcs",
             "item_visible_ref_counters",
             "entity_preseeded_actor_runtime_projections",

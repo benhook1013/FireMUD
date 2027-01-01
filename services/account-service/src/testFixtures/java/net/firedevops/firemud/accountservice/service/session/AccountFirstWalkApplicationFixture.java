@@ -16,6 +16,7 @@ import net.firedevops.firemud.accountservice.creatorparty.IndividualCreatorParty
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
 import net.firedevops.firemud.accountservice.hostedterms.HostedTermsRepository;
+import net.firedevops.firemud.accountservice.repository.AccountCapacityRefusalBudgetRepository;
 import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository;
 import net.firedevops.firemud.accountservice.repository.AccountJwtJwksPublicationRepository;
@@ -28,6 +29,7 @@ import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
+import org.jooq.DSLContext;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.context.TypeExcludeFilter;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -69,7 +71,7 @@ public final class AccountFirstWalkApplicationFixture {
     return Files.readAllBytes(original.signerFixture.publicRoot.resolve("jwks.json"));
   }
 
-  /** The launched tenant's nonpaid entitlement, by its own owner. */
+  /** The launched tenant's nonpaid entitlement, with the limits of an ordinary first walk. */
   public void provisionDemo(ConfigurableApplicationContext account) {
     var creation = original.creationEvidence();
     var request =
@@ -85,12 +87,15 @@ public final class AccountFirstWalkApplicationFixture {
             true,
             true,
             true,
-            new DemoTenantEntitlementRequest.Quotas(3, 2, 4096));
+            new DemoTenantEntitlementRequest.Quotas(16, 1, 64L * 1024 * 1024));
     new TransactionTemplate(account.getBean(PlatformTransactionManager.class))
-        .executeWithoutResult(ignored ->
-            account
-                .getBean(AccountDemoTenantEntitlementRepository.class)
-                .provision(request, creation));
+        .executeWithoutResult(ignored -> {
+          account
+              .getBean(AccountDemoTenantEntitlementRepository.class)
+              .provision(request, creation);
+          new AccountCapacityRefusalBudgetRepository(account.getBean(DSLContext.class))
+              .provision(creation.canonicalTenantId(), 16);
+        });
   }
 
   /** The creator who owns the launched world; signs in with {@link #oneTimeCode}. */

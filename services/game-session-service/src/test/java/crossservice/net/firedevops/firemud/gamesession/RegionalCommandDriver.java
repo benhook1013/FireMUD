@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import net.firedevops.firemud.common.command.BatchTransitions.Sealed;
 import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
@@ -74,6 +75,11 @@ final class RegionalCommandDriver implements CommandDriver {
   private DSLContext db;
   private DSLContext world;
   private Restart restart;
+  // Publish the whole workload choice to senders at once. Zero means steps only.
+  private volatile int mixedWorlds;
+  private final ConcurrentLinkedQueue<Long> stepLatency = new ConcurrentLinkedQueue<>();
+  private final LongAdder speech = new LongAdder();
+  private final LongAdder things = new LongAdder();
 
   private static final class ReplyWriter {
     private final ArrayDeque<Runnable> pending = new ArrayDeque<>();
@@ -146,7 +152,11 @@ final class RegionalCommandDriver implements CommandDriver {
     new CommandHistory(reserve, Duration.ofSeconds(5)).prepare();
     var worldPool = pool("speed,world_management_service,public", 12);
     world = DSL.using(worldPool, SQLDialect.POSTGRES);
-    var entities = DSL.using(pool("speed", 10), SQLDialect.POSTGRES);
+    var entityPool = pool("speed", 10);
+    if (count >= 5 && "items".equals(System.getenv("FIREMUD_SPEED_MIX"))) {
+      RegionalSpeedServices.lamps(entityPool, worlds);
+      mixedWorlds = worlds;
+    }
     var scope = new RegionRoster(reserve, SERVER, 250);
     var instances = new ArrayList<UUID>();
     for (var w : db.fetch("select * from worlds order by id")) {
@@ -159,7 +169,7 @@ final class RegionalCommandDriver implements CommandDriver {
       scope.assigned(region, 1);
       instances.add(w.get("instance", UUID.class));
     }
-    var services = new RegionalSpeedServices(scratch, worldPool, entities, instances);
+    var services = new RegionalSpeedServices(scratch, worldPool, entityPool, instances);
     cleanup.push(services);
     var commands = new PostgresRegionCommands(db, SERVER, scope::targets, Duration.ofSeconds(5));
     var recovery =
@@ -244,7 +254,9 @@ final class RegionalCommandDriver implements CommandDriver {
               p.getPlayableStateNamespaceId(),
               p.getCharacterId(),
               p.getAccountId(),
-              32);
+              32,
+              new PostgresRegionCommands.Placement(
+                  "Actor" + players.size(), row.get("room", Long.class), 0, 1));
       var context =
           new RegionPlayerCommands.Binding(
               address,
@@ -263,6 +275,7 @@ final class RegionalCommandDriver implements CommandDriver {
               look,
               workers,
               () -> scope.owner(region, 1).orElseThrow());
+      player.observe(ignored -> true, () -> false);
       events.open(player);
       players.add(player);
       replyWriters.add(new ReplyWriter());
@@ -273,6 +286,7 @@ final class RegionalCommandDriver implements CommandDriver {
     assertTrue(send(0, Command.SOUTH));
     Thread.sleep(1100);
     work.clear();
+    stepLatency.clear();
   }
 
   private RegionCommands timed(PostgresRegionCommands commands) {
@@ -302,7 +316,19 @@ final class RegionalCommandDriver implements CommandDriver {
           RegionOwner owner, Sealed batch, Optional<MoveBatchAnswers> answers) {
         // Arm before commit so the notice cannot wake the test ahead of the barrier.
         if (selection == Selection.PAUSE_AFTER_MOVE) selection = Selection.PAUSED;
-        var result = commands.finish(owner, batch, answers);
+        return measured(batch, commands.finish(owner, batch, answers));
+      }
+
+      @Override
+      public List<Outcome> finishItems(
+          RegionOwner owner,
+          Sealed batch,
+          Optional<MoveBatchAnswers> answers,
+          ItemBatchAnswers items) {
+        return measured(batch, commands.finishItems(owner, batch, answers, items));
+      }
+
+      private List<Outcome> measured(Sealed batch, List<Outcome> result) {
         Long start = starts.remove(batch.turn());
         if (start != null) work.add(System.nanoTime() - start);
         return result;
@@ -312,13 +338,25 @@ final class RegionalCommandDriver implements CommandDriver {
 
   @Override
   public boolean send(int player, Command command) throws Exception {
+    return sendAt(player, command, System.nanoTime());
+  }
+
+  boolean sendAt(int player, Command command, long due) throws Exception {
     var response = new CompletableFuture<Boolean>();
     String text = command.name().toLowerCase(java.util.Locale.ROOT);
-    boolean step = command != Command.LOOK;
-    var input =
-        step
-            ? new TextCommand(TextCommandType.MOVE, List.of(text), text)
-            : new TextCommand(TextCommandType.LOOK, List.of(), text);
+    boolean action = command != Command.LOOK;
+    // Use the same fixed arrivals and LOOK share as the walk-only run.
+    // In every world 60% of actors walk, 20% speak and 20% alternate GET and DROP.
+    int worlds = mixedWorlds;
+    int group = worlds > 0 ? (player / worlds) % 5 : 0;
+    TextCommand input;
+    if (!action) input = new TextCommand(TextCommandType.LOOK, List.of(), text);
+    else if (group == 3)
+      input = new TextCommand(TextCommandType.SAY, List.of("hello"), "say hello");
+    else if (group == 4) {
+      var kind = command == Command.NORTH ? TextCommandType.GET : TextCommandType.DROP;
+      input = new TextCommand(kind, List.of("lamp"), kind.name() + " lamp");
+    } else input = new TextCommand(TextCommandType.MOVE, List.of(text), text);
     submitted.increment();
     // The writer must drain even after the load generator stops waiting at cutoff.
     RegionPlayerCommands.QueuedAnswer writer =
@@ -330,11 +368,14 @@ final class RegionalCommandDriver implements CommandDriver {
                   var reply = prepare.get().atWrite();
                   boolean success = reply.commandResult().accepted();
                   if (!success) refused.increment();
-                  else if (step) {
+                  else if (input.type() == TextCommandType.MOVE) {
+                    stepLatency.add(System.nanoTime() - due);
                     applied.increment();
-                    if (reply.outputs().getLast().payload() instanceof LookViewOutput)
+                    if (reply.outputs().stream()
+                        .anyMatch(output -> output.payload() instanceof LookViewOutput))
                       destinations.increment();
-                  }
+                  } else if (input.type() == TextCommandType.SAY) speech.increment();
+                  else if (action) things.increment();
                   answers.increment();
                   response.complete(success);
                 } catch (Throwable failure) {
@@ -432,7 +473,7 @@ final class RegionalCommandDriver implements CommandDriver {
                 """
                 select count(*) from (
                   select tick_id-lag(tick_id) over (partition by tenant_id,game_instance_id,actor_id order by result_version) as gap
-                  from gs_command_history where state='APPLIED'
+                  from gs_command_history where state='APPLIED' and result_version is not null
                 ) steps where gap<4
                 """)
             .get(0, Integer.class));
@@ -456,7 +497,20 @@ final class RegionalCommandDriver implements CommandDriver {
     assertEquals(sent + 3L, submitted.sum());
     assertEquals(submitted.sum(), answers.sum());
     assertEquals(0, refused.sum());
-    assertEquals(moves + 2L, applied.sum());
+    assertEquals(moves + 2L, applied.sum() + speech.sum() + things.sum());
+    if (mixedWorlds > 0) {
+      assertEquals(moves / 5, speech.sum());
+      assertEquals(moves / 5, things.sum());
+      assertEquals(things.sum(), db.fetchCount(DSL.table("entity_item_change")));
+      assertEquals(
+          players.size() / 5,
+          db.fetchCount(DSL.table("entity_item"), DSL.condition("room_instance_id is not null")));
+      assertEquals(
+          0, db.fetchCount(DSL.table("entity_item"), DSL.condition("room_instance_id is null")));
+      System.out.printf(
+          "MIXED post-drain steps=%d items=%d speech=%d due-to-answer MOVE-p99=%s%n",
+          applied.sum() - 2, things.sum(), speech.sum(), SteadyLoad.p99(List.copyOf(stepLatency)));
+    }
     assertEquals(applied.sum(), receipts);
     verifyPace();
     assertEquals(

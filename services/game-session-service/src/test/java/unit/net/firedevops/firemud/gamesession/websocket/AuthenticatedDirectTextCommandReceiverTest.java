@@ -43,6 +43,7 @@ import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.presentation.TextPlayerOutputRenderer;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayBindingInventoryConflictException;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayHelpTopics;
@@ -86,6 +87,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var socket = mock(WebSocketSession.class);
     var sessions = mock(AuthenticatedDirectTextSessions.class);
     var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
+    when(connection.touch()).thenReturn(true);
     when(sessions.require(socket)).thenReturn(connection);
     ObjectProvider<InitialGameplayLoginOwner> logins = mock(ObjectProvider.class);
     ObjectProvider<DirectTextWorldSelectionService> selections = mock(ObjectProvider.class);
@@ -400,6 +402,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var socket = mock(WebSocketSession.class);
     var sessions = mock(AuthenticatedDirectTextSessions.class);
     var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
+    when(connection.touch()).thenReturn(true);
     when(sessions.require(socket)).thenReturn(connection);
     var ordinary =
         mock(net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner.class);
@@ -466,6 +469,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var socket = mock(WebSocketSession.class);
     var sessions = mock(AuthenticatedDirectTextSessions.class);
     var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
+    when(connection.touch()).thenReturn(true);
     when(sessions.require(socket)).thenReturn(connection);
     when(connection.isOrdinaryTransport()).thenReturn(true);
     when(connection.beginCommand()).thenReturn(true);
@@ -524,7 +528,9 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var interrupted = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
     when(ordinary.begin(currentJoin)).thenReturn(interrupted, attempt);
     when(ordinary.admit(eq(interrupted), eq(currentJoin), eq(login), any()))
-        .thenThrow(OrdinaryGameplayAdmissionOwner.RegionStartingException.class);
+        .thenThrow(
+            OrdinaryGameplayAdmissionOwner.RegionStartingException.class,
+            CanonicalGameplayBindingInventoryConflictException.CharacterInPlay.class);
     when(ordinary.mayReplaceExpiredLocalAttempt(interrupted)).thenReturn(false, true);
     when(ordinary.admit(eq(attempt), eq(currentJoin), eq(login), any()))
         .thenAnswer(invocation -> {
@@ -563,10 +569,10 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var command = new TextCommand(TextCommandType.PLAY, List.of("demo"), "PLAY demo");
     // An unavailable scheduler leaves one attempt. Reuse it until the durable settlement
     // excludes FINAL. The next PLAY on this same live JOIN may then start a fresh one.
-    for (int i = 0; i < 2; i++) {
+    for (var reason : List.of("The region is still starting", "already in play")) {
       var waiting = receiver.receive(socket, command).commandResult();
-      assertThat(waiting.errorCode()).isEqualTo("UNAVAILABLE");
-      assertThat(waiting.errorMessage()).contains("Try PLAY again");
+      assertThat(waiting.accepted()).isFalse();
+      assertThat(waiting.errorMessage()).contains(reason).containsIgnoringCase("try PLAY again");
       assertThat(connection.ordinaryAttempt).isSameAs(interrupted);
       assertThat(connection.admittedOrdinary).isNull();
     }
@@ -636,6 +642,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var socket = mock(WebSocketSession.class);
     var sessions = mock(AuthenticatedDirectTextSessions.class);
     var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
+    when(connection.touch()).thenReturn(true);
     when(sessions.require(socket)).thenReturn(connection);
     when(connection.isOrdinaryTransport()).thenReturn(true);
     when(connection.beginCommand()).thenReturn(true);
@@ -675,13 +682,16 @@ class AuthenticatedDirectTextCommandReceiverTest {
     assertThat(help(receiver, socket))
         .startsWith("OK HELP\nCommands:\n")
         .contains("LOOK", "MOVE", "LOGOUT", "- HELP GARDEN: The test garden")
-        .contains("SAY", "WHISPER", "TELL", "AFK")
+        .contains("SAY", "WHISPER", "TELL", "INVENTORY", "GET", "DROP", "PUT", "TAKE", "WEAR")
+        .contains("REMOVE", "AFK")
         .doesNotContain("LOGIN", "PLAY");
     for (var word : List.of("garden", "LAWN")) {
       assertThat(help(receiver, socket, word))
           .contains("The test garden\n\nIt lies east of the hall.\nThat is all.");
     }
     assertThat(help(receiver, socket, "north")).contains("MOVE <direction>");
+    assertThat(help(receiver, socket, "inv")).contains("INVENTORY\n");
+    assertThat(help(receiver, socket, "put")).contains("PUT <item> IN <container>");
     assertThat(help(receiver, socket, "attic"))
         .startsWith("ERROR HELP_UNKNOWN_TOPIC ")
         .doesNotContain("attic");
@@ -839,6 +849,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
   }
 
   private static void verifyOnlyTransportRead(AuthenticatedDirectTextSessions.Connection value) {
+    verify(value).touch();
     verify(value, atLeast(0)).connectContext();
     verifyNoMoreInteractions(value);
   }
@@ -847,6 +858,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var socket = mock(WebSocketSession.class);
     var sessions = mock(AuthenticatedDirectTextSessions.class);
     var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
+    when(connection.touch()).thenReturn(true);
     when(sessions.require(socket)).thenReturn(connection);
     when(connection.withLogin(any()))
         .thenAnswer(invocation -> {
