@@ -19,7 +19,7 @@ import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
-import net.firedevops.firemud.gamesession.v1.ConnectedActor;
+import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
 import net.firedevops.firemud.gamesession.v1.LookRead;
 import net.firedevops.firemud.worldmanagement.v1.LookRoomSnapshot;
 import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomResponse;
@@ -76,48 +76,37 @@ class RegionLookResolverTest {
   }
 
   @Test
-  void correctsOnlyTheRoomAndDiscardsTheEntireFirstPairWithoutWaitingForIt() {
+  void returnsOnlyTheCorrectedRoomAfterOnePairOfReads() {
     var discarded = new CompletableFuture<ReadLookEntitiesResponse>();
     var resolver =
         new RegionLookResolver(
             (request, deadline) -> {
               rooms.add(request.getRead());
-              deadlines.add(deadline);
-              return completedFuture(rooms.size() == 1 ? correction(102) : room(request.getRead()));
+              return completedFuture(correction(102));
             },
             (request, deadline) -> {
               contents.add(request.getRead());
-              deadlines.add(deadline);
-              return contents.size() == 1
-                  ? discarded
-                  : completedFuture(entities(request.getRead()));
+              return discarded;
             },
             projection);
-    var result = resolver.resolve(LOOK);
+    assertThat(resolver.resolve(LOOK))
+        .isEqualTo(ResolveRegionLookResponse.newBuilder().setCorrectedRoomInstanceId(102).build());
     assertThat(discarded.isCancelled()).isTrue();
-    var corrected = LOOK.getFloor().toBuilder().setRoomInstanceId(102).build();
-    assertThat(rooms)
-        .containsExactly(read(LOOK), read(LOOK).toBuilder().setFloor(corrected).build());
-    assertThat(contents).hasSize(2);
-    assertThat(contents.getLast())
-        .isEqualTo(contents.getFirst().toBuilder().setFloor(corrected).build());
-    assertThat(result.getWorld().getFloor()).isEqualTo(corrected);
-    assertThat(result.getEntity().getFloor()).isEqualTo(corrected);
-    assertThat(deadlines).hasSize(4).containsOnly(deadlines.getFirst());
+    assertThat(rooms).hasSize(1);
+    assertThat(contents).hasSize(1);
   }
 
   @Test
-  void neverChasesASecondCorrection() {
-    var resolver =
-        new RegionLookResolver(
-            (request, deadline) -> {
-              rooms.add(request.getRead());
-              return completedFuture(correction(101 + rooms.size()));
-            },
-            (request, deadline) -> completedFuture(entities(request.getRead())),
-            projection);
-    refused(resolver, LOOK, Status.Code.FAILED_PRECONDITION);
-    assertThat(rooms).hasSize(2);
+  void refusesACorrectionThatNamesNoOtherRoom() {
+    for (long room : new long[] {0, -1, 101}) {
+      refused(
+          new RegionLookResolver(
+              (r, d) -> completedFuture(correction(room)),
+              (r, d) -> completedFuture(entities(r.getRead())),
+              projection),
+          LOOK,
+          Status.Code.FAILED_PRECONDITION);
+    }
   }
 
   @Test
@@ -228,7 +217,7 @@ class RegionLookResolverTest {
   }
 
   @Test
-  void showsGroundThenConnectedPlayersOnlyAndLimitsNames() {
+  void listsTheThingsLyingHere() {
     var lamp =
         ItemFact.newBuilder()
             .setKind(ItemKind.newBuilder().setName("a brass lamp").setPlural("brass lamps"))
@@ -247,61 +236,13 @@ class RegionLookResolverTest {
                 completedFuture(
                     entities(query.getRead()).toBuilder().addItems(lamp).addItems(coins).build()),
             projection);
-    String start = "Still water.\nOn the ground: a brass lamp and 12 copper coins.\n";
-    var bryn =
-        ConnectedActor.newBuilder()
-            .setName("Bryn")
-            .setRoomInstanceId(101)
-            .setCharacterId(java.util.UUID.randomUUID().toString())
-            .build();
-    var request =
-        LOOK.toBuilder()
-            .addActors(
-                bryn.toBuilder().setName("Ash").setCharacterId(LOOK.getPlayer().getCharacterId()))
-            .addActors(
-                bryn.toBuilder()
-                    .setRoomInstanceId(102)
-                    .setCharacterId(java.util.UUID.randomUUID().toString()))
-            .addActors(bryn);
-    assertThat(resolver.resolve(request.build()).getLook().getLongDescription())
-        .isEqualTo(start + "Bryn is here.");
-    request.setActors(2, bryn.toBuilder().setAway(true));
-    assertThat(resolver.resolve(request.build()).getLook().getLongDescription())
-        .isEqualTo(start + "Bryn (away) is here.");
-    request
-        .clearActors()
-        .addActors(
-            bryn.toBuilder().setName("Ash").setCharacterId(java.util.UUID.randomUUID().toString()))
-        .addActors(bryn);
-    assertThat(resolver.resolve(request.build()).getLook().getLongDescription())
-        .isEqualTo(start + "Ash and Bryn are here.");
-    for (int i = 0; i < 19; i++)
-      request.addActors(bryn.toBuilder().setCharacterId(java.util.UUID.randomUUID().toString()));
-    assertThat(resolver.resolve(request.setOthers(11).build()).getLook().getLongDescription())
-        .isEqualTo(start + "Ash" + ", Bryn".repeat(19) + " and 12 others are here.");
+    assertThat(resolver.resolve(LOOK).getLook().getLongDescription()).isEqualTo("Still water.");
+    assertThat(resolver.resolve(LOOK).getLook().getGround())
+        .isEqualTo("On the ground: a brass lamp and 12 copper coins.");
   }
 
   @Test
-  void correctedRoomDoesNotInheritNamesAndPrivatePossessionsNeverAppearOnTheGround() {
-    var resolver =
-        new RegionLookResolver(
-            (query, limit) ->
-                completedFuture(
-                    query.getRead().getFloor().getRoomInstanceId() == 101
-                        ? correction(102)
-                        : room(query.getRead())),
-            (query, limit) -> completedFuture(entities(query.getRead())),
-            projection);
-    var request =
-        LOOK.toBuilder()
-            .addActors(
-                ConnectedActor.newBuilder()
-                    .setName("Bryn")
-                    .setRoomInstanceId(101)
-                    .setCharacterId(java.util.UUID.randomUUID().toString()))
-            .setOthers(2)
-            .build();
-    assertThat(resolver.resolve(request).getLook().getLongDescription()).isEqualTo("Still water.");
+  void privatePossessionsNeverAppearOnTheGround() {
     var privateItem =
         new RegionLookResolver(
             (query, limit) -> completedFuture(room(query.getRead())),

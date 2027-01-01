@@ -47,6 +47,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountResponseEnve
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredential;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
@@ -858,8 +859,103 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
         assertThat(observationsAtRefresh.get()).isEqualTo(3);
         assertThat(issuancePhysicalImage(dsl)).isEqualTo(issuanceBefore);
         assertOriginalLeaseAndAckRemainExact(dsl, originalLease, originalEvidenceSha256);
+        if (!delayed) {
+          assertPaidRenewalAfterConfirmation(
+              owner, authenticated, confirmedGenesis, dsl, serializable);
+        }
       }
     }
+  }
+
+  private void assertPaidRenewalAfterConfirmation(
+      AccountOriginalNewBoundGameplayCredentialOwner owner,
+      Context authenticated,
+      Genesis confirmed,
+      DSLContext dsl,
+      TransactionTemplate transaction)
+      throws Exception {
+    var lineage =
+        new OriginalNewLineage(
+            confirmed.lineageId(),
+            confirmed.leaseId(),
+            confirmed.leaseFence(),
+            confirmed.originalLeaseEvidenceSha256(),
+            confirmed.tokenHash(),
+            confirmed.tokenGeneration(),
+            confirmed.issuanceFence());
+    var stream =
+        "account:auth-authority:v1:membership/"
+            + confirmed.accountId()
+            + "/"
+            + paidFixture.hosting().tenantId();
+    var outbox = new AccountAuthorityOutboxRepository(dsl);
+    // The renewal that fenced the old issue retry still permits connected play.
+    assertThat(authenticated.call(() -> owner.checkLineages(List.of(lineage))).active())
+        .containsExactly(lineage);
+    paidFixture.readFreshAcquisition(paidFixture.prepareFreshAcquisition().observeOutsideSql());
+    assertThat(outbox.readCheckpoint(stream).orElseThrow().outboxSequence()).isEqualTo(2L);
+    assertThat(authenticated.call(() -> owner.checkLineages(List.of(lineage))).active())
+        .containsExactly(lineage);
+
+    // Two renewals can precede a single new acquisition.
+    refreshSubscription();
+    refreshSubscription();
+    paidFixture.readFreshAcquisition(paidFixture.prepareFreshAcquisition().observeOutsideSql());
+    assertThat(outbox.readCheckpoint(stream).orElseThrow().outboxSequence()).isEqualTo(3L);
+    assertThat(authenticated.call(() -> owner.checkLineages(List.of(lineage))).active())
+        .containsExactly(lineage);
+
+    // A valid head cannot cover a broken intermediate checkpoint, even at the same generation.
+    for (String damage :
+        List.of(
+            "DELETE FROM account_authority_outbox_events",
+            "UPDATE account_authority_outbox_events SET payload = convert_to(replace("
+                + "convert_from(payload,'UTF8'), 'MEMBERSHIP_AUTHORITY_CHECKPOINT', 'MEMBERSHIP_CHANGED'), 'UTF8')",
+            "UPDATE account_authority_outbox_events SET payload = convert_to("
+                + "(convert_from(payload,'UTF8')::jsonb - 'membershipVersion')::text, 'UTF8')",
+            "UPDATE account_authority_outbox_events SET payload = convert_to(jsonb_set("
+                + "convert_from(payload,'UTF8')::jsonb, ARRAY['authorityTuple','tenantBillingCutoff'], '{}'::jsonb)::text, 'UTF8')")) {
+      transaction.executeWithoutResult(status -> {
+        dsl.execute("SET LOCAL session_replication_role = replica");
+        dsl.execute(
+            "CREATE TABLE intact_checkpoint AS SELECT * FROM account_authority_outbox_events"
+                + " WHERE outbox_stream_key = ? AND outbox_sequence = 2",
+            stream);
+        assertThat(
+                dsl.execute(
+                    damage + " WHERE outbox_stream_key = ? AND outbox_sequence = 2", stream))
+            .isOne();
+      });
+      // The exact fallback is included: it must not turn the batch's doubt into an active answer.
+      var answer = authenticated.call(() -> owner.checkLineages(List.of(lineage)));
+      assertThat(answer.active()).isEmpty();
+      assertThat(answer.ended()).containsExactly(lineage);
+      transaction.executeWithoutResult(status -> {
+        dsl.execute("SET LOCAL session_replication_role = replica");
+        dsl.execute(
+            "DELETE FROM account_authority_outbox_events"
+                + " WHERE outbox_stream_key = ? AND outbox_sequence = 2",
+            stream);
+        assertThat(
+                dsl.execute(
+                    "INSERT INTO account_authority_outbox_events SELECT * FROM intact_checkpoint"))
+            .isOne();
+        dsl.execute("DROP TABLE intact_checkpoint");
+      });
+      assertThat(authenticated.call(() -> owner.checkLineages(List.of(lineage))).active())
+          .containsExactly(lineage);
+    }
+
+    paidFixture.hosting().providerStatus("canceled");
+    refreshSubscription();
+    assertThat(authenticated.call(() -> owner.checkLineages(List.of(lineage))).ended())
+        .containsExactly(lineage);
+  }
+
+  private void refreshSubscription() {
+    paidFixture.alignClockToDatabase();
+    paidFixture.hosting().clock().advance(Duration.ofSeconds(1));
+    paidFixture.refresh();
   }
 
   private int paidObservationReads() {

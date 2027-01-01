@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import com.zaxxer.hikari.HikariDataSource;
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.concurrent.Executors;
@@ -20,7 +21,9 @@ import net.firedevops.firemud.gamesession.region.RegionScheduler;
 import net.firedevops.firemud.gamesession.region.RegionSettings;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
+import org.jooq.impl.DataSourceConnectionProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.jdbc.DataSourceBuilder;
@@ -31,6 +34,38 @@ import org.springframework.scheduling.annotation.Scheduled;
 /** Imported by ordinary first-walk PLAY. No independent switch or public command listener. */
 class RegionalPlayConfiguration {
   private static final Duration FUTURE_ALLOWANCE = Duration.ofSeconds(5);
+
+  // The statement timeout starts too late for BEGIN and does not cover COMMIT or rollback.
+  // Hikari restores the driver's previous network timeout on return to the pool.
+  static final class RecoveryConnections extends DataSourceConnectionProvider {
+    private static final int READ_LIMIT_MS = 5000;
+
+    RecoveryConnections(DataSource pool) {
+      super(pool);
+    }
+
+    @Override
+    public Connection acquire() {
+      var loan = super.acquire();
+      try {
+        int current = loan.getNetworkTimeout();
+        if (current == 0 || current > READ_LIMIT_MS)
+          loan.setNetworkTimeout(Runnable::run, READ_LIMIT_MS);
+        return loan;
+      } catch (SQLException | RuntimeException failure) {
+        release(loan);
+        throw new DataAccessException("Cannot bound regional recovery reads", failure);
+      }
+    }
+
+    /** Bounds each read on the main pool, so a silent network loss cannot hold its caller. */
+    static DSLContext bounded(DSLContext source) {
+      var config = source.configuration();
+      if (!(config.connectionProvider() instanceof DataSourceConnectionProvider provider))
+        throw new IllegalStateException("Expected a pooled Game Session data source");
+      return config.derive(new RecoveryConnections(provider.dataSource())).dsl();
+    }
+  }
 
   // Keep recovery capacity independent of command load without replacing Boot's primary pool.
   static final class RecoverySql implements AutoCloseable {
@@ -48,7 +83,7 @@ class RegionalPlayConfiguration {
       pool.setMinimumIdle(0);
       pool.setMaximumPoolSize(workers + 2);
       pool.setConnectionTimeout(1000);
-      db = DSL.using(pool, SQLDialect.POSTGRES);
+      db = DSL.using(new RecoveryConnections(pool), SQLDialect.POSTGRES);
       history = new CommandHistory(db, FUTURE_ALLOWANCE);
     }
 
@@ -88,14 +123,21 @@ class RegionalPlayConfiguration {
   @Bean
   PostgresRegionCommands regionCommands(
       DSLContext db, RuntimeIdentity runtime, RegionRoster roster) {
-    return new PostgresRegionCommands(
-        db, runtime.serviceInstanceId(), roster::targets, FUTURE_ALLOWANCE);
+    // Saves share their workers with the retries of session ends. A lost connection must give
+    // the worker back, or an end that was never recorded could wait behind it for good.
+    return commands(RecoveryConnections.bounded(db), runtime, roster);
   }
 
   @Bean
   PostgresRegionCommands regionRecovery(
       RecoverySql sql, RuntimeIdentity runtime, RegionRoster roster) {
-    return regionCommands(sql.db, runtime, roster);
+    return commands(sql.db, runtime, roster);
+  }
+
+  private static PostgresRegionCommands commands(
+      DSLContext db, RuntimeIdentity runtime, RegionRoster roster) {
+    return new PostgresRegionCommands(
+        db, runtime.serviceInstanceId(), roster::targets, FUTURE_ALLOWANCE);
   }
 
   @Bean
@@ -123,6 +165,7 @@ class RegionalPlayConfiguration {
   RegionalPlay regionalPlay(
       RegionRoster roster,
       @Qualifier("regionCommands") PostgresRegionCommands commands,
+      @Qualifier("regionRecovery") PostgresRegionCommands recovery,
       RegionConnections connections,
       @Qualifier("playerCommandWorkers") ScheduledExecutorService workers,
       RegionScheduler scheduler,
@@ -134,11 +177,12 @@ class RegionalPlayConfiguration {
     return new RegionalPlay(
         roster,
         commands,
+        recovery,
         connections,
         workers,
         scheduler,
         admissions,
-        new RegionPlayerLook(db, client, postMoveLook),
+        new RegionPlayerLook(RecoveryConnections.bounded(db), client, postMoveLook),
         delay);
   }
 }

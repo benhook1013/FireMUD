@@ -20,6 +20,7 @@ import net.firedevops.firemud.worldmanagement.tenant.OrdinaryFirstWalkCluster.Co
 final class OrdinaryFirstWalkPlayer implements AutoCloseable {
   private static final Pattern LABEL = Pattern.compile("^OK [A-Z]+\\s+");
   private static final Pattern SPEECH = Pattern.compile("(SAY|WHISPER|TELL) .+");
+  private static final Pattern PEOPLE = Pattern.compile(".+ (is|are) here\\.");
   private static final long SPEECH_INTERVAL = TimeUnit.MILLISECONDS.toNanos(1_100);
 
   final String name;
@@ -186,6 +187,9 @@ final class OrdinaryFirstWalkPlayer implements AutoCloseable {
                       ? "Room: Selected destination"
                       : "Room: Selected start");
           assertThat(lines.get(++i)).startsWith("Short:");
+          // Things and people show only where there are some. The things all lie in the start.
+          if (line.equals("You move west.") && lines.get(i + 1).startsWith("On the ground: ")) i++;
+          if (PEOPLE.matcher(lines.get(i + 1)).matches()) i++;
           assertThat(lines.get(++i)).startsWith("Exits:");
           assertThat(lines.get(++i)).isEqualTo("Entities:");
           while (i + 1 < lines.size() && lines.get(i + 1).startsWith("- ")) i++;

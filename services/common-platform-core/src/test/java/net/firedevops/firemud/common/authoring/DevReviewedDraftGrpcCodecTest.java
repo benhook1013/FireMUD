@@ -6,8 +6,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.UnknownFieldSet;
 import io.grpc.Metadata;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.CommitRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.PublishRequest;
@@ -83,6 +86,7 @@ class DevReviewedDraftGrpcCodecTest {
             WorldContent.parse(content.canonicalJson().replace("Test Hall", "Lobby")));
     var response = DevReviewedDraftGrpcCodec.toResponse(proposal, reviewed);
     refused(() -> DevReviewedDraftGrpcCodec.fromResponse(changed, response));
+    var renamedParts = new AtomicInteger();
     WorldManifest.split(
         content,
         (ref, bytes) -> {
@@ -112,6 +116,21 @@ class DevReviewedDraftGrpcCodecTest {
           refused(() ->
               DevReviewedDraftGrpcCodec.stagedBinding(
                   wire.toBuilder().setUnknownFields(UNKNOWN).build()));
+          // Still a valid part of the same size, so only the reviewed digest can refuse it.
+          var renamed =
+              new String(bytes, StandardCharsets.UTF_8)
+                  .replace("Test Hall", "Test Hull")
+                  .getBytes(StandardCharsets.UTF_8);
+          if (!Arrays.equals(renamed, bytes)) {
+            renamedParts.incrementAndGet();
+            assertThat(renamed).hasSameSizeAs(bytes);
+            refused(() ->
+                DevReviewedDraftGrpcCodec.stagedBinding(
+                    wire.toBuilder()
+                        .setCanonicalPart(ByteString.copyFrom(renamed))
+                        .setDigest(DevOperatorAction.sha256(renamed))
+                        .build()));
+          }
           bytes[0] ^= 1;
           refused(() ->
               DevReviewedDraftGrpcCodec.stagedBinding(
@@ -122,6 +141,28 @@ class DevReviewedDraftGrpcCodecTest {
                       .setCanonicalPart(ByteString.copyFrom(bytes))
                       .setDigest(DevOperatorAction.sha256(bytes))
                       .build()));
+        });
+    assertThat(renamedParts).hasValue(1);
+  }
+
+  @Test
+  void anUploadHeaderMustHoldTheCanonicalBytesAndNotOnlyDecodeToTheSameText() {
+    var binding = reviewed(initial.target(), "{\"name\":\"\uFFFD\"}");
+    WorldManifest.split(
+        WorldContentFixture.twoRooms(),
+        (ref, bytes) -> {
+          var wire =
+              DevReviewedDraftGrpcCodec.toWorldRequest(
+                  DevReviewedDraftGrpcCodec.stage(binding, ref.digest(), bytes));
+          assertThat(DevReviewedDraftGrpcCodec.stagedBinding(wire).header()).contains(binding);
+          var header = wire.getCanonicalDraftBinding().toString(StandardCharsets.ISO_8859_1);
+          var malformed =
+              ByteString.copyFrom(
+                  header.replace("\u00EF\u00BF\u00BD", "\u00FF"), StandardCharsets.ISO_8859_1);
+          assertThat(malformed.toStringUtf8()).isEqualTo(binding.canonicalJson());
+          refused(() ->
+              DevReviewedDraftGrpcCodec.stagedBinding(
+                  wire.toBuilder().setCanonicalDraftBinding(malformed).build()));
         });
   }
 
@@ -282,6 +323,11 @@ class DevReviewedDraftGrpcCodecTest {
   }
 
   private static DraftCommitBinding reviewed(DraftCommitBinding.TargetProof target) {
+    return reviewed(target, "{}");
+  }
+
+  private static DraftCommitBinding reviewed(
+      DraftCommitBinding.TargetProof target, String payload) {
     return DraftCommitBinding.create(
         target,
         UUID.randomUUID(),
@@ -289,7 +335,7 @@ class DevReviewedDraftGrpcCodecTest {
         "genesis:" + UUID.randomUUID(),
         List.of(
             new RevisionPayload(
-                "0", UUID.randomUUID(), DraftCommitBinding.Owner.WORLD_MANAGEMENT, "{}")),
+                "0", UUID.randomUUID(), DraftCommitBinding.Owner.WORLD_MANAGEMENT, payload)),
         List.of(
             new AffectedUnit(
                 DraftCommitBinding.Owner.WORLD_MANAGEMENT,

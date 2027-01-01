@@ -223,11 +223,11 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
               return call.callRealMethod();
             })
         .when(limits)
-        .bounded(any());
+        .boundedAnonymousPasswordWork(any());
     assertThatThrownBy(() -> service.completePublicPasswordReset(request, limits))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("Invalid token");
-    verify(limits).bounded(any());
+    verify(limits).boundedAnonymousPasswordWork(any());
     assertThat(snapshot(fixture, seed))
         .isEqualTo(new StoredState(seed.originalVerifier(), 1L, 1L, 1L, 0L, 0L, 0L));
   }
@@ -249,7 +249,7 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
             service.completePublicPasswordReset(
                 new CompletePasswordResetRequest(seed.rawToken(), "different-password"), limits))
         .isInstanceOf(OperationConflictException.class);
-    verify(limits, times(3)).bounded(any());
+    verify(limits, times(3)).boundedAnonymousPasswordWork(any());
     assertThat(snapshot(fixture, seed)).isEqualTo(committed);
   }
 
@@ -627,7 +627,7 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
     assertThatThrownBy(() -> publicOwner.completePublicPasswordReset(waiting, limits))
         .isInstanceOf(
             AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException.class);
-    verify(limits, times(2)).bounded(any());
+    verify(limits, times(2)).boundedAnonymousPasswordWork(any());
     assertThatThrownBy(() -> reset(fixture, seed.rawToken(), "different-waiting-password"))
         .isInstanceOf(OperationConflictException.class);
     assertThat(snapshot(fixture, seed))
@@ -1181,7 +1181,7 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
     assertThatThrownBy(() -> publicOwner.completePublicPasswordReset(expired, limits))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("Token expired");
-    verify(limits).bounded(any());
+    verify(limits).boundedAnonymousPasswordWork(any());
 
     assertThat(tokenExists(fixture, seed.rawToken())).isFalse();
     assertThat(snapshot(fixture, seed))

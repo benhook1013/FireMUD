@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ClientCall;
@@ -31,6 +32,11 @@ import org.springframework.jdbc.datasource.DelegatingDataSource;
  * Installed only in the speed test's Spring contexts. The result reader uses its own connection.
  */
 final class CommandWork {
+  // A worker may be inside a socket read when the scenario cancels it. Keep ownership
+  // until it returns. PostgreSQL normally cancels first, even if the client disappears.
+  static final int STATEMENT_MS = Math.toIntExact(CommandScenario.NO_PROGRESS.toMillis()) + 1000;
+  static final int NETWORK_MS = STATEMENT_MS + 1000;
+
   // Both contexts in this serial test use the same channel factory configuration.
   private static final AtomicLong CALLS = new AtomicLong();
 
@@ -50,7 +56,8 @@ final class CommandWork {
 
   @Bean
   @Primary
-  CountingDatabase measuredDatabase(@Qualifier("dataSource") DataSource pool) {
+  CountingDatabase measuredDatabase(@Qualifier("dataSource") DataSource pool) throws SQLException {
+    pool.unwrap(HikariDataSource.class).setConnectionTimeout(2000);
     return new CountingDatabase(pool);
   }
 
@@ -103,6 +110,7 @@ final class CommandWork {
     private Connection measuredConnection(Connection connection) throws SQLException {
       // The caller closes the connection through the proxy once ownership has transferred.
       try {
+        connection.setNetworkTimeout(Runnable::run, NETWORK_MS);
         return (Connection)
             Proxy.newProxyInstance(
                 getClass().getClassLoader(),
@@ -114,7 +122,7 @@ final class CommandWork {
                   }
                   return result;
                 });
-      } catch (RuntimeException | Error failure) {
+      } catch (SQLException | RuntimeException | Error failure) {
         connection.close();
         throw failure;
       }

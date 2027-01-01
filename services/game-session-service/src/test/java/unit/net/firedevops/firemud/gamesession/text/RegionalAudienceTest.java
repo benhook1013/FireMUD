@@ -58,6 +58,18 @@ class RegionalAudienceTest {
   }
 
   @Test
+  void aPlayerWithAnUnconfirmedPlaceHearsNoRoomUntilTheirNextStep() {
+    var lost = at(ASH, 0);
+    var here = List.of(lost, BRYN);
+    for (var kind : List.of(Kind.KIND_SAY, Kind.KIND_WHISPER))
+      assertThat(observers(here, here, speech(kind, ASH.getCharacterId()))).isEmpty();
+    assertThat(observers(here, here, speech(Kind.KIND_TELL, ASH.getCharacterId())))
+        .containsOnlyKeys(ASH.getCharacterId());
+    var lines = observers(here, List.of(at(ASH, 102), BRYN), ROUTE);
+    assertThat(render(lines.get(BRYN.getCharacterId()))).isEqualTo("Ash leaves north.");
+  }
+
+  @Test
   void crowdLimitsApplyIndependentlyToEachRoomAndOnlyAtMoreThanOneHundred() {
     var many = new ArrayList<>(List.of(ASH, BRYN));
     while (many.size() < 100) many.add(actor(UUID.randomUUID().toString(), "Bryn", 101));
@@ -108,6 +120,17 @@ class RegionalAudienceTest {
     assertThat(observers(listeners, listeners, say)).containsOnlyKeys(ASH.getCharacterId());
     var privateLine = speech(Kind.KIND_TELL, gone.getCharacterId());
     assertThat(observers(listeners, listeners, privateLine)).isEmpty();
+  }
+
+  @Test
+  void sealedSpeechIsHeardAfterItsSpeakerDisconnects() {
+    for (var kind : List.of(Kind.KIND_SAY, Kind.KIND_WHISPER, Kind.KIND_TELL)) {
+      var plan = speech(kind, ASH.getCharacterId()).toBuilder();
+      plan.getPresentationBuilder().setActor("Bryn");
+      var line = observers(List.of(ASH), List.of(ASH), plan.build()).get(ASH.getCharacterId());
+      assertThat(line.getActor()).isEqualTo("Bryn");
+      assertThat(line.getObserver()).isTrue();
+    }
   }
 
   @Test

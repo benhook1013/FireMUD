@@ -251,6 +251,7 @@ import net.firedevops.firemud.worldmanagement.v1.WorldInboundSourceClosureDeclar
 import net.firedevops.firemud.worldmanagement.v1.WorldInboundSourceFamily;
 import net.firedevops.firemud.worldmanagement.v1.WorldInboundSourceFamilyCount;
 import net.firedevops.firemud.worldmanagement.v1.ZoneDesignMutation;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.database.postgresql.PostgreSQLConfigurationExtension;
 import org.jooq.DSLContext;
@@ -5015,6 +5016,45 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         world, publicationActorId, source, characterCreationPolicy, Optional.empty());
   }
 
+  /**
+   * The content parser refuses a one-way exit, so take one prepared exit away behind World's own
+   * guards. Every room can still be reached from the start, by the exits east. The exit is put back
+   * for the real application.
+   */
+  private static void refusesAOneWayExit(Database world, UUID commit, ThrowingCallable apply) {
+    // Plain JDBC transactions, so that the row counters of World's own transactions miss them.
+    String exit =
+        world
+            .dsl()
+            .transactionResult(unguarded -> {
+              unguarded.dsl().execute("SET LOCAL session_replication_role=replica");
+              return unguarded
+                  .dsl()
+                  .fetchSingle(
+                      """
+                      DELETE FROM world_draft_part_place p WHERE p.commit_id=? AND p.template_id=(
+                          SELECT min(template_id::text)::uuid FROM world_draft_part_place
+                          WHERE commit_id=? AND family='ROOM_EXIT' AND direction='WEST')
+                      RETURNING to_jsonb(p)::text
+                      """,
+                      commit,
+                      commit)
+                  .get(0, String.class);
+            });
+    assertThatThrownBy(apply).hasStackTraceContaining("World exits do not close from start");
+    world
+        .dsl()
+        .transaction(unguarded -> {
+          unguarded.dsl().execute("SET LOCAL session_replication_role=replica");
+          unguarded
+              .dsl()
+              .execute(
+                  "INSERT INTO world_draft_part_place SELECT * FROM"
+                      + " jsonb_populate_record(NULL::world_draft_part_place,?::jsonb)",
+                  exit);
+        });
+  }
+
   /** Publishes a complete content file when supplied, or the two-room typed fixture. */
   static PublishedWorld publishWorld(
       Database world,
@@ -5073,16 +5113,49 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           (ref, bytes) -> {
             if (!ref.equals(first)) {
               if (ref.equals(content.manifest().parts().get(1))) {
-                var wrong =
-                    new Upload(
-                        binding.commitId(),
-                        content.manifest().sourceDigest(),
-                        binding.target().canonicalTenantId(),
-                        binding.target().canonicalVersionId(),
-                        binding.target().gameDesignVersionRowId(),
-                        Optional.empty());
-                assertThatThrownBy(() -> service.stage(wrong, ref.digest(), bytes))
-                    .hasMessage("Unlisted zone part");
+                // The header's declaration is stored by now, so every field of a later part counts.
+                var target = binding.target();
+                var other = UUID.randomUUID();
+                for (var wrong :
+                    List.of(
+                        new Upload(
+                            other,
+                            binding.digest(),
+                            target.canonicalTenantId(),
+                            target.canonicalVersionId(),
+                            target.gameDesignVersionRowId(),
+                            Optional.empty()),
+                        new Upload(
+                            binding.commitId(),
+                            content.manifest().sourceDigest(),
+                            target.canonicalTenantId(),
+                            target.canonicalVersionId(),
+                            target.gameDesignVersionRowId(),
+                            Optional.empty()),
+                        new Upload(
+                            binding.commitId(),
+                            binding.digest(),
+                            other,
+                            target.canonicalVersionId(),
+                            target.gameDesignVersionRowId(),
+                            Optional.empty()),
+                        new Upload(
+                            binding.commitId(),
+                            binding.digest(),
+                            target.canonicalTenantId(),
+                            other,
+                            target.gameDesignVersionRowId(),
+                            Optional.empty()),
+                        new Upload(
+                            binding.commitId(),
+                            binding.digest(),
+                            target.canonicalTenantId(),
+                            target.canonicalVersionId(),
+                            target.gameDesignVersionRowId() + 1,
+                            Optional.empty()))) {
+                  assertThatThrownBy(() -> service.stage(wrong, ref.digest(), bytes))
+                      .hasMessage("Unlisted zone part");
+                }
               }
               return;
             }
@@ -5106,6 +5179,21 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               .fetch(
                   "SELECT template_id,private_row_key FROM world_draft_part_place ORDER BY template_id");
       assertThat(prepared).isNotEmpty();
+      // Between upload and application nobody can swap a prepared room for one with other text.
+      assertThatThrownBy(
+              () -> world.dsl().execute("DELETE FROM world_draft_part_place WHERE family='ROOM'"))
+          .hasStackTraceContaining("Only its own activation clears a prepared World part");
+      assertThatThrownBy(() ->
+              world
+                  .dsl()
+                  .execute(
+                      """
+                      INSERT INTO world_draft_part_place
+                      SELECT commit_id,digest,family,gen_random_uuid(),region_key,private_row_key,
+                          mapping_id,epoch_id,'Swapped',description
+                      FROM world_draft_part_place WHERE family='ROOM' LIMIT 1
+                      """))
+          .hasStackTraceContaining("Only a pinned World part prepares its places");
       assertThatThrownBy(() -> service.apply(application))
           .hasStackTraceContaining("Incomplete world part set");
       assertThat(
@@ -5156,7 +5244,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               (part, bytes) ->
                   service.stage(
                       Upload.forPart(plan.binding(), part.digest()), part.digest(), bytes)));
-      if (!otherPlaces.isEmpty()) world.dsl().execute("ANALYZE world_draft_part_place");
+      if (!otherPlaces.isEmpty()) {
+        world.dsl().execute("ANALYZE world_draft_part_place");
+        refusesAOneWayExit(world, plan.binding().commitId(), () -> service.apply(application));
+      }
       try (var activation =
           further.map(value -> new WorldContentFixture.Sample("activate", value)).orElse(null)) {
         applied = service.apply(application);

@@ -51,6 +51,13 @@ class RegionalInputTest {
     assertThat(transfer).isEqualTo(parse("put an lamp into the canvas bag"));
     assertThat(transfer.getContainer()).isEqualTo("canvas bag");
     assertThat(transfer.getItem()).isEqualTo("lamp");
+    // The first separator splits the line. The container's own name may hold the other one.
+    for (String separator : List.of("in", "into"))
+      for (String container : List.of("bag in blue", "bag into blue")) {
+        var put = parse("PUT lamp " + separator + " " + container);
+        assertThat(put.getItem()).isEqualTo("lamp");
+        assertThat(put.getContainer()).isEqualTo(container);
+      }
     var take = parse("take 3 copper coins from my bag");
     assertThat(take.getKind()).isEqualTo(Kind.KIND_TAKE);
     assertThat(take.getQuantity()).isEqualTo(3);
@@ -63,6 +70,20 @@ class RegionalInputTest {
       assertThat(parser.parse(alias).type()).isEqualTo(TextCommandType.INVENTORY);
     for (String command : List.of("CREATE lamp", "AFK", "LOOK", "INV"))
       assertThatThrownBy(() -> parse(command)).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "TAKE from FROM bag, from",
+    "TAKE 1 from FROM bag, from",
+    "PUT in INTO bag, in",
+    "PUT into IN bag, into",
+    "PUT 1 in IN bag, in"
+  })
+  void containerSeparatorsCanBeItemNames(String line, String item) {
+    var action = parse(line);
+    assertThat(action.getItem()).isEqualTo(item);
+    assertThat(action.getContainer()).isEqualTo("bag");
   }
 
   @ParameterizedTest

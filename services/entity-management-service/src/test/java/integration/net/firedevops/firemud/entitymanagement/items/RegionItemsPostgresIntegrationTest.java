@@ -12,6 +12,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Empty;
+import io.grpc.Context;
 import io.grpc.StatusRuntimeException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -319,6 +320,13 @@ class RegionItemsPostgresIntegrationTest {
             .addMoves(get.getMove())
             .build();
     var facts = items.facts(query);
+    try (var clock = Executors.newSingleThreadScheduledExecutor()) {
+      var late = Context.current().withDeadlineAfter(-1, TimeUnit.SECONDS, clock);
+      assertThatThrownBy(() -> late.call(() -> items.facts(query)))
+          .isInstanceOf(StatusRuntimeException.class)
+          .hasMessageContaining("DEADLINE_EXCEEDED");
+      late.cancel(null);
+    }
     assertThat(facts.getFacts(0).getCommandId()).isEqualTo(get.getMove().getCommandId());
     assertThat(facts.getFacts(0).getItemsList()).contains(first);
     assertThatThrownBy(() -> items.facts(query.toBuilder().addMoves(get.getMove()).build()))
@@ -480,13 +488,28 @@ class RegionItemsPostgresIntegrationTest {
     return count;
   }
 
-  /** Counts can include this connection's earlier unflushed work. Compare two readings. */
+  /**
+   * Counts can include this connection's earlier unflushed work. Compare two readings.
+   *
+   * <p>Leaves out the item kinds: PostgreSQL may scan all of that small table for each item,
+   * depending on when it last gathered statistics. {@link #kindRowsRead} counts them where the test
+   * gives that table other kinds and current statistics.
+   */
   private long rowsRead() {
     return dsl.fetchSingle(
             """
             SELECT coalesce(sum(seq_tup_read+idx_tup_fetch),0) FROM pg_stat_xact_user_tables
-            WHERE schemaname=current_schema() AND relname IN ('entity_item_region','entity_item','entity_item_kind',
+            WHERE schemaname=current_schema() AND relname IN ('entity_item_region','entity_item',
               'characters','entity_preseeded_actor_assignment_operations','entity_preseeded_actor_runtime_projections')
+            """)
+        .get(0, Long.class);
+  }
+
+  private long kindRowsRead() {
+    return dsl.fetchSingle(
+            """
+            SELECT coalesce(sum(seq_tup_read+idx_tup_fetch),0) FROM pg_stat_xact_user_tables
+            WHERE schemaname=current_schema() AND relname='entity_item_kind'
             """)
         .get(0, Long.class);
   }
@@ -521,6 +544,15 @@ class RegionItemsPostgresIntegrationTest {
                 tenant,
                 instance))
         .isEqualTo(20000);
+    // Kinds that nobody holds. Reading them for every item would go far past the limit below.
+    dsl.execute(
+        """
+        INSERT INTO entity_item_kind(tenant_id,kind_id,game_version_id,name,plural,words,stacks,can_carry,holds)
+        SELECT ?,gen_random_uuid(),?,'a pebble','pebbles',ARRAY['pebble'],false,true,0 FROM generate_series(1,2000)
+        """,
+        tenant,
+        version);
+    dsl.execute("ANALYZE entity_item_kind");
     var count = countStatements();
     var request =
         ReadItemFactsRequest.newBuilder()
@@ -534,8 +566,10 @@ class RegionItemsPostgresIntegrationTest {
     read.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     read.executeWithoutResult(status -> {
       long before = rowsRead();
+      long kindsBefore = kindRowsRead();
       var response = items.facts(request.build());
       long rows = rowsRead() - before;
+      long kindRows = kindRowsRead() - kindsBefore;
       int bytes = response.getSerializedSize();
       System.out.println(
           "Entity items for 2 TAKE commands in 100 full bags, "
@@ -543,10 +577,13 @@ class RegionItemsPostgresIntegrationTest {
               + " statements, "
               + rows
               + " rows read, "
+              + kindRows
+              + " kind rows read, "
               + bytes
               + " bytes");
       assertThat(count.get()).isEqualTo(one);
       assertThat(rows).isPositive().isLessThan(1500L);
+      assertThat(kindRows).isPositive().isLessThan(1500L);
       assertThat(bytes).isLessThan(200000);
       assertThat(response.getFacts(0)).isEqualTo(first);
       assertThat(response.getFacts(1).getItemsList()).isEqualTo(first.getItemsList());
@@ -847,13 +884,19 @@ class RegionItemsPostgresIntegrationTest {
   @Test
   void anItemFromAnotherVersionDoesNotStopSomeoneElsesPlan() {
     brynCarriesAnItemFromTheNextVersion();
+    var groundLamp = find(ground(), lamp);
+    var ashMove = move(ash, KIND_GET, groundLamp, 1);
     var request =
         ReadItemFactsRequest.newBuilder()
             .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick.get()))
-            .addMoves(move(ash, KIND_GET, find(ground(), lamp), 1).getMove())
+            .addMoves(ashMove.getMove())
             .addMoves(move(bryn, KIND_GET, find(ground(), coins), 1).getMove())
             .build();
-    assertThat(items.facts(request).getFactsCount()).isEqualTo(2);
+    var facts = items.facts(request);
+    assertThat(facts.getFactsCount()).isEqualTo(2);
+    assertThat(facts.getFacts(0).getCommandId()).isEqualTo(ashMove.getMove().getCommandId());
+    assertThat(facts.getFacts(0).getUnreadable()).isFalse();
+    assertThat(facts.getFacts(0).getItemsList()).contains(groundLamp);
   }
 
   @Test
@@ -861,6 +904,8 @@ class RegionItemsPostgresIntegrationTest {
     brynCarriesAnItemFromTheNextVersion();
     var answers = apply(create(ash, coins, 1), create(bryn, coins, 1));
     assertThat(answers).hasSize(2);
+    assertThat(answers.getFirst().hasApplied()).isTrue();
+    assertThat(find(carried(ash), coins).getQuantity()).isEqualTo(1);
   }
 
   @Test
@@ -1008,9 +1053,16 @@ class RegionItemsPostgresIntegrationTest {
     for (var bad : List.of(wrong, early)) {
       var good = create(ash, coins, 1);
       var other = create(bad, coins, 1);
-      assertThat(apply(good, other).getFirst().hasApplied()).isTrue();
-      assertThat(apply(create(bad, coins, 1), create(ash, coins, 1)).getLast().hasApplied())
-          .isTrue();
+      var first = apply(good, other);
+      var last = apply(create(bad, coins, 1), create(ash, coins, 1));
+      assertThat(List.of(first.getFirst(), last.getLast())).allMatch(ItemAnswer::hasApplied);
+      assertThat(List.of(first.getLast(), last.getFirst()))
+          .allMatch(answer -> answer.getRefusedReason().equals("ITEMS_UNREADABLE"));
+      assertThat(
+              dsl.fetchCount(
+                  DSL.table("entity_item"),
+                  DSL.field("character_id", UUID.class).eq(UUID.fromString(bad.getCharacterId()))))
+          .isZero();
       var facts =
           items.facts(
               ReadItemFactsRequest.newBuilder()
@@ -1020,6 +1072,10 @@ class RegionItemsPostgresIntegrationTest {
                   .build());
       assertThat(facts.getFacts(0).getUnreadable()).isTrue();
       assertThat(facts.getFacts(1).getUnreadable()).isFalse();
+      assertThatThrownBy(() -> carried(bad))
+          .isInstanceOf(StatusRuntimeException.class)
+          .hasMessageContaining("FAILED_PRECONDITION");
+      assertThat(carried(ash)).isNotEmpty();
     }
   }
 

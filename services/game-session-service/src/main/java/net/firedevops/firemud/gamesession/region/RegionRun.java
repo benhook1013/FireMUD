@@ -11,7 +11,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executor;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
@@ -184,9 +183,8 @@ final class RegionRun {
    * stays with its single worker.
    */
   private static final class EntityReadiness {
-    private boolean installed;
+    private RegionItemsServiceSettleRegionRequest settlement;
     private boolean published;
-    private boolean running;
     private long nextAttempt;
     private int failures;
 
@@ -195,19 +193,29 @@ final class RegionRun {
     }
 
     synchronized boolean due(long now) {
-      return !running && !published && now - nextAttempt >= 0;
+      return !published && now - nextAttempt >= 0;
     }
 
-    synchronized void started() {
-      running = true;
+    synchronized long nextAttempt() {
+      return nextAttempt;
     }
 
-    synchronized boolean installed() {
-      return installed;
+    /**
+     * The one request this owner may repeat. Entity refuses a different one from the same owner.
+     */
+    synchronized RegionItemsServiceSettleRegionRequest settlement(RegionOwner owner) {
+      if (settlement == null) {
+        settlement =
+            RegionItemsServiceSettleRegionRequest.newBuilder()
+                .setInstalling(owner)
+                .setNothingForEntity(Empty.getDefaultInstance())
+                .build();
+      }
+      return settlement;
     }
 
-    synchronized void settled() {
-      installed = true;
+    synchronized void settled(RegionItemsServiceSettleRegionRequest request) {
+      settlement = request;
     }
 
     synchronized void ready() {
@@ -230,7 +238,6 @@ final class RegionRun {
     }
 
     synchronized void ended(long retryAt) {
-      running = false;
       nextAttempt = retryAt;
     }
   }
@@ -431,6 +438,10 @@ final class RegionRun {
     return entity.due(time);
   }
 
+  long entityDue() {
+    return entity.nextAttempt();
+  }
+
   /** Report the first failure and then about once a minute. Never the message of a failure. */
   private void itemsFailed(String reason) {
     Metrics.counter("firemud.regions.items", "event", "not_ready").increment();
@@ -446,45 +457,44 @@ final class RegionRun {
 
   // This job never occupies the tick or lease renewal workers. A stale owner
   // cannot publish readiness, even if the RPC finished immediately before takeover.
-  void installEntity(Executor executor) {
-    entity.started();
-    executor.execute(() -> {
-      try {
-        if (!current()) return;
-        if (!entity.installed()) {
-          var request =
-              RegionItemsServiceSettleRegionRequest.newBuilder()
-                  .setInstalling(owner)
-                  .setNothingForEntity(Empty.getDefaultInstance())
-                  .build();
-          var reply = services.calls.settleItems(request, callLimit());
-          if (reply.hasStaleOwner()) retire();
-          if (!reply.hasInstalledWithoutItems()) {
-            if (!reply.hasStaleOwner()) itemsFailed("answer " + reply.getOutcomeCase());
-            return;
-          }
-          entity.settled();
-        }
-        if (!permitted()) return;
-        services.recovery.entityReady(owner);
-        entity.ready();
-        int failures = entity.recovered();
-        if (failures > 0) {
-          LOG.info(
-              "Region {} has items after {} failed attempts",
-              target.region().getRegionId(),
-              failures);
-        }
-      } catch (RuntimeException unavailable) {
-        // Retry independently. Selection keeps blocked items behind their own time gate.
-        itemsFailed(
-            unavailable.getClass().getSimpleName()
-                + " "
-                + Status.fromThrowable(unavailable).getCode());
-      } finally {
-        entity.ended(now() + TimeUnit.SECONDS.toNanos(1));
+  void installEntity() {
+    try {
+      if (!current()) return;
+      // Ask every time. After an outage only an answer shows that Entity is back, and repeating
+      // the same settlement changes nothing.
+      var request = entity.settlement(owner);
+      var reply = services.calls.settleItems(request, callLimit());
+      if (reply.hasStaleOwner()) retire();
+      boolean settled =
+          request.hasOpenBatch()
+              ? reply.hasSettled()
+                  && ItemBatchContract.answersMatch(request.getOpenBatch(), reply.getSettled())
+              : reply.hasInstalledWithoutItems();
+      if (!settled) {
+        if (!reply.hasStaleOwner()) itemsFailed("answer " + reply.getOutcomeCase());
+        return;
       }
-    });
+      if (!permitted()) return;
+      // Mark it first: a tick can use the stored readiness, and withdraw it, before we return.
+      entity.ready();
+      services.recovery.entityReady(owner);
+      int failures = entity.recovered();
+      if (failures > 0) {
+        LOG.info(
+            "Region {} has items after {} failed attempts",
+            target.region().getRegionId(),
+            failures);
+      }
+    } catch (RuntimeException unavailable) {
+      // Retry independently. Selection keeps blocked items behind their own time gate.
+      entity.unavailable(now());
+      itemsFailed(
+          unavailable.getClass().getSimpleName()
+              + " "
+              + Status.fromThrowable(unavailable).getCode());
+    } finally {
+      entity.ended(now() + TimeUnit.SECONDS.toNanos(1));
+    }
   }
 
   private void settle() {
@@ -554,8 +564,10 @@ final class RegionRun {
           != BatchTransitions.Settle.CONFLICT) {
         var reply = services.calls.settleItems(request, limit);
         if (reply.hasStaleOwner()) retire();
-        if (reply.hasSettled() && ItemBatchContract.answersMatch(subset, reply.getSettled()))
+        if (reply.hasSettled() && ItemBatchContract.answersMatch(subset, reply.getSettled())) {
+          entity.settled(request);
           return reply.getSettled();
+        }
       }
     } else {
       var request = ApplyItemBatchRequest.newBuilder().setBatch(subset).build();
@@ -586,7 +598,6 @@ final class RegionRun {
     }
     try {
       items = Optional.of(pending.get());
-      if (settling) entity.settled();
     } catch (InterruptedException interrupted) {
       pending.cancel(true);
       Thread.currentThread().interrupt();
@@ -636,7 +647,8 @@ final class RegionRun {
       if (disposition == Disposition.WAIT || disposition == Disposition.ASK_HOLDER) ready = false;
       decisions.put(address, disposition);
     }
-    if (ready && target.prior().isPresent() && !stillAssigned()) {
+    // A pending holder reply must not keep a settled old epoch alive after reassignment.
+    if (target.prior().isPresent() && !stillAssigned()) {
       retire();
       return;
     }

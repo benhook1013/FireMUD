@@ -104,6 +104,7 @@ final class FirstWalkInitialAccountSigner implements AutoCloseable {
   @Override
   public void close() throws Exception {
     server.close();
+    thread.interrupt();
     thread.join(5_000L);
     Files.deleteIfExists(socket);
   }

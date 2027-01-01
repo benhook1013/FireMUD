@@ -25,7 +25,6 @@ import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocation
 import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationOutcome;
-import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationResponse;
 
 /** Places the joined player's assigned character in World and prepares its provisional binding. */
@@ -70,22 +69,13 @@ final class OrdinaryDevAdmissionPreparationOwner
             login.evidence().expiresAtEpochSecond(),
             join.scope().issued().connectScopeExpiresAtInstant(),
             clock);
-    final Result registered;
-    final RuntimeActorReference actor;
-    final CanonicalInitialPlayerLocationRequest placement;
-    try {
-      registered = requireServing(target, null, current, deadline);
-      var selected = roster.read(attempt, join, login, current);
-      var request = runtimeRequest(target, account, selected);
-      actor = actors.read(request, deadline);
-      requireActor(request, selected, actor);
-      placement = OrdinaryDevPreseededPlacementRequest.build(target, actor);
-      requireServing(target, registered, current, deadline);
-    } catch (RuntimeException unread) {
-      // Every step up to here only reads, so the player may simply log in again.
-      attempt.preparationHadNoEffects();
-      throw unread;
-    }
+    var registered = requireServing(target, null, current, deadline);
+    var selected = roster.read(attempt, join, login, current);
+    var request = runtimeRequest(target, account, selected);
+    var actor = actors.read(request, deadline);
+    requireActor(request, selected, actor);
+    var placement = OrdinaryDevPreseededPlacementRequest.build(target, actor);
+    requireServing(target, registered, current, deadline);
     // Placement repeats exactly for one assignment, so a lost reply is answered by the same call.
     var applied = world.placeInitialPlayer(placement, deadline);
     var retained = world.readInitialPlayerLocation(placement, deadline);
@@ -284,7 +274,7 @@ final class OrdinaryDevAdmissionPreparationOwner
   }
 
   @Override
-  public boolean settledWithoutAdmission(UUID transitionId) {
-    return provisional.settledWithoutAdmission(transitionId);
+  public boolean excludesAdmission(UUID transitionId) {
+    return provisional.excludesAdmission(transitionId);
   }
 }

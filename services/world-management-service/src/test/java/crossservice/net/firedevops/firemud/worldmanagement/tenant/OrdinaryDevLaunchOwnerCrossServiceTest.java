@@ -39,6 +39,7 @@ import java.net.BindException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.Duration;
@@ -136,6 +137,7 @@ import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionCanonicalInitialAdmissionOwnerClient;
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.Database;
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.PublishedWorld;
+import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
@@ -174,7 +176,10 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
   @Container
   static final PostgreSQLContainer<?> WORLD =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
+      // WorldWork counts rows, and the plans depend on when statistics arrive. The composition
+      // takes them at fixed points instead: while the tables are empty and before the launch.
+      new PostgreSQLContainer<>(TestContainerImages.postgres())
+          .withCommand("postgres", "-c", "fsync=off", "-c", "autovacuum=off");
 
   @Container
   static final PostgreSQLContainer<?> GS =
@@ -607,6 +612,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           .isEqualTo(content.manifest().parts().size());
       launch.work.report("published", rooms);
       verifyRegionRead(launch.world, binding);
+      launch.world.dsl().execute("VACUUM ANALYZE");
       OrdinaryFirstWalkLaunchResult launched;
       try (var sample = new WorldContentFixture.Sample("launch", content)) {
         launched = launch.owner().launch(launch.claim, launch.request);
@@ -652,7 +658,11 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           world = signIn(player, first);
           assertThat(player.type("JOIN " + world)).startsWith("OK");
           assertThat(cluster.assign(order, first.accountId(), "Ash")).isEqualTo(ASSIGNED);
-          assertThat(player.type("PLAY " + world)).startsWith("OK");
+          if (rooms == 100) {
+            playAfterAnInterruptedFirstStart(launch.gameSession.dsl(), player, world);
+          } else {
+            assertThat(player.type("PLAY " + world)).startsWith("OK");
+          }
           assertThat(player.type("LOOK"))
               .contains(FIRST_ROOM, "EAST", "On the ground: ")
               .contains("a brass lamp", "10 copper coins", "a canvas bag", "a wool cloak");
@@ -691,7 +701,10 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             assertThat(other.type("LOOK")).contains(FIRST_ROOM);
             assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
           }
-          assertThat(returning.type("LOGOUT")).startsWith("OK");
+          severalJoinAtOnce(cluster, world);
+          // This player stood in the second room and saw every one of them arrive.
+          assertThat(readsUntil(returning, "LOGOUT", "OK"))
+              .contains(TOGETHER.stream().map(name -> name + " arrives from the west.").toList());
         }
         // Leaving together must not refuse either player.
         for (int round = 0; round < 3; round++) {
@@ -708,7 +721,46 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         }
         try (var returning = playing(cluster, first, world, null)) {
           assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
+          // The room to the east is in the other region. Its exit exists but can't be used yet.
+          assertThat(content.rooms().get("r-1").exits()).containsKey(WorldContent.Direction.EAST);
+          assertThat(returning.type("MOVE EAST")).contains("MOVE_NOT_APPLIED");
+          assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
+          var onward = content.rooms().get("r-51");
+          assertThat(returning.type("MOVE SOUTH")).contains(onward.name());
+          assertThat(returning.type("LOOK")).contains(onward.name(), onward.description().strip());
         }
+      }
+    }
+  }
+
+  /**
+   * The statistics describe only the smaller world when the larger one is saved and launched, so
+   * every plan is made for the wrong number of places. {@link WorldWork} bounds the rows read.
+   */
+  @Test
+  void aLargerWorldIsSavedAndLaunchedWithoutScanningBesideAnotherOne() throws Exception {
+    var small = WorldContentFixture.regional(100);
+    var large = WorldContentFixture.regional(500);
+    try (var first =
+        new Composition(
+            Files.createDirectory(temporary.resolve("first")),
+            new LossyChannels(),
+            Duration.ofMinutes(5),
+            Optional.of(small))) {
+      first.assertCommitted(first.owner().launch(first.claim, first.request));
+      first.work.verify(small.manifest());
+      try (var second =
+          new Composition(
+              Files.createDirectory(temporary.resolve("second")),
+              new LossyChannels(),
+              Duration.ofMinutes(5),
+              Optional.of(large),
+              Optional.of(first.world))) {
+        second.owner().launch(second.claim, second.request);
+        second.work.verify(large.manifest());
+        assertThat(count(second.world, "room_instance")).isEqualTo(600);
+        assertThat(count(second.world, "room_instance_exit"))
+            .isEqualTo((long) small.manifest().exits() + large.manifest().exits());
       }
     }
   }
@@ -979,7 +1031,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                 new OrdinaryFirstWalkPlayer("Cyd", world, () -> joined(cluster, accounts.get(2)));
             var ashAgain = new OrdinaryFirstWalkPlayer("Ash again", world, ashOverTelnet)) {
           try {
-            var walk = new OrdinaryFirstWalkThings(ash, bryn, cyd);
+            var walk =
+                new OrdinaryFirstWalkThings(ash, bryn, cyd, launch.world, launch.gameSession.dsl());
             for (var player : List.of(ash, bryn, cyd)) player.enter();
             for (var player : List.of(ash, bryn, cyd)) player.forget();
             walk.walk();
@@ -1005,6 +1058,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             ashAgain.type("LOGOUT");
             ashAgain.reads(
                 "Logged out of this connection. Character cleanup is pending; PLAY may be unavailable until it completes.");
+            cluster.awaitFreePlace();
             OrdinaryFirstWalkTelnet.returnThroughProxy(
                 temporary, accounts.get(0).email(), PASSWORD, world, bryn);
             OrdinaryFirstWalkThings.requireNothingLostOrMade(launch.entity.dsl());
@@ -1044,6 +1098,97 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         player.close();
         throw failure;
       }
+    }
+  }
+
+  private static final List<String> TOGETHER = List.of("Cole", "Dara", "Edda", "Finn", "Gwen");
+
+  /** Types one line and returns all that the player reads up to its answer. */
+  private static String readsUntil(
+      OrdinaryFirstWalkCluster.Connection player, String typed, String answer) throws Exception {
+    player.send(typed);
+    var read = new StringBuilder();
+    while (true) {
+      var next = player.next(TimeUnit.SECONDS.toNanos(40));
+      assertThat(next).as("answer to %s after <%s>", typed, read).isNotNull();
+      read.append(next).append('\n');
+      if (next.startsWith(answer)) return read.toString();
+    }
+  }
+
+  /**
+   * The region's first start fails at its last step, after its one claim was used and its baseline
+   * was written. The player who began it only types on, on the same connection.
+   */
+  private static void playAfterAnInterruptedFirstStart(
+      DSLContext gameSession, OrdinaryFirstWalkCluster.Connection player, String world)
+      throws Exception {
+    gameSession.execute(
+        "CREATE FUNCTION cut_off_first_start() RETURNS trigger LANGUAGE plpgsql AS"
+            + " $$ BEGIN RAISE EXCEPTION 'Controlled end of the first start'; END $$");
+    gameSession.execute(
+        "CREATE TRIGGER cut_off_first_start BEFORE INSERT ON game_session_region_runtime_status"
+            + " FOR EACH ROW EXECUTE FUNCTION cut_off_first_start()");
+    try {
+      assertThat(player.type("PLAY " + world)).doesNotStartWith("OK");
+    } finally {
+      gameSession.execute("DROP FUNCTION cut_off_first_start() CASCADE");
+    }
+    var starts = "SELECT phase FROM game_session_region_timeline_preparation ORDER BY created_at";
+    assertThat(gameSession.fetch(starts).getValues(0, String.class))
+        .containsExactly("REDIS_INITIALIZED");
+    long end = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
+    while (true) {
+      var answer = player.type("PLAY " + world);
+      if (answer.startsWith("OK")) break;
+      assertThat(System.nanoTime()).as("PLAY stayed refused: %s", answer).isLessThan(end);
+      // The attempt may outlive its JOIN. This connection can then choose the world again.
+      if (answer.contains("Run JOIN")) {
+        assertThat(player.type("JOIN " + world)).startsWith("OK");
+      }
+      TimeUnit.SECONDS.sleep(5);
+    }
+    assertThat(gameSession.fetch(starts).getValues(0, String.class))
+        .startsWith("SUPERSEDED")
+        .hasSize(2);
+  }
+
+  /** Five players enter in the same moment and walk off in the same moment. Nobody types twice. */
+  private static void severalJoinAtOnce(OrdinaryFirstWalkCluster cluster, String world)
+      throws Exception {
+    var players = new ArrayList<OrdinaryFirstWalkCluster.Connection>();
+    try (var together = Executors.newFixedThreadPool(5)) {
+      for (var name : TOGETHER) {
+        var account = cluster.accounts().player(PASSWORD);
+        var player = joined(cluster, account);
+        players.add(player);
+        assertThat(cluster.assign(UUID.randomUUID(), account.accountId(), name))
+            .isEqualTo(ASSIGNED);
+      }
+      for (var typed : List.of("PLAY " + world, "MOVE EAST")) {
+        var answers =
+            together.invokeAll(
+                players.stream()
+                    .<Callable<String>>map(player ->
+                        () ->
+                            typed.equals("MOVE EAST")
+                                ? readsUntil(player, typed, "OK")
+                                : player.type(typed))
+                    .toList());
+        for (var answer : answers) {
+          if (typed.equals("MOVE EAST")) {
+            assertThat(answer.get()).containsSubsequence("You move east.", SECOND_ROOM);
+          } else {
+            assertThat(answer.get()).startsWith("OK");
+          }
+        }
+      }
+      // Those who walk a moment later may arrive before this answer.
+      for (var player : players) {
+        assertThat(readsUntil(player, "LOOK", "OK LOOK")).contains(SECOND_ROOM);
+      }
+    } finally {
+      for (var player : players) player.close();
     }
   }
 
@@ -1124,12 +1269,25 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       this(directory, channels, attemptLifetime, Optional.empty());
     }
 
-    /** {@code attemptLifetime} bounds Account's authorization and Game Session's original lease. */
     private Composition(
         Path directory,
         LossyChannels channels,
         Duration attemptLifetime,
         Optional<WorldContent> further)
+        throws Exception {
+      this(directory, channels, attemptLifetime, further, Optional.empty());
+    }
+
+    /**
+     * {@code attemptLifetime} bounds Account's authorization and Game Session's original lease. A
+     * {@code shared} World database belongs to an earlier composition, which closes it.
+     */
+    private Composition(
+        Path directory,
+        LossyChannels channels,
+        Duration attemptLifetime,
+        Optional<WorldContent> further,
+        Optional<Database> shared)
         throws Exception {
       this.attemptLifetime = attemptLifetime;
       this.directory = directory;
@@ -1160,9 +1318,18 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                     directory.resolve("account"),
                     creation,
                     true));
-        world = open(database(WORLD, WORLD_SERVICE, true, true));
+        world =
+            shared.isPresent()
+                ? shared.orElseThrow()
+                : open(database(WORLD, WORLD_SERVICE, true, true));
         work = new WorldWork(world);
-        if (further.isPresent()) world.manager().addListener(work);
+        if (further.isPresent()) {
+          world.manager().addListener(work);
+          // A live server has usually analyzed the transient tables after the last world emptied
+          // them. Plans made for an empty table, or for the worlds already there, must still not
+          // scan it for each place.
+          world.dsl().execute("VACUUM ANALYZE");
+        }
         gameSession = open(database(GS, GAME_SESSION, true));
         entity = open(database(WORLD, ENTITY_SERVICE, true));
         issuer =

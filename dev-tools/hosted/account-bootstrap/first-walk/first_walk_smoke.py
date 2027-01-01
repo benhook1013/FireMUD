@@ -71,7 +71,11 @@ def report_failure(cluster, out):
             for pod in pods:
                 states = [{"ready": row["ready"], "restarts": row["restartCount"], "state": sorted(row["state"])}
                           for row in pod["status"].get("containerStatuses", [])]
-                log = cluster.read("logs", pod["metadata"]["name"], "-c", name, "--tail=2000", "--limit-bytes=1048576")
+                try:
+                    log = cluster.read("logs", pod["metadata"]["name"], "-c", name, "--tail=2000", "--limit-bytes=1048576")
+                except (RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
+                    out(f"{name}: {json.dumps(states)} (log unavailable)")
+                    continue
                 out(f"{name}: {json.dumps(states)} {json.dumps(problems(log))}")
         except (RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
             out(f"{name}: its state can't be read")

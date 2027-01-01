@@ -2405,7 +2405,7 @@ assert workflow["concurrency"] == {
     "queue": "max",
 }
 job = workflow["jobs"]["resolve"]
-assert job["if"] == "${{ github.event.workflow_run.event == 'pull_request' }}"
+assert job["if"] == "${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled' }}"
 assert "REQUIRED_GATE_PROOF_ALLOWLIST" not in (job.get("env") or {})
 assert job["permissions"] == {"contents": "read", "checks": "read", "pull-requests": "read", "actions": "write", "statuses": "write"}
 checkouts = [step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@")]

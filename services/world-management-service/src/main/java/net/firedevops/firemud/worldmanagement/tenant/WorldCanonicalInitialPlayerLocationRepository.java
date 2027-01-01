@@ -49,7 +49,6 @@ import tools.jackson.databind.node.ObjectNode;
 public final class WorldCanonicalInitialPlayerLocationRepository {
   private static final String REQUEST_SCHEMA = "world-canonical-initial-player-location-request/v1";
   private static final String RESULT_SCHEMA = "world-canonical-initial-player-location-result/v1";
-  private static final int MAX_REMEMBERED_REQUEST_BYTES = 1024 * 1024;
   private static final RecentlyDecoded<Request, ParsedRequest> RECENT_REQUESTS =
       new RecentlyDecoded<>((request, parsed) ->
           (long) request.requestBytes.length + request.originalLifecycleEvidenceBytes.length);
@@ -1156,10 +1155,6 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
 
   /** Every step of one PLAY sends the same retained request; its strict decode is kept. */
   private static ParsedRequest parseRequest(Request request) {
-    if (request.requestBytes.length + request.originalLifecycleEvidenceBytes.length
-        > MAX_REMEMBERED_REQUEST_BYTES) {
-      return decodeRequest(request);
-    }
     return RECENT_REQUESTS.get(request, () -> decodeRequest(request));
   }
 

@@ -69,8 +69,13 @@ local function validTimelineMeta(expectedOperationId, expectedSourceDigest)
   return false
 end
 
--- The named start's own baseline, before any tick.
+-- The named start's own baseline, before any tick. The movement script refuses a tick `-1` that
+-- carries any of these fields, so replacing one would leave a region that can't move.
 local function replaceableMeta()
+  for _, field in ipairs({'batch_id', 'effect_id', 'request_digest', 'original_fence',
+    'original_token_correlation', 'effect_count'}) do
+    if redis.call('HGET', metaKey, 'current_tick_' .. field) then return false end
+  end
   return redis.call('HGET', metaKey, 'current_tick_id') == '-1'
     and validTimelineMeta(replacedOperationId, replacedSourceDigest)
 end

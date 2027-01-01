@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -33,12 +34,14 @@ import reactor.core.Disposables;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.netty.http.server.HttpServerRequest;
 
 /** Keeps the downstream gameplay socket open while rebinding a replacement upstream session. */
 public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLifecycle {
   private static final Logger LOG = LoggerFactory.getLogger(GameplayWebSocketBridgeHandler.class);
   private static final Duration UPSTREAM_CONNECT_TIMEOUT = Duration.ofSeconds(1);
   private static final Duration DOWNSTREAM_CLOSE_TIMEOUT = UPSTREAM_CONNECT_TIMEOUT;
+  private static final Duration UPSTREAM_CLOSE_TIMEOUT = Duration.ofSeconds(5);
   private static final Duration SILENCE_LIMIT = Duration.ofSeconds(90);
   private static final int PINGS_PER_SILENCE_LIMIT = 3;
   private static final CloseStatus PLANNED_DRAIN =
@@ -132,9 +135,41 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
     return List.of(GameplayHandshakeFilter.PLAY_SUB_PROTOCOL);
   }
 
+  /** Retain the exact upgraded channel. Completing a close publisher need not mean TCP closed. */
+  public WebSocketHandler onTransport(HttpServerRequest request) {
+    return new WebSocketHandler() {
+      @Override
+      public List<String> getSubProtocols() {
+        return GameplayWebSocketBridgeHandler.this.getSubProtocols();
+      }
+
+      @Override
+      public Mono<Void> handle(WebSocketSession session) {
+        return GameplayWebSocketBridgeHandler.this.handle(
+            session,
+            () ->
+                request.withConnection(connection -> {
+                  var channel = connection.channel();
+                  channel
+                      .eventLoop()
+                      .schedule(
+                          () -> {
+                            if (channel.isOpen()) channel.close();
+                          },
+                          DOWNSTREAM_CLOSE_TIMEOUT.toMillis(),
+                          TimeUnit.MILLISECONDS);
+                }));
+      }
+    };
+  }
+
   @Override
   public Mono<Void> handle(WebSocketSession downstream) {
-    BridgeState state = new BridgeState(downstream, properties.bufferCapacity());
+    return handle(downstream, () -> {});
+  }
+
+  private Mono<Void> handle(WebSocketSession downstream, Runnable armCloseDeadline) {
+    BridgeState state = new BridgeState(downstream, properties.bufferCapacity(), armCloseDeadline);
     synchronized (lifecycleMonitor) {
       activeBridges.add(state);
       if (shuttingDown.get()) {
@@ -183,7 +218,16 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
       upstreamHeaders.set("X-Proxy-Connection-Id", origin.proxyConnectionId().toString());
       upstreamHeaders.set(CONNECTION_MODE_HEADER, "trusted_tcp_proxy");
       upstreamConnector =
-          upstreamHandler -> authenticatedClient.execute(upstreamHeaders, upstreamHandler);
+          upstreamHandler ->
+              authenticatedClient.execute(
+                  upstreamHeaders,
+                  upstream -> {
+                    // The authenticated TCP listener only offers a fresh login. A correlation ID
+                    // alone
+                    // cannot prove that the previous admission survived a lost upstream.
+                    state.freshLoginRequired.set(true);
+                    return upstreamHandler.handle(upstream);
+                  });
     }
 
     Mono<Void> downstreamSend =
@@ -205,10 +249,14 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
               state.downstreamClosed.set(true);
               state.inboundToUpstream.tryEmitComplete();
               state.outboundToClient.tryEmitComplete();
+              state.downstreamGone.tryEmitEmpty();
             });
 
+    // The last commands get a moment to be sent. A write that is stuck can't hold the upstream
+    // socket, and with it the character, any longer than that.
     Mono<Void> upstreamLoop =
-        connectWithRetry(downstream, upstreamConnector, state, 0, reconnectAttempts);
+        connectWithRetry(downstream, upstreamConnector, state, 0, reconnectAttempts)
+            .takeUntilOther(state.downstreamGone.asMono().then(Mono.delay(UPSTREAM_CLOSE_TIMEOUT)));
     return Mono.using(
             () -> watchForSilence(state),
             watch -> Mono.when(downstreamSend, downstreamReceive, upstreamLoop),
@@ -223,22 +271,27 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
    */
   private Disposable watchForSilence(BridgeState state) {
     WebSocketSession downstream = state.downstream;
-    Flux<Long> beat =
-        Flux.interval(silenceLimit.dividedBy(PINGS_PER_SILENCE_LIMIT)).onBackpressureDrop();
     // Apart, so that a ping stuck behind a full socket can't hold up the close.
     Disposable pings =
-        beat.concatMap(tick ->
+        Flux.interval(silenceLimit.dividedBy(PINGS_PER_SILENCE_LIMIT))
+            .onBackpressureDrop()
+            .concatMap(tick ->
                 downstream.send(
                     Mono.fromSupplier(
                         () -> downstream.pingMessage(factory -> factory.wrap(new byte[0])))))
             .subscribe(ignored -> {}, failure -> LOG.debug("A gameplay ping was not sent"));
     Disposable close =
-        beat.filter(tick -> System.nanoTime() - state.lastHeardNanos >= silenceLimit.toNanos())
-            .next()
-            .flatMap(
-                tick -> closeDownstream(state, gameplayWebSocketObservability.silentClientClose()))
+        Mono.defer(() -> Mono.delay(Duration.ofNanos(silenceLeftNanos(state))))
+            .repeat(() -> silenceLeftNanos(state) > 0)
+            .then(
+                Mono.defer(() ->
+                    closeDownstream(state, gameplayWebSocketObservability.silentClientClose())))
             .subscribe(ignored -> {}, failure -> LOG.debug("A silent client's socket stayed open"));
     return Disposables.composite(pings, close);
+  }
+
+  private long silenceLeftNanos(BridgeState state) {
+    return silenceLimit.toNanos() - (System.nanoTime() - state.lastHeardNanos);
   }
 
   @Override
@@ -310,7 +363,7 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
               if (state.downstreamClosed.get()) {
                 return Mono.empty();
               }
-              if (attempt >= reconnectAttempts) {
+              if (state.freshLoginRequired.get() || attempt >= reconnectAttempts) {
                 try (RuntimeLoggingContext ignored = openLoggingContext(downstream)) {
                   LOG.warn(
                       "Gameplay upstream reconnect exhausted after {} attempts for downstream {}",
@@ -353,7 +406,7 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
     if (state.downstreamClosed.get()) {
       return Mono.empty();
     }
-    if (attempt >= reconnectAttempts) {
+    if (state.freshLoginRequired.get() || attempt >= reconnectAttempts) {
       try (RuntimeLoggingContext ignored = openLoggingContext(downstream)) {
         LOG.warn(
             "Gameplay upstream transport reconnect exhausted after {} attempts for downstream {}",
@@ -451,8 +504,10 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
                   if (!state.downstreamClosed.compareAndSet(false, true)) {
                     return Mono.empty();
                   }
+                  state.armCloseDeadline.run();
                   state.inboundToUpstream.tryEmitComplete();
                   state.outboundToClient.tryEmitComplete();
+                  state.downstreamGone.tryEmitEmpty();
                   return Mono.defer(() -> state.downstream.close(closeClassification.status()))
                       .timeout(DOWNSTREAM_CLOSE_TIMEOUT)
                       .doOnSuccess(unused -> {
@@ -578,10 +633,16 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
     private final AtomicReference<Mono<Void>> closeOperation = new AtomicReference<>();
     private final AtomicBoolean upstreamConnected = new AtomicBoolean(false);
     private final AtomicBoolean downstreamClosed = new AtomicBoolean(false);
+    private final Sinks.Empty<Void> downstreamGone = Sinks.empty();
     private volatile long lastHeardNanos = System.nanoTime();
 
-    private BridgeState(WebSocketSession downstream, int bufferCapacity) {
+    private final AtomicBoolean freshLoginRequired = new AtomicBoolean();
+    private final Runnable armCloseDeadline;
+
+    private BridgeState(
+        WebSocketSession downstream, int bufferCapacity, Runnable armCloseDeadline) {
       this.downstream = downstream;
+      this.armCloseDeadline = armCloseDeadline;
       this.inboundToUpstream = Sinks.many().multicast().onBackpressureBuffer(bufferCapacity, false);
       this.outboundToClient =
           Sinks.many().unicast().onBackpressureBuffer(new ArrayBlockingQueue<>(bufferCapacity));

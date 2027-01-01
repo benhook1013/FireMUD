@@ -1720,13 +1720,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var inventory = mock(CanonicalGameplayBindingInventoryRepository.class);
       when(inventory.readProvisionalCasEvidence(TRANSITION_ID)).thenReturn(evidence);
       var source = source(world.originalEvidence());
-      var expired = new java.util.concurrent.atomic.AtomicBoolean();
+      var installedReads = new java.util.concurrent.atomic.AtomicInteger();
       org.mockito.Mockito.doAnswer(
               invocation -> {
                 Object result = invocation.callRealMethod();
                 // The owner row and the finished start commit together, so a row means installed.
+                // Verification reads it twice, and Redis is checked again between the two.
                 if (((java.util.Optional<?>) result).isPresent()
-                    && expired.compareAndSet(false, true)) {
+                    && installedReads.incrementAndGet() == 2) {
                   // Deterministically model lease expiry while the final blocking SQL read is in
                   // flight.
                   String key =
@@ -1741,7 +1742,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var owner = owner(inventory, status, redisOwner, world, "lease-lost-final-read", incarnation);
       assertThatThrownBy(() -> owner.installForTransition(TRANSITION_ID, world.request()))
           .isInstanceOf(IllegalStateException.class);
-      assertThat(expired.get()).isTrue();
+      assertThat(installedReads).hasValue(2);
       assertThat(status.findTimelinePreparation(source).orElseThrow().phase())
           .isEqualTo(
               CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INSTALLED);
@@ -2491,6 +2492,25 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   }
 
   @Test
+  void delayedReplacementOfABaselineThatAnotherStartReplacedChangesNothing() throws Exception {
+    try (FirstStarts starts = FirstStarts.open()) {
+      var first = starts.begin(starts.world, StartCutOff.REDIS_WRITE);
+      starts.endLease();
+      // The second start names the first one's baseline, and a third replaces that baseline.
+      var second = starts.begin(starts.world, StartCutOff.ROW);
+      var third = starts.play(starts.world);
+      starts.assertInstalled(third);
+      starts.endLease();
+      byte[] baseline = starts.redis.admin().dump(starts.metaKey);
+
+      assertThat(starts.lateWrite(second, first)).isZero();
+
+      assertThat(starts.redis.admin().type(starts.leaseKey)).isEqualTo("none");
+      assertThat(starts.redis.admin().dump(starts.metaKey)).containsExactly(baseline);
+    }
+  }
+
+  @Test
   void secondStartAlsoReplacesADelayedWriteThatLandedAfterItsOwnRow() throws Exception {
     try (FirstStarts starts = FirstStarts.open()) {
       var first = starts.begin(starts.world, StartCutOff.CLAIM);
@@ -2558,7 +2578,9 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     "region_epoch,2",
     "current_tick_id,0",
     "current_tick_state,STAGED",
-    "current_tick_terminal_at_ms,1"
+    "current_tick_terminal_at_ms,1",
+    "current_tick_batch_id,99999999-9999-4999-8999-999999999999",
+    "current_tick_effect_count,1"
   })
   void onlyTheUntouchedBaselineOfAnUnfinishedStartIsReplaced(String field, String value)
       throws Exception {
@@ -2737,6 +2759,10 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
     /** The write that a timed-out first call may still deliver, inside its own cut-off. */
     long lateWrite(UnfinishedStart start) throws Exception {
+      return lateWrite(start, null);
+    }
+
+    long lateWrite(UnfinishedStart start, UnfinishedStart replaced) throws Exception {
       try (InputStream input =
           getClass()
               .getClassLoader()
@@ -2756,8 +2782,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 ascii(start.preparation().sourceDigest()),
                 ascii("30000"),
                 ascii("-1"),
-                ascii(""),
-                ascii(""),
+                ascii(replaced == null ? "" : replaced.preparation().operationId().toString()),
+                ascii(replaced == null ? "" : replaced.preparation().sourceDigest()),
                 ascii(Long.toString(now + 20_000L)),
                 ascii("1"),
                 ascii(Long.toString(now + 30_000L)));
@@ -2798,10 +2824,15 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       String before = schema.dsl().fetch(rows).formatJSON();
       byte[] baseline = redis.admin().dump(metaKey);
       byte[] lease = redis.admin().dump(leaseKey);
+      // DUMP leaves out when a key expires.
+      long baselineExpiry = redis.admin().pexpiretime(metaKey);
+      long leaseExpiry = redis.admin().pexpiretime(leaseKey);
       assertThatThrownBy(() -> play(player)).isInstanceOf(IllegalStateException.class);
       assertThat(schema.dsl().fetch(rows).formatJSON()).isEqualTo(before);
       assertThat(redis.admin().dump(metaKey)).isEqualTo(baseline);
       assertThat(redis.admin().dump(leaseKey)).isEqualTo(lease);
+      assertThat(redis.admin().pexpiretime(metaKey)).isEqualTo(baselineExpiry);
+      assertThat(redis.admin().pexpiretime(leaseKey)).isEqualTo(leaseExpiry);
     }
 
     @Override
@@ -4025,6 +4056,36 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         throw new SQLException("Controlled test-owned PostgreSQL connection failure");
       }
       return super.getConnection(username, password);
+    }
+  }
+
+  @Test
+  void recoveryReadTimeoutRetiresTheStalledConnectionAndReturnsTheWorker() throws Exception {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+    try (var pool = new HikariDataSource()) {
+      pool.setJdbcUrl(POSTGRES.getJdbcUrl());
+      pool.setUsername(POSTGRES.getUsername());
+      pool.setPassword(POSTGRES.getPassword());
+      pool.setMaximumPoolSize(1);
+      pool.setMinimumIdle(0);
+      pool.setConnectionTimeout(2000);
+      var recovery = new RegionalPlayConfiguration.RecoveryConnections(pool);
+      try (var loan = recovery.acquire()) {
+        assertThat(loan.getNetworkTimeout()).isEqualTo(5000);
+      }
+      try (var ordinary = pool.getConnection()) {
+        assertThat(ordinary.getNetworkTimeout()).isZero();
+      }
+      var cleanup =
+          RegionalPlayConfiguration.RecoveryConnections.bounded(
+              DSL.using(pool, SQLDialect.POSTGRES));
+      long started = System.nanoTime();
+      assertThatThrownBy(() -> cleanup.transaction(tx -> tx.dsl().execute("select pg_sleep(30)")))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasRootCauseInstanceOf(java.net.SocketTimeoutException.class);
+      assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(15));
+      assertThat(pool.getHikariPoolMXBean().getActiveConnections()).isZero();
+      assertThat(cleanup.fetchValue("select 1")).isEqualTo(1);
     }
   }
 

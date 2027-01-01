@@ -48,10 +48,16 @@ public class CoordinationRedisConfiguration {
     return new StringRedisTemplate(factory);
   }
 
+  @Bean(defaultCandidate = false)
+  @CoordinationRedis
+  RedisRoleUpProbe coordinationRedisUpProbe(@CoordinationRedis RedisConnectionFactory factory) {
+    return new RedisRoleUpProbe("coordination", factory);
+  }
+
   @Bean
   Gauge coordinationRedisUpGauge(
-      @CoordinationRedis RedisConnectionFactory factory, MeterRegistry registry) {
-    return RedisRoleClients.upGauge("coordination", factory, registry);
+      @CoordinationRedis RedisRoleUpProbe probe, MeterRegistry registry) {
+    return RedisRoleClients.upGauge("coordination", probe, registry);
   }
 
   @Bean

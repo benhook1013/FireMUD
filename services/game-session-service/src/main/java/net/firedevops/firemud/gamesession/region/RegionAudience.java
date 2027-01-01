@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.region;
 
+import static net.firedevops.firemud.common.command.RegionalWords.playerName;
 import static net.firedevops.firemud.gamesession.region.CommandSql.*;
 
 import com.google.protobuf.CodedInputStream;
@@ -43,7 +44,7 @@ final class RegionAudience {
 
   private static final String CONNECTED =
       """
-      select a.display_name,a.room_instance_id,a.region_id,s.*
+      select a.display_name,a.room_instance_id,a.place_stale,a.region_id,s.*
       from gs_command_actor a cross join lateral (
         select * from gs_command_session
         where tenant_id=a.tenant_id and game_instance_id=a.game_instance_id
@@ -60,7 +61,9 @@ final class RegionAudience {
     return ConnectedActor.newBuilder()
         .setCharacterId(text(row, "actor_id"))
         .setName(text(row, "display_name"))
-        .setRoomInstanceId(number(row, "room_instance_id"))
+        // World has a newer place than this one. Hear and see nothing here until it is confirmed.
+        .setRoomInstanceId(
+            row.get("place_stale", Boolean.class) ? 0 : number(row, "room_instance_id"))
         .setAway(row.get("away", Boolean.class))
         .build();
   }
@@ -96,6 +99,7 @@ final class RegionAudience {
                 + CONNECTED
                 + """
                   and a.region_id=?::uuid and a.region_epoch=? and a.room_instance_id=k.room::bigint
+                  and not a.place_stale
                   order by a.actor_id limit (101 + k.departures::int)
                 ) found
                 union all
@@ -134,19 +138,80 @@ final class RegionAudience {
                     .toList()),
             tenant,
             instance);
+    add(members, rows);
+    return members;
+  }
+
+  private static void add(Map<String, Member> members, Iterable<? extends Record> rows) {
     for (var row : rows) {
       var actor = actor(row);
       members.put(actor.getCharacterId(), new Member(actor, address(row)));
     }
-    return members;
+  }
+
+  /** People who joined since the seal can push a sealed listener out of the room's sample. */
+  private static void addSealed(
+      DSLContext tx, RegionOwner owner, Map<String, Member> members, Map<String, Address> sealed) {
+    var missing =
+        sealed.entrySet().stream()
+            .filter(e -> !members.containsKey(e.getKey()))
+            .map(e -> Map.of("id", e.getKey(), "session", e.getValue().holder().getSessionId()))
+            .toList();
+    if (missing.isEmpty()) return;
+    var region = owner.getRegion();
+    add(
+        members,
+        tx.fetch(
+            """
+            select a.display_name,a.room_instance_id,a.place_stale,a.region_id,s.*
+            from jsonb_to_recordset(?::jsonb) k(id uuid,session uuid)
+            cross join lateral (
+              select * from gs_command_session
+              where session_id=k.session and tenant_id=?::uuid and game_instance_id=?::uuid
+              offset 0
+            ) s
+            cross join lateral (
+              select * from gs_command_actor
+              where (tenant_id,game_instance_id,namespace_id,actor_id)
+                   =(s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id)
+              offset 0
+            ) a
+            where s.actor_id=k.id and s.end_reason is null
+              and a.display_name is not null and a.room_instance_id is not null
+              and a.open_binding_generation=s.binding_generation
+            """,
+            json(missing),
+            region.getTenantId(),
+            region.getGameInstanceId()));
   }
 
   static Map<String, Address> atSeal(DSLContext tx, RegionOwner owner, List<MovePlan> plans) {
-    var speakers = plans.stream().filter(MovePlan::hasSpeech).map(MovePlan::getMove).toList();
-    if (speakers.isEmpty()) return Map.of();
+    // Look up exactly the planned listeners. Newcomers can push them out of the room's sample.
+    var planned = new HashSet<Map<String, String>>();
+    for (var plan : plans) {
+      var namespace = plan.getMove().getPlayer().getPlayableStateNamespaceId();
+      for (var id : plan.getSpeech().getListenersList())
+        planned.add(Map.of("namespace", namespace, "id", id));
+    }
+    if (planned.isEmpty()) return Map.of();
+    var region = owner.getRegion();
     var listeners = new HashMap<String, Address>();
-    members(tx, owner, speakers, Map.of())
-        .forEach((id, member) -> listeners.put(id, member.address()));
+    for (var row :
+        tx.fetch(
+            """
+            select found.* from jsonb_to_recordset(?::jsonb) k(namespace uuid,id uuid)
+            cross join lateral (
+            """
+                + CONNECTED
+                + """
+                  and a.namespace_id=k.namespace and a.actor_id=k.id limit 1
+                ) found
+                """,
+            json(planned),
+            region.getTenantId(),
+            region.getGameInstanceId())) {
+      listeners.put(text(row, "actor_id"), address(row));
+    }
     return listeners;
   }
 
@@ -198,6 +263,44 @@ final class RegionAudience {
     }
   }
 
+  /** Saved speech outlives its connection, but planning only names connected players. */
+  private static Map<String, String> departedSpeakers(
+      DSLContext tx, Sealed batch, List<Outcome> outcomes) {
+    var unnamed = new ArrayList<Map<String, String>>();
+    for (int i = 0; i < outcomes.size(); i++) {
+      var plan = batch.plans().get(i);
+      if (outcomes.get(i).state() != State.APPLIED
+          || !plan.hasSpeech()
+          || !plan.getPresentation().getActor().isEmpty()) continue;
+      var player = plan.getMove().getPlayer();
+      unnamed.add(
+          Map.of(
+              "command",
+              outcomes.get(i).commandId(),
+              "namespace",
+              player.getPlayableStateNamespaceId(),
+              "id",
+              player.getCharacterId()));
+    }
+    var names = new HashMap<String, String>();
+    if (unnamed.isEmpty()) return names;
+    var region = batch.turn().getOwner().getRegion();
+    for (var row :
+        tx.fetch(
+            """
+            select k.command,a.display_name from jsonb_to_recordset(?::jsonb) k(command text,namespace uuid,id uuid)
+            join gs_command_actor a on (a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id)
+              =(?::uuid,?::uuid,k.namespace,k.id)
+            where a.display_name is not null
+            """,
+            json(unnamed),
+            region.getTenantId(),
+            region.getGameInstanceId())) {
+      names.put(text(row, "command"), text(row, "display_name"));
+    }
+    return names;
+  }
+
   static Map<String, Line> lines(
       DSLContext tx, Sealed batch, List<Outcome> outcomes, Map<String, Address> sealed) {
     var result = new HashMap<String, Line>();
@@ -216,6 +319,7 @@ final class RegionAudience {
         moves.isEmpty()
             ? Map.<String, Member>of()
             : members(tx, batch.turn().getOwner(), moves, rooms);
+    if (!moves.isEmpty()) addSealed(tx, batch.turn().getOwner(), members, sealed);
     var before = members.values().stream().map(Member::actor).toList();
     var after = new LinkedHashMap<String, ConnectedActor>();
     before.forEach(a -> after.put(a.getCharacterId(), a));
@@ -229,11 +333,14 @@ final class RegionAudience {
       }
     }
     var finalActors = List.copyOf(after.values());
+    var departed = departedSpeakers(tx, batch, outcomes);
     for (int i = 0; i < outcomes.size(); i++) {
       var outcome = outcomes.get(i);
       var plan = batch.plans().get(i);
       var own = plan.getPresentation().toBuilder();
       if (plan.hasSpeech()) own.setText(plan.getMove().getAction().getText());
+      var name = departed.get(outcome.commandId());
+      if (name != null) own.setActor(playerName(name));
       if (outcome.state() != State.APPLIED) {
         own.setReason(outcome.state() == State.NEVER ? "NEVER" : outcome.reason());
       }

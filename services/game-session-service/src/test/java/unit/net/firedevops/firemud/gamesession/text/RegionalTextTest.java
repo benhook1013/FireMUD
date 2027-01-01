@@ -3,9 +3,12 @@ package net.firedevops.firemud.gamesession.text;
 import static net.firedevops.firemud.gamesession.text.RegionalText.render;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.Collections;
+import java.util.List;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.gamelogic.v1.ResolveInventoryResponse;
+import net.firedevops.firemud.gamesession.v1.ConnectedActor;
 import net.firedevops.firemud.gamesession.v1.RegionalLine;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -90,6 +93,13 @@ class RegionalTextTest {
   }
 
   @Test
+  void departureUsesPersonalAndObserverWording() {
+    var line = RegionalLine.newBuilder().setKind("LEAVE").setActor("Ash").setDirection("NORTH");
+    assertThat(render(line.build())).isEqualTo("You leave north.");
+    assertThat(render(line.setObserver(true).build())).isEqualTo("Ash leaves north.");
+  }
+
+  @Test
   void personalNoticesAndInventory() {
     assertThat(render(RegionalLine.newBuilder().setKind("AFK_ON").build()))
         .isEqualTo("You are marked as away.");
@@ -123,5 +133,21 @@ class RegionalTextTest {
     assertThat(render(line.build())).isEqualTo("Someone whispers to you, \"Hello Bryn?\"");
     assertThat(render(line.setObserver(false).setTarget("Bryn\u001b").setAway(true).build()))
         .isEqualTo("You whisper to Someone, \"Hello Bryn?\" Someone is away.");
+  }
+
+  @Test
+  void aRoomNamesItsPlayersAndCountsTheRest() {
+    var ash = ConnectedActor.newBuilder().setName("Ash").setRoomInstanceId(101).build();
+    var away = ash.toBuilder().setName("Bryn").setAway(true).build();
+    assertThat(RegionalText.players(List.of(), 0)).isEmpty();
+    assertThat(RegionalText.players(List.of(), 1)).isEqualTo("1 other is here.");
+    assertThat(RegionalText.players(List.of(), 2)).isEqualTo("2 others are here.");
+    assertThat(RegionalText.players(List.of(ash), 0)).isEqualTo("Ash is here.");
+    assertThat(RegionalText.players(List.of(away), 0)).isEqualTo("Bryn (away) is here.");
+    assertThat(RegionalText.players(List.of(ash, away), 0))
+        .isEqualTo("Ash and Bryn (away) are here.");
+    assertThat(RegionalText.players(List.of(ash), 1)).isEqualTo("Ash and 1 other are here.");
+    assertThat(RegionalText.players(Collections.nCopies(20, ash), 12))
+        .isEqualTo("Ash" + ", Ash".repeat(19) + " and 12 others are here.");
   }
 }

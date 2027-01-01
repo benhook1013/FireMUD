@@ -12,7 +12,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
+import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.Database;
 import org.jooq.DSLContext;
+import org.jooq.impl.DSL;
 
 /**
  * Three players talk, race for one lamp and share a heap of coins in the launched world. All three
@@ -30,9 +32,17 @@ final class OrdinaryFirstWalkThings {
   private final OrdinaryFirstWalkPlayer bryn;
   private final OrdinaryFirstWalkPlayer cyd;
   private final List<OrdinaryFirstWalkPlayer> everyone;
+  private final Database world;
+  private final DSLContext gameSession;
 
   OrdinaryFirstWalkThings(
-      OrdinaryFirstWalkPlayer ash, OrdinaryFirstWalkPlayer bryn, OrdinaryFirstWalkPlayer cyd) {
+      OrdinaryFirstWalkPlayer ash,
+      OrdinaryFirstWalkPlayer bryn,
+      OrdinaryFirstWalkPlayer cyd,
+      Database world,
+      DSLContext gameSession) {
+    this.world = world;
+    this.gameSession = gameSession;
     this.ash = ash;
     this.bryn = bryn;
     this.cyd = cyd;
@@ -229,23 +239,27 @@ final class OrdinaryFirstWalkThings {
   }
 
   private void loseWhatFollowsAFailedStep() throws Exception {
-    for (int attempt = 0; attempt < 5; attempt++) {
-      ash.type("MOVE NORTH", "SAY thistle");
-      ash.readsPart("ERROR MOVE_NOT_APPLIED");
-      var second =
-          ash.read(
-              line -> line.equals("You say, \"Thistle.\"") || line.startsWith("ERROR LOST_BEFORE"),
-              "what became of the words",
-              10);
-      if (second.startsWith("ERROR")) {
-        assertThat(second).endsWith("You didn't do that, because an earlier step failed.");
-        settled();
-        return;
-      }
-      // The refusal had arrived before the words were typed.
-      for (var other : List.of(bryn, cyd)) other.reads("Ash says, \"Thistle.\"");
-    }
-    throw new AssertionError("The words behind a failed step were never dropped");
+    world
+        .write()
+        .executeWithoutResult(status -> {
+          // No step can be tried while World can't read its exits, so the words are always queued
+          // behind a step that hasn't failed yet.
+          world.dsl().execute("LOCK TABLE room_instance_exit IN ACCESS EXCLUSIVE MODE");
+          try {
+            ash.type("MOVE NORTH", "SAY thistle");
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (gameSession.fetchCount(DSL.table("gs_region_command")) < 2) {
+              assertThat(System.nanoTime()).as("Both commands are queued").isLessThan(end);
+              TimeUnit.MILLISECONDS.sleep(10);
+            }
+          } catch (Exception failure) {
+            throw new IllegalStateException(failure);
+          }
+        });
+    ash.readsPart("ERROR MOVE_NOT_APPLIED");
+    assertThat(ash.readsPart("ERROR LOST_BEFORE"))
+        .endsWith("You didn't do that, because an earlier step failed.");
+    settled();
   }
 
   /** Two players keep taking and dropping coins while {@code interruption} runs. */
@@ -330,12 +344,20 @@ final class OrdinaryFirstWalkThings {
     }
     ash.type("DROP LAMP");
     ash.reads("You drop a brass lamp.");
-    if (cyd.look().contains("Room: Selected destination")) {
+    // LOOK reaches Entity over Game Logic's own connection, which may come back later.
+    String seen = "";
+    while (!seen.contains("Room: ")) {
+      assertThat(System.nanoTime()).as("Still refused: %s", seen).isLessThan(end);
+      if (!seen.isEmpty()) TimeUnit.SECONDS.sleep(1);
+      cyd.type("LOOK");
+      seen = cyd.read(line -> line.contains("Room: ") || line.startsWith("ERROR "), "the room", 60);
+    }
+    if (seen.contains("Room: Selected destination")) {
       cyd.type("MOVE WEST");
       cyd.reads("You move west.");
     }
     for (var player : everyone) player.look();
-    for (var player : List.of(ash, bryn)) player.noMoreAnswers();
+    for (var player : everyone) player.noMoreAnswers();
     for (var player : everyone) player.forget();
   }
 

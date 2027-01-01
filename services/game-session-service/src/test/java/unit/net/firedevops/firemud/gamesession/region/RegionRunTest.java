@@ -40,6 +40,7 @@ import net.firedevops.firemud.common.command.MoveBatchContract;
 import net.firedevops.firemud.common.command.RegionCommandExamples;
 import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchResponse;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionResponse;
+import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
@@ -50,6 +51,7 @@ import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.gamesession.v1.RegionalLine;
 import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchRequest;
 import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchResponse;
 import net.firedevops.firemud.worldmanagement.v1.MoveAnswer;
@@ -162,6 +164,7 @@ final class RegionRunTest {
         });
     when(calls.plan(any(), any()))
         .thenAnswer(i -> {
+          checkCallLimit(i.getArgument(1));
           checkOutage(Phase.PLAN);
           var response = plan(i.getArgument(0), refuse);
           crash(Stop.PLAN);
@@ -178,6 +181,7 @@ final class RegionRunTest {
         });
     when(calls.apply(any(), any(), anyBoolean()))
         .thenAnswer(i -> {
+          checkCallLimit(i.getArgument(1));
           ApplyMoveBatchRequest request = i.getArgument(0);
           var batch = request.getBatch();
           assertThat(batch).isEqualTo(open.world().orElseThrow());
@@ -185,7 +189,6 @@ final class RegionRunTest {
             applications++;
             stored = answers(batch, false);
           }
-          checkCallLimit(i.getArgument(1));
           crash(Stop.APPLY);
           checkOutage(Phase.APPLY);
           if (loseReply) throw new IllegalStateException("reply lost");
@@ -647,6 +650,7 @@ final class RegionRunTest {
   private void slowWorld(long millis) {
     doAnswer(
             call -> {
+              checkCallLimit(call.getArgument(1));
               time.addAndGet(TimeUnit.MILLISECONDS.toNanos(millis));
               return plan(call.getArgument(0), false);
             })
@@ -669,10 +673,9 @@ final class RegionRunTest {
       assertThat(applications).isEqualTo(2);
       assertThat(run.waiting()).isFalse();
       assertThat(counted(registry, "firemud.regions.slow")).isOne();
-      var limits = ArgumentCaptor.forClass(Deadline.class);
-      verify(calls, times(2)).plan(any(), limits.capture());
-      verify(calls, times(2)).apply(any(), limits.capture(), eq(false));
-      limits.getAllValues().forEach(RegionRunTest::checkCallLimit);
+      // The mock answers check the same deadline bounds at dispatch, before later tick work.
+      verify(calls, times(2)).plan(any(), any());
+      verify(calls, times(2)).apply(any(), any(), eq(false));
       verify(recovery, never()).reserveRetry(any(), anyString());
     } finally {
       Metrics.removeRegistry(registry);
@@ -1151,6 +1154,34 @@ final class RegionRunTest {
   }
 
   @Test
+  void anUnansweredHolderCannotDelayAnEpochChangeAfterSettlement() {
+    start(REGION);
+    var old = installed;
+    var recovering =
+        new RegionRun(new Target(REGION, 1, Optional.of(old), 250), services, time.get());
+    recovering.run();
+    assertThat(recovering.phase).isEqualTo(Phase.HOLDERS);
+    var holder =
+        new Address(
+            REGION,
+            "connection",
+            CommandHolder.newBuilder()
+                .setSessionId(NORTH.getPlayer().getSessionId())
+                .setBindingGeneration("1")
+                .setFrontEndGeneration(3)
+                .build());
+    when(recovery.waiting(installed)).thenReturn(List.of(holder));
+    when(sessions.probe(holder)).thenReturn(HolderEvidence.NO_REPLY);
+    doAnswer(i -> List.of(new Target(REGION, 2, Optional.of(installed), 250)))
+        .when(recovery)
+        .targets();
+    recovering.run();
+    assertThat(recovering.lost()).isTrue();
+    verify(recovery, never()).activate(eq(installed), any());
+    verify(lease, never()).activated(installed);
+  }
+
+  @Test
   void holdForFiftySecondsFromFirstQueryAndNeverTreatLocalMissAsDisconnect() {
     var holder =
         new Address(
@@ -1170,7 +1201,7 @@ final class RegionRunTest {
     verify(lease, never()).activated(any());
     time.set(TimeUnit.SECONDS.toNanos(50));
     run.run();
-    verify(recovery).activate(installed, java.util.Map.of(holder, Disposition.DROP));
+    verify(recovery).activate(installed, java.util.Map.of(holder, Disposition.KEEP));
     verify(lease).activated(installed);
     assertThat(run.phase).isEqualTo(Phase.DUE);
   }
@@ -1253,14 +1284,123 @@ final class RegionRunTest {
             RegionItemsServiceSettleRegionResponse.newBuilder()
                 .setInstalledWithoutItems(Empty.getDefaultInstance())
                 .build());
-    run.installEntity(Runnable::run);
+    run.installEntity();
     verify(recovery, never()).entityReady(any());
     tick(run);
     assertThat(outcome).isEqualTo("applied");
     time.addAndGet(TimeUnit.SECONDS.toNanos(2));
     assertThat(run.needsEntity(time.get())).isTrue();
-    run.installEntity(Runnable::run);
+    run.installEntity();
     verify(recovery).entityReady(any());
+    assertThat(run.needsEntity(time.get())).isFalse();
+  }
+
+  @Test
+  void itemsWithdrawnWhileReadinessIsStillBeingReportedAreInstalledAgain() {
+    var run = start(REGION);
+    when(calls.settleItems(any(), any()))
+        .thenReturn(
+            RegionItemsServiceSettleRegionResponse.newBuilder()
+                .setInstalledWithoutItems(Empty.getDefaultInstance())
+                .build());
+    doAnswer(
+            call -> {
+              // The stored readiness is visible: a whole tick finds Entity gone before we return.
+              var pick =
+                  PlanMovesRequest.newBuilder()
+                      .setTurn(run.turn())
+                      .addMoves(RegionCommandExamples.GET_LAMP)
+                      .build();
+              org.mockito.Mockito.doReturn(java.util.Map.of(run.turn(), pick))
+                  .when(db)
+                  .pickOrAdvance(any(), any());
+              org.mockito.Mockito.doReturn(
+                      PlanMovesResponse.newBuilder()
+                          .setTurn(run.turn())
+                          .addPlans(
+                              MovePlan.newBuilder()
+                                  .setMove(RegionCommandExamples.GET_LAMP)
+                                  .setCost(1)
+                                  .setPresentation(RegionalLine.newBuilder().setKind("GET"))
+                                  .setRefusalReason("ITEM_UNAVAILABLE"))
+                          .build())
+                  .when(calls)
+                  .plan(any(), any());
+              org.mockito.Mockito.doReturn(Optional.empty()).when(db).seal(any(), any());
+              tick(run);
+              verify(db).seal(any(), any());
+              return null;
+            })
+        .doNothing()
+        .when(recovery)
+        .entityReady(any());
+    run.installEntity();
+    time.addAndGet(TimeUnit.SECONDS.toNanos(2));
+    assertThat(run.needsEntity(time.get())).isTrue();
+    // Entity is still silent, so its earlier answer must not make items ready again.
+    org.mockito.Mockito.doThrow(Status.UNAVAILABLE.asRuntimeException())
+        .doReturn(
+            RegionItemsServiceSettleRegionResponse.newBuilder()
+                .setInstalledWithoutItems(Empty.getDefaultInstance())
+                .build())
+        .when(calls)
+        .settleItems(any(), any());
+    run.installEntity();
+    verify(recovery).entityReady(any());
+    time.addAndGet(TimeUnit.SECONDS.toNanos(2));
+    assertThat(run.needsEntity(time.get())).isTrue();
+    run.installEntity();
+    verify(recovery, times(2)).entityReady(any());
+    assertThat(run.needsEntity(time.get())).isFalse();
+  }
+
+  @Test
+  void aTakeoverRepeatsTheSettlementOfItsOpenItemsToCheckEntity() {
+    var turn = start(REGION).turn();
+    var items = RegionCommandExamples.ITEMS.toBuilder().setTurn(turn);
+    items.getMembersBuilder(0).setOrdinal(0);
+    items.setDigest(ItemBatchContract.digest(items.build()));
+    var answers = RegionCommandExamples.PICKED_UP.toBuilder().setDigest(items.getDigest());
+    answers.getAnswersBuilder(0).setOrdinal(0);
+    open =
+        new Sealed(
+            items.getBatchId(),
+            turn,
+            List.of(RegionCommandExamples.PICKUP),
+            Optional.empty(),
+            Optional.of(items.build()));
+    org.mockito.Mockito.doReturn(
+            RegionItemsServiceSettleRegionResponse.newBuilder().setSettled(answers).build())
+        .when(calls)
+        .settleItems(any(), any());
+    var successor = start(REGION);
+    assertThat(successor.phase).isEqualTo(Phase.DUE);
+    successor.installEntity();
+    var requests =
+        org.mockito.ArgumentCaptor.forClass(
+            net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest.class);
+    verify(calls, times(2)).settleItems(requests.capture(), any());
+    assertThat(requests.getAllValues().getFirst().getOpenBatch()).isEqualTo(items.build());
+    assertThat(requests.getAllValues().getLast()).isEqualTo(requests.getAllValues().getFirst());
+    verify(recovery).entityReady(installed);
+  }
+
+  @Test
+  void anUnansweredReadinessReportIsRepeated() {
+    var run = start(REGION);
+    when(calls.settleItems(any(), any()))
+        .thenReturn(
+            RegionItemsServiceSettleRegionResponse.newBuilder()
+                .setInstalledWithoutItems(Empty.getDefaultInstance())
+                .build());
+    org.mockito.Mockito.doThrow(new IllegalStateException("no answer"))
+        .doNothing()
+        .when(recovery)
+        .entityReady(any());
+    run.installEntity();
+    time.addAndGet(TimeUnit.SECONDS.toNanos(2));
+    assertThat(run.needsEntity(time.get())).isTrue();
+    run.installEntity();
     assertThat(run.needsEntity(time.get())).isFalse();
   }
 }

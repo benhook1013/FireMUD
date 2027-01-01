@@ -36,6 +36,7 @@ import net.firedevops.firemud.gamesession.command.text.TextCommandInterpreter;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
 import net.firedevops.firemud.gamesession.dto.GameInstanceDto;
 import net.firedevops.firemud.gamesession.entity.GameInstance;
+import net.firedevops.firemud.gamesession.region.RegionScheduler;
 import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository.AttemptClaim;
@@ -1688,6 +1689,72 @@ class GameSessionGrpcServiceTest {
                     && request.controlPlaneRequestId().equals("cp-1")
                     && request.ownerAccountId().equals(42L)),
             Mockito.eq(false));
+  }
+
+  @Test
+  void regionalGlobalPauseAndResumeReportUnsupportedWithoutNumericDelegation() {
+    PingService pingService = Mockito.mock(PingService.class);
+    GameInstanceService gameInstanceService = Mockito.mock(GameInstanceService.class);
+    FeatureFlagService featureFlagService = Mockito.mock(FeatureFlagService.class);
+    TextCommandInterpreter textCommandInterpreter = Mockito.mock(TextCommandInterpreter.class);
+    GameInstanceRepository gameInstanceRepository = Mockito.mock(GameInstanceRepository.class);
+    TickService tickService = Mockito.mock(TickService.class);
+    IpConnectionLimiter ipLimiter = Mockito.mock(IpConnectionLimiter.class);
+    SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+    SessionContext.setContext("1", List.of("platformAdmin"), Map.of());
+    GameSessionGrpcService service =
+        newService(
+            pingService,
+            gameInstanceService,
+            featureFlagService,
+            textCommandInterpreter,
+            gameInstanceRepository,
+            tickService,
+            meterRegistry,
+            ipLimiter);
+    service.regionalScheduler(Mockito.mock(RegionScheduler.class));
+
+    AtomicReference<PauseTicksResponse> pause = new AtomicReference<>();
+    service.pauseTicks(
+        PauseTicksRequest.getDefaultInstance(),
+        new StreamObserver<PauseTicksResponse>() {
+          @Override
+          public void onNext(PauseTicksResponse value) {
+            pause.set(value);
+          }
+
+          @Override
+          public void onError(Throwable t) {
+            fail(t);
+          }
+
+          @Override
+          public void onCompleted() {}
+        });
+    assertFalse(pause.get().getSuccess());
+    assertEquals("FAILED_PRECONDITION", pause.get().getError().getCode());
+
+    AtomicReference<ResumeTicksResponse> resume = new AtomicReference<>();
+    service.resumeTicks(
+        ResumeTicksRequest.getDefaultInstance(),
+        new StreamObserver<ResumeTicksResponse>() {
+          @Override
+          public void onNext(ResumeTicksResponse value) {
+            resume.set(value);
+          }
+
+          @Override
+          public void onError(Throwable t) {
+            fail(t);
+          }
+
+          @Override
+          public void onCompleted() {}
+        });
+    assertFalse(resume.get().getSuccess());
+    assertEquals("FAILED_PRECONDITION", resume.get().getError().getCode());
+    Mockito.verify(tickService, Mockito.never()).pauseTicks(Mockito.anyString());
+    Mockito.verify(tickService, Mockito.never()).resumeTicks(Mockito.anyString());
   }
 
   @Test

@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.websocket;
 
 import jakarta.annotation.PreDestroy;
+import jakarta.websocket.CloseReason;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -10,6 +11,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
@@ -48,6 +50,8 @@ import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyCustody;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
+import org.apache.tomcat.websocket.Constants;
+import org.apache.tomcat.websocket.WsSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -58,6 +62,8 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
+import org.springframework.web.socket.adapter.NativeWebSocketSession;
+import org.springframework.web.socket.handler.WebSocketSessionDecorator;
 
 /**
  * Exact live backend-generation custody. Numeric session IDs and SQL observations cannot mint it.
@@ -96,6 +102,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
   private static final CloseStatus ADMISSION_ENDED =
       new CloseStatus(1000, "logout;subreason=admin_termination");
 
+  private static final Duration OUTPUT_LIMIT = Duration.ofSeconds(2);
+
   // An orderly stop waits this long for its players' admissions to end.
   private static final Duration TEARDOWN_WAIT = Duration.ofSeconds(15);
   private final Map<String, Connection> current = new ConcurrentHashMap<>();
@@ -108,7 +116,6 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
   private final ObjectProvider<AdmittedGameplayTeardown> teardowns;
   private final ObjectProvider<AdmittedSessions> admissions;
   private final LongSupplier nanos;
-  private final AtomicBoolean closingIdle = new AtomicBoolean();
   private boolean shuttingDown;
   private volatile boolean running;
   private RegionalPlay regional;
@@ -125,7 +132,12 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
       RegionPlayerCommands.Answer output,
       BooleanSupplier reportWait) {
     if (regional == null) return false;
-    var connection = require(socket);
+    Connection connection;
+    try {
+      connection = require(socket);
+    } catch (RuntimeException unavailable) {
+      return false;
+    }
     var player = connection.player;
     if (player == null) return false;
     return player.receive(
@@ -162,8 +174,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     if (player == null) return false;
     return connection.output.follow(() -> {
       synchronized (socket) {
-        if (!connection.isCurrent() || connection.player != player || !player.served())
-          return false;
+        if (!connection.isCurrent() || connection.player != player) return false;
+        if (!player.served()) return connection.cancelledByAdmissionEnd(player);
         try {
           socket.sendMessage(new TextMessage(text));
           return true;
@@ -182,15 +194,40 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
       Supplier<BooleanSupplier> prepare) {
     if (connection.player != player || !connection.isCurrent() || !player.served()) return false;
     return connection.output.offer(() -> {
-      if (connection.player != player || !connection.isCurrent() || !player.served()) return false;
+      if (connection.player != player || !connection.isCurrent()) return false;
+      if (!player.served()) return connection.cancelledByAdmissionEnd(player);
       var write = prepare.get();
       synchronized (socket) {
-        return connection.player == player
-            && connection.isCurrent()
-            && player.served()
-            && write.getAsBoolean();
+        if (connection.player != player || !connection.isCurrent()) return false;
+        if (!player.served()) return connection.cancelledByAdmissionEnd(player);
+        return write.getAsBoolean();
       }
     });
+  }
+
+  /**
+   * The authenticated listener runs on Tomcat. Ask it to send the terminal frame without waiting
+   * for the peer's reply. A blocked send or synchronous close callback can still hold that call. A
+   * second immediate close while Tomcat is closing drops the underlying connection directly. Keep
+   * the exact session here: the transport ID may already belong to a new login.
+   */
+  private static void closeRevokedTransport(WebSocketSession socket) throws IOException {
+    if (WebSocketSessionDecorator.unwrap(socket) instanceof NativeWebSocketSession standard
+        && standard.getNativeSession() instanceof WsSession transport) {
+      var reason =
+          new CloseReason(CloseReason.CloseCodes.NORMAL_CLOSURE, ADMISSION_ENDED.getReason());
+      Thread.startVirtualThread(() -> {
+        try {
+          Thread.sleep(Duration.ofMillis(750));
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+        }
+        transport.closeImmediately(reason);
+      });
+      transport.closeImmediately(reason);
+    } else if (socket.isOpen()) {
+      socket.close(ADMISSION_ENDED);
+    }
   }
 
   /** Without a durable teardown owner, a LOGOUT of an ordinary admission stays refused. */
@@ -302,8 +339,31 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
           return;
         }
       }
+      if (regional != null) awaitRegional(regional, deadline);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
+    }
+  }
+
+  /** The regional scheduler tears its admissions down, and stops only after this returns. */
+  private static void awaitRegional(RegionalPlay regional, long deadline)
+      throws InterruptedException {
+    var waiter =
+        Thread.ofVirtual()
+            .name("regional-teardown-wait")
+            .start(() -> {
+              try {
+                regional.awaitTeardowns();
+              } catch (InterruptedException expired) {
+                Thread.currentThread().interrupt();
+              }
+            });
+    try {
+      if (!awaitUntil(waiter, deadline)) {
+        LOG.warn("Game Session stops before every regional teardown finished; a restart resumes");
+      }
+    } finally {
+      waiter.interrupt();
     }
   }
 
@@ -311,8 +371,23 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     return worker.join(Duration.ofNanos(Math.max(0, deadline - System.nanoTime())));
   }
 
+  /**
+   * Tomcat waits 20 seconds by default for a client that has stopped reading. Any reply behind that
+   * write, such as the answer to LOGOUT, waits with it. Let a send take no longer than the output
+   * queue allows. Tomcat then closes the connection.
+   */
+  private static void limitSends(WebSocketSession socket) {
+    if (WebSocketSessionDecorator.unwrap(socket) instanceof NativeWebSocketSession standard
+        && standard.getNativeSession() instanceof WsSession transport) {
+      transport
+          .getUserProperties()
+          .put(Constants.BLOCKING_SEND_TIMEOUT_PROPERTY, OUTPUT_LIMIT.toMillis());
+    }
+  }
+
   public void open(WebSocketSession socket) {
     var ingress = ingress(socket);
+    limitSends(socket);
     Connection replacement;
     synchronized (lifecycleMonitor) {
       if (shuttingDown) throw unavailable();
@@ -354,49 +429,41 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     Object value = socket.getAttributes().get(ATTRIBUTE);
     if (value instanceof Connection connection && connection.socket == socket) {
       connection.requireExternalLifecycle();
-      // It stays listed until its admission is ending, so that a concurrent stop waits for it.
-      try {
-        connection.close(status);
-      } finally {
-        current.remove(connection.ingress.transport().transportSessionId(), connection);
-      }
+      connection.close(status);
     }
   }
 
   /**
-   * Runs beside the shared scheduler, because closing a connection can wait for its last command.
+   * Each close runs on its own, because it can wait for a command that is ending or for a client
+   * that stopped reading. Returns the closes it started.
    */
   @Scheduled(fixedDelayString = "${firemud.game-session.idle-connections.sweep-ms:15000}")
-  void startClosingIdle() {
-    if (!closingIdle.compareAndSet(false, true)) return;
-    Thread.ofVirtual()
-        .name("idle-connections-sweep")
-        .start(() -> {
-          try {
-            closeIdle();
-          } finally {
-            closingIdle.set(false);
-          }
-        });
-  }
-
-  void closeIdle() {
-    for (var connection : current.values()) {
-      if (!connection.isIdle()) continue;
-      try {
-        close(connection.socket, IDLE);
-      } catch (RuntimeException unresolved) {
-        LOG.warn("An idle connection could not be closed and will be tried again", unresolved);
-      }
-    }
+  java.util.List<Thread> closeIdle() {
+    return current.values().stream()
+        .filter(Connection::beginIdleClose)
+        .map(connection ->
+            Thread.ofVirtual()
+                .name("idle-connection-close")
+                .start(() -> {
+                  try {
+                    connection.finishClose(IDLE);
+                  } catch (RuntimeException unresolved) {
+                    LOG.warn("An idle connection did not close cleanly", unresolved);
+                  }
+                }))
+        .toList();
   }
 
   @Override
   public Set<UUID> transitionIds() {
     var connected = new HashSet<UUID>();
     for (var connection : current.values()) {
+      if (!connection.isCurrent()) continue;
       var admitted = connection.admittedOrdinary;
-      if (admitted != null && connection.isCurrent()) connected.add(admitted.transitionId());
+      var attempt = connection.ordinaryAttempt;
+      if (admitted != null) connected.add(admitted.transitionId());
+      // Admitted, but its PLAY did not finish. The next PLAY on this connection resumes it.
+      else if (attempt != null) attempt.admittedTransition().ifPresent(connected::add);
     }
     return connected;
   }
@@ -421,8 +488,9 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
   static final class SocketOutput {
     private final ArrayDeque<BooleanSupplier> pending = new ArrayDeque<>();
     private final Runnable disconnect;
-    private boolean writing;
+    private Thread writer;
     private boolean failed;
+    private boolean finishing;
 
     SocketOutput(Runnable disconnect) {
       this.disconnect = disconnect;
@@ -436,26 +504,47 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
       return true;
     }
 
+    // LOGOUT only owns the terminal reply once the regional end succeeds. Keep
+    // accepted writes in order until then, including when the current write finishes.
+    synchronized void suspend() {
+      if (!failed) finishing = true;
+    }
+
+    synchronized void finish() {
+      pending.clear();
+      whenAvailable = null;
+    }
+
+    synchronized void resume() {
+      if (!finishing) return;
+      finishing = false;
+      // An in-flight write may have failed while LOGOUT held the stream.
+      if (failed) Thread.startVirtualThread(disconnect);
+      else startWriter();
+    }
+
     // If a writer owns the stream it also owns failure and disconnect. Never bypass a full queue.
     synchronized boolean follow(BooleanSupplier write) {
+      if (finishing) return false;
       if (failed) return true;
-      if (!writing) return false;
+      if (writer == null) return false;
       offer(write);
       return true;
     }
 
     synchronized boolean offer(BooleanSupplier write) {
-      if (failed) return false;
+      if (finishing || failed) return false;
       if (pending.size() >= 32) {
         fail();
         return false;
       }
       pending.addLast(write);
-      if (!writing) {
-        writing = true;
-        Thread.startVirtualThread(this::drain);
-      }
+      startWriter();
       return true;
+    }
+
+    private void startWriter() {
+      if (writer == null && !pending.isEmpty()) writer = Thread.startVirtualThread(this::drain);
     }
 
     private void drain() {
@@ -463,13 +552,13 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
         BooleanSupplier write;
         Runnable available = null;
         synchronized (this) {
-          write = pending.pollFirst();
-          if (pending.size() < 16) {
+          write = finishing ? null : pending.pollFirst();
+          if (!finishing && pending.size() < 16) {
             available = whenAvailable;
             whenAvailable = null;
           }
           if (write == null) {
-            writing = false;
+            writer = null;
             return;
           }
         }
@@ -478,7 +567,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
         var send = new FutureTask<Boolean>(write::getAsBoolean);
         Thread.startVirtualThread(send);
         try {
-          if (send.get(2, TimeUnit.SECONDS)) continue;
+          if (send.get(OUTPUT_LIMIT.toMillis(), TimeUnit.MILLISECONDS)) continue;
         } catch (InterruptedException interrupted) {
           Thread.currentThread().interrupt();
         } catch (java.util.concurrent.ExecutionException
@@ -492,11 +581,12 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     }
 
     private synchronized void fail() {
+      writer = null;
       if (failed) return;
       failed = true;
       pending.clear();
       whenAvailable = null;
-      Thread.startVirtualThread(disconnect);
+      if (!finishing) Thread.startVirtualThread(disconnect);
     }
   }
 
@@ -525,18 +615,27 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     volatile InstalledFixtureFinalAdmission.Admitted admittedFixture;
     PendingBrowserJoin pendingBrowserJoin;
     JoinedOrdinary joinedOrdinary;
-    OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
+    volatile OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
     volatile OrdinaryGameplayAdmissionOwner.Admitted admittedOrdinary;
+    private final Object registration = new Object();
     private AdmittedSessions.Session served;
     private OrdinaryGameplayAdmissionOwner.Admitted servedAdmission;
+    // The exact regional session of the served admission. Its end callback keeps this reference
+    // after the connection has let go of it.
+    private AtomicReference<Address> servedRegion = new AtomicReference<>();
     private volatile RegionPlayerCommands player;
     // Pinned before dispatch. An open can commit without ever returning a player.
     private volatile Address opening;
     private volatile EndReason endReason = EndReason.DISCONNECTED;
+    // Output has stopped, but the end is not confirmed. Changed only while a command is held.
+    private volatile boolean logoutUnfinished;
     String ordinaryPlaySelector;
     private volatile long signedOutSinceNanos = nanos.getAsLong();
-    private volatile long lastCommandNanos = signedOutSinceNanos;
-    // When the whole allowance is back. Only guarded by touch().
+    // Decides between a new command and an idle close.
+    private final Object activity = new Object();
+    // Guarded by activity.
+    private long lastCommandNanos = signedOutSinceNanos;
+    // When the whole allowance is back. Guarded by activity.
     private long allowanceFullNanos = signedOutSinceNanos;
     // LOGINs since the last one that succeeded.
     private final AtomicInteger refusedLogins = new AtomicInteger();
@@ -627,6 +726,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
         admittedOrdinary = null;
         ordinaryAttempt = null;
         ordinaryPlaySelector = null;
+        logoutUnfinished = false;
         fixtureAttempt.set(null);
         fixtureAttemptMayHaveEffects = false;
         credentials = presentation.get();
@@ -776,17 +876,33 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
      * Called for every command, whatever becomes of it. False when this connection sends commands
      * faster than its own allowance, which no other connection shares.
      */
-    synchronized boolean touch() {
-      long now = nanos.getAsLong();
-      lastCommandNanos = now;
-      long used = Math.max(0, allowanceFullNanos - now);
-      if (used > (COMMAND_BURST - 1) * COMMAND_NANOS) return false;
-      allowanceFullNanos = now + used + COMMAND_NANOS;
-      return true;
+    boolean touch() {
+      synchronized (activity) {
+        long now = nanos.getAsLong();
+        lastCommandNanos = now;
+        long used = Math.max(0, allowanceFullNanos - now);
+        if (used > (COMMAND_BURST - 1) * COMMAND_NANOS) return false;
+        allowanceFullNanos = now + used + COMMAND_NANOS;
+        return true;
+      }
     }
 
-    private boolean isIdle() {
-      if (!isCurrent() || command.isLocked()) return false;
+    /**
+     * Takes the close of a connection that is quiet and runs no command. A command that came first
+     * keeps the connection, and one that comes later finds it closing.
+     */
+    private boolean beginIdleClose() {
+      if (!command.tryLock()) return false;
+      try {
+        synchronized (activity) {
+          return isCurrent() && isQuiet() && closing.compareAndSet(false, true);
+        }
+      } finally {
+        command.unlock();
+      }
+    }
+
+    private boolean isQuiet() {
       long now = nanos.getAsLong();
       long quiet = now - lastCommandNanos;
       if (outcome != null) return quiet >= SIGNED_IN_QUIET.toNanos();
@@ -835,9 +951,13 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     void serve(OrdinaryGameplayAdmissionOwner.Admitted admitted) {
       var owner = admissions == null ? null : admissions.getIfAvailable();
       if (regional != null && owner == null) throw unavailable();
-      if (owner != null && served == null) {
-        served = owner.serve(admitted, reason -> closeEndedAdmission(admitted, reason));
-        servedAdmission = admitted;
+      synchronized (registration) {
+        if (owner != null && served == null) {
+          var region = new AtomicReference<Address>();
+          served = owner.serve(admitted, reason -> closeEndedAdmission(admitted, region, reason));
+          servedAdmission = admitted;
+          servedRegion = region;
+        }
       }
       if (regional != null && player == null) {
         player = regional.open(admitted, this::isCurrent, this::pinOpening);
@@ -849,6 +969,9 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     private void pinOpening(Address address) {
       if (opening != null && !opening.equals(address)) throw unavailable();
       opening = address;
+      synchronized (registration) {
+        servedRegion.set(address);
+      }
     }
 
     String walkingPace() {
@@ -856,43 +979,53 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
       return currentPlayer == null ? "" : ". " + currentPlayer.pace();
     }
 
+    // The writer discards obsolete output. Only this registration's callback can supply the
+    // reason and close the admission. An ordinary lookup miss still fails the write.
+    private boolean cancelledByAdmissionEnd(RegionPlayerCommands expected) {
+      synchronized (registration) {
+        return player == expected && served != null && served.endingByCallback();
+      }
+    }
+
     private void closeEndedAdmission(
-        OrdinaryGameplayAdmissionOwner.Admitted ended, AdmittedSessions.EndReason reason) {
+        OrdinaryGameplayAdmissionOwner.Admitted ended,
+        AtomicReference<Address> region,
+        AdmittedSessions.EndReason reason) {
       var endedFor =
           switch (reason) {
             case ENDED_BY_ACCOUNT -> EndReason.ENDED_BY_ACCOUNT;
             case UNCONFIRMED -> EndReason.UNCONFIRMED;
             case NOT_SERVED -> throw unavailable();
           };
-      // The callback may have been queued before LOGOUT or an expired attempt
-      // was replaced by a new LOGIN. Fence this decision against both actions
-      // before claiming closure, not in a separate check followed by close().
-      command.lock();
-      try {
-        lifetime.writeLock().lock();
-        try {
-          // Serving starts before the player opens, so an end in between must also close.
-          if (servedAdmission != ended || !isCurrent() || !closing.compareAndSet(false, true)) {
-            return;
-          }
-          endReason = endedFor;
-        } finally {
-          lifetime.writeLock().unlock();
-        }
-      } finally {
-        command.unlock();
+      // An end can race an unfinished PLAY or a later LOGIN. Check the exact registration
+      // without waiting on either the command lock or the borrower's lifetime lock.
+      boolean closes;
+      Address closedElsewhere;
+      synchronized (registration) {
+        boolean serving = served != null && servedAdmission == ended;
+        // A close that has not retired the player yet reports this reason, also for a PLAY that
+        // has not pinned its region.
+        if (serving) endReason = endedFor;
+        closes = serving && isCurrent() && closing.compareAndSet(false, true);
+        closedElsewhere = region.get();
       }
-      try {
+      if (closes) {
         finishClose(ADMISSION_ENDED);
-      } finally {
-        current.remove(ingress.transport().transportSessionId(), this);
+      } else if (closedElsewhere != null) {
+        // A disconnect won, and on its own it keeps saved moves. Record this independent end for
+        // the original session only. The store never downgrades it.
+        regional.end(closedElsewhere, endedFor);
       }
     }
 
     private void stopServing() {
-      if (served != null) served.close();
-      served = null;
-      servedAdmission = null;
+      AdmittedSessions.Session previous;
+      synchronized (registration) {
+        previous = served;
+        served = null;
+        servedAdmission = null;
+      }
+      if (previous != null) previous.close();
     }
 
     /**
@@ -901,9 +1034,29 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
      */
     AdmittedGameplayTeardown.Outcome endOrdinaryAdmission() {
       if (!command.isHeldByCurrentThread()) throw unavailable();
+      // A throw below leaves this set. Only a LOGOUT that finishes clears it.
+      logoutUnfinished = true;
+      var result = endAdmission();
+      logoutUnfinished = false;
+      return result;
+    }
+
+    /** PLAY cannot resume an admission whose LOGOUT stopped partway. */
+    boolean isLogoutUnfinished() {
+      return logoutUnfinished;
+    }
+
+    private AdmittedGameplayTeardown.Outcome endAdmission() {
       AdmittedGameplayTeardown.Outcome result;
       if (player != null) {
-        regional.end(player.address(), EndReason.LOGOUT);
+        output.suspend();
+        try {
+          regional.end(player.address(), EndReason.LOGOUT);
+        } catch (RuntimeException | Error failure) {
+          output.resume();
+          throw failure;
+        }
+        output.finish();
         player = null;
         // The scheduler tears down the admission after the session drains.
         result = AdmittedGameplayTeardown.Outcome.CLOSING;
@@ -1020,12 +1173,71 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
       live.set(false);
       var presentation = credentials;
       if (presentation != null) presentation.close();
+      var canClose = new CompletableFuture<Void>();
+      try {
+        var cleanup =
+            CompletableFuture.runAsync(
+                () -> drainAndRetire(status == ADMISSION_ENDED, canClose),
+                Thread::startVirtualThread);
+        try {
+          if (status == ADMISSION_ENDED) {
+            closeRevokedTransport(socket);
+          } else {
+            canClose.join();
+            if (socket.isOpen()) socket.close(status);
+          }
+        } catch (IOException ignored) {
+          // Transport close is best effort. The connection is already revoked.
+        } finally {
+          cleanup.join();
+        }
+      } finally {
+        // A synchronous transport callback must leave this connection visible to stop().
+        current.remove(ingress.transport().transportSessionId(), this);
+        drained.countDown();
+      }
+    }
+
+    private void drainAndRetire(boolean ended, CompletableFuture<Void> canClose) {
+      try {
+        drainPredecessor();
+        // Revoking the socket alone cannot stop the scheduler picking a waiting step.
+        // An unfinished PLAY still needs the pinned-address cleanup after the command drains.
+        var endedPlayer = ended ? player : null;
+        try {
+          if (endedPlayer != null) {
+            canClose.complete(null);
+            regional.end(endedPlayer.address(), endReason);
+          }
+        } finally {
+          // A preliminary end failure still propagates, after releasing local custody.
+          retireLocal(ended, endedPlayer, canClose);
+        }
+      } finally {
+        // Also unblock a normal close if draining the predecessor failed.
+        canClose.complete(null);
+      }
+    }
+
+    private void retireLocal(
+        boolean ended, RegionPlayerCommands endedPlayer, CompletableFuture<Void> canClose) {
       Optional<UUID> admitted = Optional.empty();
       Address endingRegion = null;
       InitialGameplayLoginOwner.Outcome owned = null;
       try {
-        drainPredecessor();
-        lifetime.writeLock().lock();
+        // Revocation already made beginCommand reject new work. Wait for the current
+        // command to finish, then release its lock before draining LOGIN borrowers.
+        if (ended) {
+          if (!command.tryLock()) {
+            canClose.complete(null);
+            command.lock();
+          }
+          command.unlock();
+        }
+        if (!lifetime.writeLock().tryLock()) {
+          if (ended) canClose.complete(null);
+          lifetime.writeLock().lock();
+        }
         try {
           owned = outcome;
           outcome = null;
@@ -1036,7 +1248,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
           admittedFixture = null;
           // Closing revokes this connection's authority at once. The durable owner then ends the
           // committed admission; an unresolved attempt stays with its own recovery.
-          endingRegion = player == null ? opening : player.address();
+          if (player == null) endingRegion = opening;
+          else if (player != endedPlayer) endingRegion = player.address();
           if (player == null) admitted = possiblyAdmittedTransition();
           opening = null;
           player = null;
@@ -1052,25 +1265,14 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
         }
       } finally {
         try {
-          // The admitted teardown starts after local custody drains, before a possibly
-          // blocked transport close. LOGIN retirement cannot delay either.
           try {
-            try {
-              if (endingRegion != null) regional.end(endingRegion, endReason);
-            } finally {
-              admitted.ifPresent(AuthenticatedDirectTextSessions.this::endClosedAdmission);
-            }
+            if (endingRegion != null) regional.end(endingRegion, endReason);
           } finally {
-            try {
-              if (socket.isOpen()) socket.close(status);
-            } catch (IOException ignored) {
-              // Transport close is best effort after admission teardown has started.
-            } finally {
-              if (owned != null) owned.close();
-            }
+            admitted.ifPresent(AuthenticatedDirectTextSessions.this::endClosedAdmission);
           }
         } finally {
-          drained.countDown();
+          canClose.complete(null);
+          if (owned != null) owned.close();
         }
       }
     }

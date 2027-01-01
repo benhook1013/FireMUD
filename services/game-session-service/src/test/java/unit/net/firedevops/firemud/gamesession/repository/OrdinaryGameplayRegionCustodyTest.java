@@ -92,13 +92,37 @@ class OrdinaryGameplayRegionCustodyTest {
   }
 
   @Test
+  void expiredOrCancelledConfirmationCannotStartASchedulerRead() {
+    var scheduler = mock(RegionalLeaseOwner.class);
+    var held = grant();
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionLeaseOwner.schedulerRead(
+                CLOCK,
+                OperationDeadline.start(CLOCK, CLOCK.millis()),
+                () -> scheduler.isActive(held)))
+        .isInstanceOf(IllegalStateException.class);
+    try (var context = io.grpc.Context.current().withCancellation()) {
+      context.cancel(null);
+      assertThatThrownBy(() ->
+              context.call(() ->
+                  CanonicalGameplayRegionLeaseOwner.schedulerRead(
+                      CLOCK,
+                      OperationDeadline.start(CLOCK, deadline),
+                      () -> scheduler.isActive(held))))
+          .isInstanceOf(IllegalStateException.class);
+    }
+    verifyNoInteractions(scheduler);
+  }
+
+  @Test
   void aBlockedProbeCannotHoldPlayPastItsDeadline() throws Exception {
+    var entered = new CountDownLatch(1);
     var release = new CountDownLatch(1);
     var interrupted = new CountDownLatch(1);
     var late = grant();
     var limit =
         OperationDeadline.start(CLOCK, Long.MAX_VALUE)
-            .withLimit(Deadline.after(250, TimeUnit.MILLISECONDS));
+            .withLimit(Deadline.after(1, TimeUnit.SECONDS));
     long start = System.nanoTime();
     try {
       assertThatThrownBy(() ->
@@ -106,6 +130,7 @@ class OrdinaryGameplayRegionCustodyTest {
                   CLOCK,
                   limit,
                   () -> {
+                    entered.countDown();
                     try {
                       release.await(5, TimeUnit.SECONDS);
                     } catch (InterruptedException cancelled) {
@@ -115,7 +140,8 @@ class OrdinaryGameplayRegionCustodyTest {
                     return Optional.of(late);
                   }))
           .isInstanceOf(OrdinaryGameplayAdmissionOwner.RegionStartingException.class);
-      assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(2));
+      assertThat(entered.getCount()).isZero();
+      assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(4));
       assertThat(interrupted.await(2, TimeUnit.SECONDS)).isTrue();
     } finally {
       release.countDown();
@@ -194,6 +220,40 @@ class OrdinaryGameplayRegionCustodyTest {
     assertThat(held.install(identity, third, request, deadline)).isSameAs(installed);
     held.handoff(region, installed);
     verify(grant).handoffTo(scheduler);
+  }
+
+  @Test
+  void aStalledHandoffReadEndsAtItsLimitAndTheSameHandoffCanBeRepeated() throws Exception {
+    var scheduler = mock(RegionalLeaseOwner.class);
+    when(owner.scheduler()).thenReturn(scheduler);
+    var held = custody(transfers);
+    var region = Region.of(identity);
+    var installed = installation(first, grant(), true);
+    when(owner.installForTransition(null, first, request, transfers, deadline))
+        .thenReturn(installed);
+    when(owner.isRegionGrantLive(eq(installed), anyLong()))
+        .thenThrow(new IllegalStateException("No time left to ask"));
+    var release = new CountDownLatch(1);
+    when(scheduler.isActive(installed.grant))
+        .thenAnswer(call -> {
+          assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+          return false;
+        })
+        .thenReturn(false);
+    held.install(identity, first, request, deadline);
+    long start = System.nanoTime();
+    try {
+      assertThatThrownBy(() -> held.handoff(region, installed))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(5));
+    } finally {
+      release.countDown();
+    }
+    assertThat(held.serving(region)).containsSame(installed);
+    verify(installed.grant, never()).handoffTo(scheduler);
+
+    held.handoff(region, installed);
+    verify(installed.grant).handoffTo(scheduler);
   }
 
   @Test

@@ -9,6 +9,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 import first_walk_layout as layout
+from first_walk_content import telnet_text
 from first_walk_public import PublicAddress
 from kind_native_backing import require
 from smoke_common import open_telnet_socket, send_telnet_command_and_expect, send_websocket_command_and_expect
@@ -18,18 +19,23 @@ LOCAL_ORIGIN = "http://localhost:8080"  # One of the overlay's allowed origins, 
 _COOKIE = "Firemud-Connect-Token"
 _COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 _LOOK = re.compile(r"^OK LOOK\n", re.MULTILINE)
+# After its first line the rest of such an answer is the world's own text, which may look like a failure.
+_AUTHORED = {"HELP": "OK HELP", "LOOK": "OK LOOK", "MOVE": "OK MOVE"}
 _ROOM_LINE = re.compile(r"Room: (.+?)(?: \(ID: [^)\n]*\))?$", re.MULTILINE)
 
 
-def shown_room(response, route=None):
-    """Only the header immediately after OK LOOK names the room. The description can span lines."""
+def shown_room(response, route=None, shown=str):
+    """The room's authored name if it is one of the route's, which this connection may show in another form.
+
+    Only the header immediately after OK LOOK names the room. The description can span lines.
+    """
     text = _COLOUR.sub("", response).replace("\r", "")
     look = _LOOK.search(text)
     room = look and _ROOM_LINE.match(text, look.end())
     require(room, "LOOK did not show a room")
-    if route is not None:
-        require(room[1] in (route.start, route.far), "LOOK did not show one of the two rooms")
-    return room[1]
+    if route is None:
+        return room[1]
+    return {shown(name): name for name in (route.start, route.far)}.get(room[1], room[1])
 
 
 class Player:
@@ -37,6 +43,7 @@ class Player:
 
     def __init__(self, transport, send):
         self.transport, self._send, self.log = transport, send, []
+        self._shown = telnet_text if transport == "telnet" else str
 
     def say(self, line, expected, label, timeout=30, *more):
         response = self._send(line, [expected, *more], label, timeout)
@@ -64,10 +71,12 @@ class Player:
         """HELP lists what works here and the world's own topics, and shows one of them."""
         self.say("HELP", "OK HELP", "HELP", 30, "LOOK", *(f"HELP {key.upper()}" for key in topics))
         for key, title in sorted(topics.items())[:1]:
-            self.say(f"HELP {key.upper()}", "OK HELP", "HELP", 30, title)
+            self.say(f"HELP {key.upper()}", "OK HELP", "HELP", 30, self._shown(title))
 
-    def look(self, route=None):
-        return shown_room(self.say("LOOK", "OK LOOK", "LOOK"), route)
+    def look(self, route=None, *, anywhere=False):
+        room = shown_room(self.say("LOOK", "OK LOOK", "LOOK"), route, self._shown)
+        require(route is None or anywhere or room in (route.start, route.far), "LOOK did not show one of the two rooms")
+        return room
 
     def walk(self, room, route, *, seconds=20, pause=1, clock=time.monotonic, sleep=time.sleep):
         """Send one MOVE, then only LOOK until its result shows."""
@@ -89,7 +98,8 @@ def telnet_player(cluster, keys):
         responses = []
         try:
             yield Player("telnet", lambda line, expected, label, timeout: send_telnet_command_and_expect(
-                connection, responses, line, expected, label, timeout, retry_upstream_failure=False))
+                connection, responses, line, expected, label, timeout, retry_upstream_failure=False,
+                authored_after=_AUTHORED.get(label)))
         finally:
             connection.close()
 
@@ -104,7 +114,8 @@ class BrowserPlayer(Player):
 
     def _line(self, line, expected, label, timeout):
         return send_websocket_command_and_expect(
-            self.socket, self._responses, line, expected, label, timeout, retry_upstream_failure=False)
+            self.socket, self._responses, line, expected, label, timeout, retry_upstream_failure=False,
+            monotonic_deadline=time.monotonic() + timeout, authored_after=_AUTHORED.get(label))
 
     def _account(self, label, path, body=None):
         """One Account call through Gateway's public port. Its answer is never printed: it can hold a token."""
@@ -203,7 +214,7 @@ def still_there(cluster, keys, answering, *, out=print, telnet=telnet_player, tr
             try:
                 with answering() as attestor, telnet(cluster, keys) as player:
                     player.enter(keys.sign_in(person), attestor.play)
-                    player.say("LOOK", "OK LOOK", "LOOK")
+                    player.look()  # Any room will do, but it must show one.
                     player.leave()
                 break
             except (RuntimeError, OSError) as failure:
@@ -225,14 +236,14 @@ def walking_proof(cluster, keys, restart, *, route, topics, unchecked, checked, 
     with telnet(cluster, keys) as player:
         player.enter(keys.sign_in(first), playing)
         player.help(topics)
-        here = player.look()
+        here = player.look(route, anywhere=True)
 
         def stayed():
             require(player.look(route) == route.far, "The other player's walk moved the first player")
 
         with telnet(cluster, keys) as other:
             other.enter(keys.sign_in(second), playing)
-            there = other.look()
+            there = other.look(route, anywhere=True)
             # Never move either player until both positions are known. A return visit may follow manual play.
             for person, room in ((first, here), (second, there)):
                 if person in unchecked:
@@ -249,7 +260,7 @@ def walking_proof(cluster, keys, restart, *, route, topics, unchecked, checked, 
         with browser(cluster, keys) as other:
             other.enter(keys.sign_in(second), playing)
             require(other.look(route) == route.far, f"The {second} started in another room")
-            sessions.append(round_trip(other, second, route.far, route))
+            sessions.append(round_trip(other, second, route.far, route, arrived=stayed))
             other.leave()
         stayed()
         player.leave()

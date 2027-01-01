@@ -92,9 +92,19 @@ final class ExpiredGameplayAdmissionSettlementRepository {
         .getValues("transition_id", UUID.class);
   }
 
-  boolean isSettled(UUID transitionId) {
+  /**
+   * True once the attempt is settled, and also while it has no transition. Every issuer, lease,
+   * candidate and region effect of an attempt follows its transition, and transitions are kept.
+   */
+  boolean excludesAdmission(UUID transitionId) {
     noAmbientTransaction();
-    return dsl.fetchValue("SELECT gs_settled_admission_id(?)", transitionId) != null;
+    return dsl.fetchSingle(
+            "SELECT gs_settled_admission_id(?) IS NOT NULL OR NOT EXISTS (SELECT 1 FROM "
+                + TRANSITION
+                + " WHERE transition_id = ?)",
+            transitionId,
+            transitionId)
+        .get(0, Boolean.class);
   }
 
   /** Returns null while this attempt has no settlement. */

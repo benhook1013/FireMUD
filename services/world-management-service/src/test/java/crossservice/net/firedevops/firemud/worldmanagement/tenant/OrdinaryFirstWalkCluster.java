@@ -76,6 +76,7 @@ import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.worldmanagement.WorldManagementServiceApplication;
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.Database;
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.PublishedWorld;
+import org.jooq.DSLContext;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.context.TypeExcludeFilter;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
@@ -105,6 +106,9 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
   static final String GAME_LOGIC = "game-logic-service";
   static final String ENTITY = "entity-management-service";
   static final String WORLD = "world-management-service";
+  private static final String ENTITY_SCHEMA = "entity_management_service";
+  private static final String LOGIC_SCHEMA = "game_logic_service";
+  private static final String GATEWAY_SCHEMA = "spring_cloud_gateway";
   static final String GAME_DESIGN = "game-design-service";
   static final String GATEWAY = "spring-cloud-gateway";
   private static final String NAMESPACE = FirstWalkWorkload.NAMESPACE;
@@ -325,7 +329,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
         GameLogicServiceApplication.class,
         FirstWalkTestInstall.create(directory.resolve("logic"), PKI, GAME_LOGIC),
         worldPostgres,
-        "game_logic_service");
+        LOGIC_SCHEMA);
     startGameSession();
     if (connectContextKeys != null) startGateway();
   }
@@ -386,12 +390,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     install.set(
         telnet + "production-uri.uri-san", "spiffe://firemud/ns/playable-dev/sa/tcp-proxy-service");
     gateway =
-        start(
-            GATEWAY,
-            SpringCloudGatewayApplication.class,
-            install,
-            worldPostgres,
-            "spring_cloud_gateway");
+        start(GATEWAY, SpringCloudGatewayApplication.class, install, worldPostgres, GATEWAY_SCHEMA);
     var replay = gateway.getBean(ConnectTokenReplayOwner.class);
     var quarantined = replay.observe();
     TimeUnit.MILLISECONDS.sleep(
@@ -500,6 +499,23 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     session.close();
     register();
     startGameSession();
+  }
+
+  /**
+   * The fixture allows three players at once, and a player who left holds a place until cleanup.
+   */
+  void awaitFreePlace() throws InterruptedException {
+    long end = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+    while (account
+            .getBean(DSLContext.class)
+            .fetchSingle(
+                "SELECT held_units + used_units FROM account_tenant_capacity_usage"
+                    + " WHERE owner_service = 'game-session-service'")
+            .get(0, Long.class)
+        >= 3) {
+      assertThat(System.nanoTime()).as("a place for one more player").isLessThan(end);
+      TimeUnit.MILLISECONDS.sleep(250);
+    }
   }
 
   /** What the install tool registers: this Redis, these scripts and one new Game Session Pod. */
@@ -946,8 +962,13 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
 
   @Override
   public void close() throws Exception {
-    // The next cluster is another installation on new databases, so it also needs an empty
-    // Coordination Redis: the issuer refuses to open over what an earlier installation left.
+    // The next cluster is another installation. World, Game Session and Account get new schemas,
+    // but these three have fixed names in a database that the next one uses too.
+    for (var schema : List.of(ENTITY_SCHEMA, LOGIC_SCHEMA, GATEWAY_SCHEMA)) {
+      opened.addLast(() -> world.dsl().execute("DROP SCHEMA IF EXISTS \"" + schema + "\" CASCADE"));
+    }
+    // Coordination Redis must be empty too: the issuer refuses to open over what an earlier
+    // installation left.
     opened.addLast(() -> {
       var emptied = coordination.execInContainer("redis-cli", "FLUSHALL");
       assertThat(emptied.getStdout().strip()).isEqualTo("OK");

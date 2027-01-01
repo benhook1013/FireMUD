@@ -223,6 +223,9 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
                       () -> reportMoveWait(session)));
       if (response.isEmpty()) return;
       var interpretation = response.orElseThrow();
+      // Only an accepted LOGOUT stops earlier output. A refused one waits behind it.
+      boolean loggedOut =
+          command.type() == TextCommandType.LOGOUT && interpretation.commandResult().accepted();
       try {
         var text =
             outputProjector.projectCommandResponse(
@@ -233,7 +236,7 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
                 resolveLocaleTag(session),
                 settingsResolver.presentation(null),
                 null);
-        if (command.type() == TextCommandType.LOGOUT
+        if (loggedOut
             || !StringUtils.hasText(text)
             || !authenticatedSessions.queueBehindRegional(session, text)) {
           sendProtocolMessage(session, text);
@@ -243,8 +246,7 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
               session, result -> sendRegional(session, null, result));
         }
       } finally {
-        if (command.type() == TextCommandType.LOGOUT && interpretation.commandResult().accepted())
-          authenticatedSessions.close(session, new CloseStatus(1000, "logout"));
+        if (loggedOut) authenticatedSessions.close(session, new CloseStatus(1000, "logout"));
         else if (command.type() == TextCommandType.LOGIN
             && authenticatedSessions.refusedTooManyLogins(session))
           authenticatedSessions.close(session, new CloseStatus(1008, "policy_violation"));
@@ -534,7 +536,7 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
           session,
           outputProjector.projectPlayerOutput(
               session,
-              PlayerOutput.notice("The world is slow. Your move is still waiting."),
+              PlayerOutput.notice("The world is slow. Your command is still waiting."),
               resolveLocaleTag(session),
               settingsResolver.presentation(null)));
       return true;

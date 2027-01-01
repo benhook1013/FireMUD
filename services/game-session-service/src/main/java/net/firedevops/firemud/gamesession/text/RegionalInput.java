@@ -51,8 +51,13 @@ final class RegionalInput {
     var action = PlayerAction.newBuilder();
     int end = tokens.size();
     if (kind == Kind.KIND_TAKE || kind == Kind.KIND_PUT) {
-      int index = tokens.indexOf(kind == Kind.KIND_TAKE ? "from" : "in");
-      if (index < 0 && kind == Kind.KIND_PUT) index = tokens.indexOf("into");
+      int index = containerSeparator(tokens, kind, 0);
+      int itemStart = !tokens.isEmpty() && tokens.getFirst().matches("[+-]?\\d+") ? 1 : 0;
+      // A separator at the first item word can itself be the item's name.
+      if (index == itemStart) {
+        int later = containerSeparator(tokens, kind, index + 1);
+        if (later >= 0 && later + 1 < end) index = later;
+      }
       if (index < 0 && kind == Kind.KIND_TAKE) {
         kind = Kind.KIND_GET;
       } else {
@@ -82,6 +87,18 @@ final class RegionalInput {
             default -> "NOT_CARRIED";
           });
     return action.setKind(kind).setItem(String.join(" ", tokens.subList(start, end))).build();
+  }
+
+  private static int containerSeparator(List<String> tokens, Kind kind, int start) {
+    for (int index = start; index < tokens.size(); index++) {
+      String token = tokens.get(index);
+      boolean matches =
+          kind == Kind.KIND_TAKE
+              ? token.equals("from")
+              : token.equals("in") || token.equals("into");
+      if (matches) return index;
+    }
+    return -1;
   }
 
   private static IllegalArgumentException invalid(String reason) {

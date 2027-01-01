@@ -3513,6 +3513,7 @@ Exactly one decoded value for each field, including the verified HTTP address.
 | ----- | ---- | ----- | ----------- |
 | bootstrap | [BrowserBootstrap](#account-v1-BrowserBootstrap) |  |  |
 | refusal | [BrowserSignInRefusal](#account-v1-BrowserSignInRefusal) |  |  |
+| retry_after_millis | [int64](#int64) | repeated | Exactly one bounded Account-owned hint for RETRY_LATER; absent otherwise. Reject duplicates. |
 
 
 
@@ -12555,7 +12556,7 @@ Only Game Logic reads. Only Game Session sets up, applies and settles.
 
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
-| ReadItemFacts | [ReadItemFactsRequest](#entity_management-v1-ReadItemFactsRequest) | [ReadItemFactsResponse](#entity_management-v1-ReadItemFactsResponse) |  |
+| ReadItemFacts | [ReadItemFactsRequest](#entity_management-v1-ReadItemFactsRequest) | [ReadItemFactsResponse](#entity_management-v1-ReadItemFactsResponse) stream | One snapshot, one bounded reply per command in request order. |
 | ReadCarried | [ReadCarriedRequest](#entity_management-v1-ReadCarriedRequest) | [ReadCarriedResponse](#entity_management-v1-ReadCarriedResponse) |  |
 | ApplyItemBatch | [ApplyItemBatchRequest](#entity_management-v1-ApplyItemBatchRequest) | [ApplyItemBatchResponse](#entity_management-v1-ApplyItemBatchResponse) |  |
 | SetUpWorldItems | [SetUpWorldItemsRequest](#entity_management-v1-SetUpWorldItemsRequest) | [SetUpWorldItemsResponse](#entity_management-v1-SetUpWorldItemsResponse) | Once for every new world, before it opens. The same request again changes nothing. |
@@ -12944,12 +12945,12 @@ Acknowledgement only. Account settles from the independent durable owner readbac
 <a name="gamedesign-v1-StageWorldPartRequest"></a>
 
 ### StageWorldPartRequest
-Game Design accepts HELP and zone parts. Zone fields match the World staging call.
+Game Design accepts HELP, things, and zone parts. A things part is required. Zone fields match the World staging call.
 
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
-| canonical_draft_binding | [bytes](#bytes) |  | HELP and the first zone part open their respective receiver&#39;s upload. |
+| canonical_draft_binding | [bytes](#bytes) |  | HELP, things and the first zone part carry it, to open their receiver&#39;s upload. |
 | digest | [string](#string) |  |  |
 | canonical_part | [bytes](#bytes) |  |  |
 | commit_id | [string](#string) |  |  |
@@ -16406,6 +16407,7 @@ Read-only exact Account/Game Session workload handoff for owner-created tenant e
 | look_snapshot_id | [string](#string) |  |  |
 | ambient_state | [RoomAmbientState](#game_logic-v1-RoomAmbientState) |  |  |
 | error | [shared.v1.ErrorDetail](#shared-v1-ErrorDetail) |  |  |
+| ground | [string](#string) |  | One finished line of the things lying here, shown in the full and the brief view. Empty when there are none. |
 
 
 
@@ -17035,8 +17037,6 @@ Standalone and unregistered. Only the same-namespace Account workload may read.
 | world | [game_session.v1.LookWorkSpan](#game_session-v1-LookWorkSpan) |  |  |
 | entity | [game_session.v1.LookWorkSpan](#game_session-v1-LookWorkSpan) |  |  |
 | preferred_locale | [string](#string) |  |  |
-| actors | [game_session.v1.ConnectedActor](#game_session-v1-ConnectedActor) | repeated |  |
-| others | [int32](#int32) |  |  |
 
 
 
@@ -17046,7 +17046,7 @@ Standalone and unregistered. Only the same-namespace Account workload may read.
 <a name="game_logic-v1-ResolveRegionLookResponse"></a>
 
 ### ResolveRegionLookResponse
-
+Either the complete view or only the room where World says the player really is.
 
 
 | Field | Type | Label | Description |
@@ -17054,6 +17054,7 @@ Standalone and unregistered. Only the same-namespace Account workload may read.
 | look | [LookResult](#game_logic-v1-LookResult) |  |  |
 | world | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
 | entity | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
+| corrected_room_instance_id | [int64](#int64) |  |  |
 
 
 
@@ -17774,9 +17775,10 @@ guessed or stale counters. This source read is not Account membership, JOIN, PLA
 <a name="game_session-v1-GetPreseededActorAssignmentOwnerReadResponse"></a>
 
 ### GetPreseededActorAssignmentOwnerReadResponse
-Successful responses echo the selector request and carry the complete canonical bytes of the
-existing Game Session World-hold-bound COMMITTED proof and Game Design sealed policy set, plus
-the Game Session-owned current-pointer snapshot digest.
+Successful responses echo the selector request. Schema 1 carries the complete canonical bytes
+of the existing Game Session World-hold-bound COMMITTED proof and Game Design sealed policy set,
+plus the Game Session-owned current-pointer snapshot digest. Schema 2 instead carries the
+distinct fixture evidence described below.
 
 
 | Field | Type | Label | Description |
@@ -21951,7 +21953,7 @@ use an answer from a different command revision, owner or tick.
 | ----- | ---- | ----- | ----------- |
 | character_id | [string](#string) |  |  |
 | name | [string](#string) |  |  |
-| room_instance_id | [int64](#int64) |  |  |
+| room_instance_id | [int64](#int64) |  | Zero while World has yet to confirm where the player is. They match no room until then. |
 | away | [bool](#bool) |  |  |
 
 
@@ -23844,9 +23846,7 @@ These RPCs are not exposed through Spring Cloud Gateway and are intended for use
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | Ping | [PingRequest](#tcp_proxy-v1-PingRequest) | [PingResponse](#tcp_proxy-v1-PingResponse) | Simple connectivity check used by operators and tests. |
-| NotifyDisconnect | [NotifyDisconnectRequest](#tcp_proxy-v1-NotifyDisconnectRequest) | [NotifyDisconnectResponse](#tcp_proxy-v1-NotifyDisconnectResponse) | Emits a best-effort, at-least-once lifecycle event whenever a Telnet connection closes.
-
-Semantics and failure expectations: - Events may be delivered more than once; the Game Session Service must treat them as idempotent. - The primary idempotency key is {proxy_connection_id, disconnect_sequence}. - session_id and tenant_id may be omitted when the proxy did not receive the canonical Telnet SESSION envelope; when present, they are proxy-owned hidden transport metadata, not player attach input. - The proxy does not buffer or replay gameplay commands; it only signals disconnects. Command queues remain owned by Game Session and Redis. - Transport-level failures surface as standard gRPC statuses; logical failures are reported via the ErrorDetail in NotifyDisconnectResponse. - Lost or delayed events must not cause stuck or &#34;ghost&#34; sessions: Game Session is responsible for independently detecting liveness via its own mechanisms (for example, WebSocket/TCP close and Redis timeouts). In the worst case, losing a NotifyDisconnect should only slow down cleanup, not leave players incorrectly logged in or unable to resume. |
+| NotifyDisconnect | [NotifyDisconnectRequest](#tcp_proxy-v1-NotifyDisconnectRequest) | [NotifyDisconnectResponse](#tcp_proxy-v1-NotifyDisconnectResponse) | Emits a best-effort, at-least-once lifecycle event whenever a Telnet connection closes. Semantics and failure expectations: - Events may be delivered more than once; the Game Session Service must treat them as idempotent. - The primary idempotency key is {proxy_connection_id, disconnect_sequence}. - session_id and tenant_id may be omitted when the proxy did not receive the canonical Telnet SESSION envelope; when present, they are proxy-owned hidden transport metadata, not player attach input. - The proxy does not buffer or replay gameplay commands; it only signals disconnects. Command queues remain owned by Game Session and Redis. - Transport-level failures surface as standard gRPC statuses; logical failures are reported via the ErrorDetail in NotifyDisconnectResponse. - Lost or delayed events must not cause stuck or &#34;ghost&#34; sessions: Game Session is responsible for independently detecting liveness via its own mechanisms (for example, WebSocket/TCP close and Redis timeouts). In the worst case, losing a NotifyDisconnect should only slow down cleanup, not leave players incorrectly logged in or unable to resume. |
 
 
 
@@ -27836,3 +27836,21 @@ retained APPLIED graph and derives its private owner binding locally.
 | <a name="bool" /> bool |  | bool | boolean | boolean | bool | bool | boolean | TrueClass/FalseClass |
 | <a name="string" /> string | A string must always contain UTF-8 encoded or 7-bit ASCII text. | string | String | str/unicode | string | string | string | String (UTF-8) |
 | <a name="bytes" /> bytes | May contain any arbitrary sequence of bytes. | string | ByteString | str | []byte | ByteString | string | String (ASCII-8BIT) |
+
+<a name="google-protobuf-Empty"></a>
+
+## google.protobuf.Empty
+
+An empty message with no fields.
+
+<a name="google-protobuf-Timestamp"></a>
+
+## google.protobuf.Timestamp
+
+A point in time represented by seconds and nanosecond fractions relative to the
+Unix epoch in UTC.
+
+| Field | Type | Description |
+| ----- | ---- | ----------- |
+| seconds | [int64](#int64) | Seconds before or after the Unix epoch. |
+| nanos | [int32](#int32) | Nonnegative nanosecond fractions of a second. |

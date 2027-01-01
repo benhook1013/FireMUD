@@ -103,6 +103,11 @@ class RegionalPlanningTest {
     assertThat(speak(Kind.KIND_WHISPER, "Bryn", there).getRefusalReason())
         .isEqualTo("NO_LOCAL_PERSON");
     assertThat(speak(Kind.KIND_SAY, "", there).getSpeech().getListenersCount()).isZero();
+    // Names fold as they do in the name lookup, where a dotless i is another letter.
+    var iris = BRYN.toBuilder().setName("Iris").build();
+    assertThat(speak(Kind.KIND_WHISPER, "iRIS", List.of(ASH, iris)).hasSpeech()).isTrue();
+    assertThat(speak(Kind.KIND_WHISPER, "\u0131r\u0131s", List.of(ASH, iris)).getRefusalReason())
+        .isEqualTo("NO_LOCAL_PERSON");
     var hidden = speak(Kind.KIND_TELL, "Bryn", List.of(ASH));
     assertThat(hidden.getRefusalReason()).isEqualTo("NO_WORLD_PERSON");
     assertThat(hidden.hasSpeech()).isFalse();
@@ -294,6 +299,44 @@ class RegionalPlanningTest {
     assertThat(plans.getFirst().getRefusalReason()).isEqualTo("ITEMS_UNREADABLE");
     assertThat(plans.get(1).hasSpeech()).isTrue();
     assertThat(plans.getLast()).isEqualTo(ROUTE);
+
+    var other =
+        GET_LAMP.toBuilder()
+            .setCommandId("019d22d0-8000-789a-8152-bb3a0aa51645")
+            .setPlayer(
+                GET_LAMP.getPlayer().toBuilder().setCharacterId(ASH.getCharacterId()).build())
+            .build();
+    var readable =
+        ItemFacts.newBuilder()
+            .setCommandId(other.getCommandId())
+            .addItems(ItemPlannerTest.LAMP)
+            .build();
+    var reads =
+        new PlanningReads(
+            (query, limit) -> {
+              throw new AssertionError();
+            },
+            (query, limit) ->
+                List.of(facts, readable).stream()
+                    .map(answer ->
+                        ReadItemFactsResponse.newBuilder().setTurn(TURN).addFacts(answer).build())
+                    .iterator(),
+            (query, limit) -> {
+              throw new AssertionError();
+            });
+    var both =
+        new MovePlanner(reads, region -> 1000)
+            .plan(
+                PlanMovesRequest.newBuilder()
+                    .setTurn(TURN)
+                    .addMoves(GET_LAMP)
+                    .addMoves(other)
+                    .addActors(ASH)
+                    .addActors(BRYN)
+                    .build())
+            .getPlansList();
+    assertThat(both.getFirst().getRefusalReason()).isEqualTo("ITEMS_UNREADABLE");
+    assertThat(both.getLast().getItem()).isEqualTo(PICKUP.getItem());
   }
 
   @Test
@@ -373,6 +416,8 @@ class RegionalPlanningTest {
     result.clearItems().clearProof();
     assertThatThrownBy(() -> planner.inventory(request))
         .hasMessageContaining("FAILED_PRECONDITION");
+    result.setProof(RegionLookEvidence.proof(read, 3, "items"));
+    assertThat(planner.inventory(request).getItemsList()).isEmpty();
     TransactionSynchronizationManager.setActualTransactionActive(true);
     try {
       assertThatThrownBy(() -> planner.inventory(request))

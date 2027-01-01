@@ -1,7 +1,9 @@
 """Which Coordination Redis Account may rely on while it creates a tenant.
 
 The binding ID follows the retained volumes and stays the same. A new Redis process gets a higher
-fence, written while Account's advisory lock is held, so no tenant creation can span the change.
+fence. The exclusive lock waits for existing Account transactions. If the installer loses its SQL
+session during publication, Account still rejects the old file because it names another Redis run.
+Reapplying the same run and fence after an interrupted mount changes no qualification.
 """
 
 import json
@@ -85,6 +87,9 @@ def require_whole(cluster, keys, *, tries=10, sleep=time.sleep):
     PostgreSQL notes a change first, then Redis gets it, then PostgreSQL confirms it. So Redis may have the confirmed
     revision or the noted one. Players may come and go meanwhile, so an answer counts only if PostgreSQL still says
     the same afterwards.
+
+    Moves need no check of their own: commands, results and positions are only in PostgreSQL. Redis holds just the
+    region's short lease, and an older one grants nothing, because PostgreSQL decides who owns the region.
     """
     redis = RedisReader(cluster, keys, "redis-coord", OPS_PRINCIPAL)
     for turn in range(tries):

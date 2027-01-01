@@ -1,7 +1,7 @@
 {
   "scriptId": "game-session.region-timeline-initialize.v5",
   "resourcePath": "redis/lua/game-session-region-timeline-initialize.lua",
-  "sha256": "8d2fac959b72066345743b7db19fd6cfabad54b3843b4b20cd4951aba3b4ff64",
+  "sha256": "f76ed644076145315b99ffe4b20aa52d9a8cc07f23ab0e90ca763f5bcad050c5",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",

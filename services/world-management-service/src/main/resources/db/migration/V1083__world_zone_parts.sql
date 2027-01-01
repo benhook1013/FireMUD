@@ -128,6 +128,27 @@ ALTER TABLE world_draft_part ADD CONSTRAINT ck_world_draft_part_digest
 
 CREATE TRIGGER immutable_world_part_place BEFORE UPDATE OR TRUNCATE ON world_draft_part_place
     FOR EACH STATEMENT EXECUTE FUNCTION world_reject_authored_source_history_mutation();
+-- The pinned bytes stay the source. Without these guards the service role could swap a
+-- prepared row for one with other text between the upload and its application.
+CREATE FUNCTION world_guard_part_place() RETURNS TRIGGER
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, "${serviceSchema}" AS $$
+BEGIN
+    IF TG_OP='INSERT' THEN
+        IF pg_trigger_depth()<2 THEN
+            RAISE EXCEPTION 'Only a pinned World part prepares its places' USING ERRCODE='23514';
+        END IF;
+    ELSIF EXISTS (SELECT 1 FROM removed r WHERE NOT EXISTS (SELECT 1 FROM world_draft_part_activation a
+        WHERE a.commit_id=r.commit_id AND a.transaction_id=txid_current())) THEN
+        RAISE EXCEPTION 'Only its own activation clears a prepared World part' USING ERRCODE='23514';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+REVOKE ALL ON FUNCTION world_guard_part_place() FROM PUBLIC;
+CREATE TRIGGER guard_world_part_place_insert BEFORE INSERT ON world_draft_part_place
+    FOR EACH STATEMENT EXECUTE FUNCTION world_guard_part_place();
+CREATE TRIGGER guard_world_part_place_delete AFTER DELETE ON world_draft_part_place
+    REFERENCING OLD TABLE AS removed FOR EACH STATEMENT EXECUTE FUNCTION world_guard_part_place();
 CREATE TRIGGER immutable_world_part BEFORE UPDATE OR DELETE OR TRUNCATE ON world_draft_part
     FOR EACH STATEMENT EXECUTE FUNCTION world_reject_authored_source_history_mutation();
 CREATE TRIGGER immutable_world_upload BEFORE UPDATE OR DELETE OR TRUNCATE ON world_draft_upload
@@ -205,9 +226,12 @@ BEGIN
         ('room','room_exit','world_design_aggregate_epoch','world_authored_topology_identity') THEN
         DELETE FROM "${serviceSchema}".world_draft_part_transition t
         USING "${serviceSchema}".world_draft_part_activation a
-        WHERE t.transaction_id=txid_current() AND t.table_name=actual_table
-            AND t.row_id=(actual_new->>'id')::BIGINT AND t.expected_new=actual_new
-            AND a.transaction_id=t.transaction_id
+        WHERE t.ctid=(SELECT found.ctid FROM (
+                SELECT ctid,transaction_id,table_name,expected_new FROM "${serviceSchema}".world_draft_part_transition
+                WHERE row_id=(actual_new->>'id')::BIGINT OFFSET 0
+            ) found WHERE found.transaction_id=txid_current() AND found.table_name=actual_table
+                AND found.expected_new=actual_new)
+            AND a.transaction_id=txid_current()
             AND a.tenant_id=(actual_new->>'tenant_id')::BIGINT AND a.version_id=(actual_new->>'version_id')::BIGINT
             AND (actual_table<>'world_authored_topology_identity' OR
                 (actual_new->>'commit_id'=a.commit_id::TEXT AND actual_new->>'family' IN ('ROOM','ROOM_EXIT')
@@ -242,10 +266,10 @@ BEGIN
         SELECT p.*, to_jsonb(ROW(p.private_row_key,parent.tenant_id,p.source_key,
             target.private_row_key,1,0,p.direction,parent.version_id)::room_exit)
         FROM selected p CROSS JOIN LATERAL (
-            SELECT private_row_key,family,region_key FROM world_draft_part_place
-            WHERE template_id=p.destination AND commit_id=parent.commit_id OFFSET 0
+            SELECT commit_id,private_row_key,family,region_key FROM world_draft_part_place
+            WHERE template_id=p.destination OFFSET 0
         ) target
-        WHERE edges AND target.family='ROOM' AND target.region_key=p.destination_region
+        WHERE edges AND target.commit_id=parent.commit_id AND target.family='ROOM' AND target.region_key=p.destination_region
     ), transitions AS (
         INSERT INTO world_draft_part_transition
         SELECT txid_current(),t.name,t.key,t.image,batch FROM images p
@@ -411,7 +435,9 @@ BEGIN
     SELECT private_row_key INTO STRICT start_key FROM world_authored_topology_identity
         WHERE commit_id=commit_key AND family='ROOM' AND template_id=source_template;
     IF EXISTS (SELECT 1 FROM room_exit e WHERE e.tenant_id=region_map.tenant_id AND e.version_id=region_map.version_id
-        AND NOT EXISTS (SELECT 1 FROM room_exit b WHERE b.from_room_id=e.to_room_id AND b.to_room_id=e.from_room_id
+        AND NOT EXISTS (SELECT 1 FROM (
+                SELECT to_room_id,direction FROM room_exit WHERE from_room_id=e.to_room_id OFFSET 0
+            ) b WHERE b.to_room_id=e.from_room_id
             AND b.direction=CASE e.direction WHEN 'EAST' THEN 'WEST' WHEN 'WEST' THEN 'EAST'
                 WHEN 'NORTH' THEN 'SOUTH' WHEN 'SOUTH' THEN 'NORTH' WHEN 'UP' THEN 'DOWN' WHEN 'DOWN' THEN 'UP' END))
         OR (WITH RECURSIVE reached(id) AS (SELECT start_key UNION
@@ -537,14 +563,14 @@ BEGIN
         SELECT m.*, to_jsonb(ROW(
             m.runtime_id,p_identity.local_tenant_key,p_local_game,m.runtime_id,m.private_row_key,
             (SELECT ti.runtime_row_id FROM (
-                SELECT runtime_row_id,family FROM world_canonical_instance_topology_identity
-                WHERE template_private_row_key=z.region_id AND world_instance_id=p_world OFFSET 0
-             ) ti WHERE ti.family='REGION'),
+                SELECT world_instance_id,runtime_row_id,family FROM world_canonical_instance_topology_identity
+                WHERE template_private_row_key=z.region_id OFFSET 0
+             ) ti WHERE ti.world_instance_id=p_world AND ti.family='REGION'),
             r.name,r.description,r.name_localized_variants_json,r.description_localized_variants_json,0,
             (SELECT ti.runtime_row_id FROM (
-                SELECT runtime_row_id,family FROM world_canonical_instance_topology_identity
-                WHERE template_private_row_key=r.zone_id AND world_instance_id=p_world OFFSET 0
-             ) ti WHERE ti.family='ZONE')
+                SELECT world_instance_id,runtime_row_id,family FROM world_canonical_instance_topology_identity
+                WHERE template_private_row_key=r.zone_id OFFSET 0
+             ) ti WHERE ti.world_instance_id=p_world AND ti.family='ZONE')
         )::room_instance) AS image
         FROM mappings m
         CROSS JOIN LATERAL (SELECT * FROM room WHERE id=m.private_row_key OFFSET 0) r
@@ -554,13 +580,13 @@ BEGIN
         SELECT m.*, to_jsonb(ROW(
             m.runtime_id,p_identity.local_tenant_key,p_local_game,
             (SELECT ti.runtime_room_instance_id FROM (
-                SELECT runtime_room_instance_id,family FROM world_canonical_instance_topology_identity
-                WHERE template_private_row_key=e.from_room_id AND world_instance_id=p_world OFFSET 0
-             ) ti WHERE ti.family='ROOM'),
+                SELECT world_instance_id,runtime_room_instance_id,family FROM world_canonical_instance_topology_identity
+                WHERE template_private_row_key=e.from_room_id OFFSET 0
+             ) ti WHERE ti.world_instance_id=p_world AND ti.family='ROOM'),
             (SELECT ti.runtime_room_instance_id FROM (
-                SELECT runtime_room_instance_id,family FROM world_canonical_instance_topology_identity
-                WHERE template_private_row_key=e.to_room_id AND world_instance_id=p_world OFFSET 0
-             ) ti WHERE ti.family='ROOM'),
+                SELECT world_instance_id,runtime_room_instance_id,family FROM world_canonical_instance_topology_identity
+                WHERE template_private_row_key=e.to_room_id OFFSET 0
+             ) ti WHERE ti.world_instance_id=p_world AND ti.family='ROOM'),
             e.direction,e.cost,0
         )::room_instance_exit)
         FROM mappings m
@@ -654,6 +680,18 @@ BEGIN
 $new$ || chunk || E'    END IF;\n\n');
 END;
 $migration$;
+
+-- One transaction writes a whole world, and a session keeps the plans it made while its tables
+-- were small, or looked empty because the last world had consumed every row. A sequential scan
+-- per row would then read the growing table again for each place. The lookups above fence their
+-- selective key with OFFSET 0 for the same reason: statistics that do not know this world yet
+-- must not choose an index that covers all of it. The guards run a few statements per row, and
+-- once statistics exist PostgreSQL may plan each of them again every time, which costs several
+-- times more than running it. One plan serves every row here.
+ALTER FUNCTION world_store_guarded_uuid_topology(JSONB,JSONB,JSONB) SET enable_seqscan=off;
+ALTER FUNCTION world_store_guarded_uuid_topology(JSONB,JSONB,JSONB) SET plan_cache_mode=force_generic_plan;
+ALTER FUNCTION world_prepare_canonical_instance_v61_impl(TEXT,TEXT) SET enable_seqscan=off;
+ALTER FUNCTION world_prepare_canonical_instance_v61_impl(TEXT,TEXT) SET plan_cache_mode=force_generic_plan;
 
 DO $migration$
 DECLARE

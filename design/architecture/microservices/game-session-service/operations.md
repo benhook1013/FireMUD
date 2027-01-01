@@ -127,7 +127,7 @@ Keep the realm held and preserve the source and protection evidence for owner re
 
 ### Initial region timeline recovery boundary
 
-A region's first start can be cut off at any step: after its preparation row, after its claim, during the Redis write, or before its owner row. No operator action is needed. The next PLAY by any player takes the unfinished start's place, as described in [runtime and data](./runtime-and-data.md#replacing-an-unfinished-first-start). If the first process managed to write its lease, PLAY is refused until that lease has run out, one lease time at most.
+A region's first start can be cut off at any step: after its preparation row, after its claim, during the Redis write, or before its owner row. No operator action is needed. The next PLAY attempt by any player takes the unfinished start's place, as described in [runtime and data](./runtime-and-data.md#replacing-an-unfinished-first-start). If the first process managed to write its lease, PLAY is refused until that lease has run out, one lease time at most.
 
 These states stay refused, because they mean that Redis lost data or holds something else:
 
