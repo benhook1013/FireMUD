@@ -1017,6 +1017,45 @@ class BackupTest(unittest.TestCase):
         self.assertEqual((journal.state("update"), journal.state("restore")), ("DONE", "DONE"))
         self.assertIsNone(self.copy)
 
+    def test_restore_retry_reclaims_only_the_inactive_slot_if_space_is_low(self):
+        target = private_temporary(self)
+        backups.backup(self.tool, target)
+        for active in (None, 0, 1):
+            with self.subTest(active=active):
+                self.tool.journal.finish("restore", {})
+                inactive = 1 if active == 0 else 0
+                self.staged = {inactive: b"unfinished"}
+                if active is not None:
+                    self.staged[active] = b"previous"
+                    self.tool.journal.attempt_restore(active)
+                self.events.clear()
+                checked = []
+
+                def enough_space(_bytes):
+                    checked.append(dict(self.staged))
+                    return inactive not in self.staged
+
+                self.cluster.data_can_be_copied = enough_space
+                with patch.object(backups, "finish_restore", side_effect=OSError("cut off")), self.assertRaises(OSError):
+                    backups.restore(self.tool, target)
+                retained = {} if active is None else {active: b"previous"}
+                self.assertEqual(checked, [{**retained, inactive: b"unfinished"}, retained])
+                self.assertEqual(self.staged, {**retained, inactive: b"world"})
+                self.assertEqual(self.tool.journal.restore_slot(), inactive)
+                self.assertEqual(self.events, [])
+
+    def test_restore_retry_refuses_if_reclaiming_inactive_slot_is_not_enough(self):
+        target = private_temporary(self)
+        backups.backup(self.tool, target)
+        self.staged = {0: b"previous", 1: b"unfinished"}
+        self.tool.journal.attempt_restore(0)
+        self.events.clear()
+        self.cluster.data_can_be_copied = Mock(return_value=False)
+        with self.assertRaisesRegex(RuntimeError, "too little free disk space"):
+            backups.restore(self.tool, target)
+        self.assertEqual(self.cluster.data_can_be_copied.call_count, 2)
+        self.assertEqual((self.events, self.staged, self.tool.journal.restore_slot()), ([], {0: b"previous"}, 0))
+
     def test_incomplete_replacement_leaves_the_interrupted_restore_resumable(self):
         target = private_temporary(self)
         backups.backup(self.tool, target)
