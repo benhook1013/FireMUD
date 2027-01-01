@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import ch.qos.logback.classic.Level;
@@ -234,6 +235,15 @@ class WorldOriginalDraftGraphApplyGrpcServiceTest {
     assertThat(responses.get()).isEqualTo(succeeded ? 1 : 0);
     assertThat(completions.get()).isEqualTo(succeeded ? 1 : 0);
     assertThat(errors.get()).isEqualTo(succeeded ? 0 : 1);
+    // A malformed request never reaches storage. Any other reaches it once, unchanged.
+    if (refused.get() != Status.Code.INVALID_ARGUMENT) {
+      verify(owner)
+          .stage(
+              DevReviewedDraftGrpcCodec.stagedBinding(wire),
+              wire.getDigest(),
+              wire.getCanonicalPart().toByteArray());
+    }
+    verifyNoMoreInteractions(owner);
     return refused.get();
   }
 
