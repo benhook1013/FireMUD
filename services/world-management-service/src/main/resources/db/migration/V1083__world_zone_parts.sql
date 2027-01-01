@@ -685,9 +685,13 @@ $migration$;
 -- were small, or looked empty because the last world had consumed every row. A sequential scan
 -- per row would then read the growing table again for each place. The lookups above fence their
 -- selective key with OFFSET 0 for the same reason: statistics that do not know this world yet
--- must not choose an index that covers all of it.
+-- must not choose an index that covers all of it. The guards run a few statements per row, and
+-- once statistics exist PostgreSQL may plan each of them again every time, which costs several
+-- times more than running it. One plan serves every row here.
 ALTER FUNCTION world_store_guarded_uuid_topology(JSONB,JSONB,JSONB) SET enable_seqscan=off;
+ALTER FUNCTION world_store_guarded_uuid_topology(JSONB,JSONB,JSONB) SET plan_cache_mode=force_generic_plan;
 ALTER FUNCTION world_prepare_canonical_instance_v61_impl(TEXT,TEXT) SET enable_seqscan=off;
+ALTER FUNCTION world_prepare_canonical_instance_v61_impl(TEXT,TEXT) SET plan_cache_mode=force_generic_plan;
 
 DO $migration$
 DECLARE
