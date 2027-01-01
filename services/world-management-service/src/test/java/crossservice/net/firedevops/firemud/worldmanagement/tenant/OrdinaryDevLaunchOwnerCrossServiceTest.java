@@ -982,7 +982,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                 new OrdinaryFirstWalkPlayer("Cyd", world, () -> joined(cluster, accounts.get(2)));
             var ashAgain = new OrdinaryFirstWalkPlayer("Ash again", world, ashOverTelnet)) {
           try {
-            var walk = new OrdinaryFirstWalkThings(ash, bryn, cyd);
+            var walk =
+                new OrdinaryFirstWalkThings(ash, bryn, cyd, launch.world, launch.gameSession.dsl());
             for (var player : List.of(ash, bryn, cyd)) player.enter();
             for (var player : List.of(ash, bryn, cyd)) player.forget();
             walk.walk();
