@@ -1195,7 +1195,7 @@ final class RegionRunTest {
     verify(lease, never()).activated(any());
     time.set(TimeUnit.SECONDS.toNanos(50));
     run.run();
-    verify(recovery).activate(installed, java.util.Map.of(holder, Disposition.DROP));
+    verify(recovery).activate(installed, java.util.Map.of(holder, Disposition.KEEP));
     verify(lease).activated(installed);
     assertThat(run.phase).isEqualTo(Phase.DUE);
   }

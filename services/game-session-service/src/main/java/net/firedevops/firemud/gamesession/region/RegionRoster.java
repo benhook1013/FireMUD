@@ -16,6 +16,7 @@ import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import org.jooq.DSLContext;
+import org.springframework.scheduling.annotation.Scheduled;
 
 /** One logical playable-dev front end. Discovery is a request to acquire, never a lease. */
 public final class RegionRoster {
@@ -39,19 +40,29 @@ public final class RegionRoster {
     this.db = db;
     this.server = server;
     this.intervalMs = intervalMs;
+    refresh();
+  }
+
+  // The previous Pod can install a region after this Pod starts. This is still one logical
+  // server. Discovering its row never grants permission to execute a turn.
+  @Scheduled(initialDelay = 5000, fixedDelay = 5000)
+  void refresh() {
     for (var row :
         db.fetch(
             """
             select * from gs_command_region where state in ('ACTIVE','SETTLING','CLOSING')
             """)) {
       var owner = CommandSql.owner(row);
-      targets.put(
+      targets.compute(
           owner.getRegion(),
-          new Target(
-              owner.getRegion(),
-              owner.getRegionEpoch(),
-              Optional.of(owner),
-              row.get("tick_interval_ms", Integer.class)));
+          (region, known) ->
+              known != null && known.epoch() >= owner.getRegionEpoch()
+                  ? known
+                  : new Target(
+                      region,
+                      owner.getRegionEpoch(),
+                      Optional.of(owner),
+                      row.get("tick_interval_ms", Integer.class)));
     }
   }
 
@@ -131,15 +142,18 @@ public final class RegionRoster {
   /** PLAY and a definite wrong-owner response are the only times a connection reads its route. */
   public Optional<RegionOwner> owner(CommandRegion region, long epoch) {
     var row =
-        db.fetchOne(
-            "select * from gs_command_region where "
-                + CommandSql.REGION
-                + " and region_epoch=? and owner_server=? and state='ACTIVE'",
-            region.getTenantId(),
-            region.getGameInstanceId(),
-            region.getRegionId(),
-            epoch,
-            server);
+        CommandSql.transaction(
+            db,
+            tx ->
+                tx.fetchOne(
+                    "select * from gs_command_region where "
+                        + CommandSql.REGION
+                        + " and region_epoch=? and owner_server=? and state='ACTIVE'",
+                    region.getTenantId(),
+                    region.getGameInstanceId(),
+                    region.getRegionId(),
+                    epoch,
+                    server));
     return Optional.ofNullable(row).map(CommandSql::owner);
   }
 
@@ -171,18 +185,21 @@ public final class RegionRoster {
           var region = address.region();
           var holder = address.holder();
           UUID transition =
-              db.fetchSingle(
-                      """
-                      select transition_id from game_session_canonical_gameplay_binding_inventory
-                       where (tenant_id,game_instance_id,region_id,session_id,binding_generation)
-                             =(?::uuid,?::uuid,?::uuid,?,?::numeric)
-                      """,
-                      region.getTenantId(),
-                      region.getGameInstanceId(),
-                      region.getRegionId(),
-                      holder.getSessionId(),
-                      holder.getBindingGeneration())
-                  .get("transition_id", UUID.class);
+              CommandSql.transaction(
+                  db,
+                  tx ->
+                      tx.fetchSingle(
+                              """
+                              select transition_id from game_session_canonical_gameplay_binding_inventory
+                               where (tenant_id,game_instance_id,region_id,session_id,binding_generation)
+                                     =(?::uuid,?::uuid,?::uuid,?,?::numeric)
+                              """,
+                              region.getTenantId(),
+                              region.getGameInstanceId(),
+                              region.getRegionId(),
+                              holder.getSessionId(),
+                              holder.getBindingGeneration())
+                          .get("transition_id", UUID.class));
           if (teardown.end(transition) != AdmittedGameplayTeardown.Outcome.ENDED)
             throw new IllegalStateException("Admission teardown has not finished");
         });

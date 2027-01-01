@@ -3,6 +3,8 @@ package net.firedevops.firemud.gamesession.websocket;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -16,35 +18,44 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import net.firedevops.firemud.common.account.authority.RuntimeMembershipAuthorityEvidenceValidator;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
+import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
+import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
 import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
+import net.firedevops.firemud.gamesession.region.RegionPlayerCommands;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
+import net.firedevops.firemud.gamesession.repository.RegionalPlay;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.InstalledFixtureActorPlacement;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
+import org.apache.tomcat.websocket.Constants;
+import org.apache.tomcat.websocket.WsSession;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -52,8 +63,11 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.http.server.ServletServerHttpRequest;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.socket.CloseStatus;
+import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
+import org.springframework.web.socket.adapter.standard.StandardWebSocketSession;
 
 /** Process-local custody proof with controlled Account result/cleanup sources, not admission. */
 class AuthenticatedDirectTextSessionsTest {
@@ -816,7 +830,489 @@ class AuthenticatedDirectTextSessionsTest {
   }
 
   @Test
-  void anEndedAdmissionClosesItsConnectionAndIsTornDown() throws Exception {
+  void oneBlockedSocketCannotDelayAHundredOthers() throws Exception {
+    var blocked = new CountDownLatch(1);
+    var started = new CountDownLatch(1);
+    var closed = new CountDownLatch(1);
+    var slow = new AuthenticatedDirectTextSessions.SocketOutput(closed::countDown);
+    try {
+      assertThat(
+              slow.offer(() -> {
+                started.countDown();
+                await(blocked);
+                return true;
+              }))
+          .isTrue();
+      assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+      var answered = new CountDownLatch(100);
+      var unexpectedClose = new AtomicReference<AssertionError>();
+      for (int i = 0; i < 100; i++) {
+        var healthy =
+            new AuthenticatedDirectTextSessions.SocketOutput(() -> {
+              unexpectedClose.compareAndSet(null, new AssertionError("Healthy socket was closed"));
+            });
+        assertThat(
+                healthy.offer(() -> {
+                  answered.countDown();
+                  return true;
+                }))
+            .isTrue();
+      }
+      assertThat(answered.await(1, TimeUnit.SECONDS)).isTrue();
+      assertThat(closed.await(4, TimeUnit.SECONDS)).isTrue();
+      assertThat(slow.offer(() -> true)).isFalse();
+      var failure = unexpectedClose.get();
+      if (failure != null) throw failure;
+    } finally {
+      blocked.countDown();
+    }
+  }
+
+  @Test
+  void aStalledSendCannotHoldTheSocketPastTheOutputLimit() throws Exception {
+    var attributes = socket().getAttributes();
+    var transport = mock(WsSession.class);
+    var properties = new java.util.HashMap<String, Object>();
+    when(transport.getUserProperties()).thenReturn(properties);
+    var socket = mock(StandardWebSocketSession.class);
+    when(socket.getAttributes()).thenReturn(attributes);
+    when(socket.isOpen()).thenReturn(true);
+    when(socket.getNativeSession()).thenReturn(transport);
+
+    new AuthenticatedDirectTextSessions().open(socket);
+
+    assertThat(properties).containsEntry(Constants.BLOCKING_SEND_TIMEOUT_PROPERTY, 2000L);
+  }
+
+  @Test
+  void aFullSocketQueueClosesOnlyThatSocket() throws Exception {
+    var blocked = new CountDownLatch(1);
+    var started = new CountDownLatch(1);
+    var closed = new CountDownLatch(1);
+    var output = new AuthenticatedDirectTextSessions.SocketOutput(closed::countDown);
+    try {
+      assertThat(
+              output.offer(() -> {
+                started.countDown();
+                await(blocked);
+                return true;
+              }))
+          .isTrue();
+      assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+      for (int i = 0; i < 32; i++) assertThat(output.offer(() -> true)).isTrue();
+      assertThat(output.offer(() -> true)).isFalse();
+      assertThat(closed.await(1, TimeUnit.SECONDS)).isTrue();
+    } finally {
+      blocked.countDown();
+    }
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+  void queuedOutputDistinguishesAnEndingRegistrationFromALostWriter(boolean ending)
+      throws Exception {
+    var admissions = mock(AdmittedSessions.class);
+    var served = mock(AdmittedSessions.Session.class);
+    var ended = new AtomicReference<Consumer<AdmittedSessions.EndReason>>();
+    when(admissions.serve(any(), any()))
+        .thenAnswer(call -> {
+          ended.set(call.getArgument(1));
+          return served;
+        });
+    var beans = new StaticListableBeanFactory(Map.of("admissions", admissions));
+    var sessions =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    var regional = mock(RegionalPlay.class);
+    sessions.regionalPlay(regional);
+    var commands = mock(RegionPlayerCommands.class);
+    var address = mock(Address.class);
+    when(commands.address()).thenReturn(address);
+    when(regional.open(any(), any(), any())).thenReturn(commands);
+    var socket = socket();
+    sessions.open(socket);
+    var connection = sessions.require(socket);
+    connection.ordinaryAttempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    connection.serve(mock(OrdinaryGameplayAdmissionOwner.Admitted.class));
+    // Enqueued while served. The writer observes the removal before the callback runs.
+    when(commands.served()).thenReturn(true, false);
+    when(served.endingByCallback()).thenReturn(ending);
+    when(commands.receive(any(), any(), any(), any()))
+        .thenAnswer(call -> {
+          RegionPlayerCommands.Answer answer = call.getArgument(2);
+          return answer.write(mock(TextCommandInterpretationResult.class));
+        });
+    var write = mock(RegionPlayerCommands.Answer.class);
+    try {
+      assertThat(
+              sessions.receiveRegional(
+                  socket,
+                  new TextCommand(TextCommandType.MOVE, List.of("north"), "north"),
+                  "en",
+                  write,
+                  () -> true))
+          .isTrue();
+      if (ending) {
+        verify(served, org.mockito.Mockito.timeout(3000)).endingByCallback();
+        ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT);
+        verify(socket).close(new CloseStatus(1000, "logout;subreason=admin_termination"));
+        verify(regional).end(address, EndReason.ENDED_BY_ACCOUNT);
+      } else {
+        verify(socket, org.mockito.Mockito.timeout(3000))
+            .close(new CloseStatus(1013, "output_unavailable"));
+        verify(regional, org.mockito.Mockito.timeout(3000)).end(address, EndReason.DISCONNECTED);
+      }
+      verifyNoInteractions(write);
+    } finally {
+      sessions.closeAll();
+    }
+  }
+
+  // Capture the active writer while its first preparation is held by the fixture.
+  // Joining it observes the drain itself, not just the end of one write.
+  static Thread outputWriter(AuthenticatedDirectTextSessions.Connection connection) {
+    return outputWriter(
+        (AuthenticatedDirectTextSessions.SocketOutput)
+            Objects.requireNonNull(ReflectionTestUtils.getField(connection, "output")));
+  }
+
+  private static Thread outputWriter(AuthenticatedDirectTextSessions.SocketOutput output) {
+    synchronized (output) {
+      return (Thread) Objects.requireNonNull(ReflectionTestUtils.getField(output, "writer"));
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "true,false", "true,true"})
+  void directReplyCannotPassAMoveWaitingForItsDestination(
+      boolean failedLogout, boolean playerStopped) throws Exception {
+    var regional = mock(RegionalPlay.class);
+    var sessions = playing(regional, mock(AdmittedGameplayTeardown.class));
+    var socket = socket();
+    sessions.open(socket);
+    var connection = sessions.require(socket);
+    var commands = mock(RegionPlayerCommands.class);
+    var address = mock(Address.class);
+    when(commands.address()).thenReturn(address);
+    when(commands.served()).thenReturn(true);
+    when(regional.open(any(), any(), any())).thenReturn(commands);
+    connection.ordinaryAttempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    connection.serve(mock(OrdinaryGameplayAdmissionOwner.Admitted.class));
+    var release = new CountDownLatch(1);
+    var reading = new CountDownLatch(1);
+    var written = new java.util.concurrent.LinkedBlockingQueue<String>();
+    doAnswer(
+            call -> {
+              written.add(((TextMessage) call.getArgument(0)).getPayload());
+              return null;
+            })
+        .when(socket)
+        .sendMessage(any());
+    var move = mock(TextCommandInterpretationResult.class);
+    when(commands.receive(any(), any(), any(), any()))
+        .thenAnswer(call -> {
+          RegionPlayerCommands.Answer answer = call.getArgument(2);
+          return answer.prepare(() -> {
+            assertThat(Thread.holdsLock(socket)).isFalse();
+            reading.countDown();
+            await(release);
+            return () -> {
+              assertThat(Thread.holdsLock(socket)).isTrue();
+              return move;
+            };
+          });
+        });
+    try {
+      assertThat(sessions.queueBehindRegional(socket, "idle")).isFalse();
+      assertThat(
+              sessions.receiveRegional(
+                  socket,
+                  new TextCommand(TextCommandType.MOVE, List.of("north"), "north"),
+                  "en",
+                  response -> response == move && written.add("move and room"),
+                  () -> true))
+          .isTrue();
+      assertThat(reading.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(sessions.queueBehindRegional(socket, "help")).isTrue();
+      assertThat(written).isEmpty();
+      if (failedLogout) {
+        assertThat(
+                sessions.receiveRegional(
+                    socket,
+                    new TextCommand(TextCommandType.LOOK, List.of(), "look"),
+                    "en",
+                    response -> written.add("look"),
+                    () -> false))
+            .isTrue();
+        var writer = outputWriter(connection);
+        doAnswer(
+                call -> {
+                  release.countDown();
+                  assertThat(writer.join(Duration.ofSeconds(3))).isTrue();
+                  assertThat(written).containsExactly("move and room");
+                  if (playerStopped) when(commands.served()).thenReturn(false);
+                  throw new IllegalStateException("End pending");
+                })
+            .when(regional)
+            .end(address, EndReason.LOGOUT);
+        assertThat(connection.beginCommand()).isTrue();
+        try {
+          assertThatThrownBy(connection::endOrdinaryAdmission)
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessage("End pending");
+        } finally {
+          connection.endCommand();
+        }
+      }
+      release.countDown();
+      assertThat(written.poll(1, TimeUnit.SECONDS)).isEqualTo("move and room");
+      if (playerStopped) {
+        verify(socket, org.mockito.Mockito.timeout(5_000))
+            .close(new CloseStatus(1013, "output_unavailable"));
+        assertThat(written).isEmpty();
+      } else {
+        assertThat(written.poll(1, TimeUnit.SECONDS)).isEqualTo("help");
+        if (failedLogout) assertThat(written.poll(1, TimeUnit.SECONDS)).isEqualTo("look");
+        verify(socket, never()).close(any());
+      }
+    } finally {
+      release.countDown();
+      sessions.closeAll();
+    }
+  }
+
+  @Test
+  void failedWriteDuringFailedLogoutStillDisconnects() throws Exception {
+    var closed = new CountDownLatch(1);
+    var output = new AuthenticatedDirectTextSessions.SocketOutput(closed::countDown);
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    try {
+      assertThat(
+              output.offer(() -> {
+                started.countDown();
+                await(release);
+                return false;
+              }))
+          .isTrue();
+      assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+      output.suspend();
+      var writer = outputWriter(output);
+      release.countDown();
+      assertThat(writer.join(Duration.ofSeconds(3))).isTrue();
+      assertThat(closed.getCount()).isOne();
+      output.resume();
+      assertThat(closed.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(output.offer(() -> true)).isFalse();
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
+  void replacingTheTransportClosesOnlyItsOriginalRegionalOutputAndDefersTeardown()
+      throws Exception {
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    var admissions = mock(AdmittedSessions.class);
+    var beans =
+        new StaticListableBeanFactory(Map.of("teardown", teardown, "admissions", admissions));
+    var sessions =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    var regional = mock(RegionalPlay.class);
+    sessions.regionalPlay(regional);
+    var socket = socket();
+    sessions.open(socket);
+    var connection = sessions.require(socket);
+    var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var commands = mock(RegionPlayerCommands.class);
+    var address = mock(Address.class);
+    when(commands.address()).thenReturn(address);
+    when(commands.served()).thenReturn(true);
+    when(regional.open(any(), any(), any())).thenReturn(commands);
+    var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.of(UUID.randomUUID()));
+    connection.ordinaryAttempt = attempt;
+    connection.serve(admitted);
+    var pending = new AtomicReference<RegionPlayerCommands.Answer>();
+    var pendingWait = new AtomicReference<Runnable>();
+    var progress = mock(java.util.function.BooleanSupplier.class);
+    when(commands.receive(any(), org.mockito.ArgumentMatchers.eq("en-NZ"), any(), any()))
+        .thenAnswer(call -> {
+          pending.set(call.getArgument(2));
+          pendingWait.set(call.getArgument(3));
+          return true;
+        });
+    var look = new TextCommand(TextCommandType.LOOK, List.of(), "look");
+    var output = mock(RegionPlayerCommands.Answer.class);
+    assertThat(sessions.receiveRegional(socket, look, "en-NZ", output, progress)).isTrue();
+    var replacement = socket();
+    sessions.open(replacement);
+    assertThat(sessions.receiveRegional(socket, look, "en-NZ", output, progress)).isFalse();
+    assertThat(sessions.receiveRegional(replacement, look, "en-NZ", output, progress)).isFalse();
+    assertThat(pending.get().write(mock(TextCommandInterpretationResult.class))).isFalse();
+    verify(regional).end(address, EndReason.DISCONNECTED);
+    pendingWait.get().run();
+    verifyNoInteractions(output, progress, teardown);
+    sessions.closeAll();
+  }
+
+  static AuthenticatedDirectTextSessions playing(
+      RegionalPlay regional, AdmittedGameplayTeardown teardown) {
+    var beans =
+        new StaticListableBeanFactory(
+            Map.of("teardown", teardown, "admissions", mock(AdmittedSessions.class)));
+    var playing =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    playing.regionalPlay(regional);
+    return playing;
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = EndReason.class,
+      names = {"LOGOUT", "DISCONNECTED"})
+  void aLostPlayReplyStillEndsTheExactBindingBeforeAFreshPlay(EndReason reason) throws Exception {
+    var regional = mock(RegionalPlay.class);
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    var playing = playing(regional, teardown);
+    var socket = socket();
+    playing.open(socket);
+    var connection = playing.require(socket);
+    var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    var transition = UUID.randomUUID();
+    when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.of(transition));
+    when(teardown.end(transition)).thenReturn(AdmittedGameplayTeardown.Outcome.ENDED);
+    connection.ordinaryAttempt = attempt;
+    var first = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var original = mock(Address.class);
+    var next = mock(Address.class);
+    var player = mock(RegionPlayerCommands.class);
+    when(player.address()).thenReturn(next);
+    var committed = new AtomicReference<Address>();
+    when(regional.open(any(), any(), any()))
+        .thenAnswer(call -> {
+          boolean losingReply = call.getArgument(0) == first;
+          var address = losingReply ? original : next;
+          call.<Consumer<Address>>getArgument(2).accept(address);
+          assertThat(committed.compareAndSet(null, address)).isTrue();
+          if (losingReply) throw new IllegalStateException("Lost open reply");
+          return player;
+        });
+    doAnswer(
+            call -> {
+              assertThat(committed.compareAndSet(call.getArgument(0), null)).isTrue();
+              return null;
+            })
+        .when(regional)
+        .end(any(), any());
+    assertThatThrownBy(() -> connection.serve(first)).isInstanceOf(IllegalStateException.class);
+    assertThat(committed.get()).isSameAs(original);
+    if (reason == EndReason.LOGOUT) {
+      assertThat(connection.beginCommand()).isTrue();
+      try {
+        assertThat(connection.endOrdinaryAdmission())
+            .isEqualTo(AdmittedGameplayTeardown.Outcome.ENDED);
+      } finally {
+        connection.endCommand();
+      }
+    }
+    playing.close(socket, CloseStatus.NORMAL);
+    verify(regional).end(original, reason);
+    verify(teardown, org.mockito.Mockito.timeout(5000)).end(transition);
+
+    var fresh = socket();
+    playing.open(fresh);
+    playing.require(fresh).serve(mock(OrdinaryGameplayAdmissionOwner.Admitted.class));
+    assertThat(committed.get()).isSameAs(next);
+    playing.close(fresh, CloseStatus.NORMAL);
+    verify(regional).end(next, EndReason.DISCONNECTED);
+  }
+
+  @Test
+  void aRetryCanOnlyResumeTheOriginalRegionalOpen() throws Exception {
+    var regional = mock(RegionalPlay.class);
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    var playing = playing(regional, teardown);
+    var socket = socket();
+    playing.open(socket);
+    var connection = playing.require(socket);
+    var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var address = mock(Address.class);
+    var different = mock(Address.class);
+    var commands = mock(RegionPlayerCommands.class);
+    when(commands.address()).thenReturn(address);
+    var attempts = new java.util.ArrayDeque<>(List.of(address, different, address));
+    when(regional.open(any(), any(), any()))
+        .thenAnswer(call -> {
+          call.<Consumer<Address>>getArgument(2).accept(attempts.removeFirst());
+          if (attempts.size() == 2) throw new IllegalStateException("Registration failed");
+          return commands;
+        });
+    assertThatThrownBy(() -> connection.serve(admitted)).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> connection.serve(admitted)).isInstanceOf(IllegalStateException.class);
+    connection.serve(admitted);
+    assertThat(attempts).isEmpty();
+    playing.close(socket, CloseStatus.NORMAL);
+    verify(regional).end(address, EndReason.DISCONNECTED);
+    verify(regional, never()).end(org.mockito.ArgumentMatchers.eq(different), any());
+    verifyNoInteractions(teardown);
+  }
+
+  @Test
+  void failedLogoutDoesNotSwallowMovementOrLookWhileOutputIsStopped() throws Exception {
+    var regional = mock(RegionalPlay.class);
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    var playing = playing(regional, teardown);
+    var socket = socket();
+    playing.open(socket);
+    var connection = playing.require(socket);
+    connection.ordinaryAttempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    connection.joinedOrdinary = mock(AuthenticatedDirectTextSessions.JoinedOrdinary.class);
+    var address = mock(Address.class);
+    var commands = mock(RegionPlayerCommands.class);
+    when(commands.address()).thenReturn(address);
+    when(regional.open(any(), any(), any())).thenReturn(commands);
+    connection.serve(mock(OrdinaryGameplayAdmissionOwner.Admitted.class));
+    doThrow(new IllegalStateException("End pending"))
+        .doNothing()
+        .when(regional)
+        .end(address, EndReason.LOGOUT);
+    var beans = new StaticListableBeanFactory();
+    var receiver =
+        new AuthenticatedDirectTextCommandReceiver(
+            playing,
+            beans.getBeanProvider(InitialGameplayLoginOwner.class),
+            beans.getBeanProvider(DirectTextWorldSelectionService.class),
+            beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class));
+    var logout = new TextCommand(TextCommandType.LOGOUT, List.of(), "LOGOUT");
+    assertThat(receiver.receive(socket, logout).commandResult().accepted()).isFalse();
+    assertThat(connection.isLogoutUnfinished()).isTrue();
+    when(commands.receive(any(), any(), any(), any())).thenReturn(false);
+    for (var command :
+        List.of(
+            new TextCommand(TextCommandType.MOVE, List.of("north"), "north"),
+            new TextCommand(TextCommandType.LOOK, List.of(), "look"))) {
+      assertThat(playing.receiveRegional(socket, command, "", result -> true, () -> true))
+          .isFalse();
+      assertThat(receiver.receive(socket, command).commandResult().errorCode())
+          .isEqualTo("FEATURE_UNAVAILABLE");
+    }
+    assertThat(receiver.receive(socket, logout).commandResult().accepted()).isTrue();
+    assertThat(connection.isLogoutUnfinished()).isFalse();
+    verify(regional, org.mockito.Mockito.times(2)).end(address, EndReason.LOGOUT);
+    playing.close(socket, CloseStatus.NORMAL);
+    verifyNoInteractions(teardown);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "true,false", "true,true"})
+  void anEndedAdmissionClosesItsConnectionAndIsTornDown(boolean playingRegion, boolean endFails)
+      throws Exception {
     var teardown = mock(AdmittedGameplayTeardown.class);
     var admissions = mock(AdmittedSessions.class);
     var served = mock(AdmittedSessions.Session.class);
@@ -825,6 +1321,19 @@ class AuthenticatedDirectTextSessionsTest {
         new AuthenticatedDirectTextSessions(
             beans.getBeanProvider(AdmittedGameplayTeardown.class),
             beans.getBeanProvider(AdmittedSessions.class));
+    var regional = mock(RegionalPlay.class);
+    var address = mock(Address.class);
+    if (playingRegion) {
+      playing.regionalPlay(regional);
+      if (endFails) {
+        doThrow(new RejectedExecutionException("End scheduling stopped"))
+            .when(regional)
+            .end(address, EndReason.ENDED_BY_ACCOUNT);
+      }
+      var commands = mock(RegionPlayerCommands.class);
+      when(commands.address()).thenReturn(address);
+      when(regional.open(any(), any(), any())).thenReturn(commands);
+    }
     var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
     var ended = new AtomicReference<Consumer<AdmittedSessions.EndReason>>();
     when(admissions.serve(org.mockito.ArgumentMatchers.eq(admitted), any()))
@@ -867,12 +1376,22 @@ class AuthenticatedDirectTextSessionsTest {
             executor.submit(() -> ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT));
         verify(socket, org.mockito.Mockito.timeout(5_000))
             .close(new CloseStatus(1000, "logout;subreason=admin_termination"));
+        if (playingRegion) {
+          verify(regional, org.mockito.Mockito.timeout(5_000))
+              .end(address, EndReason.ENDED_BY_ACCOUNT);
+        }
         assertThat(connection.isCurrent()).isFalse();
         verify(fixture.cleanup(), never()).abandonAndRetire(any());
         release.countDown();
         assertThatThrownBy(() -> command.get(5, TimeUnit.SECONDS))
             .hasCauseInstanceOf(IllegalStateException.class);
-        closing.get(5, TimeUnit.SECONDS);
+        if (endFails) {
+          assertThatThrownBy(() -> closing.get(5, TimeUnit.SECONDS))
+              .hasRootCauseInstanceOf(RejectedExecutionException.class)
+              .hasRootCauseMessage("End scheduling stopped");
+        } else {
+          closing.get(5, TimeUnit.SECONDS);
+        }
       } finally {
         release.countDown();
       }
@@ -882,7 +1401,283 @@ class AuthenticatedDirectTextSessionsTest {
     verify(fixture.cleanup()).abandonAndRetire(fixture.original());
     verify(served).close();
     verify(socket).close(new CloseStatus(1000, "logout;subreason=admin_termination"));
-    verify(teardown, org.mockito.Mockito.timeout(5_000)).end(transition);
+    if (playingRegion) {
+      verify(regional).end(address, EndReason.ENDED_BY_ACCOUNT);
+      verifyNoInteractions(teardown);
+    } else {
+      verify(teardown, org.mockito.Mockito.timeout(5_000)).end(transition);
+    }
+  }
+
+  @Test
+  void anAdmissionEndedBeforeItsPlayerOpensStillClosesTheConnection() throws Exception {
+    var admissions = mock(AdmittedSessions.class);
+    var beans = new StaticListableBeanFactory(Map.of("served", admissions));
+    var playing =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    var regional = mock(RegionalPlay.class);
+    playing.regionalPlay(regional);
+    when(regional.open(any(), any(), any())).thenThrow(new IllegalStateException("not open yet"));
+    var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var ended = new AtomicReference<Consumer<AdmittedSessions.EndReason>>();
+    var served = mock(AdmittedSessions.Session.class);
+    when(admissions.serve(any(), any()))
+        .thenAnswer(call -> {
+          ended.set(call.getArgument(1));
+          return served;
+        });
+    var socket = socket();
+    playing.open(socket);
+    var connection = playing.require(socket);
+    assertThatThrownBy(() -> connection.serve(admitted)).isInstanceOf(IllegalStateException.class);
+
+    ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT);
+
+    assertThat(connection.isCurrent()).isFalse();
+    verify(served).close();
+    verify(socket).close(any());
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void anAccountEndAfterADisconnectWinsStillReachesOnlyTheOriginalSession(boolean retired)
+      throws Exception {
+    var admissions = mock(AdmittedSessions.class);
+    var beans = new StaticListableBeanFactory(Map.of("served", admissions));
+    var playing =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    var regional = mock(RegionalPlay.class);
+    playing.regionalPlay(regional);
+    var first = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var second = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var original = mock(Address.class);
+    var replacementAddress = mock(Address.class);
+    var ended = new AtomicReference<Consumer<AdmittedSessions.EndReason>>();
+    when(admissions.serve(org.mockito.ArgumentMatchers.eq(first), any()))
+        .thenAnswer(call -> {
+          ended.set(call.getArgument(1));
+          return mock(AdmittedSessions.Session.class);
+        });
+    when(admissions.serve(org.mockito.ArgumentMatchers.eq(second), any()))
+        .thenReturn(mock(AdmittedSessions.Session.class));
+    when(regional.open(any(), any(), any()))
+        .thenAnswer(call -> {
+          var address = call.getArgument(0) == first ? original : replacementAddress;
+          call.<Consumer<Address>>getArgument(2).accept(address);
+          var player = mock(RegionPlayerCommands.class);
+          when(player.address()).thenReturn(address);
+          return player;
+        });
+    var closing = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    doAnswer(
+            call -> {
+              closing.countDown();
+              await(release);
+              return null;
+            })
+        .when(regional)
+        .end(original, EndReason.DISCONNECTED);
+    var old = socket();
+    playing.open(old);
+    playing.require(old).serve(first);
+    var disconnect = Thread.startVirtualThread(() -> playing.close(old, CloseStatus.GOING_AWAY));
+    try {
+      // The disconnect has already chosen its weaker reason.
+      assertThat(closing.await(5, TimeUnit.SECONDS)).isTrue();
+      verify(regional, never()).end(original, EndReason.ENDED_BY_ACCOUNT);
+      if (retired) {
+        release.countDown();
+        assertThat(disconnect.join(Duration.ofSeconds(5))).isTrue();
+        var fresh = socket();
+        playing.open(fresh);
+        var next = playing.require(fresh);
+        next.serve(second);
+        ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT);
+        assertThat(next.isCurrent()).isTrue();
+        verify(fresh, never()).close(any());
+      } else {
+        ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT);
+      }
+      verify(regional).end(original, EndReason.ENDED_BY_ACCOUNT);
+      verify(regional, never()).end(org.mockito.ArgumentMatchers.eq(replacementAddress), any());
+    } finally {
+      release.countDown();
+    }
+    assertThat(disconnect.join(Duration.ofSeconds(5))).isTrue();
+    verify(regional).end(original, EndReason.DISCONNECTED);
+    verify(old, org.mockito.Mockito.times(1)).close(any());
+    playing.closeAll();
+  }
+
+  @Test
+  void anAccountEndDuringAnUnfinishedPlayReplacesTheReasonOfAnEarlierDisconnect() throws Exception {
+    var admissions = mock(AdmittedSessions.class);
+    var beans = new StaticListableBeanFactory(Map.of("served", admissions));
+    var playing =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    var regional = mock(RegionalPlay.class);
+    playing.regionalPlay(regional);
+    var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var address = mock(Address.class);
+    var ended = new AtomicReference<Consumer<AdmittedSessions.EndReason>>();
+    when(admissions.serve(any(), any()))
+        .thenAnswer(call -> {
+          ended.set(call.getArgument(1));
+          return mock(AdmittedSessions.Session.class);
+        });
+    var opening = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    when(regional.open(any(), any(), any()))
+        .thenAnswer(call -> {
+          opening.countDown();
+          await(release);
+          call.<Consumer<Address>>getArgument(2).accept(address);
+          throw new IllegalStateException("lost reply");
+        });
+    var socket = socket();
+    playing.open(socket);
+    var connection = playing.require(socket);
+    connection.login(fixture().owner(), "player@example.test", "secret".toCharArray());
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      var play =
+          executor.submit(() ->
+              connection.withLogin((original, login) -> {
+                connection.serve(admitted);
+                return true;
+              }));
+      try {
+        assertThat(opening.await(5, TimeUnit.SECONDS)).isTrue();
+        var disconnect = executor.submit(() -> playing.close(socket, CloseStatus.GOING_AWAY));
+        org.awaitility.Awaitility.await()
+            .atMost(5, TimeUnit.SECONDS)
+            .until(() -> !connection.isCurrent());
+        ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT);
+        verify(regional, never()).end(any(), any());
+        release.countDown();
+        assertThatThrownBy(() -> play.get(5, TimeUnit.SECONDS))
+            .hasCauseInstanceOf(IllegalStateException.class);
+        disconnect.get(5, TimeUnit.SECONDS);
+      } finally {
+        release.countDown();
+      }
+    }
+    verify(regional).end(address, EndReason.ENDED_BY_ACCOUNT);
+    verify(regional, never()).end(address, EndReason.DISCONNECTED);
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void stopWaitsForRegionalTeardownInsideTheExistingLimit(boolean stuck) throws Exception {
+    var beans = new StaticListableBeanFactory(Map.of("admissions", mock(AdmittedSessions.class)));
+    var playing =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class),
+            stuck ? Duration.ofMillis(300) : Duration.ofSeconds(15));
+    var regional = mock(RegionalPlay.class);
+    playing.regionalPlay(regional);
+    var address = mock(Address.class);
+    var player = mock(RegionPlayerCommands.class);
+    when(player.address()).thenReturn(address);
+    when(regional.open(any(), any(), any())).thenReturn(player);
+    var waiting = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var interrupted = new CountDownLatch(1);
+    doAnswer(
+            call -> {
+              // The connection's end is recorded before the wait looks for finished sessions.
+              verify(regional).end(address, EndReason.DISCONNECTED);
+              waiting.countDown();
+              try {
+                release.await();
+              } catch (InterruptedException expired) {
+                interrupted.countDown();
+                throw expired;
+              }
+              return null;
+            })
+        .when(regional)
+        .awaitTeardowns();
+    var socket = socket();
+    playing.start();
+    playing.open(socket);
+    playing.require(socket).serve(mock(OrdinaryGameplayAdmissionOwner.Admitted.class));
+    var stop = Thread.startVirtualThread(playing::stop);
+    try {
+      assertThat(waiting.await(5, TimeUnit.SECONDS)).isTrue();
+      if (!stuck) {
+        assertThat(stop.join(Duration.ofMillis(200))).isFalse();
+        release.countDown();
+      }
+      assertThat(stop.join(Duration.ofSeconds(5))).isTrue();
+      if (stuck) assertThat(interrupted.await(5, TimeUnit.SECONDS)).isTrue();
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
+  void aNewLoginCanPlayWhileThePreviousSocketIsStuckClosing() throws Exception {
+    var admissions = mock(AdmittedSessions.class);
+    var beans = new StaticListableBeanFactory(Map.of("served", admissions));
+    var playing =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    var old = socket("42");
+    var fresh = socket("43");
+    var first = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var second = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var ended = new AtomicReference<Consumer<AdmittedSessions.EndReason>>();
+    var served = mock(AdmittedSessions.Session.class);
+    var replacement = mock(AdmittedSessions.Session.class);
+    when(admissions.serve(org.mockito.ArgumentMatchers.eq(first), any()))
+        .thenAnswer(call -> {
+          ended.set(call.getArgument(1));
+          return served;
+        });
+    when(admissions.serve(org.mockito.ArgumentMatchers.eq(second), any())).thenReturn(replacement);
+    var closing = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    doAnswer(
+            call -> {
+              closing.countDown();
+              await(release);
+              return null;
+            })
+        .when(old)
+        .close(any());
+    playing.open(old);
+    var previous = playing.require(old);
+    previous.login(fixture().owner(), "player@example.test", "secret".toCharArray());
+    previous.serve(first);
+    var closingThread =
+        Thread.startVirtualThread(
+            () -> ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT));
+    try {
+      assertThat(closing.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(previous.isCurrent()).isFalse();
+      playing.open(fresh);
+      var next = playing.require(fresh);
+      next.login(fixture().owner(), "player@example.test", "secret".toCharArray());
+      next.serve(second);
+      ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT);
+      assertThat(next.isCurrent()).isTrue();
+    } finally {
+      release.countDown();
+    }
+    assertThat(closingThread.join(Duration.ofSeconds(5))).isTrue();
+    assertThat(playing.require(fresh).admittedOrdinary).isSameAs(second);
+    verify(replacement, never()).close();
+    verify(fresh, never()).close(any());
+    playing.close(fresh, CloseStatus.NORMAL);
   }
 
   @Test
@@ -1428,7 +2223,7 @@ class AuthenticatedDirectTextSessionsTest {
     return socket("42");
   }
 
-  private static WebSocketSession socket(String sessionId) throws Exception {
+  static WebSocketSession socket(String sessionId) throws Exception {
     var certificate = mock(X509Certificate.class);
     when(certificate.getSubjectAlternativeNames())
         .thenReturn(List.of(List.of(6, "spiffe://firemud/ns/test/sa/spring-cloud-gateway")));
@@ -1500,7 +2295,7 @@ class AuthenticatedDirectTextSessionsTest {
     return new Fixture(owner, original, result, cleanup);
   }
 
-  private static void await(CountDownLatch latch) {
+  static void await(CountDownLatch latch) {
     try {
       if (!latch.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Timed out");
     } catch (InterruptedException interrupted) {

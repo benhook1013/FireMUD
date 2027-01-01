@@ -12,6 +12,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -45,6 +46,7 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFin
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.Selector;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
+import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PlayerCreatedActorOrigin;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
@@ -64,12 +66,16 @@ import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionRequest.O
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionRuntimeStatusRepository.Source;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginContextState;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 import org.springframework.test.util.ReflectionTestUtils;
 import tools.jackson.databind.json.JsonMapper;
@@ -739,7 +745,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
     ReflectionTestUtils.setField(
         attempt,
         "prepared",
-        new OrdinaryGameplayAdmissionOwner.PreparedOriginal(decision, null, null, null));
+        new OrdinaryGameplayAdmissionOwner.PreparedOriginal(decision, null, null, 101, null));
     var selector = mock(Selector.class);
     var lineage =
         new OriginalNewLineage(
@@ -880,6 +886,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
                   .setCharacterUuid(character.toString())
                   .build(),
               mock(CanonicalGameplayRegionLeaseOwner.Installation.class),
+              101,
               () -> mock(TenantCapacityAdmission.Request.class));
         });
     var attempt = owner.begin(f.join);
@@ -950,7 +957,37 @@ class OrdinaryGameplayAdmissionOwnerTest {
     final AtomicInteger preparations = new AtomicInteger();
     final OrdinaryGameplayAdmissionOwner owner;
     final OrdinaryGameplayAdmissionOwner.Attempt attempt;
-    CanonicalGameplayRegionLeaseOwner.Installation installation;
+    final CanonicalGameplayRegionLeaseOwner regionOwner =
+        mock(CanonicalGameplayRegionLeaseOwner.class);
+    final CanonicalGameplayRegionIncarnationSource.StableEvidence incarnation =
+        mock(CanonicalGameplayRegionIncarnationSource.StableEvidence.class);
+    Installation installation;
+
+    java.util.function.Consumer<Installation> afterFinal = ignored -> {};
+
+    Installation installed(
+        UUID transition, CanonicalInitialPlayerLocationRequest placement, Source source, long fence)
+        throws Exception {
+      var status = mock(CanonicalGameplayRegionRuntimeStatus.class);
+      when(status.regionEpoch()).thenReturn(1L);
+      when(status.executorFence()).thenReturn(BigInteger.valueOf(fence));
+      var constructor = Installation.class.getDeclaredConstructors()[0];
+      constructor.setAccessible(true);
+      return (Installation)
+          constructor.newInstance(
+              regionOwner,
+              transition,
+              placement,
+              mock(
+                  net.firedevops.firemud.gamesession.binding
+                      .CanonicalGameplayBindingProvisionalCasEvidence.class),
+              source,
+              incarnation,
+              null,
+              mock(CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant.class),
+              status,
+              null);
+    }
 
     PreparedFixture() throws Exception {
       owner =
@@ -958,7 +995,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
               (original, join, login, current) -> {
                 preparations.incrementAndGet();
                 return new OrdinaryGameplayAdmissionOwner.PreparedOriginal(
-                    decision, installation.worldRequest, installation, () -> capacity);
+                    decision, installation.worldRequest, installation, 101, () -> capacity);
               },
               f.bridge,
               f.leases,
@@ -966,12 +1003,10 @@ class OrdinaryGameplayAdmissionOwnerTest {
               f.reader,
               clock,
               60_000,
-              (installation, target) -> {});
+              (installation, target) -> afterFinal.accept(installation));
       attempt = owner.begin(f.join);
       var character = UUID.randomUUID();
       var placement = preseededPlacement(f, character);
-      var source = mock(CanonicalGameplayRegionRuntimeStatusRepository.Source.class);
-      var status = mock(CanonicalGameplayRegionRuntimeStatus.class);
       when(candidate.tenantId()).thenReturn(UUID.randomUUID());
       when(candidate.playableStateNamespaceId()).thenReturn(UUID.randomUUID());
       when(candidate.gameInstanceId()).thenReturn(UUID.randomUUID());
@@ -982,27 +1017,35 @@ class OrdinaryGameplayAdmissionOwnerTest {
       when(candidate.characterId()).thenReturn(character);
       var tenant = candidate.tenantId();
       var instance = candidate.gameInstanceId();
-      var region = candidate.regionId();
-      when(source.tenantId()).thenReturn(tenant);
-      when(source.gameInstanceId()).thenReturn(instance);
-      when(source.regionId()).thenReturn(region);
-      when(status.regionEpoch()).thenReturn(1L);
-      var constructor =
-          CanonicalGameplayRegionLeaseOwner.Installation.class.getDeclaredConstructors()[0];
-      constructor.setAccessible(true);
-      installation =
-          (CanonicalGameplayRegionLeaseOwner.Installation)
-              constructor.newInstance(
-                  mock(CanonicalGameplayRegionLeaseOwner.class),
-                  attempt.transitionId(),
-                  placement,
-                  null,
-                  source,
-                  null,
-                  null,
-                  null,
-                  status,
-                  null);
+      var lifecycle =
+          new WorldCanonicalInstanceLifecycleEvidence.Request(
+              WorldCanonicalInstanceLifecycleEvidence.Request.SCHEMA_VERSION,
+              UUID.randomUUID(),
+              "test",
+              tenant,
+              "test-world",
+              instance,
+              candidate.playableStateNamespaceId(),
+              "SHARED",
+              true,
+              "test-admission",
+              UUID.randomUUID(),
+              "sha256:" + "1".repeat(64),
+              "sha256:" + "2".repeat(64),
+              "sha256:" + "3".repeat(64));
+      var source =
+          new Source(
+              tenant,
+              instance,
+              UUID.randomUUID(),
+              candidate.regionId(),
+              7L,
+              1L,
+              lifecycle,
+              UUID.randomUUID(),
+              "4".repeat(64),
+              "sha256:" + "5".repeat(64));
+      installation = installed(attempt.transitionId(), placement, source, 1L);
       when(decision.requestId()).thenReturn(attempt.requestId());
       when(decision.bindingDecisionId()).thenReturn(attempt.transitionId());
       when(decision.candidate()).thenReturn(candidate);
@@ -1118,6 +1161,129 @@ class OrdinaryGameplayAdmissionOwnerTest {
                 }));
     assertThat(dispatched).hasValue(0);
     assertThat(owner.inTurn(0L, dispatched::incrementAndGet)).isEqualTo(1);
+  }
+
+  @Test
+  void repeatedPlayAfterGrantExpiryRequestsOnlySchedulerDiscoveryForTheSameFinal()
+      throws Exception {
+    var regionOwner = mock(CanonicalGameplayRegionLeaseOwner.class);
+    var scheduler = mock(RegionalLeaseOwner.class);
+    when(regionOwner.scheduler()).thenReturn(scheduler);
+    try (var p = new PreparedFixture();
+        var custody = new OrdinaryGameplayRegionCustody(regionOwner, null, p.clock)) {
+      var installed = p.installation;
+      var transition = p.attempt.transitionId();
+      long deadline = PreparedFixture.LEASE_EXPIRY;
+      when(regionOwner.installForTransition(
+              null, transition, installed.worldRequest, null, deadline))
+          .thenReturn(installed);
+      custody.install(p.candidate, transition, installed.worldRequest, deadline);
+      p.afterFinal = custody::admitted;
+      p.exactFinal().thenReturn(p.result);
+      var unavailable = new IllegalStateException("Grant not confirmed");
+      org.mockito.Mockito.doThrow(unavailable).when(installed.grant).handoffTo(scheduler);
+      when(regionOwner.isRegionGrantLive(org.mockito.ArgumentMatchers.eq(installed), anyLong()))
+          .thenThrow(new IllegalStateException("Read unavailable"))
+          .thenReturn(false);
+      assertThatThrownBy(() -> p.owner.admit(p.attempt, p.f.join, p.f.login, () -> true))
+          .isSameAs(unavailable);
+      verify(scheduler, org.mockito.Mockito.never()).requestTransfer(any(), anyLong());
+
+      // The original grant is now definitively gone, while this FINAL remains current.
+      when(p.clock.millis()).thenReturn(PreparedFixture.LEASE_EXPIRY + 1);
+      assertThat(
+              p.owner
+                  .requireAdmitted(
+                      p.recover().orElseThrow(),
+                      p.f.scope,
+                      p.f.join.requestId(),
+                      p.f.login,
+                      () -> true)
+                  .originalTransitionId())
+          .isEqualTo(transition);
+      verify(scheduler).requestTransfer(installed.source, 1L);
+      assertThat(custody.serving(OrdinaryGameplayRegionCustody.Region.of(p.candidate))).isEmpty();
+      p.verifyFinalDispatches(1);
+      assertThat(p.preparations).hasValue(1);
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"2, 2", "1, 1"})
+  void aDifferentEpochOrUnchangedFenceCannotSettleTheNotification(long epoch, long fence)
+      throws Exception {
+    var scheduler = mock(RegionalLeaseOwner.class);
+    try (var p = new PreparedFixture();
+        var custody = new OrdinaryGameplayRegionCustody(p.regionOwner, null, p.clock)) {
+      var original = p.installation;
+      var other = p.installed(UUID.randomUUID(), original.worldRequest, original.source, fence);
+      when(other.status.regionEpoch()).thenReturn(epoch);
+      when(p.regionOwner.scheduler()).thenReturn(scheduler);
+      when(scheduler.isActive(other.grant)).thenReturn(true);
+      long deadline = PreparedFixture.LEASE_EXPIRY;
+      when(p.regionOwner.installForTransition(
+              null, other.transitionId, other.worldRequest, null, deadline))
+          .thenReturn(other);
+      custody.install(p.candidate, other.transitionId, other.worldRequest, deadline);
+      assertThatThrownBy(() -> custody.admitted(original))
+          .isInstanceOf(IllegalStateException.class);
+      verify(p.regionOwner, never()).isRegionGrantLive(eq(original), anyLong());
+      verifyNoInteractions(scheduler);
+    }
+  }
+
+  @Test
+  void retainedFinalRecoversOnlyWithAConfirmedSameEpochSuccessor() throws Exception {
+    var scheduler = mock(RegionalLeaseOwner.class);
+    var transfers = mock(CanonicalGameplayRegionOwnerTransferCoordinator.class);
+    try (var p = new PreparedFixture();
+        var custody = new OrdinaryGameplayRegionCustody(p.regionOwner, transfers, p.clock)) {
+      var original = p.installation;
+      var lineage = mock(OriginalNewLineage.class);
+      when(p.result.lineage()).thenReturn(lineage);
+      when(p.decision.bindingGeneration()).thenReturn(BigInteger.TEN);
+      p.exactFinal().thenReturn(p.result);
+      p.afterFinal = custody::admitted;
+
+      // Only the successor occupies the slot by the time the original FINAL is reported.
+      var successor = p.installed(UUID.randomUUID(), original.worldRequest, original.source, 2L);
+      long deadline = PreparedFixture.LEASE_EXPIRY;
+      when(p.regionOwner.scheduler()).thenReturn(scheduler);
+      when(p.regionOwner.installForTransition(
+              null, successor.transitionId, successor.worldRequest, transfers, deadline))
+          .thenReturn(successor);
+      custody.install(p.candidate, successor.transitionId, successor.worldRequest, deadline);
+      var region = OrdinaryGameplayRegionCustody.Region.of(p.candidate);
+      var unknown = new IllegalStateException("No answer");
+      when(p.regionOwner.isRegionGrantLive(eq(original), anyLong()))
+          .thenThrow(unknown)
+          .thenReturn(true, false);
+      when(scheduler.isActive(successor.grant)).thenReturn(false, true);
+
+      assertThatThrownBy(() -> p.owner.admit(p.attempt, p.f.join, p.f.login, () -> true))
+          .isSameAs(unknown);
+      when(p.clock.millis()).thenReturn(deadline + 1);
+      assertThatThrownBy(p::recover).isInstanceOf(IllegalStateException.class);
+      verifyNoInteractions(scheduler);
+      assertThatThrownBy(p::recover).isInstanceOf(IllegalStateException.class);
+
+      var recovered = p.recover().orElseThrow();
+      assertThat(p.attempt.possiblyAdmittedTransition()).contains(original.transitionId);
+      assertThat(recovered.lineage()).isSameAs(lineage);
+      assertThat(recovered.binding().identity()).isSameAs(p.candidate);
+      assertThat(recovered.binding().bindingGeneration()).isEqualTo(BigInteger.TEN);
+      assertThat(recovered.requestId()).isEqualTo(p.attempt.requestId());
+      verify(p.f.leases, times(4)).requireActiveOriginalNewLineage(lineage);
+      verify(scheduler, times(2)).isActive(successor.grant);
+      verify(scheduler, never()).requestTransfer(any(), anyLong());
+      verify(original.grant, never()).handoffTo(any());
+      verify(successor.grant, never()).handoffTo(any());
+      assertThat(custody.serving(region)).containsSame(successor);
+      assertThatThrownBy(() -> custody.handoff(region, original))
+          .isInstanceOf(IllegalStateException.class);
+      p.verifyFinalDispatches(1);
+      assertThat(p.preparations).hasValue(1);
+    }
   }
 
   @Test

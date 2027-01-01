@@ -18,6 +18,8 @@ import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestServ
 import net.firedevops.firemud.worldmanagement.v1.PingRequest;
 import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
 import org.jooq.DSLContext;
+import org.jooq.SQLDialect;
+import org.jooq.impl.DSL;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -30,6 +32,7 @@ class OrdinaryFirstWalkWorldConfigurationTest {
     FirstWalkPorts.WORLD_AUTHORING,
     FirstWalkPorts.WORLD_LAUNCH,
     FirstWalkPorts.WORLD_PLAYER,
+    FirstWalkPorts.WORLD_REGION_MOVES,
     FirstWalkPorts.WORLD_READ,
     FirstWalkPorts.WORLD_OPERATOR
   };
@@ -37,7 +40,7 @@ class OrdinaryFirstWalkWorldConfigurationTest {
   private FirstWalkTestInstall install;
   private final ApplicationContextRunner runner =
       FirstWalkStartupContract.runner()
-          .withBean(DSLContext.class, () -> mock(DSLContext.class))
+          .withBean(DSLContext.class, () -> DSL.using(SQLDialect.POSTGRES))
           .withBean(PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
           .withBean(
               WorldDraftDesignDigestService.class, () -> mock(WorldDraftDesignDigestService.class))

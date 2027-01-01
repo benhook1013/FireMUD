@@ -4,6 +4,7 @@ import static net.firedevops.firemud.common.command.RegionCommandExamples.NORTH;
 import static net.firedevops.firemud.common.command.RegionCommandExamples.REGION;
 import static net.firedevops.firemud.common.command.RegionCommandExamples.SEVEN;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -27,6 +28,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -45,15 +47,23 @@ import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
 import net.firedevops.firemud.gamesession.region.RegionCommands.RecipientKind;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Result;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Target;
+import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
+import net.firedevops.firemud.gamesession.repository.RegionalLeaseOwner;
+import net.firedevops.firemud.gamesession.service.impl.TickScheduler;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
+import org.jooq.SQLDialect;
+import org.jooq.impl.DSL;
+import org.jooq.tools.jdbc.MockConnection;
+import org.jooq.tools.jdbc.MockResult;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 
 class RegionSchedulerTest {
   private final RegionCommands db = mock(RegionCommands.class);
@@ -464,13 +474,13 @@ class RegionSchedulerTest {
       order.verify(sessions).stopOutput(address);
       order.verify(recovery).end(address, EndReason.ENDED_BY_ACCOUNT);
       scheduler.deliver();
-      scheduler.drain();
+      drainAndWait(scheduler);
       verify(recovery, never()).acknowledgeNotices(any());
       verify(recovery, never()).acknowledgeTeardown(any());
     }
     try (var restarted = clock(250)) {
       restarted.deliver();
-      restarted.drain();
+      drainAndWait(restarted);
       verify(recovery).acknowledgeNotices(List.of("notice"));
       verify(recovery).acknowledgeTeardown(address);
     }
@@ -485,6 +495,91 @@ class RegionSchedulerTest {
             .setBindingGeneration("1")
             .setFrontEndGeneration(generation)
             .build());
+  }
+
+  private static void drainAndWait(RegionScheduler scheduler) {
+    scheduler.drain();
+    awaitTeardowns(scheduler);
+  }
+
+  private static void awaitTeardowns(RegionScheduler scheduler) {
+    org.awaitility.Awaitility.await()
+        .pollInterval(1, TimeUnit.MILLISECONDS)
+        .atMost(5, TimeUnit.SECONDS)
+        .until(() -> !scheduler.draining());
+  }
+
+  @Test
+  void nextScanTakesNewWorkBeforeRetryWhileThreeAcknowledgementsWait() throws Exception {
+    var retry = generation(1);
+    var first = generation(2);
+    var second = generation(3);
+    var third = generation(4);
+    var waiting = List.of(first, second, third);
+    var healthy = generation(5);
+    var entered = new CountDownLatch(3);
+    var answered = new CountDownLatch(1);
+    var returned = new AtomicInteger();
+    when(recovery.drained())
+        .thenReturn(List.of(retry))
+        .thenReturn(List.of(retry, first, second, third))
+        .thenReturn(List.of(retry, first, second, third, healthy));
+    doThrow(new IllegalStateException()).doNothing().when(sessions).teardown(retry);
+    doAnswer(
+            call -> {
+              Address address = call.getArgument(0);
+              if (waiting.contains(address)) {
+                entered.countDown();
+                if (answered.await(5, TimeUnit.SECONDS)) returned.incrementAndGet();
+              } else if (address.equals(healthy)) {
+                answered.countDown();
+              }
+              return null;
+            })
+        .when(recovery)
+        .acknowledgeTeardown(any());
+    try (var scheduler = clock(250)) {
+      drainAndWait(scheduler);
+      scheduler.drain();
+      assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+      time.set(TimeUnit.SECONDS.toNanos(1));
+      drainAndWait(scheduler);
+      assertThat(returned.get()).isEqualTo(3);
+      for (var address : waiting) {
+        verify(sessions).teardown(address);
+        verify(recovery).acknowledgeTeardown(address);
+      }
+      var order = inOrder(recovery);
+      order.verify(recovery).acknowledgeTeardown(healthy);
+      order.verify(recovery).acknowledgeTeardown(retry);
+    }
+  }
+
+  @Test
+  void aScanCannotRequeueAConfirmedGenerationFromItsOlderSnapshot() {
+    var address = generation(1);
+    var snapshot = new CountDownLatch(1);
+    var confirmations = new AtomicInteger();
+    doAnswer(
+            call -> {
+              if (snapshot.await(5, TimeUnit.SECONDS)) confirmations.incrementAndGet();
+              return null;
+            })
+        .when(recovery)
+        .acknowledgeTeardown(address);
+    try (var scheduler = clock(250)) {
+      when(recovery.drained())
+          .thenReturn(List.of(address))
+          .thenAnswer(call -> {
+            snapshot.countDown();
+            awaitTeardowns(scheduler);
+            return List.of(address);
+          });
+      scheduler.drain();
+      drainAndWait(scheduler);
+      assertThat(confirmations.get()).isOne();
+      verify(sessions).teardown(address);
+    }
   }
 
   @Test
@@ -507,7 +602,7 @@ class RegionSchedulerTest {
     try (var scheduler = clock(250)) {
       for (int second = 0; second <= 19; second++) {
         time.set(TimeUnit.SECONDS.toNanos(second));
-        scheduler.drain();
+        drainAndWait(scheduler);
         if (second == 2) verify(recovery).acknowledgeTeardown(healthy);
       }
       assertThat(attempts).containsExactly(0L, 1L, 3L, 7L, 12L, 17L, 18L, 19L);
@@ -529,7 +624,7 @@ class RegionSchedulerTest {
     try (var scheduler = clock(250)) {
       for (int secondOfRun : List.of(0, 1, 2, 3, 7, 25, 29)) {
         time.set(TimeUnit.SECONDS.toNanos(secondOfRun));
-        scheduler.drain();
+        drainAndWait(scheduler);
       }
       verify(recovery, times(5)).acknowledgeTeardown(first);
       verify(sessions, times(5)).teardown(second);
@@ -540,16 +635,16 @@ class RegionSchedulerTest {
       // Another server finished the second. The first still needs an acknowledgement.
       when(recovery.drained()).thenReturn(List.of(first));
       time.set(TimeUnit.SECONDS.toNanos(30));
-      scheduler.drain();
+      drainAndWait(scheduler);
       time.set(TimeUnit.SECONDS.toNanos(31));
-      scheduler.drain();
+      drainAndWait(scheduler);
       assertThat(log.list).hasSize(2);
       doNothing().when(recovery).acknowledgeTeardown(first);
       time.set(TimeUnit.SECONDS.toNanos(35));
-      scheduler.drain();
+      drainAndWait(scheduler);
       assertThat(log.list).hasSize(3);
       when(recovery.drained()).thenReturn(List.of());
-      scheduler.drain();
+      drainAndWait(scheduler);
       assertThat(log.list)
           .extracting(ILoggingEvent::getFormattedMessage)
           .containsExactly(
@@ -559,6 +654,159 @@ class RegionSchedulerTest {
     } finally {
       logger.detachAppender(log);
       log.stop();
+    }
+  }
+
+  @Test
+  void teardownLooksUpTheTransitionWithLocalLockAndStatementLimits() {
+    var statements = new ArrayList<String>();
+    var transition = UUID.randomUUID();
+    var db =
+        DSL.using(
+            new MockConnection(context -> {
+              String sql = context.sql();
+              statements.add(sql);
+              var postgres = DSL.using(SQLDialect.POSTGRES);
+              var id = DSL.field("transition_id", UUID.class);
+              var rows = postgres.newResult(id);
+              if (sql.contains("select transition_id"))
+                rows.add(postgres.newRecord(id).values(transition));
+              return new MockResult[] {new MockResult(rows.size(), rows)};
+            }),
+            SQLDialect.POSTGRES);
+    var roster = new RegionRoster(db, "pod", 250);
+    var registrations = mock(RegionalLeaseOwner.class);
+    when(registrations.registered(REGION)).thenReturn(Optional.of(SEVEN));
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    when(teardown.end(transition)).thenReturn(AdmittedGameplayTeardown.Outcome.ENDED);
+    var connections = roster.connections(teardown, registrations);
+    statements.clear();
+    connections.teardown(roster.address(SEVEN, NORTH.getPlayer().getSessionId(), "1"));
+    assertThat(statements)
+        .satisfiesExactly(
+            sql -> assertThat(sql).contains("read committed"),
+            sql ->
+                assertThat(sql)
+                    .contains("'lock_timeout','500ms',true", "'statement_timeout','2s',true"),
+            sql -> assertThat(sql).contains("select transition_id", "binding_generation"));
+    verify(teardown).end(transition);
+  }
+
+  @Test
+  void fourFailedLookupsFreeTheWorkersForAnotherSessionBeforeRetry() {
+    var page = IntStream.rangeClosed(1, 5).mapToObj(RegionSchedulerTest::generation).toList();
+    var busy = page.subList(0, 4);
+    var healthy = page.getLast();
+    var entered = new CountDownLatch(4);
+    var cleaned = ConcurrentHashMap.<Thread>newKeySet();
+    var reused = new AtomicInteger();
+    when(recovery.drained()).thenReturn(page, busy, busy);
+    doAnswer(
+            call -> {
+              Address address = call.getArgument(0);
+              if (time.get() == 0 && busy.contains(address)) {
+                try {
+                  entered.countDown();
+                  if (!entered.await(2, TimeUnit.SECONDS))
+                    throw new AssertionError("Expected four workers");
+                  throw new org.jooq.exception.DataAccessException("Statement timeout");
+                } finally {
+                  cleaned.add(Thread.currentThread());
+                }
+              }
+              if (address.equals(healthy) && cleaned.contains(Thread.currentThread())) {
+                reused.incrementAndGet();
+              }
+              return null;
+            })
+        .when(sessions)
+        .teardown(any());
+    try (var scheduler = clock(250)) {
+      drainAndWait(scheduler);
+      assertThat(cleaned).hasSize(4);
+      assertThat(reused.get()).isOne();
+      verify(recovery).acknowledgeTeardown(healthy);
+      drainAndWait(scheduler);
+      for (var address : busy) {
+        verify(sessions).teardown(address);
+        verify(recovery, never()).acknowledgeTeardown(address);
+      }
+      time.set(TimeUnit.SECONDS.toNanos(1));
+      drainAndWait(scheduler);
+      for (var address : busy) {
+        verify(sessions, times(2)).teardown(address);
+        verify(recovery).acknowledgeTeardown(address);
+      }
+    }
+  }
+
+  @Test
+  void aDueRetryGetsABoundedShareOfASteadyStreamOfNewTeardowns() throws Exception {
+    var slowRetry = generation(1);
+    var otherRetry = generation(2);
+    var next = new java.util.concurrent.atomic.AtomicLong(3);
+    var fresh = new java.util.concurrent.LinkedBlockingQueue<Address>();
+    var retryEntered = new CountDownLatch(1);
+    var releaseRetry = new CountDownLatch(1);
+    var bothRetried = new CountDownLatch(2);
+    var backlog = java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<Address>());
+    backlog.addAll(List.of(slowRetry, otherRetry));
+    when(recovery.drained())
+        .thenAnswer(call -> {
+          synchronized (backlog) {
+            return List.copyOf(backlog);
+          }
+        });
+    var steady = new java.util.concurrent.Semaphore(0);
+    doAnswer(
+            call -> {
+              Address address = call.getArgument(0);
+              boolean retry = address.equals(slowRetry) || address.equals(otherRetry);
+              if (retry && time.get() == 0) throw new IllegalStateException("first attempt");
+              if (address.equals(slowRetry)) {
+                retryEntered.countDown();
+                assertThat(releaseRetry.await(5, TimeUnit.SECONDS)).isTrue();
+              }
+              if (retry) bothRetried.countDown();
+              else {
+                // Never finish before the next arrivals are queued, so new work is always waiting.
+                assertThat(steady.tryAcquire(5, TimeUnit.SECONDS)).isTrue();
+                fresh.add(address);
+              }
+              return null;
+            })
+        .when(sessions)
+        .teardown(any());
+    doAnswer(call -> backlog.remove(call.<Address>getArgument(0)))
+        .when(recovery)
+        .acknowledgeTeardown(any());
+    try (var scheduler = clock(250)) {
+      drainAndWait(scheduler);
+      time.set(TimeUnit.SECONDS.toNanos(1));
+      Runnable arrive =
+          () -> {
+            for (int i = 0; i < 8; i++) backlog.add(generation(next.getAndIncrement()));
+            scheduler.drain();
+          };
+      arrive.run();
+      // One slow retry holds one worker. The other three keep serving new sessions.
+      for (int round = 0; round < 6; round++) {
+        arrive.run();
+        steady.release(4);
+        for (int i = 0; i < 4; i++) assertThat(fresh.poll(5, TimeUnit.SECONDS)).isNotNull();
+      }
+      assertThat(retryEntered.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(bothRetried.getCount()).isEqualTo(2);
+      releaseRetry.countDown();
+      for (int round = 0; round < 6; round++) {
+        arrive.run();
+        steady.release(4);
+        for (int i = 0; i < 4; i++) assertThat(fresh.poll(5, TimeUnit.SECONDS)).isNotNull();
+      }
+      assertThat(bothRetried.await(5, TimeUnit.SECONDS)).isTrue();
+      // New work was still waiting throughout.
+      assertThat(backlog).hasSizeGreaterThan(20);
+      steady.release(1000);
     }
   }
 
@@ -578,7 +826,7 @@ class RegionSchedulerTest {
         .when(sessions)
         .teardown(any());
     try (var scheduler = clock(250)) {
-      scheduler.drain();
+      drainAndWait(scheduler);
       verify(recovery).acknowledgeTeardown(first);
       verify(recovery).acknowledgeTeardown(second);
     }
@@ -657,7 +905,30 @@ class RegionSchedulerTest {
   }
 
   @Test
-  void startupRefusesAnInEpochCadenceChange() throws Exception {
+  void startupRefusesALeaseTooShortForALaterPlay() {
+    assertThatThrownBy(() -> RegionalSchedulingConfiguration.requireLeaseCoversPlay(lease(23_999)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("firemud.regions.lease-ms");
+    RegionalSchedulingConfiguration.requireLeaseCoversPlay(lease(24_000));
+    RegionalSchedulingConfiguration.requireLeaseCoversPlay(lease(60_000));
+    assertThatThrownBy(() ->
+            new RegionalSchedulingConfiguration()
+                .regionScheduler(null, recovery, null, null, null, null, lease(4_000)))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  private static RegionSettings lease(int millis) {
+    return new RegionSettings(250, 80, millis, 8, 2, 4, 4, 3, 256, 128, 8);
+  }
+
+  @Test
+  void startupRefusesTwoEnginesAndAnInEpochCadenceChange() throws Exception {
+    var beans = new DefaultListableBeanFactory();
+    beans.registerSingleton("numeric", mock(TickScheduler.class));
+    assertThatThrownBy(() ->
+            RegionalSchedulingConfiguration.rejectConcurrentEngines().postProcessBeanFactory(beans))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("both");
     try (var scheduler = clock(250)) {
       scheduler.reconcile(List.of(target(REGION, 100)));
       scheduler.pulse();

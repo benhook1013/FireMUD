@@ -210,10 +210,35 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
     if (authenticatedDirectText(session)) {
       TextCommand command = parser.parse(message.getPayload());
       if (command.type() == TextCommandType.NOOP) return;
+      if ((command.type() == TextCommandType.MOVE || command.type() == TextCommandType.LOOK)
+          && authenticatedSessions.receiveRegional(
+              session,
+              command,
+              resolveLocaleTag(session),
+              result -> {
+                try {
+                  sendProtocolMessage(
+                      session,
+                      outputProjector.projectCommandResponse(
+                          session,
+                          command,
+                          result,
+                          result.outputs(),
+                          resolveLocaleTag(session),
+                          settingsResolver.presentation(null),
+                          null));
+                  return true;
+                } catch (IOException gone) {
+                  return false;
+                }
+              },
+              () -> reportMoveWait(session))) return;
       var interpretation = authenticatedReceiver.receive(session, command);
+      // Only an accepted LOGOUT stops earlier output. A refused one waits behind it.
+      boolean loggedOut =
+          command.type() == TextCommandType.LOGOUT && interpretation.commandResult().accepted();
       try {
-        sendProtocolMessage(
-            session,
+        var text =
             outputProjector.projectCommandResponse(
                 session,
                 command,
@@ -221,10 +246,14 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
                 interpretation.outputs(),
                 resolveLocaleTag(session),
                 settingsResolver.presentation(null),
-                null));
+                null);
+        if (loggedOut
+            || !StringUtils.hasText(text)
+            || !authenticatedSessions.queueBehindRegional(session, text)) {
+          sendProtocolMessage(session, text);
+        }
       } finally {
-        if (command.type() == TextCommandType.LOGOUT && interpretation.commandResult().accepted())
-          authenticatedSessions.close(session, new CloseStatus(1000, "logout"));
+        if (loggedOut) authenticatedSessions.close(session, new CloseStatus(1000, "logout"));
       }
       return;
     }
@@ -480,8 +509,29 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
         .allMatch(output -> output.kind() == PlayerOutputKind.PROMPT);
   }
 
+  private boolean reportMoveWait(WebSocketSession session) {
+    try {
+      sendProtocolMessage(
+          session,
+          outputProjector.projectPlayerOutput(
+              session,
+              PlayerOutput.notice("The world is slow. Your move is still waiting."),
+              resolveLocaleTag(session),
+              settingsResolver.presentation(null)));
+      return true;
+    } catch (IOException gone) {
+      return false;
+    }
+  }
+
   private void sendProtocolMessage(WebSocketSession session, String text) throws IOException {
     if (!StringUtils.hasText(text)) {
+      return;
+    }
+    if (authenticatedDirectText(session)) {
+      synchronized (session) {
+        session.sendMessage(new TextMessage(text));
+      }
       return;
     }
     WebSocketSession deliverySession =

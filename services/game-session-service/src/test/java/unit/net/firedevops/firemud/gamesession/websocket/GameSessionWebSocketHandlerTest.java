@@ -8,17 +8,23 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.cache.ScreenBufferService;
+import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
+import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.LookCommandHandler;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
@@ -34,26 +40,37 @@ import net.firedevops.firemud.gamesession.presentation.LookViewOutput;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.presentation.PromptBurstCoordinator;
 import net.firedevops.firemud.gamesession.presentation.PromptComposer;
+import net.firedevops.firemud.gamesession.presentation.TextPlayerOutputRenderer;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
+import net.firedevops.firemud.gamesession.region.RegionPlayerCommands;
+import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
+import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
+import net.firedevops.firemud.gamesession.repository.RegionalPlay;
 import net.firedevops.firemud.gamesession.service.ActiveTransportSessionRegistry;
 import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextRegistry;
 import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextService;
 import net.firedevops.firemud.gamesession.service.GameplayAdmissionPointerAuthorityService;
 import net.firedevops.firemud.gamesession.service.GameplayAdmissionPointerSnapshot;
 import net.firedevops.firemud.gamesession.service.GameplayPresenceLifecycleService;
+import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.SessionAuthenticationService;
 import net.firedevops.firemud.gamesession.service.SessionContext;
 import net.firedevops.firemud.gamesession.service.SessionContextService;
 import net.firedevops.firemud.gamesession.service.SessionContextUnavailableException;
+import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import net.firedevops.firemud.gamesession.test.GameplayCommandTestFixtures;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
+import org.springframework.web.socket.WebSocketMessage;
 import org.springframework.web.socket.WebSocketSession;
 
 class GameSessionWebSocketHandlerTest {
@@ -134,6 +151,131 @@ class GameSessionWebSocketHandlerTest {
         textCommandMetadataResolver);
   }
 
+  @ParameterizedTest
+  @CsvSource({"trusted_tcp", "first_party_web"})
+  void slowMoveProgressIsNotACommandResponse(String mode) throws Exception {
+    var sessions = Mockito.mock(AuthenticatedDirectTextSessions.class);
+    var receiver = Mockito.mock(AuthenticatedDirectTextCommandReceiver.class);
+    handler.authenticatedDirectTextReceiving(sessions, receiver);
+    when(session.getAttributes())
+        .thenReturn(
+            Map.of(
+                AuthenticatedDirectTextIngress.ATTRIBUTE,
+                Mockito.mock(AuthenticatedDirectTextIngress.class),
+                GameSessionWebSocketHandshakeInterceptor.CONNECTION_MODE_ATTR,
+                mode,
+                GameSessionWebSocketHandshakeInterceptor.LOCALE_ATTR,
+                "en"));
+    var move = new TextCommand(TextCommandType.MOVE, List.of("west"), "west");
+    when(parser.parse("west")).thenReturn(move);
+    var renderer =
+        new WebSocketOutputProjector(new TextPlayerOutputRenderer(new PresentationProperties()));
+    when(outputProjector.projectPlayerOutput(eq(session), any(), eq("en"), any()))
+        .thenAnswer(call ->
+            renderer.projectPlayerOutput(session, call.getArgument(1), "en", call.getArgument(3)));
+    when(sessions.receiveRegional(eq(session), eq(move), eq("en"), any(), any()))
+        .thenAnswer(call -> call.<java.util.function.BooleanSupplier>getArgument(4).getAsBoolean());
+
+    handler.handleMessage(session, new TextMessage("west"));
+
+    verify(session)
+        .sendMessage(
+            argThat(message -> {
+              String payload = message.getPayload().toString();
+              return payload.contains("The world is slow. Your move is still waiting.")
+                  && !payload.startsWith("OK")
+                  && !payload.startsWith("ERROR")
+                  && !payload.contains("command_response")
+                  && payload.contains("player_output") == mode.equals("first_party_web");
+            }));
+    Mockito.verifyNoInteractions(receiver, interpreter);
+  }
+
+  @Test
+  void logoutOwnsTheReplyAndNormalCloseWhileARegionalWriteIsPending() throws Exception {
+    var regional = Mockito.mock(RegionalPlay.class);
+    var sessions =
+        AuthenticatedDirectTextSessionsTest.playing(
+            regional, Mockito.mock(AdmittedGameplayTeardown.class));
+    var socket = AuthenticatedDirectTextSessionsTest.socket("41");
+    socket.getAttributes().put(GameSessionWebSocketHandshakeInterceptor.SESSION_ID_ATTR, "41");
+    sessions.open(socket);
+    var connection = sessions.require(socket);
+    var commands = Mockito.mock(RegionPlayerCommands.class);
+    var address = Mockito.mock(Address.class);
+    when(commands.address()).thenReturn(address);
+    when(commands.served()).thenReturn(true);
+    when(regional.open(any(), any(), any())).thenReturn(commands);
+    connection.ordinaryAttempt = Mockito.mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    connection.serve(Mockito.mock(OrdinaryGameplayAdmissionOwner.Admitted.class));
+    var beans = new StaticListableBeanFactory();
+    handler.authenticatedDirectTextReceiving(
+        sessions,
+        new AuthenticatedDirectTextCommandReceiver(
+            sessions,
+            beans.getBeanProvider(InitialGameplayLoginOwner.class),
+            beans.getBeanProvider(DirectTextWorldSelectionService.class),
+            beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class)));
+    var logout = new TextCommand(TextCommandType.LOGOUT, List.of(), "LOGOUT");
+    when(parser.parse("LOGOUT")).thenReturn(logout);
+    when(outputProjector.projectCommandResponse(
+            eq(socket),
+            eq(logout),
+            any(),
+            any(),
+            Mockito.nullable(String.class),
+            any(),
+            Mockito.isNull()))
+        .thenReturn("OK LOGOUT");
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    when(commands.receive(any(), any(), any(), any()))
+        .thenAnswer(call -> {
+          RegionPlayerCommands.Answer answer = call.getArgument(2);
+          return answer.prepare(() -> {
+            entered.countDown();
+            AuthenticatedDirectTextSessionsTest.await(release);
+            return () -> Mockito.mock(TextCommandInterpretationResult.class);
+          });
+        });
+    Mockito.doAnswer(
+            call -> {
+              assertThat(sessions.queueBehindRegional(socket, "obsolete")).isFalse();
+              when(commands.served()).thenReturn(false);
+              release.countDown();
+              return null;
+            })
+        .when(regional)
+        .end(address, EndReason.LOGOUT);
+    try {
+      assertThat(
+              sessions.receiveRegional(
+                  socket,
+                  new TextCommand(TextCommandType.LOOK, List.of(), "LOOK"),
+                  "en",
+                  ignored -> false,
+                  () -> false))
+          .isTrue();
+      assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+      var writer = AuthenticatedDirectTextSessionsTest.outputWriter(connection);
+      assertThat(sessions.queueBehindRegional(socket, "queued")).isTrue();
+      handler.handleMessage(socket, new TextMessage("LOGOUT"));
+      var order = Mockito.inOrder(socket);
+      order
+          .verify(socket)
+          .sendMessage(argThat(message -> "OK LOGOUT".equals(message.getPayload())));
+      order.verify(socket).close(new CloseStatus(1000, "logout"));
+      verify(socket).close(any(CloseStatus.class));
+      assertThat(writer.join(Duration.ofSeconds(3))).isTrue();
+      ArgumentCaptor<WebSocketMessage<?>> sent = ArgumentCaptor.captor();
+      verify(socket).sendMessage(sent.capture());
+      assertThat(sent.getValue().getPayload()).isEqualTo("OK LOGOUT");
+    } finally {
+      release.countDown();
+      sessions.closeAll();
+    }
+  }
+
   @Test
   void authenticatedLogoutClosesCustodyAfterResponseDelivery() throws Exception {
     var authenticatedSessions = authenticatedLogoutReceiving();
@@ -146,21 +288,23 @@ class GameSessionWebSocketHandlerTest {
     Mockito.verifyNoInteractions(interpreter);
   }
 
-  @Test
-  void refusedAuthenticatedLogoutDoesNotCloseCustody() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void refusedAuthenticatedLogoutKeepsCustodyAndWaitsBehindEarlierOutput(boolean writing)
+      throws Exception {
     var authenticatedSessions =
         authenticatedLogoutReceiving(
             CommandEnqueueResult.failure(
                 "LOGOUT_UNAVAILABLE", "Canonical gameplay logout requires its actual owner"),
             "ERROR LOGOUT_UNAVAILABLE Canonical gameplay logout requires its actual owner");
+    var reply = "ERROR LOGOUT_UNAVAILABLE Canonical gameplay logout requires its actual owner";
+    when(authenticatedSessions.queueBehindRegional(session, reply)).thenReturn(writing);
 
     handler.handleMessage(session, new TextMessage("LOGOUT"));
 
-    verify(session)
-        .sendMessage(
-            argThat(message ->
-                "ERROR LOGOUT_UNAVAILABLE Canonical gameplay logout requires its actual owner"
-                    .equals(message.getPayload())));
+    verify(authenticatedSessions).queueBehindRegional(session, reply);
+    verify(session, times(writing ? 0 : 1))
+        .sendMessage(argThat(message -> reply.equals(message.getPayload())));
     verify(authenticatedSessions, never()).close(any(), any());
     verify(session, never()).close(any());
     Mockito.verifyNoInteractions(interpreter);
@@ -202,6 +346,7 @@ class GameSessionWebSocketHandlerTest {
     when(settingsResolver.presentation(null)).thenReturn(presentation);
     when(parser.parse(command.rawLine())).thenReturn(command);
     when(receiver.receive(session, command)).thenReturn(interpretation);
+    String reply = "ERROR INVALID_CREDENTIALS Invalid credentials";
     when(outputProjector.projectCommandResponse(
             session,
             command,
@@ -210,7 +355,7 @@ class GameSessionWebSocketHandlerTest {
             localeTag,
             presentation,
             null))
-        .thenReturn("ERROR INVALID_CREDENTIALS Invalid credentials");
+        .thenReturn(reply);
 
     handler.handleMessage(session, new TextMessage(command.rawLine()));
 
@@ -224,13 +369,11 @@ class GameSessionWebSocketHandlerTest {
             localeTag,
             presentation,
             null);
-    verify(session)
-        .sendMessage(
-            argThat(message ->
-                "ERROR INVALID_CREDENTIALS Invalid credentials".equals(message.getPayload())));
+    verify(authenticatedSessions).queueBehindRegional(session, reply);
+    verify(session).sendMessage(argThat(message -> reply.equals(message.getPayload())));
     verify(session, never()).close(any());
-    Mockito.verifyNoInteractions(
-        interpreter, sessionAuthenticationService, sessionContextService, authenticatedSessions);
+    Mockito.verifyNoMoreInteractions(authenticatedSessions);
+    Mockito.verifyNoInteractions(interpreter, sessionAuthenticationService, sessionContextService);
   }
 
   @Test

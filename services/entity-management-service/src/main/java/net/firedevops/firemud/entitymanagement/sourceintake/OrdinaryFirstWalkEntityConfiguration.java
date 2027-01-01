@@ -1,22 +1,33 @@
 package net.firedevops.firemud.entitymanagement.sourceintake;
 
+import io.grpc.ServerInterceptors;
+import io.grpc.TlsServerCredentials;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import net.firedevops.firemud.common.authoring.GrpcDevOperatorCustodyClient;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
+import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
+import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
+import net.firedevops.firemud.common.security.PrivateMethodAccess;
 import net.firedevops.firemud.entitymanagement.client.AccountPreseededActorStagingEligibilityClient;
 import net.firedevops.firemud.entitymanagement.client.AccountRuntimeIdentityClient;
 import net.firedevops.firemud.entitymanagement.client.GameSessionCanonicalGameplayRosterOwnerReadClient;
 import net.firedevops.firemud.entitymanagement.client.GameSessionPreseededActorAssignmentOwnerReadClient;
 import net.firedevops.firemud.entitymanagement.config.OrdinaryDevPreseededAssignmentRegistration;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
+import net.firedevops.firemud.entitymanagement.service.impl.RegionLookEntities;
+import net.firedevops.firemud.entitymanagement.service.impl.RegionLookRpc;
+import net.firedevops.firemud.entitymanagement.v1.RegionLookServiceGrpc;
 import org.jooq.DSLContext;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.health.contributor.Health;
@@ -75,6 +86,29 @@ class OrdinaryFirstWalkEntityConfiguration {
                   "world-management-service", FirstWalkPorts.WORLD_AUTHORING),
               workload.tls()));
       assignment(listeners, workload, characters, transactions, meters);
+      var access =
+          new PrivateMethodAccess(
+              Map.of(
+                  PrivateMethodAccess.workload(NS, "game-logic-service"),
+                  Set.of(RegionLookServiceGrpc.getReadLookEntitiesMethod().getFullMethodName())));
+      var rpc = new RegionLookRpc(access::requireCaller, new RegionLookEntities(dsl));
+      var policy = GrpcRequestBytePolicy.ordinary();
+      var factory =
+          new BoundedGrpcServerFactory(
+              workload.address(FirstWalkPorts.ENTITY_REGION_LOOK),
+              List.of(),
+              workload.keys(),
+              workload.trust(),
+              TlsServerCredentials.ClientAuth.REQUIRE,
+              policy,
+              policy.transportMaximumBytes());
+      factory.addService(
+          ServerInterceptors.interceptForward(
+              access.bind(rpc.bindService()),
+              workload.tracing(),
+              workload.logging(),
+              workload.metrics()));
+      listeners.add(factory.createServer());
     });
   }
 

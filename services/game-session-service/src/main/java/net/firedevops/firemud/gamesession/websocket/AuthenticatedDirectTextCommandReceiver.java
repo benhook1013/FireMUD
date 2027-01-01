@@ -24,6 +24,7 @@ import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionS
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.UnknownWorldSelectorException;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
+import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
@@ -298,10 +299,23 @@ public final class AuthenticatedDirectTextCommandReceiver {
             }
             yield failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
           }
-          case LOOK ->
-              ordinary != null || connection.joinedOrdinary != null
-                  ? failure("FEATURE_UNAVAILABLE", "Canonical gameplay command owner unavailable")
-                  : lookInstalledFixture(connection, command);
+          case LOOK, MOVE -> {
+            // An admitted regional command was already routed to the original socket.
+            if (ordinary == null && connection.joinedOrdinary == null) {
+              yield command.type() == TextCommandType.LOOK
+                  ? lookInstalledFixture(connection, command)
+                  : failure("FEATURE_UNAVAILABLE", "Command unavailable");
+            }
+            if (command.type() == TextCommandType.LOOK && !command.args().isEmpty())
+              yield failure("INVALID_ARGUMENT", "Usage: LOOK");
+            if (command.type() == TextCommandType.MOVE
+                && (command.args().size() != 1 || command.directionalPayload().isEmpty()))
+              yield failure("INVALID_ARGUMENT", "Usage: MOVE <direction>");
+            if (connection.admittedOrdinary == null)
+              yield failure(
+                  "ADMISSION_UNAVAILABLE", "Complete PLAY before " + command.type().name());
+            yield failure("FEATURE_UNAVAILABLE", "Canonical gameplay command owner unavailable");
+          }
           case LOGOUT -> {
             var teardown = AdmittedGameplayTeardown.Outcome.NOT_ADMITTED;
             if (connection.ordinaryAttempt != null || connection.admittedOrdinary != null) {
@@ -322,6 +336,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
       } finally {
         if (serialize) connection.endCommand();
       }
+    } catch (OrdinaryGameplayAdmissionOwner.RegionStartingException starting) {
+      return failure("UNAVAILABLE", "The region is still starting. Try PLAY again shortly.");
     } catch (OrdinaryGameplayAdmissionOwner.DurableCapacityDeniedException denied) {
       LOG.warn(
           "Gameplay admission unresolved command={} causes={}",
@@ -445,6 +461,9 @@ public final class AuthenticatedDirectTextCommandReceiver {
     if (!connection.isOrdinaryTransport()) {
       return failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
     }
+    if (connection.isLogoutUnfinished()) {
+      return failure("UNAVAILABLE", "Your logout has not finished yet. Try LOGOUT again.");
+    }
     if (connection.connectContext().isPresent()
         && connection.joinedOrdinary == null
         && connection.ordinaryAttempt == null) {
@@ -473,14 +492,20 @@ public final class AuthenticatedDirectTextCommandReceiver {
         if (connection.admittedOrdinary != null) {
           owner.requireAdmitted(
               connection.admittedOrdinary, joined.scope(), joined.joinRequestId(), login, current);
-          return success("Now playing " + joined.scope().publicTarget().realmDisplayName());
+          return success(
+              "Now playing "
+                  + joined.scope().publicTarget().realmDisplayName()
+                  + connection.walkingPace());
         }
         var recovered =
             owner.recoverAdmitted(pending, joined.scope(), joined.joinRequestId(), login, current);
         if (recovered.isPresent()) {
           if (!current.getAsBoolean()) throw new IllegalStateException();
           connection.serve(recovered.orElseThrow());
-          return success("Now playing " + joined.scope().publicTarget().realmDisplayName());
+          return success(
+              "Now playing "
+                  + joined.scope().publicTarget().realmDisplayName()
+                  + connection.walkingPace());
         }
       }
       if (required(selections)
@@ -498,7 +523,10 @@ public final class AuthenticatedDirectTextCommandReceiver {
                   joined.scope().recordId(),
                   joined.joinRequestId(),
                   currentJoin -> {
-                    if (connection.ordinaryAttempt == null) {
+                    // An unanswered preparation can have been settled by its durable owner.
+                    // Keep its exact IDs until then. A fresh PLAY still requires this live JOIN
+                    // and must pass every durable character and capacity fence again.
+                    if (pending == null || owner.mayReplaceExpiredLocalAttempt(pending)) {
                       connection.ordinaryAttempt = owner.begin(currentJoin);
                       connection.ordinaryPlaySelector = request.worldSelector();
                     }
@@ -506,7 +534,10 @@ public final class AuthenticatedDirectTextCommandReceiver {
                   });
       if (!current.getAsBoolean()) throw new IllegalStateException();
       connection.serve(admitted);
-      return success("Now playing " + joined.scope().publicTarget().realmDisplayName());
+      return success(
+          "Now playing "
+              + joined.scope().publicTarget().realmDisplayName()
+              + connection.walkingPace());
     });
   }
 

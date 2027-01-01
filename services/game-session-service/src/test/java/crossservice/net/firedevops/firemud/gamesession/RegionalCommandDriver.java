@@ -63,15 +63,40 @@ final class RegionalCommandDriver implements CommandDriver {
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
   private final ArrayDeque<AutoCloseable> cleanup = new ArrayDeque<>();
   private final List<RegionPlayerCommands> players = new ArrayList<>();
+  private final List<ReplyWriter> replyWriters = new ArrayList<>();
   private final LongAdder submitted = new LongAdder();
   private final LongAdder answers = new LongAdder();
   private final LongAdder applied = new LongAdder();
   private final LongAdder refused = new LongAdder();
+  private final LongAdder destinations = new LongAdder();
   private final LongAdder queries = new LongAdder();
   private final ConcurrentLinkedQueue<Long> work = new ConcurrentLinkedQueue<>();
   private DSLContext db;
   private DSLContext world;
   private Restart restart;
+
+  private static final class ReplyWriter {
+    private final ArrayDeque<Runnable> pending = new ArrayDeque<>();
+
+    synchronized void enqueue(Runnable reply) {
+      pending.addLast(reply);
+      if (pending.size() == 1) startNext();
+    }
+
+    private void startNext() {
+      Runnable reply = pending.getFirst();
+      Thread.startVirtualThread(() -> {
+        try {
+          reply.run();
+        } finally {
+          synchronized (this) {
+            pending.removeFirst();
+            if (!pending.isEmpty()) startNext();
+          }
+        }
+      });
+    }
+  }
 
   @FunctionalInterface
   private interface Restart {
@@ -240,6 +265,7 @@ final class RegionalCommandDriver implements CommandDriver {
               () -> scope.owner(region, 1).orElseThrow());
       events.open(player);
       players.add(player);
+      replyWriters.add(new ReplyWriter());
     }
     // Establish channels outside the measured interval and finish one round trip.
     assertTrue(send(0, Command.LOOK));
@@ -286,7 +312,7 @@ final class RegionalCommandDriver implements CommandDriver {
 
   @Override
   public boolean send(int player, Command command) throws Exception {
-    var result = new CompletableFuture<Boolean>();
+    var response = new CompletableFuture<Boolean>();
     String text = command.name().toLowerCase(java.util.Locale.ROOT);
     boolean step = command != Command.LOOK;
     var input =
@@ -294,19 +320,33 @@ final class RegionalCommandDriver implements CommandDriver {
             ? new TextCommand(TextCommandType.MOVE, List.of(text), text)
             : new TextCommand(TextCommandType.LOOK, List.of(), text);
     submitted.increment();
-    if (!players
-        .get(player)
-        .receive(
-            input,
-            r -> {
-              boolean success = r.commandResult().accepted();
-              if (!success) refused.increment();
-              else if (step) applied.increment();
-              answers.increment();
-              result.complete(success);
-              return true;
-            })) throw new IllegalStateException("No command handler");
-    return result.get(10, TimeUnit.SECONDS);
+    // The writer must drain even after the load generator stops waiting at cutoff.
+    RegionPlayerCommands.QueuedAnswer writer =
+        prepare -> {
+          replyWriters
+              .get(player)
+              .enqueue(() -> {
+                try {
+                  var reply = prepare.get().atWrite();
+                  boolean success = reply.commandResult().accepted();
+                  if (!success) refused.increment();
+                  else if (step) {
+                    applied.increment();
+                    if (reply.outputs().getLast().payload() instanceof LookViewOutput)
+                      destinations.increment();
+                  }
+                  answers.increment();
+                  response.complete(success);
+                } catch (Throwable failure) {
+                  response.completeExceptionally(failure);
+                  throw failure;
+                }
+              });
+          return true;
+        };
+    if (!players.get(player).receive(input, writer))
+      throw new IllegalStateException("No command handler");
+    return response.get(10, TimeUnit.SECONDS);
   }
 
   void verifyOrder() throws Exception {
@@ -316,7 +356,7 @@ final class RegionalCommandDriver implements CommandDriver {
       var east = new CompletableFuture<Boolean>();
       var look = new CompletableFuture<String>();
       var completionOrder = new ConcurrentLinkedQueue<TextCommandType>();
-      long before = queries.sum();
+      long queryCountBefore = queries.sum();
       assertTrue(
           player.receive(
               new TextCommand(TextCommandType.MOVE, List.of("north"), "north"),
@@ -342,7 +382,7 @@ final class RegionalCommandDriver implements CommandDriver {
       assertTrue(north.get(5, TimeUnit.SECONDS));
       assertEquals("R-10002", look.get(5, TimeUnit.SECONDS));
       assertTrue(
-          queries.sum() - before <= 8,
+          queries.sum() - queryCountBefore <= 8,
           "Session rechecks plus the two remote reads must fit ten queries");
       if (twoSteps) {
         assertTrue(east.get(5, TimeUnit.SECONDS));
@@ -350,7 +390,11 @@ final class RegionalCommandDriver implements CommandDriver {
             TextCommandType.LOOK,
             completionOrder.peek(),
             "LOOK must be returned during the walking delay");
-      } else assertTrue(send(0, Command.SOUTH));
+      } else {
+        long before = destinations.sum();
+        assertTrue(send(0, Command.SOUTH));
+        assertEquals(before + 1, destinations.sum());
+      }
       Thread.sleep(1100);
     }
     selection = Selection.PAUSE_AFTER_MOVE;
@@ -400,12 +444,13 @@ final class RegionalCommandDriver implements CommandDriver {
         && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10)) Thread.sleep(10);
     long receipts = world.fetchCount(DSL.table("world_player_movement_receipt"));
     System.out.printf(
-        "REGIONAL SPEED post-drain answers=%d submitted=%d applied=%d refused=%d receipts=%d active-tick-p99=%s%n",
+        "REGIONAL SPEED post-drain answers=%d submitted=%d applied=%d refused=%d receipts=%d destinations=%d active-tick-p99=%s%n",
         answers.sum(),
         submitted.sum(),
         applied.sum(),
         refused.sum(),
         receipts,
+        destinations.sum(),
         SteadyLoad.p99(List.copyOf(work)));
     // The three warmup commands are outside the timed arrivals.
     assertEquals(sent + 3L, submitted.sum());
@@ -424,7 +469,14 @@ final class RegionalCommandDriver implements CommandDriver {
   @Override
   public Map<String, Long> counts() {
     return Map.of(
-        "session.look.queries", queries.sum(), "answered", answers.sum(), "moved", applied.sum());
+        "session.look.queries",
+        queries.sum(),
+        "answered",
+        answers.sum(),
+        "moved",
+        applied.sum(),
+        "destinations",
+        destinations.sum());
   }
 
   @Override

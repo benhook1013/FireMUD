@@ -6,7 +6,7 @@ Proposed - Pending Human Review
 
 ## Implementation Status
 
-World stores regional move answers. The player path still uses its existing executor. The [regional cutover](../system-architecture-ticks.md#proposed-regional-command-contract) remains proposed and requires separate review and proof before activation. Current implementation and proof status are tracked in [Game Session Runtime and Tick Coordination](../../project-management/implementation-tracking/game-session-runtime-and-tick-coordination.md#current-status) and [World Runtime and Movement](../../project-management/implementation-tracking/world-runtime-and-movement.md#current-status).
+World stores regional move answers. Game Session's regional scheduler and player path are implemented behind the private `playable-dev` [first-walk settings](../microservices/game-session-service/api-contracts.md), which are off by default. While they are off, players keep the existing executor. The [regional cutover](../system-architecture-ticks.md#proposed-regional-command-contract) remains proposed: switching these settings on requires separate human review and proof first. Current implementation and proof status are tracked in [Game Session Runtime and Tick Coordination](../../project-management/implementation-tracking/game-session-runtime-and-tick-coordination.md#current-status) and [World Runtime and Movement](../../project-management/implementation-tracking/world-runtime-and-movement.md#current-status).
 
 ## Canonical Design
 
@@ -33,7 +33,7 @@ The inventory records the 26 December decisions in amendments to the named exist
 
 The proposed regional-only intake acknowledgement means the command has been durably saved; it is distinct from the later allocation of a work-bearing root `EffectId` at seal in the proposed flow. This differs from the existing accepted [work-bearing target contract](../system-architecture-tick-execution-flows.md), which requires root allocation before acknowledgement. The distinction is pending explicit human review under this ADR, not an accepted exception or amendment to that rule. Existing accepted rules and activation gates remain unchanged.
 
-To the extent that the proposed regional cancellation text would end durably admitted waiting commands solely because transport or a holder is lost, it describes a proposed-only exception to accepted [ADR 0133](./adr-0133-fresh-edge-reconnect-without-client-input-replay.md). The accepted contract remains unchanged: durably admitted commands retain their identity and ordinary execution and reconciliation contract after transport loss unless an applicable lifecycle independently permits cancellation. The exception has not been approved and requires explicit human review before cutover. No current identity, lifecycle, authority or acknowledgement rule changes, and no activation follows from this proposal.
+Regional commands follow [ADR 0133](./adr-0133-fresh-edge-reconnect-without-client-input-replay.md#already-admitted-work-and-reconstruction). A saved move keeps its identity and follows the usual execution and reconciliation rules after a disconnect. The [session rules](../system-architecture-ticks.md#sessions-and-path-numbers) distinguish connection loss from a separate lifecycle event that permits cancellation.
 
 ## Proposed amendment
 

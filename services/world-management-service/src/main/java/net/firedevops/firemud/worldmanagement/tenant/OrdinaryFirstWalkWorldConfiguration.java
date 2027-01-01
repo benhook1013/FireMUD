@@ -4,6 +4,7 @@ import io.grpc.ServerInterceptors;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 import net.firedevops.firemud.common.account.sourceintake.AccountSelectedOwnerIntakeWorldClosureAuthorizationGrpcClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationHistoricalReadClient;
@@ -31,6 +32,7 @@ import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerF
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
 import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionCanonicalInitialAdmissionOwnerClient;
 import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
+import net.firedevops.firemud.worldmanagement.service.impl.RegionLookRoom;
 import org.jooq.DSLContext;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.health.contributor.Health;
@@ -114,6 +116,21 @@ class OrdinaryFirstWalkWorldConfiguration {
             new WorldAuthoredVersionIdentityRepository(dsl));
     return FirstWalkListeners.start(listeners -> {
       authoring(listeners, workload, target, dsl, transactions, digest, mapper);
+      var moves =
+          new RegionMoveRepository(dsl, transactions, new WorldFirstWalkConsumerGuard(registry));
+      var rooms = new RegionLookRoom(dsl, mapper);
+      listeners.add(
+          OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
+              true,
+              NS,
+              workload.address(FirstWalkPorts.WORLD_REGION_MOVES),
+              OrdinaryDevAuthoringPrivateServerFactory.Purpose.WORLD_REGION_MOVES,
+              workload.keys(),
+              workload.trust(),
+              workload.logging(),
+              workload.metrics(),
+              workload.tracing(),
+              List.of(RegionMovesGrpcService.bind(NS, moves, Optional.of(rooms::read)))));
       listeners.add(
           WorldFirstWalkReadRpcRegistration.createUnstarted(
               true,

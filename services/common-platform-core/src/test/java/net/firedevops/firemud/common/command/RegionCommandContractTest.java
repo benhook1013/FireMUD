@@ -344,8 +344,7 @@ class RegionCommandContractTest {
           c.expected(),
           CommandTransitions.waitingAfterHandoff(
               HOLDER_A, Optional.of(HOLDER_A), c.holder(), Duration.ZERO));
-      assertEquals(
-          c.expected() == Disposition.KEEP ? State.WAITING : State.NOT_APPLIED, c.command());
+      assertEquals(State.WAITING, c.command());
     }
     assertEquals(
         Disposition.KEEP,
@@ -360,7 +359,7 @@ class RegionCommandContractTest {
         CommandTransitions.waitingAfterHandoff(
             HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.NO_REPLY, Duration.ofMillis(49999)));
     assertEquals(
-        Disposition.DROP,
+        Disposition.KEEP,
         CommandTransitions.waitingAfterHandoff(
             HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.NO_REPLY, Duration.ofSeconds(50)));
   }
@@ -497,10 +496,10 @@ class RegionCommandContractTest {
             Optional.empty(),
             new Locked(SEVEN, Optional.empty(), 1, 0, true, 1, 0)));
     assertFalse(Admission.STALE_BINDING.breaksPath(true));
-    assertFalse(CommandTransitions.cancelledByRestart(State.WAITING, 1, 1, true));
-    assertFalse(CommandTransitions.cancelledByRestart(State.WAITING, 2, 1, false));
-    assertFalse(CommandTransitions.cancelledByRestart(State.IN_BATCH, 1, 1, false));
-    assertTrue(CommandTransitions.cancelledByRestart(State.WAITING, 1, 1, false));
+    assertEquals(
+        Disposition.KEEP,
+        CommandTransitions.waitingAfterHandoff(
+            HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.CRASHED, Duration.ZERO));
   }
 
   @Test
@@ -605,7 +604,7 @@ class RegionCommandContractTest {
   }
 
   @Test
-  void goneIsOnlyDecisiveForTheHolderStillGoverningUnderLock() {
+  void goneKeepsWorkOnlyAfterRecheckingTheGoverningHolder() {
     for (var reply : GONE) {
       assertEquals(
           reply.expected(),

@@ -1332,8 +1332,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
               ? null
               : redis.closeWithClients(
                   // The proofs below compare exact state, so renewal runs only when they ask.
-                  new OrdinaryGameplayRegionCustody(
-                      leaseOwner, null, Clock.systemUTC(), Duration.ofDays(1)));
+                  new OrdinaryGameplayRegionCustody(leaseOwner, null, Clock.systemUTC()));
       var installation =
           custody == null
               ? bridgeOwner.installForTransition(transitionId, worldRequest)
@@ -1900,8 +1899,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       throw new IllegalStateException("Custody does not serve the latest region installation");
     }
     requireOrdinaryMovementLedger(dsl, current);
-    // Nearly lapsed, then renewed as custody does between two players. Its own timer is covered by
-    // OrdinaryGameplayRegionCustodyTest.
+    // Exercise the exact renewal check without installing a background timer.
     if (!redis.admin().pexpire(redisKey, 5_000L)) {
       throw new IllegalStateException("Fixture requires a live region grant to shorten");
     }
@@ -2714,7 +2712,12 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         && owner.equals(frames[0].getClassName())
         && "unavailable".equals(frames[0].getMethodName())
         && owner.equals(frames[1].getClassName())
-        && method.equals(frames[1].getMethodName());
+        && ("renew".equals(method)
+            ? frames.length >= 3
+                && "executeRenewal".equals(frames[1].getMethodName())
+                && owner.equals(frames[2].getClassName())
+                && method.equals(frames[2].getMethodName())
+            : method.equals(frames[1].getMethodName()));
   }
 
   private static RegionBridgeRedisState snapshotRegionBridgeRedisState(

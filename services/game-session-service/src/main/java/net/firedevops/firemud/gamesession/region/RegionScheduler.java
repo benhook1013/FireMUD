@@ -6,10 +6,9 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -31,6 +30,8 @@ import org.springframework.context.SmartLifecycle;
 public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(RegionScheduler.class);
   private static final int GROUP_SIZE = 128;
+  private static final int TEARDOWN_WORKERS = 4;
+  private static final int FRESH_TEARDOWNS_BEFORE_RETRY = 3;
   private final Services services;
   private final Map<CommandRegion, Slot> regions = new LinkedHashMap<>();
   private final ScheduledExecutorService clock =
@@ -39,10 +40,10 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
   private final ScheduledExecutorService discovery =
       Executors.newSingleThreadScheduledExecutor(
           Thread.ofPlatform().daemon().name("region-discovery").factory());
-  private final Map<Address, TeardownRetry> teardownRetries = new ConcurrentHashMap<>();
-  private final TeardownLog teardownLog = new TeardownLog();
+  private final Teardowns teardowns = new Teardowns();
   private final ExecutorService endings =
-      Executors.newFixedThreadPool(4, Thread.ofVirtual().name("region-end-", 0).factory());
+      Executors.newFixedThreadPool(
+          TEARDOWN_WORKERS, Thread.ofVirtual().name("region-end-", 0).factory());
   private final ScheduledExecutorService teardown =
       Executors.newSingleThreadScheduledExecutor(
           Thread.ofPlatform().daemon().name("region-teardown").factory());
@@ -171,47 +172,114 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
 
   private record TeardownRetry(int seconds, long due) {}
 
+  /** Scan now instead of waiting for the next period. False once this scheduler stops. */
+  public synchronized boolean requestTeardowns() {
+    if (!isRunning()) return false;
+    teardown.execute(this::drain);
+    return true;
+  }
+
   void drain() {
+    teardowns.beginScan();
     try {
-      var drained = services.recovery().drained();
-      // A complete scan also retires retry state for work confirmed by another server.
-      if (!teardownRetries.isEmpty()) teardownRetries.keySet().retainAll(new HashSet<>(drained));
-      var tasks = new ArrayList<Callable<Void>>();
-      var retries = new ArrayList<Callable<Void>>();
-      long now = services.time().getAsLong();
-      for (var address : drained) {
-        var retry = teardownRetries.get(address);
-        if (retry != null && now - retry.due() < 0) continue;
-        var queue = retry == null ? tasks : retries;
-        queue.add(() -> {
-          try {
-            services.sessions().teardown(address);
-            services.recovery().acknowledgeTeardown(address);
-            teardownRetries.remove(address);
-          } catch (RuntimeException unavailable) {
-            int seconds = retry == null ? 1 : Math.min(5, retry.seconds() * 2);
-            long due = services.time().getAsLong() + TimeUnit.SECONDS.toNanos(seconds);
-            teardownRetries.put(address, new TeardownRetry(seconds, due));
-            teardownLog.failed("session teardown");
-          }
-          return null;
-        });
-      }
-      // First attempts get the four workers before any retry. No worker sleeps between scans.
-      tasks.addAll(retries);
-      endings.invokeAll(tasks);
-      if (teardownRetries.isEmpty()) teardownLog.recovered();
-    } catch (InterruptedException interrupted) {
-      Thread.currentThread().interrupt();
+      teardowns.accept(services.recovery().drained());
     } catch (RuntimeException unavailable) {
-      teardownLog.failed("drained-session lookup");
+      teardowns.failed("drained-session lookup");
     }
   }
 
-  /** One report across all four workers, independent of the region scheduler monitor. */
-  private final class TeardownLog {
+  boolean draining() {
+    synchronized (teardowns) {
+      return !teardowns.running.isEmpty();
+    }
+  }
+
+  /** Only the scan thread reads the backlog. A slow callback cannot delay the next scan. */
+  private final class Teardowns {
+    private final LinkedHashSet<Address> fresh = new LinkedHashSet<>();
+    private final LinkedHashSet<Address> due = new LinkedHashSet<>();
+    private final Map<Address, TeardownRetry> retries = new HashMap<>();
+    // A false value means another server finished this address. Keep its worker charged
+    // until return, but do not resurrect its retry delay on a late local failure.
+    private final Map<Address, Boolean> running = new HashMap<>();
+    private final HashSet<Address> returned = new HashSet<>();
+    private int runningRetries;
+    private int freshSinceRetry;
+    private boolean scanned;
     private long failures;
     private long lastWarning;
+
+    synchronized void beginScan() {
+      scanned = false;
+      returned.clear();
+    }
+
+    synchronized void accept(List<Address> drained) {
+      var outstanding = new HashSet<>(drained);
+      running.replaceAll((address, present) -> present && outstanding.contains(address));
+      fresh.retainAll(outstanding);
+      due.retainAll(outstanding);
+      retries.keySet().retainAll(outstanding);
+      long now = services.time().getAsLong();
+      for (var address : drained) {
+        // An acknowledgement can finish after the query snapshot but before we get the rows.
+        if (running.containsKey(address) || returned.contains(address)) continue;
+        var retry = retries.get(address);
+        if (retry == null) fresh.add(address);
+        else if (now - retry.due() >= 0) due.add(address);
+      }
+      scanned = true;
+      dispatch();
+    }
+
+    // Keep both queues here. New work can overtake queued retries even across scans.
+    // While it keeps arriving, due retries still get every fourth start and one worker.
+    private void dispatch() {
+      if (endings.isShutdown()) return;
+      while (running.size() < TEARDOWN_WORKERS && (!fresh.isEmpty() || !due.isEmpty())) {
+        boolean retry =
+            fresh.isEmpty()
+                || (!due.isEmpty()
+                    && runningRetries == 0
+                    && freshSinceRetry >= FRESH_TEARDOWNS_BEFORE_RETRY);
+        var address = (retry ? due : fresh).removeFirst();
+        if (retry) runningRetries++;
+        freshSinceRetry = retry || due.isEmpty() ? 0 : freshSinceRetry + 1;
+        running.put(address, true);
+        endings.execute(() -> end(address, retry));
+      }
+      if (scanned && running.isEmpty() && retries.isEmpty()) recovered();
+    }
+
+    private void end(Address address, boolean retry) {
+      boolean confirmed = false;
+      try {
+        services.sessions().teardown(address);
+        services.recovery().acknowledgeTeardown(address);
+        confirmed = true;
+      } catch (RuntimeException unavailable) {
+        // Both operations are retried for this exact generation.
+      } finally {
+        complete(address, retry, confirmed);
+      }
+    }
+
+    // Release only after both callbacks (including their cleanup) have unwound.
+    private synchronized void complete(Address address, boolean retried, boolean confirmed) {
+      if (retried) runningRetries--;
+      boolean outstanding = Boolean.TRUE.equals(running.remove(address));
+      if (!scanned) returned.add(address);
+      if (confirmed) {
+        retries.remove(address);
+      } else if (outstanding) {
+        var retry = retries.get(address);
+        int seconds = retry == null ? 1 : Math.min(5, retry.seconds() * 2);
+        long next = services.time().getAsLong() + TimeUnit.SECONDS.toNanos(seconds);
+        retries.put(address, new TeardownRetry(seconds, next));
+        failed("session teardown");
+      }
+      dispatch();
+    }
 
     synchronized void failed(String operation) {
       long now = services.time().getAsLong();
@@ -361,7 +429,10 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
       if (closed) return;
       closed = true;
       drain = started;
-      workers.forEach(ExecutorService::shutdown);
+      // Serialize shutdown with the last submission from a returning teardown worker.
+      synchronized (teardowns) {
+        workers.forEach(ExecutorService::shutdown);
+      }
     }
     // The completion callback needs our monitor. Give already admitted work one shared
     // deadline, then leave any sealed, unfinished batch for its successor to settle.

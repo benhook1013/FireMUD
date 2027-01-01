@@ -173,6 +173,7 @@ class RegionPlayerLookIntegrationTest {
     assertThat(queries.get()).isOne();
     verify(client).look(any(), any());
     assertThat(view.room()).isEqualTo(102);
+    assertThat(view.finishedThrough()).isOne();
     assertThat(view.output())
         .isEqualTo(new LookTextRenderer().toPlayerOutput(answer(LOOK).getLook()));
     var renderer =

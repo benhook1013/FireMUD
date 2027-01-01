@@ -63,7 +63,9 @@ public final class OrdinaryGameplayAdmissionOwner {
 
   /**
    * @param admittedRegion told after every verified admission which committed installation and
-   *     target it belongs to, so region execution can begin; it must not throw
+   *     target it belongs to, so region execution can begin. If it throws, PLAY fails but keeps its
+   *     FINAL result, and an exact retry rechecks the admission and calls this again. It must
+   *     therefore accept repeated calls for the same installation
    */
   OrdinaryGameplayAdmissionOwner(
       PreparationOwner preparation,
@@ -120,6 +122,7 @@ public final class OrdinaryGameplayAdmissionOwner {
       CanonicalGameplayAdmissionDecision decision,
       CanonicalInitialPlayerLocationRequest placement,
       CanonicalGameplayRegionLeaseOwner.Installation regionInstallation,
+      long observedRoom,
       Supplier<TenantCapacityAdmission.Request> capacityRequest) {}
 
   public Attempt begin(CurrentJoin join) {
@@ -699,6 +702,18 @@ public final class OrdinaryGameplayAdmissionOwner {
       return new AdmittedSessions.Binding(decision.candidate(), decision.bindingGeneration());
     }
 
+    long observedRoom() {
+      return attempt.prepared.observedRoom();
+    }
+
+    UUID realmId() {
+      return attempt.target.realmId();
+    }
+
+    UUID requestId() {
+      return attempt.requestId();
+    }
+
     OriginalNewLineage lineage() {
       return result.lineage();
     }
@@ -776,6 +791,12 @@ public final class OrdinaryGameplayAdmissionOwner {
 
     public long continuityExpiresAtMillis() {
       return continuityExpiresAtMillis;
+    }
+  }
+
+  public static final class RegionStartingException extends IllegalStateException {
+    RegionStartingException() {
+      super("The region has not finished settlement");
     }
   }
 
