@@ -84,7 +84,7 @@ flock /var/lib/firemud-playtest/lock true   # Waits for a run that is still busy
 systemctl disable --now firemud-playtest
 ```
 
-Keep the game closed for at least one hour after all its services stop, before restoring. If any Account sign-in or connection token that could still be outstanding was issued with a longer configured lifetime, wait for that full lifetime instead. Check the applicable configuration, including any earlier longer-lived tokens; if you cannot establish the maximum, keep the game closed. This ensures that restored and discarded sign-ins have expired and players must sign in again.
+Confirm the game's entrance is closed, all player connections have ended and no new sign-in or connection token can be issued before starting the wait. Keep player access closed for at least one hour before restoring. The application services may still be running without player access during the wait; the restore tool stops all services before replacing the stored data. If any Account sign-in or connection token that could still be outstanding was issued with a longer configured lifetime, wait for that full lifetime instead. Check the applicable configuration, including any earlier longer-lived tokens; if you cannot establish the maximum or confirm access is closed, keep the game closed. This ensures that restored and discarded sign-ins have expired and players must sign in again.
 
 Use [the manual command](#run-the-install-tool-by-hand) with the extracted backup directory in `backup_dir` and a new private directory in `save_dir` where `firemud` can first save the present world.
 
@@ -105,7 +105,7 @@ This deletes the world, its accounts and its characters for good, and its backup
 
 ## Install
 
-As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every finding of the security reviews is settled.
+As root, on Ubuntu 24.04 with Docker and k3s. The k3s cluster also needs cert-manager and a ready `letsencrypt-prod` ClusterIssuer for the entrance certificate; confirm both prerequisites before installing. Do the last step only once every finding of the security reviews is settled.
 
 1. Move the GitHub runner to its own new user. Check with `ps -u firemud` that nothing of `firemud` is left except containers that happen to share its number. Check with `id` and `sudo -l -U` that the new user has no `sudo` or `docker`, and that it can't read `/etc/rancher/k3s/k3s.yaml` or use `k3s kubectl`.
 2. Install `haproxy nftables age zstd rclone git python3-venv`, then GitHub's own current `gh` package (the signature check was tried with 2.89), and `kubectl` and the pinned `kind` in `/usr/local/bin`. Set `fs.inotify.max_user_instances=1024` in `/etc/sysctl.d/90-firemud-playtest.conf` and load it. Run `systemctl disable --now haproxy` for now.
@@ -163,7 +163,7 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
      ```
 
 7. Run `/usr/bin/python3 /opt/firemud-playtest/playtest_server.py adopt <commit>`, then `systemctl enable --now firemud-playtest firemud-playtest-web`.
-8. Try the entrance while it is closed: `kubectl apply -f "$release/checkout/dev-tools/hosted/playtest/server/certificate.yaml"`, wait for the certificate, then `systemctl enable --now firemud-playtest-tick.timer`. When its first run has written `/var/lib/firemud-playtest/entrance.pem`, run `systemctl enable --now haproxy`. Forward ports 8443 and 32016 through SSH, point `dev.preview.firedevops.net` at `127.0.0.1` in your own `hosts` file, and play in the browser and over Telnet. Then check:
+8. Try the entrance while it is closed: `k3s kubectl apply -f "$release/checkout/dev-tools/hosted/playtest/server/certificate.yaml"`, wait for the certificate, then `systemctl enable --now firemud-playtest-tick.timer`. When its first run has written `/var/lib/firemud-playtest/entrance.pem`, run `systemctl enable --now haproxy`. Forward ports 8443 and 32016 through SSH, point `dev.preview.firedevops.net` at `127.0.0.1` in your own `hosts` file, and play in the browser and over Telnet. Then check:
    - `sshd -T` shows `passwordauthentication no`.
    - Gateway's allowed origins hold only the public one.
    - From another machine only ports 22, 80 and 443 answer.
