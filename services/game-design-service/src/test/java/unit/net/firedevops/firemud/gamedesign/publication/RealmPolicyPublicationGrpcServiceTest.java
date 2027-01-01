@@ -260,30 +260,56 @@ class RealmPolicyPublicationGrpcServiceTest {
       ReadPublishedThingsRequest request,
       GrpcPeerIdentity peer)
       throws Exception {
-    var answer = new CompletableFuture<ReadPublishedThingsResponse>();
+    var collector = new TerminalCollector<ReadPublishedThingsResponse>();
     Context.current()
         .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
-        .run(() ->
-            handler.readPublishedThings(
-                request,
-                new StreamObserver<>() {
-                  @Override
-                  public void onNext(ReadPublishedThingsResponse value) {
-                    answer.complete(value);
-                  }
-
-                  @Override
-                  public void onError(Throwable failure) {
-                    answer.completeExceptionally(failure);
-                  }
-
-                  @Override
-                  public void onCompleted() {}
-                }));
+        .run(() -> handler.readPublishedThings(request, collector));
     try {
-      return answer.get(1, TimeUnit.SECONDS);
+      return collector.answer.get(1, TimeUnit.SECONDS);
     } catch (ExecutionException refused) {
       throw (Exception) refused.getCause();
+    }
+  }
+
+  @Test
+  void terminalCollectorWaitsForCompletion() {
+    var collector = new TerminalCollector<String>();
+    collector.onNext("payload");
+    assertThat(collector.answer.isDone()).isFalse();
+    collector.onCompleted();
+    assertThat(collector.answer.join()).isEqualTo("payload");
+  }
+
+  @Test
+  void terminalCollectorRetainsErrorAfterPayload() {
+    var collector = new TerminalCollector<String>();
+    collector.onNext("payload");
+    var failure = new IllegalStateException("failed");
+    collector.onError(failure);
+    assertThatThrownBy(collector.answer::join).hasCause(failure);
+  }
+
+  private static final class TerminalCollector<T> implements StreamObserver<T> {
+    private final CompletableFuture<T> answer = new CompletableFuture<>();
+    private T response;
+
+    @Override
+    public void onNext(T value) {
+      response = value;
+    }
+
+    @Override
+    public void onError(Throwable failure) {
+      answer.completeExceptionally(failure);
+    }
+
+    @Override
+    public void onCompleted() {
+      if (response == null) {
+        answer.completeExceptionally(new IllegalStateException("Missing response"));
+      } else {
+        answer.complete(response);
+      }
     }
   }
 

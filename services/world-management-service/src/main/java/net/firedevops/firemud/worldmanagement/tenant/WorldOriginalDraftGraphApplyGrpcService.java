@@ -60,6 +60,13 @@ public final class WorldOriginalDraftGraphApplyGrpcService
       applications.stage(upload, wire.getDigest(), wire.getCanonicalPart().toByteArray());
       observer.onNext(DevReviewedDraftGrpcCodec.receipt(upload.commitId(), wire.getDigest()));
       observer.onCompleted();
+    } catch (IllegalArgumentException invalid) {
+      deny(observer, Status.INVALID_ARGUMENT, "Canonical World part required");
+    } catch (CannotCreateTransactionException
+        | TransactionTimedOutException
+        | org.springframework.dao.DataAccessException
+        | org.jooq.exception.DataAccessException unavailable) {
+      deny(observer, Status.UNAVAILABLE, "World part storage unavailable");
     } catch (RuntimeException rejected) {
       deny(observer, Status.FAILED_PRECONDITION, "World part could not be staged");
     }
