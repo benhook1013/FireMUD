@@ -15,7 +15,7 @@ import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -585,6 +585,9 @@ class ServiceTest(unittest.TestCase):
     def setUp(self):
         self.folder, self.ports, self.said, self.now = private_temporary(self), [], [], 0
         self.running, self.closed = lambda: ["a"], set()
+        slow = patch.object(opened, "_STOP_SECONDS", 60)  # Only the test of a slow read needs the watcher.
+        slow.start()
+        self.addCleanup(slow.stop)
 
     def serve(self, answering, **options):
         def pod_port(_cluster, _deployment, name, port, local):
@@ -634,6 +637,28 @@ class ServiceTest(unittest.TestCase):
                 signals = SimpleNamespace(is_set=stop.is_set, wait=wait)
                 self.serve(answering, signals=lambda signals=signals: nullcontext(signals))
                 self.assertEqual(self.ports[2:5], ["stop The Gateway", "stop Telnet", "last checks"])
+
+    def test_a_stop_during_a_slow_read_closes_the_ports_and_announces_nothing(self):
+        for answer in ("same", "restarted", "none"):
+            with self.subTest(answer):
+                stop, self.ports = Event(), []
+
+                def running(stop=stop, answer=answer):
+                    stop.set()
+                    for _ in range(200):
+                        if "stop Telnet" in self.ports:
+                            break
+                        time.sleep(0.01)
+                    self.ports.append("read ends")
+                    if answer == "none":
+                        raise RuntimeError("no answer")
+                    return ["a"] if answer == "same" else ["b"]
+
+                self.running = running
+                with patch.object(opened, "_STOP_SECONDS", 0.01), patch.object(opened, "_tell_systemd") as notify:
+                    self.serve(lambda stopped: self.assertTrue(stopped(5)), signals=lambda stop=stop: nullcontext(stop))
+                self.assertEqual(self.ports[2:5], ["stop The Gateway", "stop Telnet", "read ends"])
+                notify.assert_called_once_with("STOPPING=1")
 
     def test_a_stop_starts_no_forward_again_and_reads_nothing(self):
         kept, waiting = [], Event()
@@ -1196,16 +1221,54 @@ class BackupTest(unittest.TestCase):
             (root / name).chmod(0o700)
         cluster = object.__new__(clusters.FirstWalkCluster)
         cluster.dock = ["env", f"PATH={root}:{os.environ['PATH']}"]
-        with patch.object(clusters, "_IDENTITY", str(kept)):
+        cluster._run = lambda argv, _body, **_k: installer.subprocess.run(
+            argv, check=True, capture_output=True, text=True).stdout
+        with patch.object(clusters, "_IDENTITY", str(kept)), patch.object(clusters, "_COPY", str(root / "copy")):
             with self.assertRaises(installer.subprocess.CalledProcessError):
                 cluster.save_identity(root / "file")
-            self.assertEqual(sorted(path.name for path in root.iterdir()), ["crictl", "file", "tar"])
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["copy.lock", "crictl", "file", "tar"])
             kept.touch()
-            cluster._run = lambda argv, _body, **_k: installer.subprocess.run(
-                argv, check=True, capture_output=True, text=True).stdout
-            with patch.object(clusters, "_COPY", str(root / "copy")):
-                cluster.forget_copy()
+            cluster.forget_copy()
             self.assertFalse(kept.exists())
+
+    def test_the_next_snapshot_waits_for_an_interrupted_one(self):
+        root = private_temporary(self)
+        # The tool that started it is gone. It goes on in the node until this test lets it end.
+        (root / "crictl").write_text(f"""#!/bin/sh
+[ "$1" = ps ] && exit
+echo whole > {root}/snapshot
+[ -e {root}/started ] && exit
+touch {root}/started
+while [ ! -e {root}/go ]; do sleep 0.05; done
+""", encoding="ascii")
+        (root / "tar").write_text(f"#!/bin/sh\ncat {root}/snapshot\n", encoding="ascii")
+        for name in ("crictl", "tar"):
+            (root / name).chmod(0o700)
+        cluster = object.__new__(clusters.FirstWalkCluster)
+        cluster.dock = ["env", f"PATH={root}:{os.environ['PATH']}"]
+        cluster._run = lambda argv, _body, **_k: installer.subprocess.run(
+            argv, check=True, capture_output=True, text=True).stdout
+        waits = []
+
+        def sleep(_seconds):
+            waits.append((root / "snapshot").read_text(encoding="ascii"))
+            (root / "go").touch()
+            time.sleep(0.05)
+
+        with patch.object(clusters, "_IDENTITY", str(root / "snapshot")), \
+                patch.object(clusters, "_COPY", str(root / "copy")):
+            first = Thread(target=cluster.save_identity, args=(root / "first",), daemon=True)
+            first.start()
+            for _ in range(200):
+                if (root / "started").exists():
+                    break
+                time.sleep(0.05)
+            with patch.object(clusters, "time", SimpleNamespace(monotonic=time.monotonic, sleep=sleep)):
+                cluster.save_identity(root / "second")
+            first.join(10)
+        self.assertEqual(waits[0], "whole\n")
+        self.assertEqual([(root / name).read_text(encoding="ascii") for name in ("first", "second")], ["whole\n"] * 2)
+        self.assertFalse((root / "snapshot").exists())
 
     def test_a_backup_never_overwrites_a_folder(self):
         target = private_temporary(self)
