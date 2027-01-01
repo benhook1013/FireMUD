@@ -858,6 +858,7 @@ class BackupTest(unittest.TestCase):
         (self.folder / "keys/passwords.json").write_text("{}", encoding="ascii")
         (self.folder / "telnet-edge").mkdir()
         (self.folder / "telnet-edge/client.pem").write_text("pem", encoding="ascii")
+        (self.folder / "world-content.json").write_text("{}", encoding="ascii")
         journal = state.Journal(self.folder)
         journal.finish("cluster", {"clusterUid": "c"})
         journal.finish("images", {"head": "a", "local": dict.fromkeys(layout.SERVICES, "image")})
@@ -1107,7 +1108,8 @@ class BackupTest(unittest.TestCase):
         self.assertEqual((self.copy, self.tool.journal.state("update")), (None, "DONE"))
         self.assertEqual({path.stat().st_mode & 0o077 for path in target.iterdir() if path.name != "data.tar.gz"}, {0})
         with tarfile.open(target / "installation.tar.gz") as archive:
-            self.assertEqual(archive.extractfile("keys/passwords.json").read(), b"{}")
+            for name in ("keys/passwords.json", "world-content.json"):
+                self.assertEqual(archive.extractfile(name).read(), b"{}")
             self.assertEqual(archive.extractfile("telnet-edge/client.pem").read(), b"pem")
             self.assertNotIn("update", json.load(archive.extractfile("journal.json"))["steps"])
             self.assertEqual([row["metadata"]["name"] for row in json.load(archive.extractfile("signer.json"))],
@@ -1118,6 +1120,16 @@ class BackupTest(unittest.TestCase):
         self.packaged = {**ROWS, (3,): ROWS[(1,)]}
         backups.restore(self.tool, target)
         self.assertEqual((self.data, self.events[-1]), (b"world", "reregister"))
+
+    def test_an_older_realm_policy_cannot_replace_the_running_world(self):
+        target, keep = private_temporary(self), self.folder / "keep"
+        backups.backup(self.tool, target)
+        self.events.clear()
+        self.tool.journal.finish("images", {**self.tool.journal.receipt("images"), "head": "b"})
+        self.packaged = {**ROWS, (1039,): ROWS[(1,)]}
+        with self.assertRaisesRegex(RuntimeError, "V1039"):
+            backups.restore(self.tool, target, keep=keep)
+        self.assertEqual((self.events, keep.exists()), ([], False))
 
     def test_a_copy_that_cannot_be_removed_costs_neither_the_backup_nor_the_first_error(self):
         forget, said = self.cluster.forget_copy, []
@@ -1174,6 +1186,21 @@ class BackupTest(unittest.TestCase):
                 backups.restore(self.tool, target)
             undo()
             self.assertEqual((self.events, self.data), ([], b"world"))
+
+    def test_a_backup_from_before_the_new_realm_policy_only_returns_to_a_version_from_before_it(self):
+        older, newer = private_temporary(self), private_temporary(self)
+        backups.backup(self.tool, older)
+        self.packaged = {**ROWS, (1039,): ROWS[(1,)]}
+        with patch.object(backups, "applied_migrations", lambda *_: self.packaged):
+            backups.backup(self.tool, newer)
+        self.tool.journal.finish("images", {**self.tool.journal.receipt("images"), "head": "b"})
+        self.data = b"later"
+        self.events.clear()
+        with self.assertRaisesRegex(RuntimeError, f"{layout.GAME_DESIGN}'s migrations differ.*V1039"):
+            backups.restore(self.tool, older)
+        self.assertEqual((self.events, self.staged, self.data), ([], {}, b"later"))
+        backups.restore(self.tool, newer)
+        self.assertEqual(self.data, b"world")
 
     def lost(self):
         raise coordination.CoordinationLost("lost")

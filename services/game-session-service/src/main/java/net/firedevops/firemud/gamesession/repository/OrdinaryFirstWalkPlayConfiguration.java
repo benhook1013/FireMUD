@@ -191,6 +191,11 @@ class OrdinaryFirstWalkPlayConfiguration {
   }
 
   @Bean
+  OrdinaryGameplayHelpTopics firstWalkHelpTopics(OrdinaryFirstWalkPlayerSources players) {
+    return players.helpTopics();
+  }
+
+  @Bean
   InitialGameplayLoginRedisBinding firstWalkLoginCoordination(
       FirstWalkWorkload workload, PinnedRedisClient firstWalkCoordinationRedis) {
     return new InitialGameplayLoginRedisBinding(

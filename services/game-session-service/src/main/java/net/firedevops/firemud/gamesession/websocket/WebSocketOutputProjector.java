@@ -126,6 +126,12 @@ public final class WebSocketOutputProjector {
             List.of(toEnvelope(output))));
   }
 
+  /** The frame already has its command label. A destination view is not a second OK LOOK. */
+  String renderContinuation(
+      PlayerOutput output, String localeTag, PresentationProperties presentation) {
+    return textRenderer.render(output, localeTag, presentation);
+  }
+
   public String renderClassicPlayerOutput(
       PlayerOutput output, String localeTag, PresentationProperties effectivePresentation) {
     if (output.kind() == net.firedevops.firemud.gamesession.presentation.PlayerOutputKind.VIEW) {

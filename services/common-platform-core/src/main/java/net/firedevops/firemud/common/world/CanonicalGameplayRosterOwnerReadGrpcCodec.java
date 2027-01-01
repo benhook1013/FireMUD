@@ -10,7 +10,8 @@ import net.firedevops.firemud.gamesession.v1.GetCanonicalGameplayRosterOwnerRead
 /** Closed schema-1 wire mapping for the Entity-only canonical roster source read. */
 public final class CanonicalGameplayRosterOwnerReadGrpcCodec {
   public static final int MAX_REQUEST_BYTES = 2 * 1024;
-  public static final int MAX_RESPONSE_BYTES = 2 * 1024 * 1024 + 64 * 1024;
+  public static final int MAX_RESPONSE_BYTES =
+      CanonicalGameplayRosterOwnerReadEvidence.MAX_POLICY_SET_BYTES + 64 * 1024;
 
   private static final int SCHEMA_VERSION = 1;
 

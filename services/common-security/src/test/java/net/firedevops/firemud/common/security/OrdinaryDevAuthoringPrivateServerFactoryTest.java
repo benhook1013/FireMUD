@@ -294,6 +294,7 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               TenantIdentityServiceGrpc.getResolveFreshTenantCreationMethod(),
               PublishedRealmEntryPolicyServiceGrpc.getResolvePublishedRealmEntryPolicyMethod(),
               PublishedRealmEntryPolicyServiceGrpc.getListPublishedRealmEntryPoliciesMethod(),
+              PublishedRealmEntryPolicyServiceGrpc.getReadPublishedHelpTopicsMethod(),
               GameDesignStartSessionTemplateAssociationReadServiceGrpc
                   .getReadStartSessionTemplateAssociationMethod(),
               GameDesignStartSessionLaunchDescriptorServiceGrpc

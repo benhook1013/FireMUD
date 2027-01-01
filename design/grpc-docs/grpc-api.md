@@ -712,6 +712,8 @@ for conventions on schema evolution and error handling. See each service's
 - [game-design/v1/published_realm_entry_policy_service.proto](#game-design_v1_published_realm_entry_policy_service-proto)
     - [ListPublishedRealmEntryPoliciesRequest](#game_design-v1-ListPublishedRealmEntryPoliciesRequest)
     - [ListPublishedRealmEntryPoliciesResponse](#game_design-v1-ListPublishedRealmEntryPoliciesResponse)
+    - [ReadPublishedHelpTopicsRequest](#game_design-v1-ReadPublishedHelpTopicsRequest)
+    - [ReadPublishedHelpTopicsResponse](#game_design-v1-ReadPublishedHelpTopicsResponse)
     - [ResolvePublishedRealmEntryPolicyRequest](#game_design-v1-ResolvePublishedRealmEntryPolicyRequest)
     - [ResolvePublishedRealmEntryPolicyResponse](#game_design-v1-ResolvePublishedRealmEntryPolicyResponse)
 
@@ -12036,6 +12038,42 @@ Explicit composition only; no runtime publication or lifecycle authority is enab
 
 
 
+<a name="game_design-v1-ReadPublishedHelpTopicsRequest"></a>
+
+### ReadPublishedHelpTopicsRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) |  |  |
+| target_namespace | [string](#string) |  |  |
+| read_request_id | [string](#string) |  |  |
+| canonical_tenant_id | [string](#string) |  |  |
+| canonical_version_id | [string](#string) |  |  |
+| help_topics_digest | [string](#string) |  | From the publication&#39;s own selection, in the published realm policy evidence. |
+
+
+
+
+
+
+<a name="game_design-v1-ReadPublishedHelpTopicsResponse"></a>
+
+### ReadPublishedHelpTopicsResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| request | [ReadPublishedHelpTopicsRequest](#game_design-v1-ReadPublishedHelpTopicsRequest) |  |  |
+| help_topics | [bytes](#bytes) |  | Canonical JSON whose SHA-256 is the requested digest. |
+
+
+
+
+
+
 
 <a name="game_design-v1-ResolvePublishedRealmEntryPolicyRequest"></a>
 
@@ -12088,6 +12126,7 @@ Exact same-namespace Game Session workload only; explicit composition, not runti
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | ResolvePublishedRealmEntryPolicy | [ResolvePublishedRealmEntryPolicyRequest](#game_design-v1-ResolvePublishedRealmEntryPolicyRequest) | [ResolvePublishedRealmEntryPolicyResponse](#game_design-v1-ResolvePublishedRealmEntryPolicyResponse) |  |
+| ReadPublishedHelpTopics | [ReadPublishedHelpTopicsRequest](#game_design-v1-ReadPublishedHelpTopicsRequest) | [ReadPublishedHelpTopicsResponse](#game_design-v1-ReadPublishedHelpTopicsResponse) | The HELP topics that one publication names by digest; callers keep them, as they never change. |
 | ListPublishedRealmEntryPolicies | [ListPublishedRealmEntryPoliciesRequest](#game_design-v1-ListPublishedRealmEntryPoliciesRequest) | [ListPublishedRealmEntryPoliciesResponse](#game_design-v1-ListPublishedRealmEntryPoliciesResponse) |  |
 
 

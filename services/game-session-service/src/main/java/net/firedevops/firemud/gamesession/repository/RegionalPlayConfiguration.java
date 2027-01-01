@@ -182,7 +182,7 @@ class RegionalPlayConfiguration {
         workers,
         scheduler,
         admissions,
-        new RegionPlayerLook(db, client, postMoveLook),
+        new RegionPlayerLook(RecoveryConnections.bounded(db), client, postMoveLook),
         delay);
   }
 }

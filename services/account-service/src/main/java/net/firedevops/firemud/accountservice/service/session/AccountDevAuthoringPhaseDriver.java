@@ -14,6 +14,7 @@ import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityEvidence;
+import net.firedevops.firemud.common.authoring.WorldContent;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Outcome;
@@ -225,8 +226,12 @@ final class AccountDevAuthoringPhaseDriver {
 
   /** Review step: returns the complete proposal and reserves nothing. */
   DraftCommitBinding prepareReviewedDraft(
-      String selectedJwt, DevInitialDraftCreationReceipt supplied, UUID commitOperationId) {
-    return reviewedDraft.prepare(requireExactSettled(selectedJwt, supplied), commitOperationId);
+      String selectedJwt,
+      DevInitialDraftCreationReceipt supplied,
+      UUID commitOperationId,
+      WorldContent content) {
+    return reviewedDraft.prepare(
+        requireExactSettled(selectedJwt, supplied), commitOperationId, content);
   }
 
   /** Commits only the proposal the person reviewed. Never publishes. */
@@ -234,9 +239,14 @@ final class AccountDevAuthoringPhaseDriver {
       String selectedJwt,
       DevInitialDraftCreationReceipt supplied,
       UUID commitOperationId,
+      WorldContent content,
       String reviewedDigest) {
     return reviewedDraft.commit(
-        selectedJwt, requireExactSettled(selectedJwt, supplied), commitOperationId, reviewedDigest);
+        selectedJwt,
+        requireExactSettled(selectedJwt, supplied),
+        commitOperationId,
+        content,
+        reviewedDigest);
   }
 
   /** A separate decision after commit, with its own operation. */

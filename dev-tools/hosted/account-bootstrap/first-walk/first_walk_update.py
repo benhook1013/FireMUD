@@ -167,6 +167,18 @@ def _references(images):
     return {images["driver"], images["materializer"], *images["workloads"].values()}
 
 
+# V1039 changes the published policy evidence already kept in Game Session.
+_NEW_WORLD = {layout.GAME_DESIGN: {"V1039"}}
+
+
+def world_conflicts(service, applied, packaged):
+    reasons = conflicts(applied, packaged)
+    for version in pending(applied, packaged):
+        if version in _NEW_WORLD.get(service, ()):
+            reasons.append(f"{version} requires a new installation because this world uses the older publication format")
+    return reasons
+
+
 def _require_same_world(tool, before, images, objects, replaced):
     """Everything that would make the new version refuse, or lose, what is installed here."""
     reasons = []
@@ -179,7 +191,7 @@ def _require_same_world(tool, before, images, objects, replaced):
     for service, database in layout.DATABASES.items():
         applied = applied_migrations(tool.cluster, database)
         packaged = image_migrations(images["local"][service], tool.runner)
-        reasons += [f"{service}: migration {reason}" for reason in conflicts(applied, packaged)]
+        reasons += [f"{service}: migration {reason}" for reason in world_conflicts(service, applied, packaged)]
         added = pending(applied, packaged)
         if added:
             tool.out(f"update: {service} brings {', '.join(added)}")

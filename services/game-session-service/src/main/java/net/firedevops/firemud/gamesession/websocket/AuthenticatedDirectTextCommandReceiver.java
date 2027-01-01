@@ -14,10 +14,13 @@ import java.util.stream.Stream;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.common.EmailCanonicalization;
+import net.firedevops.firemud.common.authoring.WorldContent.Topic;
 import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
 import net.firedevops.firemud.gamesession.client.InstalledFixtureLookClient;
+import net.firedevops.firemud.gamesession.command.text.DirectTextHelp;
+import net.firedevops.firemud.gamesession.command.text.DirectTextHelp.Place;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.ExpiredWorldSelectionException;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.StaleWorldSelectionException;
@@ -34,6 +37,7 @@ import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmiss
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
+import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayHelpTopics;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.InstalledFixtureActorPlacement;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
@@ -60,6 +64,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
   private final ObjectProvider<InstalledFixtureFinalAdmission> fixtureFinalAdmission;
   private final ObjectProvider<InstalledFixtureLookClient> fixtureLook;
   private final ObjectProvider<OrdinaryGameplayAdmissionOwner> ordinaryAdmissions;
+  private final ObjectProvider<OrdinaryGameplayHelpTopics> helpTopics;
 
   public AuthenticatedDirectTextCommandReceiver(
       AuthenticatedDirectTextSessions sessions,
@@ -113,6 +118,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
         fixtureOriginalNew,
         fixtureFinalAdmission,
         fixtureLook,
+        null,
         null);
   }
 
@@ -128,7 +134,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
       ObjectProvider<InstalledFixtureOriginalNewCandidate> fixtureOriginalNew,
       ObjectProvider<InstalledFixtureFinalAdmission> fixtureFinalAdmission,
       ObjectProvider<InstalledFixtureLookClient> fixtureLook,
-      ObjectProvider<OrdinaryGameplayAdmissionOwner> ordinaryAdmissions) {
+      ObjectProvider<OrdinaryGameplayAdmissionOwner> ordinaryAdmissions,
+      ObjectProvider<OrdinaryGameplayHelpTopics> helpTopics) {
     this.sessions = sessions;
     this.logins = logins;
     this.selections = selections;
@@ -140,6 +147,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
     this.fixtureFinalAdmission = fixtureFinalAdmission;
     this.fixtureLook = fixtureLook;
     this.ordinaryAdmissions = ordinaryAdmissions;
+    this.helpTopics = helpTopics;
   }
 
   public TextCommandInterpretationResult receive(WebSocketSession socket, TextCommand command) {
@@ -316,6 +324,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
                   "ADMISSION_UNAVAILABLE", "Complete PLAY before " + command.type().name());
             yield failure("FEATURE_UNAVAILABLE", "Canonical gameplay command owner unavailable");
           }
+          case HELP -> help(connection, command, ordinary);
           case LOGOUT -> {
             var teardown = AdmittedGameplayTeardown.Outcome.NOT_ADMITTED;
             if (connection.ordinaryAttempt != null || connection.admittedOrdinary != null) {
@@ -807,6 +816,49 @@ public final class AuthenticatedDirectTextCommandReceiver {
                 "Canonical admission pending after verified Account entitlement");
           });
     });
+  }
+
+  /** Answers for itself at every stage; only the world's own topics need another owner. */
+  private TextCommandInterpretationResult help(
+      AuthenticatedDirectTextSessions.Connection connection,
+      TextCommand command,
+      OrdinaryGameplayAdmissionOwner owner) {
+    if (command.args().size() > 1) return failure("INVALID_ARGUMENT", "Usage: HELP [topic]");
+    if (!command.args().isEmpty()) {
+      // A topic can never hide a command, so a command's help needs no read of the world's own.
+      var builtIn = DirectTextHelp.read(command.args().getFirst(), Map.of());
+      if (builtIn.isPresent()) return help(builtIn.orElseThrow());
+    }
+    var place = connection.isLoggedIn() ? Place.LOBBY : Place.SIGNED_OUT;
+    Map<String, Topic> topics = Map.of();
+    boolean topicsMissing = false;
+    if (connection.admittedOrdinary != null) {
+      place = Place.WORLD;
+      var published = helpTopics == null ? null : helpTopics.getIfAvailable();
+      try {
+        connection.requireOrdinaryAdmission(owner);
+        if (published == null) throw new IllegalStateException("HELP_TOPICS_UNAVAILABLE");
+        topics = published.read(connection.joinedOrdinary.scope().publicTarget());
+      } catch (RuntimeException unavailable) {
+        LOG.warn("HELP topics unavailable causes={}", FailureCauses.of(unavailable));
+        topicsMissing = true;
+      }
+    }
+    if (command.args().isEmpty()) {
+      String list = DirectTextHelp.list(place, topics);
+      return help(
+          topicsMissing ? list + "\nThis world's own topics can't be read right now." : list);
+    }
+    var answer = DirectTextHelp.read(command.args().getFirst(), topics);
+    if (answer.isPresent()) return help(answer.orElseThrow());
+    return topicsMissing
+        ? failure("UNAVAILABLE", "This world's own topics can't be read right now")
+        : failure("HELP_UNKNOWN_TOPIC", "There is no help on that. Type HELP for the list");
+  }
+
+  private static TextCommandInterpretationResult help(String text) {
+    return new TextCommandInterpretationResult(
+        CommandEnqueueResult.success(), List.of(PlayerOutput.notice(text)));
   }
 
   private TextCommandInterpretationResult lookInstalledFixture(

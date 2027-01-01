@@ -363,6 +363,22 @@ class UpdateTest(unittest.TestCase):
             code = installer.main(["update", "--folder", str(self.tool.folder), "--release", str(path)])
         return code, errors.getvalue()
 
+    def test_the_old_realm_policy_needs_a_new_world_before_shutdown(self):
+        self.packaged[(1039,)] = ROW[(1,)]
+        self.tool.journal.finish("assignment", {})
+        path = self.tool.folder / "release.json"
+        path.write_text(json.dumps(release()), encoding="utf-8")
+        with (patch.object(installer.FirstWalkInstall, "update", lambda _: updates.update(self.tool, release())),
+              redirect_stderr(io.StringIO()) as errors):
+            code = installer.main(["update", "--folder", str(self.tool.folder), "--release", str(path)])
+        self.assertEqual(code, 10)
+        self.assertIn(f"{layout.GAME_DESIGN}: migration V1039", errors.getvalue())
+        self.assertNotIn("stop services", self.tool.events)
+        self.assertIsNone(self.tool.journal.state("update"))
+        self.assertEqual(self.head(), OLD)
+        self.assertEqual(updates.world_conflicts(layout.WORLD, ROW, self.packaged), [])
+        self.assertEqual(updates.world_conflicts(layout.GAME_DESIGN, self.packaged, self.packaged), [])
+
     def test_a_newer_version_runs_on_the_kept_world(self):
         self.packaged[(2,)] = ROW[(1,)]
         self.assertTrue(updates.update(self.tool, release()))

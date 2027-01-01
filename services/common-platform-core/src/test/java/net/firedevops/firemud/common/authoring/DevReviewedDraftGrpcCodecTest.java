@@ -13,9 +13,8 @@ import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Proposa
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.PublishRequest;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
-import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
-import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayload;
 import net.firedevops.firemud.common.testing.DevInitialDraftReceiptFixture;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
 import org.junit.jupiter.api.Test;
@@ -29,8 +28,10 @@ class DevReviewedDraftGrpcCodecTest {
           .build();
   private final DevInitialDraftCreationReceipt initial = DevInitialDraftReceiptFixture.create();
   private final UUID operation = UUID.randomUUID();
-  private final ProposalRequest proposal = new ProposalRequest(operation, initial);
-  private final DraftCommitBinding reviewed = reviewed(initial.target());
+  private final ProposalRequest proposal =
+      new ProposalRequest(operation, initial, WorldContentFixture.twoRooms());
+  private final DraftCommitBinding reviewed =
+      WorldContentFixture.reviewed(initial, proposal.content());
 
   @Test
   void proposalRoundTripsOnlyForItsOwnOperationReceiptAndTarget() {
@@ -44,15 +45,29 @@ class DevReviewedDraftGrpcCodecTest {
     refused(
         () -> DevReviewedDraftGrpcCodec.fromRequest(wire.toBuilder().setSchemaVersion(2).build()));
     refused(() ->
+        DevReviewedDraftGrpcCodec.fromRequest(
+            wire.toBuilder().setCanonicalWorldContent(WorldContentFixture.twoRoomsJson()).build()));
+    refused(() ->
         DevReviewedDraftGrpcCodec.fromResponse(
-            new ProposalRequest(UUID.randomUUID(), initial), response));
+            new ProposalRequest(UUID.randomUUID(), initial, proposal.content()), response));
     refused(() ->
         DevReviewedDraftGrpcCodec.fromResponse(
             proposal,
             response.toBuilder().setCanonicalDraftBinding(ByteString.copyFromUtf8("{}")).build()));
-    refused(() ->
-        DevReviewedDraftGrpcCodec.toResponse(
-            proposal, reviewed(DevInitialDraftReceiptFixture.create().target())));
+    var other =
+        WorldContentFixture.reviewed(DevInitialDraftReceiptFixture.create(), proposal.content());
+    refused(() -> DevReviewedDraftGrpcCodec.toResponse(proposal, other));
+  }
+
+  @Test
+  void aProposalRequiresTheSameAuthoredKeysEvenWhenTheDisplayTextMatches() {
+    var json = WorldContentFixture.twoRoomsJson().replace("\"hall\"", "\"lobby\"");
+    var renamed = WorldContent.parse(json);
+    var changed = new ProposalRequest(operation, initial, renamed);
+    var response = DevReviewedDraftGrpcCodec.toResponse(proposal, reviewed);
+
+    refused(() -> DevReviewedDraftGrpcCodec.toResponse(changed, reviewed));
+    refused(() -> DevReviewedDraftGrpcCodec.fromResponse(changed, response));
   }
 
   @Test
@@ -64,7 +79,7 @@ class DevReviewedDraftGrpcCodecTest {
             initial.request().action().targetOperationId(),
             initial.target().canonicalVersionId(),
             initial.source().operationId())) {
-      refused(() -> new ProposalRequest(reused, initial));
+      refused(() -> new ProposalRequest(reused, initial, proposal.content()));
     }
   }
 
@@ -209,25 +224,6 @@ class DevReviewedDraftGrpcCodecTest {
                         new byte[] {1})))
             .withRequiredOwners();
     return new CommitRequest(initial, original);
-  }
-
-  private static DraftCommitBinding reviewed(DraftCommitBinding.TargetProof target) {
-    return DraftCommitBinding.create(
-        target,
-        UUID.randomUUID(),
-        UUID.randomUUID(),
-        "genesis:" + UUID.randomUUID(),
-        List.of(
-            new RevisionPayload(
-                "0", UUID.randomUUID(), DraftCommitBinding.Owner.WORLD_MANAGEMENT, "{}")),
-        List.of(
-            new AffectedUnit(
-                DraftCommitBinding.Owner.WORLD_MANAGEMENT,
-                "REGION",
-                "region",
-                "AGGREGATE",
-                "region",
-                "0")));
   }
 
   private static void refused(org.assertj.core.api.ThrowableAssert.ThrowingCallable call) {

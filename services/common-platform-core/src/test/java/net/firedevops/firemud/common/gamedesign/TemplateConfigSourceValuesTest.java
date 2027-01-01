@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.List;
 import java.util.UUID;
+import java.util.regex.Matcher;
 import java.util.stream.IntStream;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
@@ -13,6 +14,7 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayloa
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
 import net.firedevops.firemud.common.automation.AutomationAuthoredSourceInventoryDeclaration;
 import net.firedevops.firemud.common.entity.EntityAuthoredSourceInventoryDeclaration;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
 import org.junit.jupiter.api.Test;
 
 class TemplateConfigSourceValuesTest {
@@ -181,6 +183,22 @@ class TemplateConfigSourceValuesTest {
     assertThatThrownBy(() ->
             new TemplateConfigSourceValues.Config(
                 validWithEmptyTargetId.replace("\"targetScopeId\":\"\"", "\"targetScopeId\":1")))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void keepsTheAuthoredWorldContentOnlyInItsCanonicalForm() {
+    var content = WorldContentFixture.twoRooms();
+    String without = templateConfig("binding", "GLOBAL", "");
+    String with =
+        without.replaceFirst(
+            "\\{", Matcher.quoteReplacement("{\"content\":" + content.canonicalJson() + ","));
+
+    assertThat(new TemplateConfigSourceValues.Config(without).content()).isEmpty();
+    assertThat(new TemplateConfigSourceValues.Config(with).content()).contains(content);
+    assertThatThrownBy(() ->
+            new TemplateConfigSourceValues.Config(
+                with.replaceFirst("\"start\"", "\"step\":1,\"start\"")))
         .isInstanceOf(IllegalArgumentException.class);
   }
 

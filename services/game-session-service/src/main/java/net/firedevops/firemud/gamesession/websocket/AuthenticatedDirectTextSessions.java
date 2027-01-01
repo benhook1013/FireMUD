@@ -127,6 +127,16 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         () -> offerRegional(socket, connection, player, () -> reportWait));
   }
 
+  void observeRegional(WebSocketSession socket, RegionPlayerCommands.Answer output) {
+    if (regional == null) return;
+    var connection = require(socket);
+    var player = connection.player;
+    if (player != null)
+      player.observe(
+          result -> offerRegional(socket, connection, player, () -> () -> output.write(result)),
+          () -> connection.output.congested(player::outputAvailable));
+  }
+
   /** Keep a direct reply behind a regional write already in progress on this socket. */
   boolean queueBehindRegional(WebSocketSession socket, String text) {
     if (!(socket.getAttributes().get(ATTRIBUTE) instanceof Connection connection)
@@ -399,6 +409,14 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       this.disconnect = disconnect;
     }
 
+    private Runnable whenAvailable;
+
+    synchronized boolean congested(Runnable onAvailable) {
+      if (pending.size() < 16) return false;
+      whenAvailable = onAvailable;
+      return true;
+    }
+
     // LOGOUT only owns the terminal reply once the regional end succeeds. Keep
     // accepted writes in order until then, including when the current write finishes.
     synchronized void suspend() {
@@ -407,6 +425,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
 
     synchronized void finish() {
       pending.clear();
+      whenAvailable = null;
     }
 
     synchronized void resume() {
@@ -444,13 +463,20 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     private void drain() {
       while (true) {
         BooleanSupplier write;
+        Runnable available = null;
         synchronized (this) {
           write = finishing ? null : pending.pollFirst();
+          if (!finishing && pending.size() < 16) {
+            available = whenAvailable;
+            whenAvailable = null;
+          }
           if (write == null) {
             writer = null;
             return;
           }
         }
+        // The player may enqueue a gap warning. Never acquire its delivery lock under ours.
+        if (available != null) available.run();
         var send = new FutureTask<Boolean>(write::getAsBoolean);
         Thread.startVirtualThread(send);
         try {
@@ -472,6 +498,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       if (failed) return;
       failed = true;
       pending.clear();
+      whenAvailable = null;
       if (!finishing) Thread.startVirtualThread(disconnect);
     }
   }
@@ -653,6 +680,17 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         requireLive();
       } finally {
         lifetime.writeLock().unlock();
+      }
+    }
+
+    /** Whether LOGIN has succeeded here. It proves nothing to an owner; use {@link #withLogin}. */
+    boolean isLoggedIn() {
+      lifetime.readLock().lock();
+      try {
+        requireLive();
+        return outcome != null;
+      } finally {
+        lifetime.readLock().unlock();
       }
     }
 

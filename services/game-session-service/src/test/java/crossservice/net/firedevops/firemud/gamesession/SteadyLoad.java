@@ -112,8 +112,11 @@ final class SteadyLoad {
           }
           replies.submit(() -> {
             try {
-              return new Reply(
-                  command, driver.send(player, command), due, offered, clock.getAsLong());
+              boolean accepted =
+                  driver instanceof RegionalCommandDriver regional
+                      ? regional.sendAt(player, command, due)
+                      : driver.send(player, command);
+              return new Reply(command, accepted, due, offered, clock.getAsLong());
             } catch (InterruptedException interrupted) {
               if (shuttingDown.get()) throw new ShutdownInterrupted(interrupted);
               throw interrupted;
