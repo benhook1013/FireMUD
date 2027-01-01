@@ -46,6 +46,7 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFin
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.Selector;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
+import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PlayerCreatedActorOrigin;
@@ -66,9 +67,12 @@ import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordin
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionRuntimeStatusRepository.Source;
+import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion;
+import net.firedevops.firemud.gamesession.service.CanonicalRegionBootstrapAssignmentResolver;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginContextState;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRegionResponse;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -1137,6 +1141,114 @@ class OrdinaryGameplayAdmissionOwnerTest {
                 }));
     assertThat(dispatched).hasValue(0);
     assertThat(owner.inTurn(0L, dispatched::incrementAndGet)).isEqualTo(1);
+  }
+
+  /** First OPENs use the same execution slots as FINALs, so they must leave two of them free. */
+  @Test
+  void aFirstOpenWaitsForACompletionTurnBeforeItUsesASlot() {
+    var f = new Fixture();
+    var account = f.account;
+    var tenant = UUID.randomUUID();
+    var instance = UUID.randomUUID();
+    when(f.target.canonicalTenantId()).thenReturn(tenant);
+    when(f.target.canonicalGameInstanceId()).thenReturn(instance);
+    when(f.target.playableStateNamespaceId()).thenReturn(UUID.randomUUID());
+    var placement =
+        CanonicalInitialPlayerLocationRequest.newBuilder()
+            .setSchemaVersion(1)
+            .setCanonicalAccountUuid(account.toString());
+    placement
+        .getExpectedTargetBuilder()
+        .setCanonicalTenantUuid(f.target.canonicalTenantId().toString())
+        .setGameInstanceId(f.target.canonicalGameInstanceId().toString())
+        .setPlayableStateNamespaceUuid(f.target.playableStateNamespaceId().toString());
+    var region = mock(ResolvedRegion.class);
+    when(region.observation())
+        .thenReturn(
+            CanonicalInitialPlayerLocationRegionResponse.newBuilder()
+                .setExpectedTarget(placement.getExpectedTarget())
+                .build());
+    var lifecycle = mock(WorldCanonicalInstanceLifecycleEvidence.Request.class);
+    when(lifecycle.canonicalTenantId()).thenReturn(tenant);
+    when(lifecycle.canonicalGameInstanceId()).thenReturn(instance);
+    var assignment = mock(CanonicalRegionBootstrapAssignmentResolver.Assignment.class);
+    when(assignment.canonicalRegionId()).thenReturn(UUID.randomUUID());
+    when(assignment.operationalRegionId()).thenReturn(UUID.randomUUID());
+    when(assignment.lifecycleEpoch()).thenReturn(1L);
+    when(assignment.request()).thenReturn(lifecycle);
+    when(assignment.captureId()).thenReturn(UUID.randomUUID());
+    when(assignment.graphSha256()).thenReturn("a".repeat(64));
+    when(assignment.preparationInputDigest()).thenReturn("sha256:" + "b".repeat(64));
+    when(region.lifecycleAssignment()).thenReturn(assignment);
+    var registration = mock(FirstWalkInstanceSourceCodec.Identity.class);
+    var serving = mock(FirstWalkInstanceSourceCodec.Result.class);
+    when(serving.identity()).thenReturn(registration);
+    var firstWalk = mock(OrdinaryFirstWalkCurrentness.class);
+    when(firstWalk.requireServing(any(), any())).thenReturn(serving);
+
+    var owner =
+        f.owner((attempt, join, login, current) -> {
+          throw new AssertionError("No preparation expected");
+        });
+    var opens = new AtomicInteger();
+    var accounts = mock(OrdinaryDevCurrentJoinAccountOwner.class);
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              opens.incrementAndGet();
+              // One turn is held outside and this OPEN has the other.
+              assertThatThrownBy(() -> owner.inTurn(0L, () -> null))
+                  .isInstanceOf(IllegalStateException.class);
+              throw new IllegalStateException("first OPEN reached");
+            })
+        .when(accounts)
+        .requireInitialOpen(any(), any(), any(), any());
+    var preparation =
+        new OrdinaryDevProvisionalAdmissionOwner(
+            mock(org.jooq.DSLContext.class),
+            mock(OrdinaryFirstWalkIssuerBootstrap.class),
+            firstWalk,
+            accounts,
+            f.leases,
+            mock(CanonicalGameplayTenantGameplayTagRepository.class),
+            mock(OrdinaryGameplayRegionCustody.class),
+            mock(ExpiredGameplayAdmissionSettlementOwner.class));
+    var attempt = owner.begin(f.join);
+    org.assertj.core.api.ThrowableAssert.ThrowingCallable prepare =
+        () ->
+            preparation.prepare(
+                attempt,
+                f.join,
+                f.login,
+                () -> true,
+                placement.build(),
+                region,
+                registration,
+                io.grpc.Deadline.after(5, TimeUnit.SECONDS));
+
+    owner.<Void>inTurn(
+        0L,
+        () -> {
+          owner.<Void>inTurn(
+              0L,
+              () -> {
+                assertThatThrownBy(() ->
+                        preparation.prepare(
+                            attempt,
+                            f.join,
+                            f.login,
+                            () -> true,
+                            placement.build(),
+                            region,
+                            registration,
+                            io.grpc.Deadline.after(300, TimeUnit.MILLISECONDS)))
+                    .isInstanceOf(IllegalStateException.class);
+                assertThat(opens).hasValue(0);
+                return null;
+              });
+          assertThatThrownBy(prepare).hasMessage("first OPEN reached");
+          return null;
+        });
+    assertThat(opens).hasValue(1);
   }
 
   @Test
