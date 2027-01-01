@@ -23,7 +23,7 @@ public final class CanonicalWorldInstancePreparationClient
     extends AbstractReloadingBlockingGrpcClient<
         WorldCanonicalInstancePreparationServiceGrpc
             .WorldCanonicalInstancePreparationServiceBlockingStub> {
-  private static final long CALL_DEADLINE_SECONDS = 5L;
+  private static final long CALL_DEADLINE_SECONDS = 30L;
 
   private final String workloadNamespace;
 
@@ -51,11 +51,13 @@ public final class CanonicalWorldInstancePreparationClient
   }
 
   /**
-   * Sends the exact owner operation outside SQL under one five-second outer RPC deadline and
-   * validates the full request/readback echo. The synchronous World handler does not fork gRPC
-   * {@code Context}, so nested owner calls share the propagated deadline rather than receiving
-   * independent five-second budgets. {@code DEADLINE_EXCEEDED} leaves the commit outcome ambiguous;
-   * this client propagates that status and does not orchestrate or automatically recover.
+   * Sends the exact owner operation outside SQL under one 30-second outer RPC deadline and
+   * validates the full request/readback echo. World writes every room and exit of the world in this
+   * call, and only the operator's launch waits for it, never a player. The synchronous World
+   * handler does not fork gRPC {@code Context}, so nested owner calls share the propagated deadline
+   * and keep their own shorter limits. {@code DEADLINE_EXCEEDED} leaves the commit outcome
+   * ambiguous; this client propagates that status and does not orchestrate or automatically
+   * recover.
    */
   public WorldCanonicalInstanceLifecycleEvidence prepare(
       Request request,
