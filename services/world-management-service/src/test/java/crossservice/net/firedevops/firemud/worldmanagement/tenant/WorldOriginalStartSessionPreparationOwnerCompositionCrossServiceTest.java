@@ -5073,16 +5073,49 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           (ref, bytes) -> {
             if (!ref.equals(first)) {
               if (ref.equals(content.manifest().parts().get(1))) {
-                var wrong =
-                    new Upload(
-                        binding.commitId(),
-                        content.manifest().sourceDigest(),
-                        binding.target().canonicalTenantId(),
-                        binding.target().canonicalVersionId(),
-                        binding.target().gameDesignVersionRowId(),
-                        Optional.empty());
-                assertThatThrownBy(() -> service.stage(wrong, ref.digest(), bytes))
-                    .hasMessage("Unlisted zone part");
+                // The header's declaration is stored by now, so every field of a later part counts.
+                var target = binding.target();
+                var other = UUID.randomUUID();
+                for (var wrong :
+                    List.of(
+                        new Upload(
+                            other,
+                            binding.digest(),
+                            target.canonicalTenantId(),
+                            target.canonicalVersionId(),
+                            target.gameDesignVersionRowId(),
+                            Optional.empty()),
+                        new Upload(
+                            binding.commitId(),
+                            content.manifest().sourceDigest(),
+                            target.canonicalTenantId(),
+                            target.canonicalVersionId(),
+                            target.gameDesignVersionRowId(),
+                            Optional.empty()),
+                        new Upload(
+                            binding.commitId(),
+                            binding.digest(),
+                            other,
+                            target.canonicalVersionId(),
+                            target.gameDesignVersionRowId(),
+                            Optional.empty()),
+                        new Upload(
+                            binding.commitId(),
+                            binding.digest(),
+                            target.canonicalTenantId(),
+                            other,
+                            target.gameDesignVersionRowId(),
+                            Optional.empty()),
+                        new Upload(
+                            binding.commitId(),
+                            binding.digest(),
+                            target.canonicalTenantId(),
+                            target.canonicalVersionId(),
+                            target.gameDesignVersionRowId() + 1,
+                            Optional.empty()))) {
+                  assertThatThrownBy(() -> service.stage(wrong, ref.digest(), bytes))
+                      .hasMessage("Unlisted zone part");
+                }
               }
               return;
             }
