@@ -916,18 +916,34 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
             "UPDATE account_authority_outbox_events SET payload = convert_to(jsonb_set("
                 + "convert_from(payload,'UTF8')::jsonb, ARRAY['authorityTuple','tenantBillingCutoff'], '{}'::jsonb)::text, 'UTF8')")) {
       transaction.executeWithoutResult(status -> {
-        status.setRollbackOnly();
         dsl.execute("SET LOCAL session_replication_role = replica");
+        dsl.execute(
+            "CREATE TABLE intact_checkpoint AS SELECT * FROM account_authority_outbox_events"
+                + " WHERE outbox_stream_key = ? AND outbox_sequence = 2",
+            stream);
         assertThat(
                 dsl.execute(
                     damage + " WHERE outbox_stream_key = ? AND outbox_sequence = 2", stream))
             .isOne();
-        assertThat(
-                new AccountOriginalNewLineageCheckRepository(dsl)
-                    .check(List.of(lineage), GAME_SESSION_WORKLOAD)
-                    .active())
-            .isEmpty();
       });
+      // The exact fallback is included: it must not turn the batch's doubt into an active answer.
+      var answer = authenticated.call(() -> owner.checkLineages(List.of(lineage)));
+      assertThat(answer.active()).isEmpty();
+      assertThat(answer.ended()).containsExactly(lineage);
+      transaction.executeWithoutResult(status -> {
+        dsl.execute("SET LOCAL session_replication_role = replica");
+        dsl.execute(
+            "DELETE FROM account_authority_outbox_events"
+                + " WHERE outbox_stream_key = ? AND outbox_sequence = 2",
+            stream);
+        assertThat(
+                dsl.execute(
+                    "INSERT INTO account_authority_outbox_events SELECT * FROM intact_checkpoint"))
+            .isOne();
+        dsl.execute("DROP TABLE intact_checkpoint");
+      });
+      assertThat(authenticated.call(() -> owner.checkLineages(List.of(lineage))).active())
+          .containsExactly(lineage);
     }
 
     paidFixture.hosting().providerStatus("canceled");

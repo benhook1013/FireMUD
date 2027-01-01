@@ -10,8 +10,10 @@ import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordin
  * After durable abandonment, close and independently read back ONLY the exact original context and
  * attempt fence. A positive result requires acknowledged exclusion of every delayed compare-only
  * installation for that original, including already dispatched mutations, and detachment of its
- * account context. Never create an absent/replaced context, rehydrate a closed attempt, reuse a
- * context UUID, or mutate a newer attempt. Bare absence, changed context, timeout, lost ACK,
+ * account context. An original whose context is absent is closed by writing and reading back its
+ * exact CLOSED record; absence alone, without that acknowledged write, proves nothing and stays
+ * held. Never create any other state for it, replace a changed context, rehydrate a closed attempt,
+ * reuse a context UUID, or mutate a newer attempt. A changed context, timeout, lost ACK,
  * unavailable Redis or reset/restore uncertainty are empty/exceptional outcomes. A positive result
  * is valid only inside the adapter's qualified coordination availability boundary; retained SQL
  * evidence and an old closure receipt cannot supply that qualification on a later invocation.

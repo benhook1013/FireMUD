@@ -253,6 +253,7 @@ import net.firedevops.firemud.worldmanagement.v1.WorldInboundSourceClosureDeclar
 import net.firedevops.firemud.worldmanagement.v1.WorldInboundSourceFamily;
 import net.firedevops.firemud.worldmanagement.v1.WorldInboundSourceFamilyCount;
 import net.firedevops.firemud.worldmanagement.v1.ZoneDesignMutation;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.database.postgresql.PostgreSQLConfigurationExtension;
 import org.jooq.DSLContext;
@@ -5036,6 +5037,45 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         world, publicationActorId, source, characterCreationPolicy, Optional.empty());
   }
 
+  /**
+   * The content parser refuses a one-way exit, so take one prepared exit away behind World's own
+   * guards. Every room can still be reached from the start, by the exits east. The exit is put back
+   * for the real application.
+   */
+  private static void refusesAOneWayExit(Database world, UUID commit, ThrowingCallable apply) {
+    // Plain JDBC transactions, so that the row counters of World's own transactions miss them.
+    String exit =
+        world
+            .dsl()
+            .transactionResult(unguarded -> {
+              unguarded.dsl().execute("SET LOCAL session_replication_role=replica");
+              return unguarded
+                  .dsl()
+                  .fetchSingle(
+                      """
+                      DELETE FROM world_draft_part_place p WHERE p.commit_id=? AND p.template_id=(
+                          SELECT min(template_id::text)::uuid FROM world_draft_part_place
+                          WHERE commit_id=? AND family='ROOM_EXIT' AND direction='WEST')
+                      RETURNING to_jsonb(p)::text
+                      """,
+                      commit,
+                      commit)
+                  .get(0, String.class);
+            });
+    assertThatThrownBy(apply).hasStackTraceContaining("World exits do not close from start");
+    world
+        .dsl()
+        .transaction(unguarded -> {
+          unguarded.dsl().execute("SET LOCAL session_replication_role=replica");
+          unguarded
+              .dsl()
+              .execute(
+                  "INSERT INTO world_draft_part_place SELECT * FROM"
+                      + " jsonb_populate_record(NULL::world_draft_part_place,?::jsonb)",
+                  exit);
+        });
+  }
+
   /** Publishes a complete content file when supplied, or the two-room typed fixture. */
   static PublishedWorld publishWorld(
       Database world,
@@ -5225,7 +5265,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               (part, bytes) ->
                   service.stage(
                       Upload.forPart(plan.binding(), part.digest()), part.digest(), bytes)));
-      if (!otherPlaces.isEmpty()) world.dsl().execute("ANALYZE world_draft_part_place");
+      if (!otherPlaces.isEmpty()) {
+        world.dsl().execute("ANALYZE world_draft_part_place");
+        refusesAOneWayExit(world, plan.binding().commitId(), () -> service.apply(application));
+      }
       try (var activation =
           further.map(value -> new WorldContentFixture.Sample("activate", value)).orElse(null)) {
         applied = service.apply(application);

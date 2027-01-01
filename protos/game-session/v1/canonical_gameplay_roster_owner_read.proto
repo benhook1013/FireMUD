@@ -88,9 +88,10 @@ message FixtureActorAssignmentPolicySeal {
   string evidence_digest = 2;
 }
 
-// Successful responses echo the selector request and carry the complete canonical bytes of the
-// existing Game Session World-hold-bound COMMITTED proof and Game Design sealed policy set, plus
-// the Game Session-owned current-pointer snapshot digest.
+// Successful responses echo the selector request. Schema 1 carries the complete canonical bytes
+// of the existing Game Session World-hold-bound COMMITTED proof and Game Design sealed policy set,
+// plus the Game Session-owned current-pointer snapshot digest. Schema 2 instead carries the
+// distinct fixture evidence described below.
 message GetPreseededActorAssignmentOwnerReadResponse {
   GetPreseededActorAssignmentOwnerReadRequest request = 1;
   bytes game_session_owner_proof = 2;
