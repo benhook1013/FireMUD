@@ -64,7 +64,7 @@ public record RealmPolicySnapshot(
   public record Capture(GameDesignPublicationOperation operation, RealmPolicySnapshot snapshot) {
     public Capture {
       RealmPolicySource.ordered(snapshot.policies());
-      if (!operation.account().input().selection().selectedCommit().equals(snapshot.binding())) {
+      if (!operation.account().input().selection().selectedCommit().names(snapshot.binding())) {
         throw new IllegalArgumentException(
             "Frozen policy snapshot differs from original selected commit");
       }

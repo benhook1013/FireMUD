@@ -922,7 +922,7 @@ class CanonicalGameplayAdmissionDecisionReadGrpcCodecTest {
     var operation = publishedOperation(5L);
     var selected = operation.account().input().selection();
     var target = selected.target();
-    var sourceBinding = selected.selectedCommit();
+    var sourceBinding = selected.selectedCommitContent();
     var sourcePolicy =
         RealmEntryPolicy.parse(
             "{\"schemaVersion\":1,\"worldSlug\":\"earth\",\"worldDisplayName\":\"Earth\","

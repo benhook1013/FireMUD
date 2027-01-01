@@ -675,12 +675,16 @@ class AuthenticatedDirectTextCommandReceiverTest {
     assertThat(help(receiver, socket))
         .startsWith("OK HELP\nCommands:\n")
         .contains("LOOK", "MOVE", "LOGOUT", "- HELP GARDEN: The test garden")
+        .contains("SAY", "WHISPER", "TELL", "INVENTORY", "GET", "DROP", "PUT", "TAKE", "WEAR")
+        .contains("REMOVE", "AFK")
         .doesNotContain("LOGIN", "PLAY");
     for (var word : List.of("garden", "LAWN")) {
       assertThat(help(receiver, socket, word))
           .contains("The test garden\n\nIt lies east of the hall.\nThat is all.");
     }
     assertThat(help(receiver, socket, "north")).contains("MOVE <direction>");
+    assertThat(help(receiver, socket, "inv")).contains("INVENTORY\n");
+    assertThat(help(receiver, socket, "put")).contains("PUT <item> IN <container>");
     assertThat(help(receiver, socket, "attic"))
         .startsWith("ERROR HELP_UNKNOWN_TOPIC ")
         .doesNotContain("attic");

@@ -63,13 +63,13 @@ public final class WorldPublishedStartLocationGrpcCodec {
   }
 
   public static ReadWorldPublishedStartLocationResponse toResponse(
-      Request request, WorldPublishedStartLocationEvidence evidence) {
+      Request request,
+      byte[] selectorReceiptBytes,
+      byte[] originalAccountBindingBytes,
+      byte[] appliedResultBytes) {
     Objects.requireNonNull(request, "request");
-    Objects.requireNonNull(evidence, "evidence");
-    if (!request.equals(evidence.request())) {
-      throw new IllegalArgumentException(
-          "World selector evidence differs from exact selection request");
-    }
+    WorldPublishedStartLocationEvidence.fromOwnerBytes(
+        request, selectorReceiptBytes, originalAccountBindingBytes, appliedResultBytes);
     var builder =
         ReadWorldPublishedStartLocationResponse.newBuilder()
             .setSchemaVersion(Request.SCHEMA_VERSION)
@@ -85,10 +85,9 @@ public final class WorldPublishedStartLocationGrpcCodec {
             .setAppliedCommitId(request.appliedCommitId())
             .setContentDigest(request.contentDigest())
             .setDigestSchemaVersion(request.digestSchemaVersion())
-            .setSelectorReceiptBytes(ByteString.copyFrom(evidence.selectorReceiptBytes()))
-            .setOriginalAccountBindingBytes(
-                ByteString.copyFrom(evidence.originalAccountBindingBytes()))
-            .setAppliedResultBytes(ByteString.copyFrom(evidence.appliedResultBytes()));
+            .setSelectorReceiptBytes(ByteString.copyFrom(selectorReceiptBytes))
+            .setOriginalAccountBindingBytes(ByteString.copyFrom(originalAccountBindingBytes))
+            .setAppliedResultBytes(ByteString.copyFrom(appliedResultBytes));
     request.worldAffectedTuples().stream()
         .map(WorldPublishedStartLocationGrpcCodec::toWireTuple)
         .forEach(builder::addWorldAffectedTuples);

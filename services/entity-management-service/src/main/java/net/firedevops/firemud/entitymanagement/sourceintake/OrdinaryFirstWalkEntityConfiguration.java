@@ -5,8 +5,6 @@ import io.grpc.TlsServerCredentials;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 import net.firedevops.firemud.common.authoring.GrpcDevOperatorCustodyClient;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
@@ -18,17 +16,17 @@ import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
-import net.firedevops.firemud.common.security.PrivateMethodAccess;
 import net.firedevops.firemud.entitymanagement.client.AccountPreseededActorStagingEligibilityClient;
 import net.firedevops.firemud.entitymanagement.client.AccountRuntimeIdentityClient;
 import net.firedevops.firemud.entitymanagement.client.GameSessionCanonicalGameplayRosterOwnerReadClient;
 import net.firedevops.firemud.entitymanagement.client.GameSessionPreseededActorAssignmentOwnerReadClient;
 import net.firedevops.firemud.entitymanagement.config.OrdinaryDevPreseededAssignmentRegistration;
+import net.firedevops.firemud.entitymanagement.items.ItemHistory;
+import net.firedevops.firemud.entitymanagement.items.RegionItemRepository;
+import net.firedevops.firemud.entitymanagement.items.RegionItemsRpc;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
-import net.firedevops.firemud.entitymanagement.service.impl.RegionLookEntities;
-import net.firedevops.firemud.entitymanagement.service.impl.RegionLookRpc;
-import net.firedevops.firemud.entitymanagement.v1.RegionLookServiceGrpc;
 import org.jooq.DSLContext;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.health.contributor.Health;
 import org.springframework.boot.health.contributor.HealthIndicator;
@@ -59,6 +57,14 @@ class OrdinaryFirstWalkEntityConfiguration {
     return FirstWalkWorkload.require(environment, SERVICE, tls, logging, metrics, tracing);
   }
 
+  @Bean
+  ItemHistory itemHistory(
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      @Value("${firemud.items.history-days:30}") int days) {
+    return new ItemHistory(dsl, transactions, days);
+  }
+
   @Bean(destroyMethod = "close")
   @DependsOnDatabaseInitialization
   FirstWalkListeners firstWalkListeners(
@@ -66,7 +72,9 @@ class OrdinaryFirstWalkEntityConfiguration {
       DSLContext dsl,
       CharacterRepository characters,
       PlatformTransactionManager transactions,
-      MeterRegistry meters)
+      MeterRegistry meters,
+      @Value("${firemud.items.carry-limit:100}") int carryLimit,
+      @Value("${firemud.items.ground-limit:200}") int groundLimit)
       throws IOException {
     return FirstWalkListeners.start(listeners -> {
       listeners.add(
@@ -86,12 +94,7 @@ class OrdinaryFirstWalkEntityConfiguration {
                   "world-management-service", FirstWalkPorts.WORLD_AUTHORING),
               workload.tls()));
       assignment(listeners, workload, characters, transactions, meters);
-      var access =
-          new PrivateMethodAccess(
-              Map.of(
-                  PrivateMethodAccess.workload(NS, "game-logic-service"),
-                  Set.of(RegionLookServiceGrpc.getReadLookEntitiesMethod().getFullMethodName())));
-      var rpc = new RegionLookRpc(access::requireCaller, new RegionLookEntities(dsl));
+      var items = new RegionItemRepository(dsl, transactions, carryLimit, groundLimit);
       var policy = GrpcRequestBytePolicy.ordinary();
       var factory =
           new BoundedGrpcServerFactory(
@@ -102,12 +105,11 @@ class OrdinaryFirstWalkEntityConfiguration {
               TlsServerCredentials.ClientAuth.REQUIRE,
               policy,
               policy.transportMaximumBytes());
-      factory.addService(
-          ServerInterceptors.interceptForward(
-              access.bind(rpc.bindService()),
-              workload.tracing(),
-              workload.logging(),
-              workload.metrics()));
+      for (var service : RegionItemsRpc.bind(dsl, items)) {
+        factory.addService(
+            ServerInterceptors.interceptForward(
+                service, workload.tracing(), workload.logging(), workload.metrics()));
+      }
       listeners.add(factory.createServer());
     });
   }

@@ -311,7 +311,7 @@ class WorldSelectedPublicationArtifactInventoryGrpcCodecTest {
         WorldSelectedDraftPublicationFreezeGrpcCodec.fromResponse(
             request, WorldSelectedDraftPublicationFreezeGrpcCodec.toResponse(acknowledgement));
     var selected = request.accountBinding().input().selection();
-    var commit = selected.selectedCommit();
+    var commit = selected.selectedCommitContent();
     var account = request.accountBinding();
     var owner =
         new PublicOwnerScope(

@@ -182,7 +182,7 @@ class GameSessionWebSocketHandlerTest {
         .sendMessage(
             argThat(message -> {
               String payload = message.getPayload().toString();
-              return payload.contains("The world is slow. Your move is still waiting.")
+              return payload.contains("The world is slow. Your command is still waiting.")
                   && !payload.startsWith("OK")
                   && !payload.startsWith("ERROR")
                   && !payload.contains("command_response")
@@ -229,7 +229,12 @@ class GameSessionWebSocketHandlerTest {
         .thenReturn("OK LOGOUT");
     var entered = new CountDownLatch(1);
     var release = new CountDownLatch(1);
-    when(commands.receive(any(), any(), any(), any()))
+    // Every typed line is offered to the player's commands first. They leave LOGOUT alone.
+    when(commands.receive(
+            argThat(typed -> typed != null && typed.type() == TextCommandType.LOOK),
+            any(),
+            any(),
+            any()))
         .thenAnswer(call -> {
           RegionPlayerCommands.Answer answer = call.getArgument(2);
           return answer.prepare(() -> {
@@ -372,6 +377,10 @@ class GameSessionWebSocketHandlerTest {
     verify(authenticatedSessions).queueBehindRegional(session, reply);
     verify(session).sendMessage(argThat(message -> reply.equals(message.getPayload())));
     verify(session, never()).close(any());
+    // Before PLAY no player claims the line, and a refused LOGIN opens nothing.
+    verify(authenticatedSessions)
+        .receiveRegional(
+            Mockito.eq(session), Mockito.eq(command), Mockito.eq(localeTag), any(), any());
     Mockito.verifyNoMoreInteractions(authenticatedSessions);
     Mockito.verifyNoInteractions(interpreter, sessionAuthenticationService, sessionContextService);
   }

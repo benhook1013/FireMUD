@@ -10,6 +10,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 import net.firedevops.firemud.common.command.BatchTransitions;
@@ -17,8 +19,12 @@ import net.firedevops.firemud.common.command.BatchTransitions.Sealed;
 import net.firedevops.firemud.common.command.CommandTransitions;
 import net.firedevops.firemud.common.command.CommandTransitions.Disposition;
 import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
+import net.firedevops.firemud.common.command.ItemBatchContract;
 import net.firedevops.firemud.common.command.MoveBatchContract;
 import net.firedevops.firemud.common.command.MovePlanChecks;
+import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchRequest;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Target;
@@ -67,6 +73,9 @@ final class RegionRun {
   private PlanMovesRequest pick;
   private Sealed batch;
   private Optional<MoveBatchAnswers> answers = Optional.empty();
+  private Optional<ItemBatchAnswers> items = Optional.empty();
+  private boolean settledWorld;
+  private final EntityReadiness entity;
   private long picked;
   private boolean takeover;
   boolean finished;
@@ -86,6 +95,7 @@ final class RegionRun {
     control =
         new LeaseControl(
             new RegionBackoff(target.region(), services.settings.alertAfterAttempts()));
+    entity = new EntityReadiness(now);
     due = retryAt = now;
     owner =
         RegionOwner.newBuilder()
@@ -165,6 +175,70 @@ final class RegionRun {
       if (lost) return;
       lost = true;
       if (lease != null) lease.retire();
+    }
+  }
+
+  /**
+   * Written by both the tick and the independent installation. Kept apart so the tick's own state
+   * stays with its single worker.
+   */
+  private static final class EntityReadiness {
+    private RegionItemsServiceSettleRegionRequest settlement;
+    private boolean published;
+    private long nextAttempt;
+    private int failures;
+
+    EntityReadiness(long now) {
+      nextAttempt = now;
+    }
+
+    synchronized boolean due(long now) {
+      return !published && now - nextAttempt >= 0;
+    }
+
+    synchronized long nextAttempt() {
+      return nextAttempt;
+    }
+
+    /**
+     * The one request this owner may repeat. Entity refuses a different one from the same owner.
+     */
+    synchronized RegionItemsServiceSettleRegionRequest settlement(RegionOwner owner) {
+      if (settlement == null) {
+        settlement =
+            RegionItemsServiceSettleRegionRequest.newBuilder()
+                .setInstalling(owner)
+                .setNothingForEntity(Empty.getDefaultInstance())
+                .build();
+      }
+      return settlement;
+    }
+
+    synchronized void settled(RegionItemsServiceSettleRegionRequest request) {
+      settlement = request;
+    }
+
+    synchronized void ready() {
+      published = true;
+    }
+
+    synchronized int failed() {
+      return ++failures;
+    }
+
+    synchronized int recovered() {
+      int ended = failures;
+      failures = 0;
+      return ended;
+    }
+
+    synchronized void unavailable(long retryAt) {
+      published = false;
+      nextAttempt = retryAt;
+    }
+
+    synchronized void ended(long retryAt) {
+      nextAttempt = retryAt;
     }
   }
 
@@ -360,35 +434,77 @@ final class RegionRun {
     settle();
   }
 
+  boolean needsEntity(long time) {
+    return entity.due(time);
+  }
+
+  long entityDue() {
+    return entity.nextAttempt();
+  }
+
+  /** Report the first failure and then about once a minute. Never the message of a failure. */
+  private void itemsFailed(String reason) {
+    Metrics.counter("firemud.regions.items", "event", "not_ready").increment();
+    int attempt = entity.failed();
+    if (attempt % 60 == 1) {
+      LOG.warn(
+          "Region {} has no items yet: {} (attempt {})",
+          target.region().getRegionId(),
+          reason,
+          attempt);
+    }
+  }
+
+  // This job never occupies the tick or lease renewal workers. A stale owner
+  // cannot publish readiness, even if the RPC finished immediately before takeover.
+  void installEntity() {
+    try {
+      if (!current()) return;
+      // Ask every time. After an outage only an answer shows that Entity is back, and repeating
+      // the same settlement changes nothing.
+      var request = entity.settlement(owner);
+      var reply = services.calls.settleItems(request, callLimit());
+      if (reply.hasStaleOwner()) retire();
+      boolean settled =
+          request.hasOpenBatch()
+              ? reply.hasSettled()
+                  && ItemBatchContract.answersMatch(request.getOpenBatch(), reply.getSettled())
+              : reply.hasInstalledWithoutItems();
+      if (!settled) {
+        if (!reply.hasStaleOwner()) itemsFailed("answer " + reply.getOutcomeCase());
+        return;
+      }
+      if (!permitted()) return;
+      // Mark it first: a tick can use the stored readiness, and withdraw it, before we return.
+      entity.ready();
+      services.recovery.entityReady(owner);
+      int failures = entity.recovered();
+      if (failures > 0) {
+        LOG.info(
+            "Region {} has items after {} failed attempts",
+            target.region().getRegionId(),
+            failures);
+      }
+    } catch (RuntimeException unavailable) {
+      // Retry independently. Selection keeps blocked items behind their own time gate.
+      entity.unavailable(now());
+      itemsFailed(
+          unavailable.getClass().getSimpleName()
+              + " "
+              + Status.fromThrowable(unavailable).getCode());
+    } finally {
+      entity.ended(now() + TimeUnit.SECONDS.toNanos(1));
+    }
+  }
+
   private void settle() {
-    var request = SettleRegionRequest.newBuilder().setInstalling(owner);
-    if (batch == null || batch.world().isEmpty()) {
-      request.setNothingForWorld(Empty.getDefaultInstance());
-    } else {
-      request.setOpenBatch(batch.world().orElseThrow());
-    }
-    var message = request.build();
-    if (BatchTransitions.settle(Optional.empty(), message, Optional.empty())
-        == BatchTransitions.Settle.CONFLICT) {
-      stall("invalid settlement");
-      return;
-    }
     if (!current()) return;
-    if (message.hasOpenBatch() && !reserveRetry()) return;
-    var result = services.calls.settle(message, callLimit());
+    boolean owesWorld = !settledWorld && batch != null && batch.world().isPresent();
+    boolean owesItems = batch != null && batch.entity().isPresent() && items.isEmpty();
+    if ((owesWorld || owesItems) && !reserveRetry()) return;
+    dispatch(true, true, !settledWorld, owesItems);
+    if (lost() || phase == Phase.STALL) return;
     sendAttempt = 0;
-    if (result.hasStaleOwner()) {
-      retire();
-      return;
-    }
-    if (message.hasOpenBatch()
-        && result.hasSettled()
-        && MoveBatchContract.answersMatch(message.getOpenBatch(), result.getSettled())) {
-      answers = Optional.of(result.getSettled());
-    } else if (!message.hasNothingForWorld() || !result.hasInstalledWithoutMoves()) {
-      stall("unproven settlement");
-      return;
-    }
     retry.recovered(now());
     if (batch != null) {
       phase = Phase.FINISH;
@@ -396,6 +512,103 @@ final class RegionRun {
     } else {
       phase = Phase.HOLDERS;
     }
+  }
+
+  private void sendWorld(boolean settling, boolean recovering, Deadline limit) {
+    if (settling) {
+      var request = SettleRegionRequest.newBuilder().setInstalling(owner);
+      if (batch == null || batch.world().isEmpty())
+        request.setNothingForWorld(Empty.getDefaultInstance());
+      else request.setOpenBatch(batch.world().orElseThrow());
+      var message = request.build();
+      if (BatchTransitions.settle(Optional.empty(), message, Optional.empty())
+          == BatchTransitions.Settle.CONFLICT) {
+        stall("invalid settlement");
+        return;
+      }
+      var reply = services.calls.settle(message, limit);
+      if (reply.hasStaleOwner()) {
+        retire();
+        return;
+      }
+      if (message.hasOpenBatch()
+          && reply.hasSettled()
+          && MoveBatchContract.answersMatch(message.getOpenBatch(), reply.getSettled())) {
+        answers = Optional.of(reply.getSettled());
+      } else if (!message.hasNothingForWorld() || !reply.hasInstalledWithoutMoves()) {
+        stall("unproven settlement");
+        return;
+      }
+      settledWorld = true;
+      return;
+    }
+    var world = batch.world().orElseThrow();
+    var reply =
+        services.calls.apply(
+            ApplyMoveBatchRequest.newBuilder().setBatch(world).build(), limit, recovering);
+    if (reply.hasNotOwner()) retire();
+    else if (reply.hasStored() && MoveBatchContract.answersMatch(world, reply.getStored()))
+      answers = Optional.of(reply.getStored());
+    else stall("unproven apply");
+  }
+
+  private ItemBatchAnswers sendItems(boolean settling, boolean recovering, Deadline limit) {
+    var subset = batch.entity().orElseThrow();
+    if (settling) {
+      var request =
+          RegionItemsServiceSettleRegionRequest.newBuilder()
+              .setInstalling(owner)
+              .setOpenBatch(subset)
+              .build();
+      if (BatchTransitions.settle(Optional.empty(), request, Optional.empty())
+          != BatchTransitions.Settle.CONFLICT) {
+        var reply = services.calls.settleItems(request, limit);
+        if (reply.hasStaleOwner()) retire();
+        if (reply.hasSettled() && ItemBatchContract.answersMatch(subset, reply.getSettled())) {
+          entity.settled(request);
+          return reply.getSettled();
+        }
+      }
+    } else {
+      var request = ApplyItemBatchRequest.newBuilder().setBatch(subset).build();
+      var reply = services.calls.applyItems(request, limit, recovering);
+      if (reply.hasNotOwner()) retire();
+      if (reply.hasStored() && ItemBatchContract.answersMatch(subset, reply.getStored()))
+        return reply.getStored();
+    }
+    throw Status.DATA_LOSS.asRuntimeException();
+  }
+
+  // Join both calls before changing phase, retaining a verified reply even if
+  // its peer times out. Each retry consumes one shared reservation.
+  private void dispatch(boolean settling, boolean recovering, boolean world, boolean things) {
+    var limit = callLimit();
+    if (!things) {
+      if (world) sendWorld(settling, recovering, limit);
+      return;
+    }
+    var pending = new FutureTask<>(() -> sendItems(settling, recovering, limit));
+    if (world) Thread.startVirtualThread(pending);
+    else pending.run();
+    RuntimeException worldFailure = null;
+    try {
+      if (world) sendWorld(settling, recovering, limit);
+    } catch (RuntimeException failure) {
+      worldFailure = failure;
+    }
+    try {
+      items = Optional.of(pending.get());
+    } catch (InterruptedException interrupted) {
+      pending.cancel(true);
+      Thread.currentThread().interrupt();
+      retire();
+    } catch (ExecutionException failure) {
+      if (lost() || phase == Phase.STALL) return;
+      if (worldFailure != null && contradictory(Status.fromThrowable(worldFailure).getCode()))
+        throw worldFailure;
+      throw Status.fromThrowable(failure).asRuntimeException();
+    }
+    if (worldFailure != null) throw worldFailure;
   }
 
   private boolean stillAssigned() {
@@ -473,13 +686,21 @@ final class RegionRun {
         case STALL -> stall("SEAL SQLSTATE " + CommandSql.sqlState(failure));
         case UNKNOWN -> {
           // No new pick or new effect IDs until the next owner has inspected the durable seal.
-          LOG.warn("Region {} lost the reply to a seal", target.region().getRegionId(), failure);
+          LOG.warn(
+              "Region {} gives up its lease because sealing tick {} failed: {}",
+              target.region().getRegionId(),
+              turn().getTickId(),
+              failure.getClass().getSimpleName());
           retire();
         }
       }
       return;
     }
     retry.recovered(now());
+    if (planned.getPlansList().stream()
+        .anyMatch(plan -> "ITEM_UNAVAILABLE".equals(plan.getRefusalReason()))) {
+      entity.unavailable(now() + TimeUnit.SECONDS.toNanos(1));
+    }
     if (sealed.isEmpty()) {
       phase = Phase.DUE;
       retryAt = now() + TimeUnit.MILLISECONDS.toNanos(3);
@@ -493,7 +714,7 @@ final class RegionRun {
       stall("invalid seal");
       return;
     }
-    if (batch.world().isEmpty()) {
+    if (batch.world().isEmpty() && batch.entity().isEmpty()) {
       phase = Phase.FINISH;
       finish(false);
     } else {
@@ -522,21 +743,15 @@ final class RegionRun {
   }
 
   private void apply(boolean recovering) {
-    var world = batch.world().orElseThrow();
-    var request = ApplyMoveBatchRequest.newBuilder().setBatch(world).build();
     if (!current()) return;
     if (recovering && !reserveRetry()) return;
-    var result = services.calls.apply(request, callLimit(), recovering);
+    dispatch(
+        false,
+        recovering,
+        batch.world().isPresent() && answers.isEmpty(),
+        batch.entity().isPresent() && items.isEmpty());
+    if (lost() || phase == Phase.STALL) return;
     sendAttempt = 0;
-    if (result.hasNotOwner()) {
-      retire();
-      return;
-    }
-    if (!result.hasStored() || !MoveBatchContract.answersMatch(world, result.getStored())) {
-      stall("unproven apply");
-      return;
-    }
-    answers = Optional.of(result.getStored());
     retry.recovered(now());
     phase = Phase.FINISH;
     finish(recovering);
@@ -545,12 +760,15 @@ final class RegionRun {
   private void finish(boolean recovering) {
     if (!permitted() || (retry.waiting() && !current())) return;
     var progress = new BatchTransitions.Progress(owner, lastTick, Optional.of(batch.id()));
-    if (BatchTransitions.finish(progress, owner, batch, false, answers)
+    if (BatchTransitions.finish(progress, owner, batch, false, answers, items)
         != BatchTransitions.Finish.COMMIT) {
       stall("invalid finish");
       return;
     }
-    if (recovering) services.recovery.finish(owner, batch, answers);
+    if (items.isPresent()) {
+      if (recovering) services.recovery.finishItems(owner, batch, answers, items.get());
+      else services.commands.finishItems(owner, batch, answers, items.get());
+    } else if (recovering) services.recovery.finish(owner, batch, answers);
     else services.commands.finish(owner, batch, answers);
     if (pick != null
         && now() - picked > TimeUnit.MILLISECONDS.toNanos(services.settings.targetMs()))
@@ -576,6 +794,7 @@ final class RegionRun {
     batch = null;
     pick = null;
     answers = Optional.empty();
+    items = Optional.empty();
     retry.recovered(now());
     isolated = false;
   }
@@ -585,16 +804,19 @@ final class RegionRun {
     // A transport error proves nothing about the outcome. Only a definite rejection from
     // the private RPC or invalid returned evidence can fence the region for investigation.
     if ((phase == Phase.PLAN || phase == Phase.APPLY || phase == Phase.SETTLE)
-        && switch (code) {
-          case INVALID_ARGUMENT, DATA_LOSS, FAILED_PRECONDITION, ALREADY_EXISTS, OUT_OF_RANGE ->
-              true;
-          default -> false;
-        }) {
+        && contradictory(code)) {
       stall(phase.name() + " " + code.name());
       return;
     }
     retryAt = retry.failed(now(), phase.name(), failure, sendAttempt);
     sendAttempt = 0;
+  }
+
+  private static boolean contradictory(Status.Code code) {
+    return switch (code) {
+      case INVALID_ARGUMENT, DATA_LOSS, FAILED_PRECONDITION, ALREADY_EXISTS, OUT_OF_RANGE -> true;
+      default -> false;
+    };
   }
 
   private void stall(String reason) {

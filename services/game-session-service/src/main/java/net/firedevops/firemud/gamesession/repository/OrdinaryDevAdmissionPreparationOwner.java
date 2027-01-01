@@ -71,12 +71,13 @@ final class OrdinaryDevAdmissionPreparationOwner
             join.scope().issued().connectScopeExpiresAtInstant(),
             clock);
     final Result registered;
+    final RuntimeActorReference actor;
     final CanonicalInitialPlayerLocationRequest placement;
     try {
       registered = requireServing(target, null, current, deadline);
       var selected = roster.read(attempt, join, login, current);
       var request = runtimeRequest(target, account, selected);
-      var actor = actors.read(request, deadline);
+      actor = actors.read(request, deadline);
       requireActor(request, selected, actor);
       placement = OrdinaryDevPreseededPlacementRequest.build(target, actor);
       requireServing(target, registered, current, deadline);
@@ -92,8 +93,27 @@ final class OrdinaryDevAdmissionPreparationOwner
     var region = regions.resolve(placement, deadline);
     requireRegion(registered, retained, region);
     requireServing(target, registered, current, deadline);
-    return provisional.prepare(
-        attempt, join, login, current, placement, region, registered.identity(), deadline);
+    var location = world.readCurrentPlacedPlayerLocation(placement, deadline);
+    if (!location
+        .getOperationalRegionUuid()
+        .equals(region.observation().getOperationalRegionUuid())) throw unavailable();
+    long room = Long.parseLong(location.getRoomInstance().getRoomInstanceId().substring(2));
+    var place =
+        new net.firedevops.firemud.gamesession.region.PostgresRegionCommands.Placement(
+            actor.corePayload().getDisplayName(),
+            room,
+            location.getLocationVersion(),
+            location.getLifecycleEpoch());
+    var prepared =
+        provisional.prepare(
+            attempt, join, login, current, placement, region, registered.identity(), deadline);
+    return new OrdinaryGameplayAdmissionOwner.PreparedOriginal(
+        prepared.decision(),
+        prepared.placement(),
+        prepared.regionInstallation(),
+        room,
+        prepared.capacityRequest(),
+        place);
   }
 
   static Deadline deadline(long tokenExpirySeconds, Instant joinExpiry, Clock clock) {

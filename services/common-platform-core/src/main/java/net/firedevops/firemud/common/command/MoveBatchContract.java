@@ -43,6 +43,13 @@ public final class MoveBatchContract {
   }
 
   public static boolean validPick(RegionOwner owner, PickedMove move) {
+    return validIdentity(owner, move)
+        && !move.hasAction()
+        && !move.hasPlace()
+        && !move.getDirection().isBlank();
+  }
+
+  static boolean validIdentity(RegionOwner owner, PickedMove move) {
     var player = move.getPlayer();
     return move.getUnknownFields().asMap().isEmpty()
         && player.getUnknownFields().asMap().isEmpty()
@@ -59,8 +66,7 @@ public final class MoveBatchContract {
         && move.getCommandRevision() > 0
         && move.getContentFingerprint().size() == 32
         && move.getBindingGeneration().matches("[1-9][0-9]*")
-        && move.getActorOrder() > 0
-        && !move.getDirection().isBlank();
+        && move.getActorOrder() > 0;
   }
 
   static boolean validRoute(MoveRoute route) {
@@ -172,10 +178,20 @@ public final class MoveBatchContract {
 
   private static void writeMember(DataOutputStream out, SealedMove member) throws IOException {
     var move = member.getMove();
-    var player = move.getPlayer();
+    writePick(out, member.getOrdinal(), member.getEffectId(), move);
     var route = member.getRoute();
-    out.writeInt(member.getOrdinal());
-    uuid(out, member.getEffectId());
+    out.writeLong(route.getFromRoomInstanceId());
+    out.writeLong(route.getFromLocationVersion());
+    out.writeLong(route.getExitId());
+    out.writeLong(route.getToRoomInstanceId());
+    out.writeLong(route.getLifecycleEpoch());
+  }
+
+  static void writePick(DataOutputStream out, int ordinal, String effect, PickedMove move)
+      throws IOException {
+    var player = move.getPlayer();
+    out.writeInt(ordinal);
+    uuid(out, effect);
     uuid(out, move.getCommandId());
     move.getContentFingerprint().writeTo(out);
     string(out, move.getBindingGeneration());
@@ -193,20 +209,15 @@ public final class MoveBatchContract {
     }
     out.writeLong(move.getCommandRevision());
     out.writeLong(move.getActorOrder());
-    out.writeLong(route.getFromRoomInstanceId());
-    out.writeLong(route.getFromLocationVersion());
-    out.writeLong(route.getExitId());
-    out.writeLong(route.getToRoomInstanceId());
-    out.writeLong(route.getLifecycleEpoch());
   }
 
-  private static void uuid(DataOutputStream out, String value) throws IOException {
+  static void uuid(DataOutputStream out, String value) throws IOException {
     var id = UUID.fromString(value);
     out.writeLong(id.getMostSignificantBits());
     out.writeLong(id.getLeastSignificantBits());
   }
 
-  private static void string(DataOutputStream out, String value) throws IOException {
+  static void string(DataOutputStream out, String value) throws IOException {
     byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
     out.writeInt(utf8.length);
     out.write(utf8);

@@ -36,7 +36,7 @@ public final class IsolatedWorldPublicationInventoryFixtures {
   public static WorldSelectedPublicationArtifactInventoryEvidence stipulated(
       AccountPublicationAuthorizationBinding account, WorldPublishedStartLocationEvidence world) {
     var selected = account.input().selection();
-    var commit = selected.selectedCommit();
+    var commit = selected.selectedCommitContent();
     var request = world.request();
     var original = DraftAuthorizationFenceBinding.fromStored(world.originalAccountBindingBytes());
     var graph =

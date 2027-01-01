@@ -11,6 +11,8 @@ import net.firedevops.firemud.common.security.GrpcWorkloadOnlyGuard;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamelogic.v1.RegionPlanningServiceGrpc;
+import net.firedevops.firemud.gamelogic.v1.ResolveInventoryRequest;
+import net.firedevops.firemud.gamelogic.v1.ResolveInventoryResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
 
@@ -45,6 +47,15 @@ public final class RegionPlanningRpc
     serve(
         RegionPlanningServiceGrpc.getPlanMovesMethod().getFullMethodName(),
         () -> planner.plan(request),
+        observer);
+  }
+
+  @Override
+  public void resolveInventory(
+      ResolveInventoryRequest request, StreamObserver<ResolveInventoryResponse> observer) {
+    serve(
+        RegionPlanningServiceGrpc.getResolveInventoryMethod().getFullMethodName(),
+        () -> planner.inventory(request),
         observer);
   }
 

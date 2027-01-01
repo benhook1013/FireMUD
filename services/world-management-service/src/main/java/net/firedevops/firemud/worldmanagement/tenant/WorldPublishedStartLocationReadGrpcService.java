@@ -9,7 +9,6 @@ import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.world.WorldDraftStartLocationEvidence;
 import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 import net.firedevops.firemud.common.world.WorldPublishedStartLocationGrpcCodec;
-import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredGraphSnapshot.CaptureRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldPublishedStartLocationRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldPublishedStartLocationResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldPublishedStartLocationReadServiceGrpc;
@@ -57,7 +56,7 @@ public final class WorldPublishedStartLocationReadGrpcService
 
     Optional<WorldPublishedStartLocationSource> stored;
     try {
-      stored = repository.readCommitted(toCaptureRequest(readRequest));
+      stored = repository.readCommitted(readRequest);
     } catch (WorldDesignPublicationFenceRepository.ConflictException conflict) {
       responseObserver.onError(
           Status.FAILED_PRECONDITION
@@ -102,13 +101,12 @@ public final class WorldPublishedStartLocationReadGrpcService
                   receipt.graphDigest(),
                   receipt.receiptDigest())
               .canonicalBytes();
-      var evidence =
-          new WorldPublishedStartLocationEvidence(
+      response =
+          WorldPublishedStartLocationGrpcCodec.toResponse(
               readRequest,
               receiptBytes,
               source.appliedResult().application().operation().accountBindingBytes(),
               source.appliedResult().canonicalBytes());
-      response = WorldPublishedStartLocationGrpcCodec.toResponse(readRequest, evidence);
     } catch (IllegalArgumentException | IllegalStateException invalidEvidence) {
       responseObserver.onError(
           Status.FAILED_PRECONDITION
@@ -134,32 +132,5 @@ public final class WorldPublishedStartLocationReadGrpcService
                 "Only the verified same-namespace Game Design workload without end-user context is allowed")
             .asRuntimeException());
     return false;
-  }
-
-  private static CaptureRequest toCaptureRequest(
-      WorldPublishedStartLocationEvidence.Request request) {
-    return new CaptureRequest(
-        request.targetNamespace(),
-        request.canonicalTenantId(),
-        request.canonicalVersionId(),
-        request.intakeRequestId(),
-        request.publicationFence(),
-        request.publicationRequestId(),
-        request.requestDigest(),
-        request.versionStateEpoch(),
-        request.publishWorkflowId(),
-        request.appliedCommitId(),
-        request.contentDigest(),
-        request.digestSchemaVersion(),
-        request.worldAffectedTuples().stream()
-            .map(tuple ->
-                new WorldAuthoredGraphSnapshot.OwnedAffectedTuple(
-                    tuple.owner(),
-                    tuple.aggregateType(),
-                    tuple.aggregateId(),
-                    tuple.scopeType(),
-                    tuple.scopeId(),
-                    tuple.expectedEpoch()))
-            .toList());
   }
 }
