@@ -488,6 +488,26 @@ class TelnetServerHandlerTest {
     verify(executor, times(5)).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"HELP\n", "HELP\r\n", "HELP school\n"})
+  void helpGoesToTheGameAfterTheFirstOtherCommand(String request) {
+    TelnetServerHandler handler = newHandler(new SimpleMeterRegistry(), false);
+    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+    Channel channel = mock(Channel.class);
+    when(ctx.channel()).thenReturn(channel);
+    when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
+    WebSocket socket = mock(WebSocket.class);
+    when(socket.sendText(anyString(), eq(true)))
+        .thenReturn(CompletableFuture.completedFuture(socket));
+    handler.setWebSocket(socket);
+
+    handler.channelRead0(ctx, "WORLDS\n");
+    handler.channelRead0(ctx, request);
+
+    verify(socket).sendText(request.replace("\r\n", "\n"), true);
+    verify(ctx, never()).writeAndFlush(any());
+  }
+
   @Test
   void bufferClearedOnDisconnect() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();

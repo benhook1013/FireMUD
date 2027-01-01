@@ -33,8 +33,7 @@ class AutomationSelectedSourceIntakeCommandGrpcCodecTest {
   @Test
   void roundTripsOriginalAutomationAuthorizationAndCompleteWorldFreezeOnDistinctCorrelations() {
     var freeze = freeze();
-    var binding =
-        authorization(freeze.request().accountBinding().input().selection().selectedCommit());
+    var binding = authorization(AuthoredDraftPublishSelectionReadGrpcCodecTest.selectedCommit());
     var first =
         AutomationSelectedSourceIntakeCommandEvidence.Request.create("test", binding, freeze);
     var retry =
@@ -72,8 +71,7 @@ class AutomationSelectedSourceIntakeCommandGrpcCodecTest {
   @Test
   void rejectsUnknownFieldsOversizedWireAndChangedFreezeOrAuthorizationScope() {
     var freeze = freeze();
-    var binding =
-        authorization(freeze.request().accountBinding().input().selection().selectedCommit());
+    var binding = authorization(AuthoredDraftPublishSelectionReadGrpcCodecTest.selectedCommit());
     var request =
         AutomationSelectedSourceIntakeCommandEvidence.Request.create("test", binding, freeze);
     var wire = AutomationSelectedSourceIntakeCommandGrpcCodec.toRequest(request);
@@ -123,7 +121,7 @@ class AutomationSelectedSourceIntakeCommandGrpcCodecTest {
         .isInstanceOf(IllegalArgumentException.class);
     var wrongOwner =
         authorization(
-            freeze.request().accountBinding().input().selection().selectedCommit(),
+            AuthoredDraftPublishSelectionReadGrpcCodecTest.selectedCommit(),
             Owner.ENTITY_MANAGEMENT);
     assertThatThrownBy(() ->
             AutomationSelectedSourceIntakeCommandEvidence.Request.create(
@@ -134,8 +132,7 @@ class AutomationSelectedSourceIntakeCommandGrpcCodecTest {
   @Test
   void responseRequiresExactFullRequestEchoAndEncodesReceiptBytesAndDigest() {
     var freeze = freeze();
-    var binding =
-        authorization(freeze.request().accountBinding().input().selection().selectedCommit());
+    var binding = authorization(AuthoredDraftPublishSelectionReadGrpcCodecTest.selectedCommit());
     var request =
         AutomationSelectedSourceIntakeCommandEvidence.Request.create("test", binding, freeze);
     var receipt = mock(AutomationEmptySelectedSourceIntakeReceipt.class);

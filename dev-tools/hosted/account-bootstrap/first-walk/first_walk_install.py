@@ -7,8 +7,11 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
+import first_walk_backup as backups
+import first_walk_content as world_content
 import first_walk_coordination as coordination
 import first_walk_layout as layout
 import first_walk_manifests as manifests
@@ -17,6 +20,7 @@ import first_walk_operators as owners
 import first_walk_terms as creator_terms
 import first_walk_update as updates
 from first_walk_attestor import require_no_fixture_owner, serve_initial_account
+from first_walk_clock import clear_clock_hold, wait_for_clock
 from first_walk_cluster import (
     FirstWalkCluster,
     _container,
@@ -24,12 +28,14 @@ from first_walk_cluster import (
     delete_own_cluster,
     require_no_kind_cluster,
     require_owner_uid,
+    start_own_node,
     wait_until,
 )
 from first_walk_keys import InstallKeys, lifecycle_objects
-from first_walk_open import keep_open
-from first_walk_proof import join_world, walking_proof
-from first_walk_registration import Registration, observe
+from first_walk_open import keep_open, serve, still_starting
+from first_walk_proof import TELNET_PORT, WEBSOCKET_PORT, join_world, walking_proof
+from first_walk_public import PROXY_PORT, PublicAddress, require_origin
+from first_walk_registration import Registration, observe, processes
 from first_walk_release import DRIVER, read_release
 from first_walk_signer import SignerLifecycle, trust_config
 from first_walk_state import Journal, OutcomeUnknown, install_lock, private_folder
@@ -49,7 +55,7 @@ _TARGET_OWNERS = (layout.WORLD, layout.ENTITY, layout.AUTOMATION, layout.GAME_LO
 _RESERVED_NAMES = {"all", "everyone", "here", "me", "nobody", "self", "someone", "you"}
 _HOLD_SECONDS = 35  # Account's 30-second hold plus the two clocks' difference.
 STEPS = (
-    "keys", "terms", "characters", "cluster", "images", "manifests", "backing", "migration", "databases", "coordination",
+    "keys", "terms", "characters", "content", "cluster", "images", "manifests", "backing", "migration", "databases", "coordination",
     "account-and-design", "signer", "creator", "creator-terms", "players", "tenant", "draft", "target", "owners",
     "deliver", "commit", "publish",
     "game-session", "register", "launch", "issuer", "ingress", "browser", "join", "assignment", "walk",
@@ -58,7 +64,8 @@ STEPS = (
 _ONCE = {"keys", "cluster", "migration", "databases"}
 # Exit codes of `update`, besides 0 for updated or already current and 1 for stopped before any change.
 NEEDS_NEW_WORLD, PUT_BACK, UPDATE_NEEDS_A_PERSON = 10, 20, 30
-_LOCAL = {"keys", "terms", "characters", "cluster"}  # These run before there is a cluster to bind to.
+NEEDS_RESTORE = 40  # Of any command: starting it again can't help.
+_LOCAL = {"keys", "terms", "characters", "content", "cluster"}  # These run before there is a cluster to bind to.
 
 
 class FirstWalkInstall:
@@ -66,6 +73,7 @@ class FirstWalkInstall:
         self.folder, self.options, self.runner, self._sleep, self.out = folder, options, runner, sleep, out
         self.journal = Journal(folder)
         self.keys = InstallKeys(folder)
+        self.address = PublicAddress(folder)
         self.base_config = (layout.REPO / "config/redis/redis.conf").read_bytes()
         self.cluster = self.operators = self.registration = None
 
@@ -84,6 +92,7 @@ class FirstWalkInstall:
 
     def ensure_registered(self):
         """Keep the active registration only if a fresh observation gives exactly the same artifact."""
+        self.require_whole_coordination()
         self.refresh_coordination()
         installation = self.journal.operation("installation")
         latest = self.operators.read_registration()
@@ -98,6 +107,14 @@ class FirstWalkInstall:
         updates.settle_restored(self)
         return registered
 
+    def require_whole_coordination(self):
+        if self.journal.state("issuer") == "DONE":  # Before that step there is nothing to compare.
+            try:
+                coordination.require_whole(self.bind(), self.keys)
+            except coordination.CoordinationLost:
+                self.registration.revoke_before_change()
+                raise
+
     def refresh_coordination(self):
         """After a Redis restart Account may rely on it again only through a newer binding."""
         return coordination.refresh(self.bind(), self.keys, wait_until)
@@ -107,6 +124,8 @@ class FirstWalkInstall:
     def install(self, last="walk"):
         require(last in STEPS, "Unknown step")
         self.require_installed_checkout()
+        if self.options.world_content and self.journal.state("content") == "DONE":
+            world_content.require_retained(self.options.world_content, self.journal.receipt("content"))
         self._finish_update()
         self._finish_restart()
         for name in STEPS[:STEPS.index(last) + 1]:
@@ -159,6 +178,13 @@ class FirstWalkInstall:
     def step_characters(self):
         """The players' names, checked before anything exists: a character keeps its name for good."""
         return character_names(self.options.characters)
+
+    def step_content(self):
+        """The world to publish. Its text stays in the private folder and the owners' databases."""
+        return world_content.retain(self.folder, self.options.world_content)
+
+    def _content(self):
+        return world_content.read(self.folder, self.journal.receipt("content"))
 
     def prepare_cluster(self):
         require_no_kind_cluster(self.options.kind, pinned_node_image(), runner=self.runner)
@@ -237,13 +263,14 @@ class FirstWalkInstall:
 
     def _overlay(self, images=None):
         images = images or self.journal.receipt("images")
-        return manifests.pinned_overlay(
-            self.cluster.render_overlay(), images["workloads"], self.folder.stat().st_uid)
+        return self.address.applied(manifests.pinned_overlay(
+            self.cluster.render_overlay(), images["workloads"], self.folder.stat().st_uid))
 
     def _inputs(self):
         serving_ca = self.cluster.get("configmap", "kube-root-ca.crt")["data"]["ca.crt"]
         return [
-            manifests.scope_config(self.cluster), *self.keys.public_config(), *self.keys.secrets(self.base_config),
+            manifests.scope_config(self.cluster), *self.keys.public_config(),
+            *self.address.applied(self.keys.secrets(self.base_config)),
             trust_config(self.cluster, self.keys, serving_ca),
             creator_terms.configuration(self.folder, self.journal.receipt("terms"), self.cluster,
                                         self.journal.operation)]
@@ -369,10 +396,19 @@ class FirstWalkInstall:
         return {"worldIdentityReceipt": digest(self.operators.deliver(self._receipt()))}
 
     def step_commit(self):
-        """Commit only the world that was reviewed in Git."""
-        draft, draft_digest = self.operators.prepare(self._receipt())
-        require_reviewed_content(draft)
-        return {"commitId": self.operators.commit(self._receipt(), draft_digest), "reviewedDraftDigest": draft_digest}
+        """Commit only the world in the retained content file."""
+        content = self._content()
+        try:
+            draft, draft_digest = self.operators.prepare(self._receipt(), content)
+        except owners.ContentRefused as refused:
+            # Nothing was reserved, so another file may still take this one's place.
+            source = self.journal.receipt("content")["file"]
+            self.journal.attempt("content")
+            raise RuntimeError(f"{source} was refused: {refused}. Nothing was published. "
+                               "Correct it and repeat with --world-content") from None
+        world_content.require_prepared(draft, content)
+        return {"commitId": self.operators.commit(self._receipt(), content, draft_digest),
+                "reviewedDraftDigest": draft_digest}
 
     def step_publish(self):
         self.operators.publish(self._receipt())
@@ -482,10 +518,12 @@ SELECT json_build_object(
     def step_walk(self):
         self.ensure_registered()
         unchecked = [person for person in layout.PLAYERS if self.journal.state(f"start-room-{person}") is None]
+        content = self._content()
         with self.answering() as attestor:
             return {"sessions": walking_proof(
-                self.cluster, self.keys, self.restart_services, unchecked=unchecked, playing=attestor.play,
-                checked=lambda person: self.journal.finish(f"start-room-{person}", {"room": layout.START_ROOM}))}
+                self.cluster, self.keys, self.restart_services, route=world_content.route(content),
+                topics=world_content.topics(content), unchecked=unchecked, playing=attestor.play,
+                checked=lambda person: self.journal.finish(f"start-room-{person}", {"seen": True}))}
 
     def answering(self):
         tenant = decode_initial_draft_receipt(self._receipt())["tenantId"]
@@ -499,11 +537,16 @@ SELECT json_build_object(
     def play(self):
         """Let a person on this machine log in and walk by hand until they stop it."""
         self.require_installed_checkout()
+        if self.options.service:
+            self.serve()
+            return
         self.bind()
         self._finish_update()
         if not self._finish_restart():
             self.open_browser()
             self.ensure_registered()
+        if self.address.origin:
+            wait_for_clock(self.cluster, self.out)
         with self.answering() as attestor:
             keep_open(self.cluster, self.keys, attestor, before_play=self._give_up_start_rooms, out=self.out)
 
@@ -511,8 +554,52 @@ SELECT json_build_object(
         """Whoever plays now may walk away, so a later proof can't expect the school any more."""
         for person in layout.PLAYERS:
             if self.journal.state(f"start-room-{person}") is None:
-                self.out(f"play: nobody has checked yet that the {person} starts in the school; now it can't be checked")
+                self.out(f"play: nobody has checked yet that the {person} starts in the first room; now it can't be checked")
                 self.journal.attempt(f"start-room-{person}")
+
+    def serve(self):
+        """Keep the game open for a service manager, also after the machine or a service restarted."""
+        start_own_node(self.journal.receipt("cluster")["containerId"], runner=self.runner)
+        self.reregister()
+        wait_for_clock(self.cluster, self.out, waiting=still_starting)  # It reads the database, so not any earlier.
+        registered = processes(self.cluster)
+        # Again, after looking: a service that restarted since the first time is either registered now, and then
+        # differs from what was seen, or was seen. Without a restart this changes nothing.
+        self.ensure_registered()
+        with self.answering() as attestor:
+            serve(self.cluster, attestor, telnet_port=self.options.telnet_port, gateway_port=self.options.gateway_port,
+                  before_play=self._give_up_start_rooms,
+                  proxy_port=self.options.telnet_proxy_port if self.address.origin else None,
+                  registered=registered, processes=lambda: processes(self.cluster), out=self.out)
+
+    def public(self):
+        """Give the installation its public name, now and for every later version."""
+        require_origin(self.options.origin)
+        self.bind()
+        self._finish_update()
+        self.journal.attempt("restart")  # Written first: if this is cut off, the next command restarts the services.
+        self.address.write_edge(self.keys)
+        self.address.keep(self.options.origin)  # Last, so that a public name always has its proxy's files.
+        self.out(f"public: {self.options.origin}; restarting the services")
+        self.restart_services()
+
+    def _apply_address(self):
+        """While the services are stopped. The next restart does it again if this one is cut off."""
+        if self.address.origin is None:
+            return
+        rows = self.objects(self.journal.receipt("images"))
+        self.cluster.apply([row for row in rows if self.address.changes(row)], force=True)
+
+    def backup(self):
+        self.bind()
+        self._finish_update()
+        self._finish_restart()
+        backups.backup(self, self.options.to)
+
+    def restore(self):
+        self.bind()
+        self._finish_update(discard=self.options.discard_current and self.options.to is None)
+        backups.restore(self, self.options.source, keep=self.options.to)
 
     def restart_services(self):
         """Stop and start every service on the same volumes, then register the new processes."""
@@ -521,6 +608,7 @@ SELECT json_build_object(
         self._finish_update()
         self.journal.attempt("restart")  # Written first: any later command finishes a restart that was cut off.
         self.stop_services()
+        self._apply_address()
         self.start_services()
         self.open_browser()
         registered = self.ensure_registered()
@@ -545,16 +633,24 @@ SELECT json_build_object(
         self.bind()
         require(self.journal.state("restart") != "ATTEMPTED",
                 "A restart was cut off. First run `reregister` from the checkout of the installed version")
+        require(self.journal.state("restore") != "ATTEMPTED",
+                "Finish the restore first with `reregister` from the checkout of the installed version")
         # Undoing an update that was cut off needs only what it left behind, not the new version's file.
         cut_off = self.journal.state(updates.STEP) == "ATTEMPTED"
         return updates.update(self, None if cut_off else read_release(self.options.release))
 
-    def _finish_update(self):
-        """An update that was cut off left the data half changed. Put the version before it back."""
-        if self.journal.state(updates.STEP) == "ATTEMPTED":
-            self.out("update: was cut off, putting the version before it back")
+    def _finish_update(self, *, discard=False):
+        """Always undo an interrupted update. Only an explicit discard can replace a pending backup or data restore."""
+        backup = self.journal.backup_attempted()
+        if self.journal.state(updates.STEP) == "ATTEMPTED" and not (backup and discard):
+            self.out("backup: was cut off, starting the game again" if backup
+                     else "update: was cut off, putting the version before it back")
             self.bind()
             updates.put_back(self)
+        if self.journal.state("restore") == "ATTEMPTED" and not discard:
+            self.out("restore: finishing the interrupted restore")
+            self.bind()
+            backups.finish_restore(self)
 
     def _finish_restart(self):
         """If an earlier restart was cut off, its services may still be stopped. Start it over."""
@@ -618,8 +714,15 @@ SELECT json_build_object(
             self.out(f"{name}: {self.journal.state(name) or 'NOT STARTED'}")
         if self.journal.state("images") == "DONE":
             self.out(f"version: {self.journal.receipt('images')['head']}")
+        if self.address.origin:
+            self.out(f"public name: {self.address.origin}")
+        if self.keys.complete:
+            self.out(f"certificates between the services are valid until {self.keys.valid_until():%Y-%m-%d}")
         if self.journal.state(updates.STEP) == "ATTEMPTED":
-            self.out("update: was cut off; the next command puts the version before it back")
+            self.out("backup: was cut off; the next command starts the game again" if self.journal.backup_attempted()
+                     else "update: was cut off; the next command puts the version before it back")
+        if self.journal.state("restore") == "ATTEMPTED":
+            self.out("restore: incomplete. Resume it or use restore --from DIR --discard-current to replace it")
         known = self.journal.registration
         self.out("registration, as last recorded here: " + ("none" if known is None else f"{known['state']} revision {known['revision']}"))
 
@@ -638,47 +741,6 @@ def character_names(names):
     return dict(zip(layout.PLAYERS, names, strict=True))
 
 
-def reviewed_content():
-    return json.loads((Path(__file__).parent / "school-and-forest.json").read_text(encoding="utf-8"))
-
-
-def require_reviewed_content(draft):
-    """The owner's exact Draft must hold the two reviewed rooms and the way between them, nothing else."""
-    found, exits, rooms = {"rooms": [], "exits": []}, [], {}
-
-    def revisions(node):
-        if isinstance(node, dict):
-            if "aggregateType" in node and "logicalRevisionId" in node:
-                yield node
-                return
-            children = node.values()
-        elif isinstance(node, list):
-            children = node
-        elif isinstance(node, str) and node.startswith("{"):
-            children = [json.loads(node)]
-        else:
-            return
-        for child in children:
-            yield from revisions(child)
-
-    names = []
-    for row in revisions(json.loads(draft)):
-        if "room" in row:
-            rooms[row["aggregateId"]] = row["room"]["name"]
-            found["rooms"].append({"name": row["room"]["name"], "description": row["room"]["description"]})
-        elif "roomExit" in row:
-            exits.append(row["roomExit"])
-        else:
-            revision_kind = next((kind for kind in ("region", "zone") if kind in row), None)
-            require(revision_kind is not None, "The prepared Draft is not the reviewed school and forest")
-            names.append(row[revision_kind]["name"])
-    found["exits"] = [
-        {"from": rooms[row["fromRoomId"]], "direction": row["direction"], "to": rooms[row["toRoomId"]]} for row in exits
-    ]
-    found["region"], found["zone"] = names if len(names) == 2 else (None, None)
-    require(found == reviewed_content(), "The prepared Draft is not the reviewed school and forest")
-
-
 def pinned_node_image():
     """The repository's own Kind node pin."""
     pins = dict(line.split("=", 1) for line in (layout.REPO / "config/workflow-tool-versions.env").read_text(
@@ -689,7 +751,8 @@ def pinned_node_image():
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=(
-        "install", "walk", "play", "restart-services", "reregister", "update", "status", "discard"))
+        "install", "walk", "play", "restart-services", "reregister", "update", "public", "backup", "restore",
+        "status", "discard", "clear-clock-hold"))
     parser.add_argument("--folder", type=Path, required=True, help="owner-only folder outside every checkout")
     parser.add_argument("--kind", type=Path, help="absolute path of the kind program (first run, discard)")
     parser.add_argument("--creator-terms", type=Path, help="your creator terms facts, a JSON file (first run)")
@@ -697,9 +760,20 @@ def arguments(argv):
     parser.add_argument("--release", type=Path, help="a published version, a JSON file (update; install without building)")
     parser.add_argument("--characters", nargs=len(layout.PLAYERS), metavar="NAME",
                         help="the names of the two players' characters (first run)")
+    parser.add_argument("--world-content", type=Path,
+                        help="the built content file of the world to publish (first run; default: the small example)")
     parser.add_argument("--until", choices=STEPS, default="walk", help="stop after this step")
     parser.add_argument("--accept-creator-terms", action="store_true", help="accept the shown terms as the creator")
     parser.add_argument("--new-launch", action="store_true", help="only after LAUNCH_AUTHORIZATION_LOST")
+    parser.add_argument("--service", action="store_true", help="play: for a service manager instead of a person")
+    parser.add_argument("--telnet-port", type=int, default=TELNET_PORT, help="play --service: Telnet port on 127.0.0.1")
+    parser.add_argument("--gateway-port", type=int, default=WEBSOCKET_PORT, help="play --service: Gateway's port")
+    parser.add_argument("--telnet-proxy-port", type=int, default=PROXY_PORT,
+                        help="play --service: port on 127.0.0.1 for the public name's Telnet proxy")
+    parser.add_argument("--origin", help="public: the page's address, for example https://play.example.org")
+    parser.add_argument("--to", type=Path, help="backup: a new or empty private folder; restore: save the present world there first")
+    parser.add_argument("--from", type=Path, dest="source", help="restore: a folder that backup wrote")
+    parser.add_argument("--discard-current", action="store_true", help="restore: lose the present world for good")
     return parser.parse_args(argv)
 
 
@@ -707,7 +781,8 @@ def main(argv=None):
     options, tool = arguments(argv), None
     try:
         folder = private_folder(options.folder)
-        with install_lock(folder):
+        # Status only reads, so it also answers while the game is kept open.
+        with nullcontext() if options.command == "status" else install_lock(folder):
             tool = FirstWalkInstall(folder, options)
             if options.command not in ("status", "discard", "update"):
                 tool.require_installed_checkout()
@@ -722,6 +797,11 @@ def main(argv=None):
             elif options.command == "play":
                 require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
                 tool.play()
+            elif options.command == "clear-clock-hold":
+                require(all(tool.journal.state(step) != "ATTEMPTED" for step in (updates.STEP, "restore")),
+                        "Finish the interrupted update or restore before clearing the public clock hold")
+                clear_clock_hold(tool.bind())
+                tool.out("Public clock hold cleared. No ports opened")
             elif options.command == "restart-services":
                 require(tool.journal.state("ingress") == "DONE", "Finish the installation first")
                 tool.restart_services()
@@ -730,6 +810,19 @@ def main(argv=None):
                         "Name the version with --release")
                 require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
                 tool.update()
+            elif options.command == "public":
+                require(options.origin, "Give --origin")
+                require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
+                tool.public()
+            elif options.command == "backup":
+                require(options.to, "Name an empty folder with --to")
+                require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
+                tool.backup()
+            elif options.command == "restore":
+                require(options.source, "Name the backup with --from")
+                require((options.to is None) == options.discard_current,
+                        "Save the present world first with --to DIR, or lose it for good with --discard-current")
+                tool.restore()
             elif options.command == "discard":
                 tool.discard()
             else:
@@ -740,11 +833,14 @@ def main(argv=None):
     except updates.PutBack as undone:
         print(f"Stopped: {undone}", file=sys.stderr)
         return PUT_BACK
+    except coordination.CoordinationLost as lost:
+        print(f"Stopped: {lost}", file=sys.stderr)
+        return NEEDS_RESTORE
     except (OutcomeUnknown, RuntimeError, ValueError, subprocess.SubprocessError, OSError) as failure:
         # Never the command or its output: only what this tool itself wrote.
         text = str(failure) if isinstance(failure, (RuntimeError, ValueError)) else type(failure).__name__
         print(f"Stopped: {text}", file=sys.stderr)
-        cut_off = tool is not None and tool.journal.state(updates.STEP) == "ATTEMPTED"
+        cut_off = tool is not None and any(tool.journal.state(step) == "ATTEMPTED" for step in (updates.STEP, "restore"))
         return UPDATE_NEEDS_A_PERSON if cut_off else 1
     return 0
 

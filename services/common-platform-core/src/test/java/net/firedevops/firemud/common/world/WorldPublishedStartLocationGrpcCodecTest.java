@@ -20,10 +20,8 @@ class WorldPublishedStartLocationGrpcCodecTest {
     assertThat(WorldPublishedStartLocationGrpcCodec.fromRequest(wireRequest))
         .isEqualTo(expected.request());
 
-    var firstResponse =
-        WorldPublishedStartLocationGrpcCodec.toResponse(expected.request(), expected);
-    var retryResponse =
-        WorldPublishedStartLocationGrpcCodec.toResponse(expected.request(), expected);
+    var firstResponse = AuthoringFixtures.startLocationResponse();
+    var retryResponse = AuthoringFixtures.startLocationResponse();
     assertThat(retryResponse).isEqualTo(firstResponse);
     var first =
         WorldPublishedStartLocationGrpcCodec.fromResponse(expected.request(), firstResponse);
@@ -42,8 +40,7 @@ class WorldPublishedStartLocationGrpcCodecTest {
   @Test
   void rejectsChangedSelectionAndSubstitutedReceiptAccountOrAppliedBytes() throws Exception {
     WorldPublishedStartLocationEvidence evidence = evidence();
-    ReadWorldPublishedStartLocationResponse response =
-        WorldPublishedStartLocationGrpcCodec.toResponse(evidence.request(), evidence);
+    ReadWorldPublishedStartLocationResponse response = AuthoringFixtures.startLocationResponse();
 
     assertThatThrownBy(() ->
             WorldPublishedStartLocationGrpcCodec.fromResponse(
@@ -76,11 +73,13 @@ class WorldPublishedStartLocationGrpcCodecTest {
                     .build()))
         .isInstanceOf(IllegalArgumentException.class);
 
+    var owner =
+        AuthoringFixtures.committedFreshGraphReadback(AuthoringFixtures.freshGraphRequest());
     assertThatThrownBy(() ->
-            new WorldPublishedStartLocationEvidence(
+            WorldPublishedStartLocationEvidence.fromOwnerBytes(
                 evidence.request(),
                 evidence.selectorReceiptBytes(),
-                evidence.originalAccountBindingBytes(),
+                owner.fullBinding(),
                 new byte[] {1}))
         .isInstanceOf(IllegalArgumentException.class);
 

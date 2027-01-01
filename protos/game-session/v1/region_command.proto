@@ -62,6 +62,23 @@ message CommandHolder {
 // region and recipient. Delivery needs no history lookup.
 message TickNoticePayload {
   repeated CommandNoticeEntry entries = 1;
+  // A line occurs once per server, even when everyone in the room speaks.
+  repeated LineRecipient connections = 2;
+  repeated ObserverEntry observers = 3;
+}
+
+message LineRecipient {
+  CommandHolder holder = 1;
+  // Only for a listener in another region than the one that made the line.
+  string region_id = 2;
+}
+
+message ObserverEntry {
+  // Zero-based indexes into TickNoticePayload.connections.
+  repeated uint32 recipients = 1;
+  int64 tick_id = 2;
+  int32 ordinal = 3;
+  RegionalLine line = 4;
 }
 
 message CommandNoticeEntry {
@@ -76,6 +93,11 @@ message CommandNoticeEntry {
   optional int64 result_version = 5;
   optional int64 broken_path = 6;
   optional int64 room_instance_id = 7;
+  // For speech on the same server, reuse the line in observers by index.
+  oneof presentation {
+    RegionalLine line = 8;
+    uint32 line_index = 9;
+  }
 }
 
 // Immutable correlation through pick, planning, and seal. A new pick cannot
@@ -93,7 +115,64 @@ message PickedMove {
   bytes content_fingerprint = 4;
   string binding_generation = 5;
   int64 actor_order = 6;
+  // Exactly one direction or action. Non-steps also carry the actor's World token.
   string direction = 7;
+  PlayerAction action = 8;
+  ActorPlace place = 9;
+}
+
+message ActorPlace {
+  int64 room_instance_id = 1;
+  optional int64 location_version = 2;
+  int64 lifecycle_epoch = 3;
+}
+
+message ConnectedActor {
+  string character_id = 1;
+  string name = 2;
+  // Zero while World has yet to confirm where the player is. They match no room until then.
+  int64 room_instance_id = 3;
+  bool away = 4;
+}
+
+message PlayerAction {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_SAY = 1;
+    KIND_WHISPER = 2;
+    KIND_TELL = 3;
+    KIND_GET = 4;
+    KIND_DROP = 5;
+    KIND_PUT = 6;
+    KIND_TAKE = 7;
+    KIND_WEAR = 8;
+    KIND_REMOVE = 9;
+    // Internal awards only. Never accept this action from a connection.
+    KIND_CREATE = 10;
+  }
+  Kind kind = 1;
+  string text = 2;
+  string target = 3;
+  string item = 4;
+  string container = 5;
+  optional int32 quantity = 6;
+}
+
+// Typed values. Only the recipient's Game Session renders prose.
+message RegionalLine {
+  string kind = 1;
+  string actor = 2;
+  string target = 3;
+  bool away = 4;
+  string text = 5;
+  string item = 6;
+  string container = 7;
+  string direction = 8;
+  string reason = 9;
+  repeated string choices = 10;
+  bool observer = 11;
+  int32 quantity = 12;
+  string plural = 13;
 }
 
 // Game Session allocates both spans from one read. The participant must

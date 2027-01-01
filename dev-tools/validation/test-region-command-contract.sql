@@ -7,7 +7,7 @@ CREATE SCHEMA contract_session;
 SET LOCAL search_path = contract_session;
 CREATE TABLE existing_data AS SELECT 42 AS value;
 -- Load the tables, indexes and retry guards. The fixture sets its own cutoff.
-\set session_ddl `awk '/^INSERT INTO gs_command_cutoff/ {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1094__region_commands.sql`
+\set session_ddl `awk '/^INSERT INTO gs_command_cutoff/ {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1094__region_commands.sql; awk '/^DO / && ++n==2 {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1095__region_actions.sql`
 SELECT replace(:'session_ddl', '${serviceSchema}', current_schema()) \gexec
 
 -- Adjacent 15-minute pieces using the high 48 bits of UUIDv7.
@@ -267,6 +267,18 @@ BEGIN
 END;
 $$;
 
+-- Participant checks in the stalled tick runbook, under the same row locks.
+CREATE FUNCTION reviewed_batch(wc integer, wd text) RETURNS uuid
+LANGUAGE sql AS $$
+    SELECT b.batch_id FROM gs_command_region r
+    JOIN gs_command_batch b USING (tenant_id,game_instance_id,region_id,region_epoch)
+    WHERE r.state='STALLED' AND r.open_batch_id=b.batch_id AND b.retry_state='EXHAUSTED'
+      AND b.finished_at IS NULL AND b.world_count>0 AND b.entity_count=0
+      AND b.world_count=wc AND b.world_digest=decode(wd,'hex')
+      AND b.tick_id=r.last_tick+1
+    FOR UPDATE OF r,b
+$$;
+
 SET LOCAL ROLE contract_game_session;
 DO $test$
 BEGIN
@@ -283,7 +295,7 @@ SELECT reject_retry($q$INSERT INTO gs_command_batch
 
 UPDATE gs_command_batch SET batch_id=uuidv7(),tick_id=2,world_manifest='sealed',
     world_digest=sha256('sealed'),sealed_at=now(),finished_at=NULL,attempts=1,last_attempt_at=now();
-UPDATE gs_command_region SET open_batch_id=(SELECT batch_id FROM gs_command_batch);
+UPDATE gs_command_region SET last_tick=1,open_batch_id=(SELECT batch_id FROM gs_command_batch);
 SELECT reject_retry($q$UPDATE gs_command_batch SET retry_state='EXHAUSTED'$q$, '23514');
 UPDATE gs_command_batch SET attempts=17284;
 UPDATE gs_command_batch SET retry_state='EXHAUSTED';
@@ -297,7 +309,15 @@ SELECT reject_retry($q$UPDATE gs_command_region SET state='SETTLING'$q$, '42501'
 SET LOCAL ROLE firemud_command_operator;
 SELECT reject_retry($q$UPDATE gs_command_region SET state='SETTLING'$q$, '42501');
 SELECT reject_retry($q$UPDATE gs_command_batch SET attempts=0$q$, '42501');
-SELECT 1 FROM gs_command_region WHERE state='STALLED' FOR UPDATE;
+DO $test$
+DECLARE wd text := encode(sha256('sealed'),'hex');
+BEGIN
+    IF reviewed_batch(1,wd) IS DISTINCT FROM (SELECT open_batch_id FROM gs_command_region)
+       OR reviewed_batch(2,wd) IS NOT NULL OR reviewed_batch(1,encode(sha256('next'),'hex')) IS NOT NULL THEN
+        RAISE EXCEPTION 'Wrong recovery evidence for a batch of moves';
+    END IF;
+END;
+$test$;
 UPDATE gs_command_batch SET retry_state='MANUAL' WHERE retry_state='EXHAUSTED';
 SELECT reject_retry($q$UPDATE gs_command_batch SET retry_state='MANUAL'$q$, '23514');
 UPDATE gs_command_region SET state='SETTLING';
@@ -328,13 +348,42 @@ UPDATE gs_command_batch SET retry_state='SENT',attempts=attempts+1;
 UPDATE gs_command_batch SET world_manifest=NULL,finished_at=now();
 UPDATE gs_command_region SET open_batch_id=NULL,state='ACTIVE';
 
+-- The runbook never sends item changes again, alone or with moves. The states still allow an audited route.
+UPDATE gs_command_batch SET batch_id=uuidv7(),tick_id=3,world_count=0,world_digest=NULL,
+    entity_count=1,entity_manifest='items',entity_digest=sha256('items'),attempts=17284,
+    retry_state=NULL,finished_at=NULL;
+UPDATE gs_command_region SET last_tick=2,open_batch_id=(SELECT batch_id FROM gs_command_batch),state='STALLED';
+UPDATE gs_command_batch SET retry_state='EXHAUSTED';
+SET LOCAL ROLE firemud_command_operator;
+DO $test$
+BEGIN
+    IF reviewed_batch(0,'') IS NOT NULL OR reviewed_batch(0,NULL) IS NOT NULL THEN
+        RAISE EXCEPTION 'An item-only batch passed the review for moves';
+    END IF;
+END;
+$test$;
+UPDATE gs_command_batch SET retry_state='MANUAL';
+UPDATE gs_command_region SET state='SETTLING';
+SET LOCAL ROLE contract_game_session;
+UPDATE gs_command_batch SET retry_state='SENT',attempts=attempts+1;
+UPDATE gs_command_batch SET entity_manifest=NULL,finished_at=now();
+UPDATE gs_command_region SET open_batch_id=NULL,state='ACTIVE',last_tick=3;
+
 -- The next seal starts fresh. This time age alone exhausts the budget.
-UPDATE gs_command_batch SET batch_id=uuidv7(),tick_id=3,world_manifest='next',
+UPDATE gs_command_batch SET batch_id=uuidv7(),tick_id=4,member_count=2,world_count=1,
+    world_manifest='next',entity_manifest='items',
     world_digest=sha256('next'),sealed_at=now()-interval '24 hours',attempts=3,
     last_attempt_at=now(),retry_state=NULL,finished_at=NULL;
 UPDATE gs_command_region SET open_batch_id=(SELECT batch_id FROM gs_command_batch),state='STALLED';
 UPDATE gs_command_batch SET retry_state='EXHAUSTED';
 SET LOCAL ROLE firemud_command_operator;
+DO $test$
+BEGIN
+    IF reviewed_batch(1,encode(sha256('next'),'hex')) IS NOT NULL THEN
+        RAISE EXCEPTION 'A mixed batch passed the review for moves';
+    END IF;
+END;
+$test$;
 UPDATE gs_command_batch SET retry_state='MANUAL';
 UPDATE gs_command_region SET state='SETTLING';
 SET LOCAL ROLE contract_game_session;

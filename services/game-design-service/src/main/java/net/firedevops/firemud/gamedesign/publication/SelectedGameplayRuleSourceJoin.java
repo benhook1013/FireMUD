@@ -21,12 +21,12 @@ final class SelectedGameplayRuleSourceJoin {
 
     var selection = operation.account().input().selection();
     return Arrays.equals(capture.operation().canonicalBytes(), operation.canonicalBytes())
-        && selection.selectedCommit().equals(capture.snapshot().binding())
+        && selection.selectedCommit().names(capture.snapshot().binding())
         && Arrays.equals(capture.snapshot().canonicalBytes(), selectedSnapshot.canonicalBytes())
         && Arrays.equals(
             capture.snapshot().canonicalBytes(), receipt.authorization().source().canonicalBytes())
         && Arrays.equals(selection.canonicalBytes(), receipt.selection().canonicalBytes())
-        && selection.selectedCommit().equals(selectedSnapshot.binding())
+        && selection.selectedCommit().names(selectedSnapshot.binding())
         && Arrays.equals(
             selectedSnapshot.canonicalBytes(), receipt.authorization().source().canonicalBytes());
   }

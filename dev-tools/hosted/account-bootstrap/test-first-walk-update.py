@@ -251,11 +251,11 @@ class FakeTool:
     def __init__(self, folder):
         self.folder, self.events, self.said = folder, [], []
         self.cluster, self.journal = FakeCluster(self.events), state.Journal(folder)
-        self.keys = self.runner = None
+        self.keys, self.runner = SimpleNamespace(sign_in=lambda _person: self.maybe_miss("name")), None
         self.registration = registrations.Registration(self.cluster, None, self.journal)
         self.operators = SimpleNamespace(read_registration=lambda: {
             "artifact": json.dumps({"issuerCohort": {**SCRIPTS, "other": 1}})})
-        self.redis, self.fails, self.no_key, self.observer = "redis@1", None, False, "one"
+        self.redis, self.fails, self.no_key, self.observer = "redis@1", None, None, "one"
         self.journal.finish("images", self.images(OLD))
         self.journal.finish("characters", {"player": "Ash", "second-player": "Bryn"})
 
@@ -280,8 +280,7 @@ class FakeTool:
         return self.postgres
 
     def objects(self, _images):
-        if self.no_key:
-            raise KeyError("coord/new")
+        self.maybe_miss("coord/new")
         secrets = [{"kind": "Secret", "metadata": {"name": name}, "immutable": True, "data": {"key": value}}
                    for name, value in (("same", OLD), ("changed", NEW))]
         users = f"user coord_ops_ro {self.observer}\nuser gamesession_coord_app {NEW}\n"
@@ -291,6 +290,10 @@ class FakeTool:
                 reader_deployment(layout.GAME_SESSION, self.cluster.session[NEW]),
                 *({"kind": kind, "metadata": {"name": name}} for kind, name in (
             ("PersistentVolume", "v"), ("Deployment", layout.WORLD), ("ConfigMap", "new")))]
+
+    def maybe_miss(self, key):
+        if self.no_key == key:
+            raise KeyError(key)
 
     def maybe_fail(self, name):
         if self.fails == name:
@@ -316,6 +319,9 @@ class FakeTool:
         self.maybe_fail("start")
 
     def open_browser(self):
+        pass
+
+    def require_whole_coordination(self):
         pass
 
     def ensure_registered(self):
@@ -356,6 +362,22 @@ class UpdateTest(unittest.TestCase):
         with patch.object(installer, "FirstWalkInstall", return_value=self.tool), redirect_stderr(errors):
             code = installer.main(["update", "--folder", str(self.tool.folder), "--release", str(path)])
         return code, errors.getvalue()
+
+    def test_the_old_realm_policy_needs_a_new_world_before_shutdown(self):
+        self.packaged[(1039,)] = ROW[(1,)]
+        self.tool.journal.finish("assignment", {})
+        path = self.tool.folder / "release.json"
+        path.write_text(json.dumps(release()), encoding="utf-8")
+        with (patch.object(installer.FirstWalkInstall, "update", lambda _: updates.update(self.tool, release())),
+              redirect_stderr(io.StringIO()) as errors):
+            code = installer.main(["update", "--folder", str(self.tool.folder), "--release", str(path)])
+        self.assertEqual(code, 10)
+        self.assertIn(f"{layout.GAME_DESIGN}: migration V1039", errors.getvalue())
+        self.assertNotIn("stop services", self.tool.events)
+        self.assertIsNone(self.tool.journal.state("update"))
+        self.assertEqual(self.head(), OLD)
+        self.assertEqual(updates.world_conflicts(layout.WORLD, ROW, self.packaged), [])
+        self.assertEqual(updates.world_conflicts(layout.GAME_DESIGN, self.packaged, self.packaged), [])
 
     def test_a_newer_version_runs_on_the_kept_world(self):
         self.packaged[(2,)] = ROW[(1,)]
@@ -422,8 +444,9 @@ class UpdateTest(unittest.TestCase):
             ("Coordination Redis", lambda: setattr(self.tool, "redis", "redis@2")),
             ("PostgreSQL 20", lambda: setattr(self.tool, "postgres", "20")), ("Redis scripts", scripts),
             ("other settings", lambda: setattr(self.tool, "observer", "two")),
+            ("needs a key", lambda: setattr(self.tool, "no_key", "coord/new")),
+            ("needs a key or password", lambda: setattr(self.tool, "no_key", "name")),
             ("before characters had names.*new installation", lambda: self.tool.journal.attempt("characters")),
-            ("needs a key", lambda: setattr(self.tool, "no_key", True)),
         ):
             with self.subTest(words):
                 self.tool = FakeTool(private_temporary(self))

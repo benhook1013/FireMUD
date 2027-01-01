@@ -12,7 +12,9 @@ import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
+import net.firedevops.firemud.common.authoring.WorldHelpTopics;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence.OwnedAffectedTuple;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -170,8 +172,23 @@ public final class AuthoredDraftPublishSelectionBinding {
     return target;
   }
 
-  public DraftCommitBinding selectedCommit() {
+  public DraftCommitBinding.Reference selectedCommit() {
+    return selectedCommit.reference();
+  }
+
+  /** The whole selected commit, for the readers that need what it holds and not only its name. */
+  public DraftCommitBinding selectedCommitContent() {
     return selectedCommit;
+  }
+
+  /** Names every World unit the selected commit affects, so its owners need not carry the list. */
+  public String worldAffectedTuplesDigest() {
+    return OwnedAffectedTuple.digest(selectedCommit);
+  }
+
+  /** Names the published HELP topics, which their owner returns on request. */
+  public String helpTopicsDigest() {
+    return WorldHelpTopics.of(selectedCommit).digest();
   }
 
   public UUID fenceRequestId() {
@@ -186,8 +203,8 @@ public final class AuthoredDraftPublishSelectionBinding {
     return fenceInputDigest;
   }
 
-  public String fenceResultVectorJson() {
-    return fenceResultVectorJson;
+  public String fenceResultVectorDigest() {
+    return sha256(fenceResultVectorJson.getBytes(StandardCharsets.UTF_8));
   }
 
   public String fenceCreatedAt() {

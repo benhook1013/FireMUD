@@ -533,7 +533,8 @@ class BrowserGameplaySocketTest {
               null,
               null,
               null,
-              beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class));
+              beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class),
+              null);
     }
 
     /** The current realm, as the owners read it, runs this instance. */

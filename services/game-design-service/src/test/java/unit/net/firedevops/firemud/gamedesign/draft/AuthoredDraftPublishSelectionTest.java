@@ -70,8 +70,12 @@ class AuthoredDraftPublishSelectionTest {
     assertThat(restored.canonicalJson())
         .contains("\"sourceGameRowId\":\"9007199254740995\"")
         .contains("\"expectedVersionStateEpoch\":\"" + LARGE_COUNTER + "\"");
-    assertThat(restored.selectedCommit().canonicalJson()).isEqualTo(binding.canonicalJson());
-    assertThat(restored.fenceResultVectorJson()).isEqualTo(fence.resultVectorJson());
+    assertThat(restored.selectedCommit()).isEqualTo(binding.reference());
+    assertThat(restored.selectedCommitContent().canonicalJson()).isEqualTo(binding.canonicalJson());
+    assertThat(restored.fenceResultVectorDigest())
+        .isEqualTo(
+            DraftAuthorizationFenceBinding.digest(
+                fence.resultVectorJson().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
     assertThat(restored.fenceCreatedAt()).isEqualTo("2026-10-05T00:00:00Z");
     // Independent original V43 object layout. Extraction must preserve its exact bytes/digest.
     byte[] legacy =

@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -25,6 +26,7 @@ import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
 import net.firedevops.firemud.gamesession.client.RegionLookClient;
 import net.firedevops.firemud.gamesession.command.text.LookTextRenderer;
 import net.firedevops.firemud.gamesession.config.PresentationProperties;
+import net.firedevops.firemud.gamesession.presentation.LookViewOutput;
 import net.firedevops.firemud.gamesession.presentation.TextPlayerOutputRenderer;
 import net.firedevops.firemud.gamesession.region.RegionPlayerLook.Pending;
 import net.firedevops.firemud.gamesession.region.RegionPlayerLook.Target;
@@ -170,12 +172,13 @@ class RegionPlayerLookIntegrationTest {
           return answer(request);
         });
     var view = (View) attempt(2);
-    assertThat(queries.get()).isOne();
-    verify(client).look(any(), any());
+    // World corrects the hint from 101 to 102, so the read is made once more for that room.
+    assertThat(queries.get()).isEqualTo(2);
+    verify(client, times(2)).look(any(), any());
     assertThat(view.room()).isEqualTo(102);
     assertThat(view.finishedThrough()).isOne();
     assertThat(view.output())
-        .isEqualTo(new LookTextRenderer().toPlayerOutput(answer(LOOK).getLook()));
+        .isEqualTo(new LookTextRenderer().toPlayerOutput(answer(LOOK, 102).getLook()));
     var renderer =
         new TextPlayerOutputRenderer(
             new PresentationProperties(
@@ -315,7 +318,7 @@ class RegionPlayerLookIntegrationTest {
 
   @Test
   void refusesAProofForAnotherEpochOrAViewFromAnotherInstance() {
-    var good = answer(LOOK);
+    var good = answer(LOOK, 101);
     var wrongProof =
         good.getWorld().toBuilder()
             .setFloor(good.getWorld().getFloor().toBuilder().setRegionEpoch(2));
@@ -330,6 +333,99 @@ class RegionPlayerLookIntegrationTest {
                 .build());
     assertThatThrownBy(() -> attempt(0)).isInstanceOf(StatusRuntimeException.class);
     assertThatThrownBy(() -> attempt(0)).isInstanceOf(StatusRuntimeException.class);
+  }
+
+  @Test
+  void aCorrectedRoomIsReadAgainWithItsOwnPeople() {
+    crowd();
+    db.execute(
+        "UPDATE gs_command_actor SET room_instance_id = 101, location_version = 1,"
+            + " lifecycle_epoch = 1 WHERE display_name IS NULL");
+    var asked = new java.util.ArrayList<ResolveRegionLookRequest>();
+    when(client.look(any(), any()))
+        .thenAnswer(call -> {
+          asked.add(call.getArgument(0));
+          return answer(call.getArgument(0));
+        });
+    assertThat(attempt(0))
+        .isInstanceOfSatisfying(
+            View.class,
+            view -> {
+              assertThat(view.room()).isEqualTo(102);
+              assertThat(shown(view).players()).isEqualTo("Person24 is here.");
+            });
+    assertThat(asked).hasSize(2);
+    assertThat(asked.getLast().getFloor().getRoomInstanceId()).isEqualTo(102);
+  }
+
+  @Test
+  void aSecondCorrectionFailsTheReadInsteadOfShowingAnEmptyRoom() {
+    when(client.look(any(), any()))
+        .thenAnswer(call -> {
+          ResolveRegionLookRequest request = call.getArgument(0);
+          return ResolveRegionLookResponse.newBuilder()
+              .setCorrectedRoomInstanceId(request.getFloor().getRoomInstanceId() + 1)
+              .build();
+        });
+    assertThatThrownBy(() -> attempt(0)).isInstanceOf(StatusRuntimeException.class);
+    verify(client, times(2)).look(any(), any());
+  }
+
+  @Test
+  void theAwayMarkGivesUpOnALockedSessionRow() throws Exception {
+    var target = target(0);
+    var address =
+        new RegionCommands.Address(LOOK.getFloor().getRegion(), target.server(), target.holder());
+    try (var blocker =
+        java.sql.DriverManager.getConnection(
+            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())) {
+      blocker.setAutoCommit(false);
+      try (var statement = blocker.createStatement()) {
+        statement.execute("SELECT 1 FROM " + schema + ".gs_command_session FOR UPDATE");
+        long start = System.nanoTime();
+        assertThatThrownBy(() -> look.away(target.player(), address, true))
+            .isInstanceOf(org.jooq.exception.DataAccessException.class);
+        assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(5));
+      }
+      blocker.rollback();
+    }
+    assertThat(look.away(target.player(), address, true)).isTrue();
+  }
+
+  /** Twenty-three people here, one next door and one here who has gone. */
+  private void crowd() {
+    db.execute(
+        """
+        WITH people AS (SELECT n, gen_random_uuid() AS id FROM generate_series(1, 25) n), sessions AS (
+          INSERT INTO gs_command_session (tenant_id, game_instance_id, namespace_id, actor_id, session_id,
+              subject_id, binding_generation, connection_server, front_end_generation, capacity, away, end_reason)
+          SELECT r.tenant_id, r.game_instance_id, s.namespace_id, p.id, gen_random_uuid(), gen_random_uuid(),
+              1, 'front', 3, 5, p.n = 1, CASE WHEN p.n = 25 THEN 'LOGOUT' END
+          FROM gs_command_region r CROSS JOIN gs_command_session s CROSS JOIN people p)
+        INSERT INTO gs_command_actor (tenant_id, game_instance_id, region_id, region_epoch, namespace_id,
+            actor_id, open_binding_generation, display_name, room_instance_id, location_version, lifecycle_epoch)
+        SELECT r.tenant_id, r.game_instance_id, r.region_id, r.region_epoch, a.namespace_id, p.id, 1,
+            'Person' || p.n, CASE WHEN p.n = 24 THEN 102 ELSE 101 END, 1, 1
+        FROM gs_command_region r CROSS JOIN gs_command_actor a CROSS JOIN people p
+        """);
+  }
+
+  @Test
+  void oneStatementAlsoNamesTheConnectedPeopleInTheRoom() {
+    crowd();
+    // Person2 is on record here, but World has a newer place for them.
+    db.execute("UPDATE gs_command_actor SET place_stale = true WHERE display_name = 'Person2'");
+    when(client.look(any(), any())).thenAnswer(call -> answer(call.getArgument(0), 101));
+    var line = shown((View) attempt(0)).players();
+    // Person1 is away. Names go by ID, so they may be among the 20 named or the 2 counted.
+    assertThat(line).endsWith(" and 2 others are here.").doesNotContain("Person1,", "Person1 and");
+    var named = List.of(line.replace(" and 2 others are here.", "").split(", "));
+    assertThat(named).hasSize(20).doesNotContain("Person2", "Person24", "Person25");
+    assertThat(queries.get()).isOne();
+  }
+
+  private static LookViewOutput shown(View view) {
+    return (LookViewOutput) view.output().payload();
   }
 
   private static Target target(long sequence) {
@@ -377,8 +473,15 @@ class RegionPlayerLookIntegrationTest {
     db.execute("UPDATE gs_command_actor SET last_settled_sequence = ?", sequence);
   }
 
+  /** The player is really in 102, whatever room the request names. */
   static ResolveRegionLookResponse answer(ResolveRegionLookRequest request) {
-    var floor = request.getFloor().toBuilder().setRoomInstanceId(102);
+    return request.getFloor().getRoomInstanceId() == 102
+        ? answer(request, 102)
+        : ResolveRegionLookResponse.newBuilder().setCorrectedRoomInstanceId(102).build();
+  }
+
+  static ResolveRegionLookResponse answer(ResolveRegionLookRequest request, long room) {
+    var floor = request.getFloor().toBuilder().setRoomInstanceId(room);
     var read = LookRead.newBuilder().setFloor(floor).setPlayer(request.getPlayer());
     return ResolveRegionLookResponse.newBuilder()
         .setWorld(
@@ -404,7 +507,97 @@ class RegionPlayerLookIntegrationTest {
                     RoomInstanceRef.newBuilder()
                         .setTenantId(request.getPlayer().getTenantId())
                         .setGameInstanceId(request.getPlayer().getGameInstanceId())
-                        .setRoomInstanceId("R-102")))
+                        .setRoomInstanceId("R-" + room)))
         .build();
+  }
+
+  private long rowsRead() {
+    return db.fetchSingle(
+            """
+            SELECT coalesce(sum(seq_tup_read+idx_tup_fetch),0) FROM pg_stat_user_tables
+            WHERE schemaname=current_schema() AND relname IN ('gs_command_actor','gs_command_session')
+            """)
+        .get(0, Long.class);
+  }
+
+  /** People who logged out where they stood keep their place, but have no session row. */
+  @Test
+  void peopleWhoLoggedOutHereDoNotSlowLookOrSpeech() throws Exception {
+    db.execute("ALTER TABLE gs_command_actor SET (autovacuum_enabled=false)");
+    db.execute(
+        "UPDATE gs_command_actor SET display_name='Ash',room_instance_id=101,location_version=1,lifecycle_epoch=1");
+    when(client.look(any(), any())).thenAnswer(call -> answer(call.getArgument(0), 101));
+    var owner =
+        net.firedevops.firemud.common.command.RegionCommandExamples.TURN.getOwner().toBuilder()
+            .setRegion(LOOK.getFloor().getRegion())
+            .setRegionEpoch(1)
+            .build();
+    var p = LOOK.getPlayer();
+    var pick =
+        net.firedevops.firemud.gamelogic.v1.PlanMovesRequest.newBuilder()
+            .setTurn(
+                net.firedevops.firemud.common.command.RegionCommandExamples.TURN.toBuilder()
+                    .setOwner(owner))
+            .addMoves(
+                net.firedevops.firemud.common.command.RegionCommandExamples.OTHER.toBuilder()
+                    .setPlayer(p)
+                    .clearDirection()
+                    .setAction(
+                        net.firedevops.firemud.gamesession.v1.PlayerAction.newBuilder()
+                            .setKind(
+                                net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.KIND_SAY)
+                            .setText("hello"))
+                    .setPlace(
+                        net.firedevops.firemud.gamesession.v1.ActorPlace.newBuilder()
+                            .setRoomInstanceId(101)
+                            .setLocationVersion(1)
+                            .setLifecycleEpoch(1)))
+            .build();
+    var cost = new long[3][2];
+    int[] gone = {0, 2000, 18000};
+    for (int i = 0; i < 3; i++) {
+      db.execute(
+          """
+          INSERT INTO gs_command_actor (tenant_id, game_instance_id, region_id, region_epoch, namespace_id,
+              actor_id, display_name, room_instance_id, location_version, lifecycle_epoch)
+          SELECT r.tenant_id, r.game_instance_id, r.region_id, r.region_epoch, ?, gen_random_uuid(),
+              'Gone' || n || '-' || ?, 101, 1, 1 FROM gs_command_region r CROSS JOIN generate_series(1,?) n
+          """,
+          UUID.fromString(p.getPlayableStateNamespaceId()),
+          i,
+          gone[i]);
+      settle();
+      long before = rowsRead();
+      long at = System.nanoTime();
+      assertThat(attempt(0)).isInstanceOf(View.class);
+      long look = (System.nanoTime() - at) / 1000;
+      settle();
+      cost[i][0] = rowsRead() - before;
+      before = rowsRead();
+      at = System.nanoTime();
+      assertThat(RegionAudience.forPlanning(db, pick)).hasSize(1);
+      long pickUs = (System.nanoTime() - at) / 1000;
+      settle();
+      cost[i][1] = rowsRead() - before;
+      System.out.println(
+          "CROWD +"
+              + gone[i]
+              + " LOOK rows="
+              + cost[i][0]
+              + " us="
+              + look
+              + " PICK rows="
+              + cost[i][1]
+              + " us="
+              + pickUs);
+    }
+    assertThat(cost[2][0]).isLessThan(cost[0][0] + 100);
+    assertThat(cost[2][1]).isLessThan(cost[0][1] + 100);
+  }
+
+  private void settle() throws Exception {
+    db.execute("SELECT pg_stat_force_next_flush()");
+    Thread.sleep(50);
+    db.execute("SELECT pg_stat_clear_snapshot()");
   }
 }

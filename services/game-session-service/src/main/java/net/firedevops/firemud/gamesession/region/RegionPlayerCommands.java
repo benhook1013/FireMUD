@@ -1,12 +1,16 @@
 package net.firedevops.firemud.gamesession.region;
 
+import static net.firedevops.firemud.common.command.RegionalWords.commandName;
+
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Deadline;
 import java.math.BigDecimal;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -25,14 +29,19 @@ import net.firedevops.firemud.common.command.CommandTransitions;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
+import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Result;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Source;
 import net.firedevops.firemud.gamesession.region.RegionIntake.Input;
 import net.firedevops.firemud.gamesession.region.RegionIntake.Reply;
+import net.firedevops.firemud.gamesession.text.RegionalText;
 import net.firedevops.firemud.gamesession.v1.ForwardedCommand;
+import net.firedevops.firemud.gamesession.v1.PlayerAction;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.gamesession.v1.RegionalLine;
 import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
 
 /** One generation of an admitted player. No network or SQL work under the input lock. */
@@ -97,7 +106,11 @@ public final class RegionPlayerCommands {
       Runnable reportWait,
       Deadline slowAt) {}
 
+  private static final int SPEECH_LINES = 5;
+  private static final long SPEECH_INTERVAL_NS = TimeUnit.SECONDS.toNanos(1);
   private static final int MAX_OUTSTANDING = 32;
+  private static final int EARLY_LINES = 100;
+  private static final int RECENT_SOURCES = 256;
   private static final int SLOW_SECONDS = 3;
   private final Binding binding;
   private final BooleanSupplier served;
@@ -125,7 +138,147 @@ public final class RegionPlayerCommands {
   private long roomRevision;
   private long lastCorrectionRevision;
   private long latestAppliedSequence;
+  private long latestItemSequence;
+  // WEAR can finish before an earlier GET, so the latest sequence doesn't show every change.
+  private long itemRevision;
   private boolean saving;
+  // A TELL can come from any region of the world, and each counts its own ticks.
+  private final Map<String, Source> lastHeard = new HashMap<>();
+  // Tells a repeated notice from an older one that arrives late, after a newer one was heard.
+  private final Set<Source> recentlyHeard = new LinkedHashSet<>();
+  private boolean missed;
+  private Answer observer;
+  private BooleanSupplier backedUp = () -> false;
+  // Null once a write fails, until another confirms the mark. Under awayWrites.
+  private Boolean away = Boolean.FALSE;
+  private boolean writingAway;
+  private final ArrayDeque<AwayMark> awayWrites = new ArrayDeque<>();
+  // Lines heard before PLAY has answered. The socket gets them as soon as it can be written.
+  private final List<RegionalLine> early = new ArrayList<>();
+  // When the speech allowance is full again. Each line moves it on by one interval.
+  private long speechFull = System.nanoTime();
+
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "The live socket's writer and its queue check")
+  public void observe(Answer socket, BooleanSupplier congested) {
+    synchronized (delivery) {
+      observer = socket;
+      backedUp = congested;
+      if (early.isEmpty()) return;
+      var lines = early.stream().map(RegionPlayerCommands::heard).toList();
+      early.clear();
+      // Already acknowledged, so an unwritten line can't come back. Tell the player instead.
+      if (!served()
+          || !socket.write(
+              new TextCommandInterpretationResult(CommandEnqueueResult.success(), lines)))
+        missed = true;
+    }
+  }
+
+  private static PlayerOutput heard(RegionalLine line) {
+    return PlayerOutput.notice(RegionalText.render(line));
+  }
+
+  /** Called as the socket drains, even when nobody else speaks again. */
+  public void outputAvailable() {
+    synchronized (delivery) {
+      if (missed
+          && served()
+          && observer != null
+          && !backedUp.getAsBoolean()
+          && observer.write(success(PlayerOutput.notice(RegionalText.render(kind("MISSED")))))) {
+        missed = false;
+      }
+    }
+  }
+
+  private record AwayMark(boolean value, Answer reply) {}
+
+  /** Written in typed order off the input reader, so a slow database never holds up a command. */
+  private boolean markAway(boolean value, Answer reply) {
+    synchronized (awayWrites) {
+      if (reply == null) {
+        var last = awayWrites.peekLast();
+        if (last == null ? !writingAway && Boolean.FALSE.equals(away) : !last.value()) return true;
+      } else if (awayWrites.size() >= MAX_OUTSTANDING) return false;
+      awayWrites.addLast(new AwayMark(value, reply));
+      if (writingAway) return true;
+      writingAway = true;
+    }
+    Thread.startVirtualThread(this::writeAway);
+    return true;
+  }
+
+  private void writeAway() {
+    while (true) {
+      AwayMark mark;
+      boolean written;
+      synchronized (awayWrites) {
+        if (!served()) awayWrites.clear();
+        mark = awayWrites.pollFirst();
+        if (mark == null) {
+          writingAway = false;
+          return;
+        }
+        written = Boolean.valueOf(mark.value()).equals(away);
+        // A lost reply can follow a commit. Only a confirmed write restores the cache.
+        if (!written) away = null;
+      }
+      if (!written) {
+        try {
+          written = look.away(binding.player(), address(), mark.value());
+        } catch (RuntimeException unavailable) {
+          written = false;
+        }
+        if (written) {
+          synchronized (awayWrites) {
+            away = mark.value();
+          }
+        }
+      }
+      if (mark.reply() != null && served()) {
+        try {
+          mark.reply()
+              .write(
+                  written
+                      ? success(
+                          PlayerOutput.message(
+                              RegionalText.render(kind(mark.value() ? "AFK_ON" : "AFK_OFF"))))
+                      : failure("AWAY_UNAVAILABLE", RegionalText.UNAVAILABLE));
+        } catch (RuntimeException unavailable) {
+          // A reply failure doesn't change the confirmed away mark or stop later marks.
+        }
+      }
+    }
+  }
+
+  private static boolean isSpeech(TextCommandType type) {
+    return type == TextCommandType.SAY
+        || type == TextCommandType.WHISPER
+        || type == TextCommandType.TELL;
+  }
+
+  private static boolean changesItems(Step step) {
+    if (!step.direction().isEmpty()) return false;
+    return switch (RegionIntake.decode(step.command().getNormalizedRequest()).getKind()) {
+      case KIND_GET, KIND_DROP, KIND_PUT, KIND_TAKE, KIND_WEAR, KIND_REMOVE -> true;
+      default -> false;
+    };
+  }
+
+  /** Five lines at once, then one a second. */
+  private boolean maySpeak() {
+    long now = System.nanoTime();
+    long full = speechFull - now < 0 ? now : speechFull;
+    if (full - now > (SPEECH_LINES - 1) * SPEECH_INTERVAL_NS) return false;
+    speechFull = full + SPEECH_INTERVAL_NS;
+    return true;
+  }
+
+  private static RegionalLine kind(String kind) {
+    return RegionalLine.newBuilder().setKind(kind).build();
+  }
 
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
@@ -186,23 +339,62 @@ public final class RegionPlayerCommands {
 
   public boolean receive(TextCommand command, String locale, Answer reply, Runnable reportWait) {
     if (!served()) return false;
+    if (command.type() == TextCommandType.AFK) {
+      if (command.args().size() > 1
+          || (!command.args().isEmpty()
+              && !"ON".equalsIgnoreCase(command.args().getFirst())
+              && !"OFF".equalsIgnoreCase(command.args().getFirst())))
+        return immediate(reply, failure("INVALID_ARGUMENT", "Usage: AFK [ON|OFF]"));
+      boolean value =
+          command.args().isEmpty() || !"OFF".equalsIgnoreCase(command.args().getFirst());
+      return markAway(value, reply)
+          || immediate(reply, failure("BUSY", "Too many commands waiting. Try again shortly."));
+    }
+    // A mark that can't be cleared yet never holds up the command. The next one tries again.
+    markAway(false, null);
     synchronized (inputLock) {
       if (stopped) return false;
       switch (command.type()) {
-        case MOVE -> {
-          var payload = command.directionalPayload();
-          if (command.args().size() != 1 || payload.isEmpty()) {
-            return immediate(reply, failure("INVALID_ARGUMENT", "Usage: MOVE <direction>"));
+        case MOVE, SAY, WHISPER, TELL, GET, DROP, PUT, TAKE, WEAR, REMOVE -> {
+          String direction = "";
+          PlayerAction action = null;
+          if (command.type() == TextCommandType.MOVE) {
+            var payload = command.directionalPayload();
+            if (command.args().size() != 1 || payload.isEmpty())
+              return immediate(reply, failure("INVALID_ARGUMENT", "Usage: MOVE <direction>"));
+            direction = payload.orElseThrow().direction();
+          } else {
+            try {
+              action = RegionalText.parse(command);
+            } catch (IllegalArgumentException invalid) {
+              return immediate(reply, failure("INVALID_ARGUMENT", invalid.getMessage()));
+            }
           }
           if (waiting.getAsBoolean())
-            return immediate(reply, failure("BUSY", "Movement is paused. Try again shortly."));
+            return immediate(
+                reply,
+                failure(
+                    "BUSY",
+                    action == null
+                        ? "Movement is paused. Try again shortly."
+                        : RegionalText.UNAVAILABLE));
           if (unanswered.size() >= MAX_OUTSTANDING || unsaved.size() >= MAX_OUTSTANDING) {
-            return immediate(reply, failure("BUSY", "Too many steps waiting. Try again shortly."));
+            return immediate(
+                reply,
+                failure(
+                    "BUSY",
+                    "Too many "
+                        + (action == null ? "steps" : "commands")
+                        + " waiting. Try again shortly."));
           }
+          if (isSpeech(command.type()) && !maySpeak())
+            return immediate(
+                reply, failure("BUSY", "You're talking too fast. Wait a moment and try again."));
           // Snapshot both values at typing time. A retry can update only the destination.
           var step =
               step(
-                  payload.orElseThrow().direction(),
+                  direction,
+                  action,
                   locale == null ? "" : locale,
                   reply,
                   reportWait,
@@ -221,12 +413,18 @@ public final class RegionPlayerCommands {
             workers.execute(this::nextGroup);
           }
         }
-        case LOOK -> {
+        case LOOK, INVENTORY -> {
           if (!command.args().isEmpty())
-            return immediate(reply, failure("INVALID_ARGUMENT", "Usage: LOOK"));
+            return immediate(reply, failure("INVALID_ARGUMENT", "Usage: " + command.type().name()));
           if (reads.size() >= MAX_OUTSTANDING)
             return immediate(reply, failure("BUSY", "Too many room requests."));
-          var read = new Read(reply, locale, owner.getRegionEpoch(), sequence);
+          var read =
+              new Read(
+                  reply,
+                  locale,
+                  owner.getRegionEpoch(),
+                  sequence,
+                  command.type() == TextCommandType.INVENTORY);
           reads.add(read);
           read.wake();
           workers.schedule(read::expire, 2, TimeUnit.SECONDS);
@@ -268,6 +466,7 @@ public final class RegionPlayerCommands {
 
   private Step step(
       String direction,
+      PlayerAction action,
       String locale,
       Answer reply,
       Runnable reportWait,
@@ -275,7 +474,8 @@ public final class RegionPlayerCommands {
       long typedPath,
       long number) {
     var holder = address().holder();
-    var normalized = RegionIntake.normalize(direction);
+    var normalized =
+        action == null ? RegionIntake.normalize(direction) : RegionIntake.normalize(action);
     var id = commandId();
     var command =
         ForwardedCommand.newBuilder()
@@ -344,9 +544,12 @@ public final class RegionPlayerCommands {
       var inputs =
           group.stream()
               .map(step ->
-                  Input.move(
-                      step.command().toBuilder().setExpectedOwner(destination).build(),
-                      binding.stepDelayMs()))
+                  step.direction().isEmpty()
+                      ? Input.action(
+                          step.command().toBuilder().setExpectedOwner(destination).build())
+                      : Input.move(
+                          step.command().toBuilder().setExpectedOwner(destination).build(),
+                          binding.stepDelayMs()))
               .toList();
       intake
           .submit(inputs)
@@ -424,7 +627,7 @@ public final class RegionPlayerCommands {
         if (reason == null) return;
         step = first.getValue();
       }
-      if (!served() || !step.reply().write(refusal(reason))) return;
+      if (!served() || !step.reply().write(refusal(step, reason))) return;
       synchronized (inputLock) {
         String id = step.command().getCommandId();
         refusals.remove(id);
@@ -442,63 +645,163 @@ public final class RegionPlayerCommands {
 
   /** Serializes the acknowledgment with duplicate deliveries, without blocking typed input. */
   boolean result(Result result) {
-    if (result.address().filter(address()::equals).isEmpty()) return false;
+    return results(List.of(result), null, List.of());
+  }
+
+  private record Destination(Step step, Result result, int afterLine) {}
+
+  boolean results(List<Result> own, Source source, List<RegionalLine> others) {
     synchronized (delivery) {
-      Step step;
-      String id = result.commandId();
+      var output = new ArrayList<PlayerOutput>();
+      var answered = new ArrayList<String>();
+      var results = new HashMap<String, Result>();
+      Destination arrival = null;
+      // An answer still waiting for an earlier command. Only the rest of this notice goes ahead.
+      boolean held;
+      Answer reply = observer;
+      CommandEnqueueResult status = CommandEnqueueResult.success();
       synchronized (inputLock) {
-        // Output can stop between the connection lookup and this delivery. Retry for proof.
         if (stopped) return false;
-        if (result.brokenPath().isPresent()) {
-          path = CommandTransitions.resumedPath(path, result.brokenPath().orElseThrow());
-        }
-        if (id.isEmpty()) {
-          if (result.brokenPath().isEmpty()) return false;
-          changed(0);
-          return true;
-        }
-        step = unanswered.get(id);
-        if (step == null) return true;
-        if (result.state() == State.APPLIED) {
-          long version = result.appliedVersion().orElseThrow();
-          long destination = result.room().orElseThrow();
-          if (version < 1 || destination < 1) return false;
-          if (version > roomVersion) {
-            roomVersion = version;
-            room = destination;
-            roomRevision++;
-            latestAppliedSequence =
-                Math.max(latestAppliedSequence, step.command().getSessionSequence());
+        for (var result : own) {
+          if (result.address().filter(address()::equals).isEmpty()) return false;
+          if (result.brokenPath().isPresent())
+            path = CommandTransitions.resumedPath(path, result.brokenPath().get());
+          var id = result.commandId();
+          if (id.isEmpty() && result.brokenPath().isEmpty()) return false;
+          var step = unanswered.get(id);
+          if (step == null) continue;
+          if (result.state() == State.WAITING || result.state() == State.IN_BATCH) return false;
+          if (result.state() == State.APPLIED && !step.direction().isEmpty()) {
+            long version = result.appliedVersion().orElse(0L);
+            long destination = result.room().orElse(0L);
+            if (version < 1 || destination < 1) return false;
+            if (version > roomVersion) {
+              roomVersion = version;
+              room = destination;
+              roomRevision++;
+              latestAppliedSequence =
+                  Math.max(latestAppliedSequence, step.command().getSessionSequence());
+            }
           }
-        } else if (result.state() == State.WAITING || result.state() == State.IN_BATCH)
-          return false;
-        // The outbox can redeliver an earlier page after a later one. Keep the later
-        // result pending until its predecessor has reserved its output position.
-        if (unanswered.firstEntry().getValue() != step) return false;
+          if (result.state() == State.APPLIED && changesItems(step)) {
+            itemRevision++;
+            latestItemSequence = Math.max(latestItemSequence, step.command().getSessionSequence());
+          }
+          results.put(id, result);
+        }
+        if (!own.isEmpty() && results.isEmpty()) changed(0);
+        // An earlier page may be waiting to retry its write. Process the new location
+        // immediately, but offer only a consecutive prefix of the typed commands. A command
+        // refused before storage has no result, so its refusal takes its place between them.
+        for (var typed : unanswered.entrySet()) {
+          if (results.isEmpty()) break;
+          var id = typed.getKey();
+          var step = typed.getValue();
+          var result = results.remove(id);
+          var refused = result == null ? refusals.get(id) : null;
+          if (result == null && refused == null) break;
+          if (result != null && result.state() == State.APPLIED && !step.direction().isEmpty())
+            arrival = new Destination(step, result, output.size() + 1);
+          var response = result == null ? refusal(step, refused) : response(step, result);
+          // The status is shown with the first line only. A later refusal has its own line.
+          if (answered.isEmpty()) {
+            reply = step.reply();
+            status = response.commandResult();
+          }
+          output.addAll(response.outputs());
+          answered.add(id);
+        }
+        held = !results.isEmpty();
       }
-      if (!served()) return false;
-      var response =
-          result.state() == State.APPLIED
-              ? success(
-                  PlayerOutput.message(
-                      "You move " + step.direction() + ".", "message.gameplay.received"))
-              : refusal(result.reason());
-      if (result.state() == State.APPLIED && look.postMoveLookEnabled()) {
-        if (!step.reply().prepare(() -> withDestination(step, result, response))) return false;
-      } else if (!step.reply().write(response)) return false;
-      synchronized (inputLock) {
-        unanswered.remove(id);
-        changed(step.command().getSessionSequence());
+      boolean newLines = !others.isEmpty() && source.after(lastHeard.get(source.region()));
+      if (!others.isEmpty() && !newLines && !recentlyHeard.contains(source)) {
+        // Too late to show in order. Say so once, however often this notice returns.
+        missed = true;
+        remember(source);
+      }
+      if (newLines && reply == null) {
+        // A later notice may arrive first, so never leave these for a retry.
+        lastHeard.put(source.region(), source);
+        remember(source);
+        newLines = false;
+        if (early.size() + others.size() <= EARLY_LINES) early.addAll(others);
+        else missed = true;
+      }
+      boolean slow = backedUp.getAsBoolean();
+      if (!slow && missed && reply != null)
+        output.add(PlayerOutput.notice(RegionalText.render(kind("MISSED"))));
+      if (newLines && !slow) {
+        for (var line : others) output.add(heard(line));
+      }
+      if (!output.isEmpty()) {
+        if (reply == null) return false;
+        var response = new TextCommandInterpretationResult(status, output);
+        var move = arrival;
+        if (!served()
+            || !(move != null && look.postMoveLookEnabled()
+                ? reply.prepare(() -> withDestination(move, response))
+                : reply.write(response))) return false;
+        if (!slow) missed = false;
+      }
+      if (newLines) {
+        lastHeard.put(source.region(), source);
+        remember(source);
+        if (slow) missed = true;
+      }
+      if (!answered.isEmpty()) {
+        synchronized (inputLock) {
+          long first = Long.MAX_VALUE;
+          for (var id : answered) {
+            var step = unanswered.remove(id);
+            refusals.remove(id);
+            if (step != null) first = Math.min(first, step.command().getSessionSequence());
+          }
+          changed(first);
+        }
       }
       drainRefusals();
-      return true;
+      return !held;
     }
+  }
+
+  /** Lines expire after a few seconds, so only recent ones can return. */
+  private void remember(Source source) {
+    if (recentlyHeard.add(source) && recentlyHeard.size() > RECENT_SOURCES)
+      recentlyHeard.remove(recentlyHeard.iterator().next());
+  }
+
+  private TextCommandInterpretationResult refusal(Step step, String reason) {
+    return step.direction().isEmpty() ? actionRefusal(reason) : refusal(reason);
+  }
+
+  private TextCommandInterpretationResult response(Step step, Result result) {
+    if (!step.direction().isEmpty()) {
+      return result.state() == State.APPLIED
+          ? success(
+              PlayerOutput.message(
+                  "You move " + step.direction() + ".", "message.gameplay.received"))
+          : refusal(result.reason());
+    }
+    var line =
+        result
+            .line()
+            .orElseGet(() -> {
+              var action = RegionIntake.decode(step.command().getNormalizedRequest());
+              return refused(result.reason()).toBuilder()
+                  .setKind(commandName(action.getKind()))
+                  .build();
+            });
+    var text = RegionalText.render(line);
+    return result.state() == State.APPLIED
+        ? success(PlayerOutput.notice(text))
+        : failure(line.getReason(), text);
   }
 
   // The move has already committed. One bounded snapshot may enrich its answer. Nothing
   // about a missed, corrected or late LOOK can turn it into a refusal or resubmit it.
-  private Prepared withDestination(
-      Step step, Result result, TextCommandInterpretationResult moved) {
+  private Prepared withDestination(Destination arrival, TextCommandInterpretationResult moved) {
+    var step = arrival.step();
+    var result = arrival.result();
     long destination = result.room().orElseThrow();
     long version = result.appliedVersion().orElseThrow();
     if (!currentRoom(destination, version)) return () -> moved;
@@ -521,9 +824,9 @@ public final class RegionPlayerCommands {
           && !deadline.isExpired()
           && view.room() == destination
           && currentRoom(destination, version)) {
-        var enriched =
-            new TextCommandInterpretationResult(
-                moved.commandResult(), List.of(moved.outputs().getFirst(), view.output()));
+        var outputs = new ArrayList<>(moved.outputs());
+        outputs.add(arrival.afterLine(), view.output());
+        var enriched = new TextCommandInterpretationResult(moved.commandResult(), outputs);
         return () -> currentRoom(destination, version) ? enriched : moved;
       }
     } catch (InterruptedException interrupted) {
@@ -565,8 +868,12 @@ public final class RegionPlayerCommands {
     private boolean dirty;
     private RegionPlayerLook.View awaitingNotice;
     private long observedRevision;
+    private long observedItemRevision;
 
-    Read(Answer reply, String locale, long epoch, long lastStep) {
+    private final boolean inventory;
+
+    Read(Answer reply, String locale, long epoch, long lastStep, boolean inventory) {
+      this.inventory = inventory;
       this.reply = reply;
       this.locale = locale == null ? "" : locale;
       target = lookTarget(epoch, lastStep, false);
@@ -579,7 +886,7 @@ public final class RegionPlayerCommands {
       }
       Thread.startVirtualThread(() -> {
         if (served()) {
-          reply.write(failure("STEP_UNDER_WAY", "Your step is still under way."));
+          reply.write(underWay());
         }
       });
     }
@@ -630,23 +937,26 @@ public final class RegionPlayerCommands {
         if (!reads.contains(this)) return;
         dirty = false;
         hint = room;
-        if (awaitingNotice == null) observedRevision = roomRevision;
+        if (awaitingNotice == null) {
+          observedRevision = roomRevision;
+          observedItemRevision = itemRevision;
+        }
       }
       RegionPlayerLook.Outcome result;
       try {
         result =
             awaitingNotice != null
                 ? awaitingNotice
-                : look.attempt(target, hint, locale, deadline, RegionPlayerCommands.this::served);
+                : inventory
+                    ? look.inventory(target, hint, deadline, RegionPlayerCommands.this::served)
+                    : look.attempt(
+                        target, hint, locale, deadline, RegionPlayerCommands.this::served);
       } catch (RuntimeException failure) {
         synchronized (inputLock) {
           if (!reads.remove(this)) return;
         }
         if (served()) {
-          reply.write(
-              deadline.isExpired()
-                  ? failure("STEP_UNDER_WAY", "Your step is still under way.")
-                  : failure("LOOK_UNAVAILABLE", "You can't look around right now."));
+          reply.write(deadline.isExpired() ? underWay() : unavailable());
         }
         return;
       }
@@ -656,7 +966,24 @@ public final class RegionPlayerCommands {
       }
     }
 
+    private TextCommandInterpretationResult underWay() {
+      return failure(
+          "STEP_UNDER_WAY",
+          inventory ? "Your last command is still under way." : "Your step is still under way.");
+    }
+
+    private TextCommandInterpretationResult unavailable() {
+      return inventory
+          ? failure("INVENTORY_UNAVAILABLE", RegionalText.UNAVAILABLE)
+          : failure("LOOK_UNAVAILABLE", "You can't look around right now.");
+    }
+
     private boolean current(RegionPlayerLook.View view) {
+      // A later item command of this player changes what they carry and what lies in the room.
+      if (observedItemRevision != itemRevision && latestItemSequence > view.finishedThrough())
+        return false;
+      // What a player carries doesn't depend on the room.
+      if (inventory) return true;
       // A snapshot can cover delayed predecessor notices, but never a correction
       // by another LOOK or a later step that happens to end in the same room.
       return observedRevision == roomRevision
@@ -694,13 +1021,13 @@ public final class RegionPlayerCommands {
         if (!deadline.isExpired()
             && result instanceof RegionPlayerLook.View view
             && current(view)) {
-          if (room != view.room()) {
+          if (!inventory && room != view.room()) {
             room = view.room();
             roomRevision++;
             lastCorrectionRevision = roomRevision;
           }
           response = success(view.output());
-        } else response = failure("STEP_UNDER_WAY", "Your step is still under way.");
+        } else response = underWay();
       }
       if (served()) reply.write(response);
     }
@@ -715,6 +1042,22 @@ public final class RegionPlayerCommands {
           failure("EXPIRED_UNKNOWN", "Your earlier step could not be confirmed.");
       default -> failure("MOVE_NOT_APPLIED", "You can't move that way right now");
     };
+  }
+
+  /** Speech and items share the queue with steps, but not their words. */
+  private static TextCommandInterpretationResult actionRefusal(String reason) {
+    return switch (reason) {
+      case "NO_PLACE" -> failure("NO_PLACE", "Too many commands waiting. Try again shortly.");
+      case "EARLIER_STEP_FAILED", "EXPIRED_UNKNOWN" ->
+          failure(refused(reason).getReason(), RegionalText.render(refused(reason)));
+      default -> failure("ACTION_NOT_APPLIED", RegionalText.UNAVAILABLE);
+    };
+  }
+
+  private static RegionalLine refused(String reason) {
+    return kind("REFUSED").toBuilder()
+        .setReason("EARLIER_STEP_FAILED".equals(reason) ? "LOST_BEFORE_STAGING" : reason)
+        .build();
   }
 
   public String pace() {

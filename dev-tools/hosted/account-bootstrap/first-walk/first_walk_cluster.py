@@ -21,9 +21,15 @@ _KIND_ENVIRONMENT = ("env", "-u", "DOCKER_CONTEXT", "-u", "DOCKER_TLS_VERIFY", "
                      f"DOCKER_HOST={DOCKER_ARGV_PREFIX[2]}", "KIND_EXPERIMENTAL_PROVIDER=docker")
 _PSQL = 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql "$@"'
 _COPY = layout.NODE_DATA + "-before-update"
+_IDENTITY = "/var/lib/etcd/firemud-backup.db"  # Etcd's own Pod can write only there.
 _MARKER = "cluster-marker"  # Written before the cluster exists, in the folder only its node mounts.
 _API_POLICY = "playable-dev-kubernetes-api"
 _SESSION_SECONDS = 30  # How long an open database session may take to answer or to end.
+
+
+def _restore_path(slot):
+    require(type(slot) is int and slot in (0, 1), "Unknown restore copy")
+    return f"{_COPY}.restore-{slot}"
 
 
 def require_no_kind_cluster(kind, node_image, *, runner=run):
@@ -55,6 +61,14 @@ def create_kind_cluster(folder, kind, node_image, marker, *, runner=run):
         json.dumps(config), timeout=300,
     )
     (folder / "kubeconfig").chmod(0o600)
+
+
+def start_own_node(created, *, runner=run, container=_container):
+    """After a machine or Docker restart the node may be stopped. Only this folder's own node is ever started."""
+    node = container(layout.NODE)
+    require(node["Id"] == created, "The dedicated Kind node is not the one this folder created")
+    if not node["State"]["Running"]:
+        runner([*DOCKER_ARGV_PREFIX, "start", created], None)
 
 
 def delete_own_cluster(folder, kind, marker, *, created=None, runner=run, container=_container):
@@ -304,6 +318,8 @@ class FirstWalkCluster:
 
         ``only_try`` asks Kubernetes whether it would accept the objects and changes nothing.
         """
+        if not objects:  # kubectl calls that an error.
+            return
         options = [*(["--force-conflicts"] if force or only_try else []), *(["--dry-run=server"] if only_try else [])]
         send = self.read if only_try else self.change
         return send("apply", "--server-side", "--field-manager=firemud-first-walk-install", *options, "-f", "-",
@@ -336,10 +352,13 @@ class FirstWalkCluster:
 
     # A copy of all retained data inside the node, made and put back while nothing uses the data
 
-    def data_can_be_copied(self):
-        used = self._run([*self.dock, "du", "-s", "-B1", layout.NODE_DATA], None, timeout=60).split()[0]
+    def data_bytes(self):
+        return int(self._run([*self.dock, "du", "-s", "-B1", layout.NODE_DATA], None, timeout=60).split()[0])
+
+    def data_can_be_copied(self, at_least=0):
+        """``at_least`` is the size of other data that comes in its place."""
         free = self._run([*self.dock, "df", "-B1", "--output=avail", layout.NODE_DATA], None).split()[-1]
-        return int(free) > 3 * int(used)
+        return int(free) > 3 * max(self.data_bytes(), at_least)
 
     def copy_data(self):
         """The copy gets its final name only when it is complete."""
@@ -354,19 +373,61 @@ class FirstWalkCluster:
         self.wait_for_writer()
         return self._run([*self.dock, "sh", "-c", f"test -d {_COPY} && echo yes || echo no"], None).strip() == "yes"
 
-    def copy_back(self):
+    def copy_is_whole(self, slot=None):
+        """Whether it holds what each store can't start without. Its complete bytes are checked by their digest."""
+        needed = ["postgres/data/PG_VERSION", *(f"{name}/appendonlydir/appendonly.aof.manifest" for name in layout.REDIS)]
+        source = _COPY if slot is None else _restore_path(slot)
+        test = " && ".join(f"test -s {source}/{path}" for path in needed)
+        return self._run([*self.dock, "sh", "-c", f"{test} && echo yes || echo no"], None).strip() == "yes"
+
+    def copy_back(self, slot=None):
         """Files are replaced and directories stay. Game Session knows Coordination's store by its directories."""
+        source = _COPY if slot is None else _restore_path(slot)
         for name in layout.BACKING:
             live = f"{layout.NODE_DATA}/{name}"
             self.change_node("sh", "-ceu", (
-                f"find {live} -mindepth 1 ! -type d -delete; cp -a {_COPY}/{name}/. {live}/; "
+                f"find {live} -mindepth 1 ! -type d -delete; cp -a {source}/{name}/. {live}/; "
                 # A directory that only the failed version made is empty now.
                 f"cd {live}; find . -mindepth 1 -depth -type d | while IFS= read -r part; do "
-                f'[ -d "{_COPY}/{name}/$part" ] || rmdir "$part"; done; sync'), timeout=600)
+                f'[ -d "{source}/{name}/$part" ] || rmdir "$part"; done; sync'), timeout=600)
+
+    def save_copy(self, path):
+        """Write the copy to a new private file on this machine."""
+        self._save(path, [*self.dock, "tar", "-C", _COPY, "-czf", "-", "."])
+
+    def save_identity(self, path):
+        """Write Kubernetes' own store and keys. Only they hold the IDs that the world's records name."""
+        pki = "/etc/kubernetes/pki/etcd"
+        # The snapshot holds every Secret, so it goes away however this ends. An interrupted one goes on in the node,
+        # so it holds the writer's lock: it must not remove the next one's.
+        self._save(path, self._only_writer("sh", "-ceu", (
+            f"trap 'rm -f {_IDENTITY} {_IDENTITY}.part' EXIT; rm -f {_IDENTITY}; "
+            f'crictl exec "$(crictl ps --name "^etcd$" -q | head -n 1)" etcdctl --endpoints=https://127.0.0.1:2379'
+            f" --cacert={pki}/ca.crt --cert={pki}/server.crt --key={pki}/server.key snapshot save {_IDENTITY} >&2; "
+            f"tar -C / -czf - etc/kubernetes {_IDENTITY[1:]}")))
+
+    def _save(self, path, command):
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as target:
+            subprocess.run(command, stdin=subprocess.DEVNULL, stdout=target,
+                           stderr=subprocess.DEVNULL, check=True, timeout=1800)
+            target.flush()
+            os.fsync(target.fileno())
+
+    def load_copy(self, path, slot):
+        """Stage a restore without disturbing an interrupted one. The journal names it only after sync."""
+        self.forget_restore(slot)
+        target = _restore_path(slot)
+        with open(path, "rb") as source:
+            subprocess.run(self._only_writer("sh", "-ceu", f"mkdir {target}; tar -C {target} -xzpf -; sync"),
+                           stdin=source, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=1800)
+
+    def forget_restore(self, slot):
+        self._run(self._only_writer("sh", "-ceu", f"rm -rf {_restore_path(slot)}; sync"), None, timeout=300)
 
     def forget_copy(self):
         """No revocation first: the copy is not part of what World registered. A power cut can't bring it back."""
-        self._run(self._only_writer("sh", "-ceu", f"rm -rf {_COPY} {_COPY}.pending; sync"), None, timeout=300)
+        self._run(self._only_writer("sh", "-ceu", (
+            f"rm -rf {_COPY} {_COPY}.pending {_IDENTITY} {_IDENTITY}.part; sync")), None, timeout=300)
 
     def forget_images(self, kept):
         """Remove this installation's images that neither the running nor the previous version uses."""
