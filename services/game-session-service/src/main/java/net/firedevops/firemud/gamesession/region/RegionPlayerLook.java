@@ -120,7 +120,6 @@ public final class RegionPlayerLook {
   public record Arrival(Target target, long room, String locale) {}
 
   /** A late view is not shown, so the deadline goes with it. Empty when there is none to show. */
-  @SuppressFBWarnings(value = "EI_EXPOSE_REP", justification = "The writers wait for this read")
   public record Arriving(Deadline deadline, Future<Optional<View>> view) {}
 
   /**
@@ -562,7 +561,7 @@ public final class RegionPlayerLook {
     var people =
         here.stream()
             .filter(r -> r.get("actor_id") != null)
-            .filter(r -> !r.get("actor_id").equals(self.get("own_actor")))
+            .filter(r -> !Objects.equals(r.get("actor_id"), self.get("own_actor")))
             .limit(20)
             .map(RegionAudience::actor)
             .toList();
