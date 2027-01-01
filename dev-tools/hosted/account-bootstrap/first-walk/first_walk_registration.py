@@ -7,6 +7,7 @@ restores it.
 import json
 import re
 import time
+from contextlib import contextmanager
 from hashlib import sha256
 
 import first_walk_layout as layout
@@ -249,6 +250,15 @@ class Registration:
         except NotApplied:
             pass  # World's final answer: there is no such registration with that revision.
         return self.operators.read_registration(sent_digest) or self.operators.read_registration()
+
+    @contextmanager
+    def everything_stops(self):
+        """For the one change that stops World before anything else, also when World can't answer any more."""
+        self._revoking = True
+        try:
+            yield
+        finally:
+            self._revoking = False
 
     def revoke_before_change(self):
         """Runs before every cluster change. Cheap when World says nothing is registered."""

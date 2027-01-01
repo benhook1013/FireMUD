@@ -20,6 +20,7 @@ _PINNED_NODE_IMAGE = re.compile(r"kindest/node:v[0-9]+\.[0-9]+\.[0-9]+@sha256:[0
 _KIND_ENVIRONMENT = ("env", "-u", "DOCKER_CONTEXT", "-u", "DOCKER_TLS_VERIFY", "-u", "DOCKER_CERT_PATH",
                      f"DOCKER_HOST={DOCKER_ARGV_PREFIX[2]}", "KIND_EXPERIMENTAL_PROVIDER=docker")
 _PSQL = 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql "$@"'
+_COPY = layout.NODE_DATA + "-before-update"
 _MARKER = "cluster-marker"  # Written before the cluster exists, in the folder only its node mounts.
 _API_POLICY = "playable-dev-kubernetes-api"
 _SESSION_SECONDS = 30  # How long an open database session may take to answer or to end.
@@ -197,6 +198,10 @@ class FirstWalkCluster:
     def admin_sql(self, database, statement, timeout=60):
         return self._psql(self.change, database, statement, timeout)
 
+    def uncovered_sql(self, database, statement, timeout=60):
+        """A change to a row that the registration says nothing about, so the registration stays active."""
+        return self._psql(self.read, database, statement, timeout)
+
     def _open_session(self, database):
         return subprocess.Popen(
             [*self.kube, "exec", "-i", "deployment/postgres", "--", "sh", "-ceu", _PSQL, "psql",
@@ -276,12 +281,38 @@ class FirstWalkCluster:
 
     def change_node(self, *command, timeout=50):
         self._before_change()
-        return self._run([*self.dock, *command], None, timeout=timeout)
+        return self._run(self._only_writer(*command), None, timeout=timeout)
 
-    def apply(self, objects):
-        """Server-side apply through standard input, so no Secret reaches argv or an annotation."""
-        self.change("apply", "--server-side", "--field-manager=firemud-first-walk-install", "-f", "-", "-o", "name",
-                    body="".join("---\n" + json.dumps(row, sort_keys=True) + "\n" for row in objects), timeout=120)
+    def _only_writer(self, *command):
+        """One writer of the data or its copy at a time. The writer holds the lock itself, because it goes on in the
+        node when the ``docker`` that started it is killed. It never queues for the lock: it could then still run
+        after this tool has given up on it."""
+        self.wait_for_writer()
+        return [*self.dock, "flock", "--nonblock", _COPY + ".lock", *command]
+
+    def wait_for_writer(self, seconds=600):
+        """Until a writer that an interrupted command left in the node has ended."""
+        deadline = time.monotonic() + seconds
+        while self._run([*self.dock, "sh", "-c", f"flock --nonblock {_COPY}.lock true && echo free || echo busy"],
+                        None).strip() != "free":
+            require(time.monotonic() < deadline, "An interrupted command still writes data inside the node. "
+                                                 "Wait for it to end and run the same command again")
+            time.sleep(1)
+
+    def apply(self, objects, *, force=False, only_try=False, output="name"):
+        """Server-side apply through standard input, so no Secret reaches argv or an annotation.
+
+        ``only_try`` asks Kubernetes whether it would accept the objects and changes nothing.
+        """
+        options = [*(["--force-conflicts"] if force or only_try else []), *(["--dry-run=server"] if only_try else [])]
+        send = self.read if only_try else self.change
+        return send("apply", "--server-side", "--field-manager=firemud-first-walk-install", *options, "-f", "-",
+                    "-o", output, body="".join("---\n" + json.dumps(row, sort_keys=True) + "\n" for row in objects),
+                    timeout=120)
+
+    def would_become(self, row):
+        """The object that applying this would leave, as Kubernetes itself works it out. Nothing changes."""
+        return json.loads(self.apply([row], only_try=True, output="json"))
 
     def start(self, *deployments, timeout=360):
         if layout.GAME_SESSION in deployments:
@@ -302,6 +333,48 @@ class FirstWalkCluster:
             self.change("scale", f"deployment/{name}", "--replicas=0")
         for name in deployments:
             self.read("wait", "--for=delete", "pod", "-l", f"app={name}", "--timeout=120s", timeout=135)
+
+    # A copy of all retained data inside the node, made and put back while nothing uses the data
+
+    def data_can_be_copied(self):
+        used = self._run([*self.dock, "du", "-s", "-B1", layout.NODE_DATA], None, timeout=60).split()[0]
+        free = self._run([*self.dock, "df", "-B1", "--output=avail", layout.NODE_DATA], None).split()[-1]
+        return int(free) > 3 * int(used)
+
+    def copy_data(self):
+        """The copy gets its final name only when it is complete."""
+        self.forget_copy()
+        pending = _COPY + ".pending"
+        self.change_node("sh", "-ceu", (
+            f"cp -a {layout.NODE_DATA} {pending}; sync -f {pending}; mv {pending} {_COPY}; sync -f {_COPY}"),
+            timeout=600)
+
+    def has_copy(self):
+        """Whether a complete copy exists, also after one was cut off: only then can the stores start."""
+        self.wait_for_writer()
+        return self._run([*self.dock, "sh", "-c", f"test -d {_COPY} && echo yes || echo no"], None).strip() == "yes"
+
+    def copy_back(self):
+        """Files are replaced and directories stay. Game Session knows Coordination's store by its directories."""
+        for name in layout.BACKING:
+            live = f"{layout.NODE_DATA}/{name}"
+            self.change_node("sh", "-ceu", (
+                f"find {live} -mindepth 1 ! -type d -delete; cp -a {_COPY}/{name}/. {live}/; "
+                # A directory that only the failed version made is empty now.
+                f"cd {live}; find . -mindepth 1 -depth -type d | while IFS= read -r part; do "
+                f'[ -d "{_COPY}/{name}/$part" ] || rmdir "$part"; done; sync'), timeout=600)
+
+    def forget_copy(self):
+        """No revocation first: the copy is not part of what World registered. A power cut can't bring it back."""
+        self._run(self._only_writer("sh", "-ceu", f"rm -rf {_COPY} {_COPY}.pending; sync"), None, timeout=300)
+
+    def forget_images(self, kept):
+        """Remove this installation's images that neither the running nor the previous version uses."""
+        repositories = {name.split("@")[0] for name in kept}
+        for row in json.loads(self._run([*self.dock, "crictl", "images", "-o", "json"], None))["images"]:
+            digests = set(row.get("repoDigests") or ())
+            if {name.split("@")[0] for name in digests} & repositories and not digests & kept:
+                self._run([*self.dock, "crictl", "rmi", row["id"]], None, timeout=120)
 
     def delete_pod(self, name, expected_uid):
         self.change("delete", "--raw", f"/api/v1/namespaces/{layout.NAMESPACE}/pods/{name}", "-f", "-", body=json.dumps({
