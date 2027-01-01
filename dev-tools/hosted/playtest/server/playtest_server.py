@@ -399,8 +399,20 @@ class Server:
                 continue
             images = set()
             if (target / "release.json").exists():
-                images = {*json.loads((target / "release.json").read_text(encoding="utf-8"))["images"].values(),
-                          (target / "web-client").read_text(encoding="utf-8").strip()}
+                try:
+                    text = (target / "release.json").read_text(encoding="utf-8")
+                    release = json.loads(text) if target.name in keep else read_release(text)
+                    if target.name not in keep:
+                        require(release["commit"] == target.name, "The retired release names another commit")
+                    images = {*release["images"].values(),
+                              (target / "web-client").read_text(encoding="utf-8").strip()}
+                except (Stopped, OSError, ValueError, KeyError, TypeError, AttributeError):
+                    if target.name in keep:
+                        raise
+                    # An unreadable retired record cannot authorize image or
+                    # worktree removal. Retain it for operator inspection.
+                    print(f"Keeping unreadable retired release {target.name}", file=sys.stderr)
+                    continue
             if target.name in keep:
                 kept |= images
             else:

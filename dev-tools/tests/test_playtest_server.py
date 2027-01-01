@@ -391,6 +391,40 @@ class Tick(unittest.TestCase):
                              moved)
             self.assertEqual(sum(tag.endswith(commit) for tag in self.tags), len(playtest.IMAGES) + 3)
 
+    def test_unreadable_retired_release_is_kept_without_blocking_other_retirement(self):
+        old, middle, new = self.commits
+        self.publish(middle)
+        self.players = 1
+        self.server.tick()
+        self.server.save(waiting=None)
+        self.publish(new)
+        self.server.prepare(*self.server.fetch_release())
+        retired = self.server.releases / middle
+        valid = self.server.releases / new
+        self.tag_images(middle)
+        before = set(self.tags)
+        (retired / "release.json").write_text('{"schema": "obsolete"}')
+        with mock.patch.object(playtest.sys, "stderr") as warning:
+            self.server.discard_old_releases()
+        self.assertIn(middle, str(warning.write.call_args_list))
+        self.assertTrue(retired.is_dir())
+        self.assertFalse(valid.exists())
+        self.assertTrue({tag for tag in before if tag.endswith((old, middle))} <= set(self.tags))
+        (retired / "release.json").write_text("{")
+        with mock.patch.object(playtest.sys, "stderr") as warning:
+            self.server.discard_old_releases()
+        self.assertIn(middle, str(warning.write.call_args_list))
+        self.assertTrue(retired.is_dir())
+
+    def test_unreadable_installed_release_still_stops_retirement(self):
+        current = self.server.releases / self.commits[0]
+        (current / "release.json").write_text("{")
+        before = set(self.tags)
+        with self.assertRaises(ValueError):
+            self.server.discard_old_releases()
+        self.assertEqual(before, set(self.tags))
+        self.assertTrue(current.is_dir())
+
     def test_a_rollback_keeps_the_running_tags_and_never_removes_waiting_tags(self):
         old, middle, _ = self.commits
         self.publish(middle)
