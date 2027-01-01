@@ -126,11 +126,12 @@ def write_sign_ins(folder, keys):
     return path
 
 
-def instructions(keys, sign_ins, page):
+def instructions(keys, sign_ins, page, public_origin=None):
     host = layout.service_dns(layout.TCP_PROXY)
+    page_origin = public_origin or f"http://localhost:{PAGE_PORT}"
     browser = (
-        f"Browser: open http://localhost:{PAGE_PORT}/play, sign in with an email address and password from that\n"
-        f"file and choose the world. Then type PLAY {layout.WORLD_CHOICE}, LOOK, MOVE EAST." if page else
+        f"Browser: open {page_origin}/play, sign in with an email address and password from that\n"
+        f"file and choose the world. Then type PLAY {layout.WORLD_CHOICE}, LOOK, MOVE EAST." if page or public_origin else
         "Browser: not available, because the web client isn't installed. Stop this, run `npm ci` in\n"
         f"{_WEB_CLIENT}, and start again.")
     return f"""
@@ -314,14 +315,14 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
 def keep_open(cluster, keys, attestor, *, before_play=lambda: None, out=print, signals=stop_signals,
               page=play_page):
     """``before_play`` runs once every port is open and before anything answers a PLAY."""
+    public_origin = PublicAddress(cluster.folder).origin
     ports = [pod_port(cluster, layout.TCP_PROXY, "Telnet", TELNET_PORT),
              pod_port(cluster, layout.GATEWAY, "The Gateway", WEBSOCKET_PORT)]
-    web = page(cluster.folder)
+    web = page(cluster.folder) if public_origin is None else None
     ports += [web] if web else []
     sign_ins = cluster.folder / _SIGN_INS
 
-    public = PublicAddress(cluster.folder).origin is not None
-    with signals() as stop, _open_ports(cluster, ports, stop, public=public) as check:
+    with signals() as stop, _open_ports(cluster, ports, stop, public=public_origin is not None) as check:
         def stopped(seconds):
             if stop.is_set():
                 return True
@@ -334,7 +335,7 @@ def keep_open(cluster, keys, attestor, *, before_play=lambda: None, out=print, s
 
         try:
             if not stop.is_set():
-                out(instructions(keys, write_sign_ins(cluster.folder, keys), web))
+                out(instructions(keys, write_sign_ins(cluster.folder, keys), web, public_origin))
                 before_play()
                 # Every answer writes a line, which would soon push the instructions off the screen. Refusals still show.
                 log = os.open(cluster.folder / "play.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

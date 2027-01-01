@@ -1337,6 +1337,19 @@ class OpenForPlayersTest(unittest.TestCase):
         self.assertFalse((self.folder / "sign-ins.txt").exists())
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
+    def test_the_browser_instructions_use_the_configured_origin(self):
+        sign_ins = self.folder / "sign-ins.txt"
+        local = opened.instructions(self.keys, sign_ins, object())
+        self.assertIn("Browser: open http://localhost:5173/play,", local)
+        self.assertIn("npm ci", opened.instructions(self.keys, sign_ins, None))
+
+        for page in (None, object()):
+            with self.subTest(page=page):
+                public = opened.instructions(self.keys, sign_ins, page, "https://game.example:8443")
+                self.assertIn("Browser: open https://game.example:8443/play,", public)
+                self.assertNotIn("http://localhost:5173/play", public)
+                self.assertNotIn("npm ci", public)
+
     def test_the_shown_commands_work_in_a_folder_with_a_space(self):
         text = opened.instructions(SimpleNamespace(root=Path("/tmp/first walk/keys")), Path("/tmp/first walk/s.txt"), None)
         shown = text.replace("\\\n", " ").splitlines()
@@ -1352,6 +1365,30 @@ class OpenForPlayersTest(unittest.TestCase):
             self.open(answering)
         self.assertEqual(self.ports[-1], "stop Telnet")
         self.assertFalse((self.folder / "sign-ins.txt").exists())
+
+
+class InteractivePagePortTest(unittest.TestCase):
+    def test_only_private_play_opens_the_local_page(self):
+        folder = Path("/not-used-by-fake-ports")
+        cluster = SimpleNamespace(folder=folder)
+        stop = threading.Event()
+        stop.set()
+        for origin in (None, "https://game.example:8443"):
+            with self.subTest(origin=origin):
+                telnet, gateway, web = object(), object(), object()
+                page = Mock(return_value=web)
+                with patch.object(opened, "PublicAddress", return_value=SimpleNamespace(origin=origin)), \
+                     patch.object(opened, "pod_port", side_effect=[telnet, gateway]), \
+                     patch.object(opened, "_open_ports", return_value=nullcontext(None)) as open_ports, \
+                     patch.object(Path, "unlink"):
+                    opened.keep_open(cluster, None, None, signals=lambda: nullcontext(stop),
+                                     page=page, out=lambda _: None)
+                expected_ports = [telnet, gateway, web] if origin is None else [telnet, gateway]
+                open_ports.assert_called_once_with(cluster, expected_ports, stop, public=origin is not None)
+                if origin is None:
+                    page.assert_called_once_with(folder)
+                else:
+                    page.assert_not_called()
 
 
 class LoopbackOperatorTest(unittest.TestCase):
