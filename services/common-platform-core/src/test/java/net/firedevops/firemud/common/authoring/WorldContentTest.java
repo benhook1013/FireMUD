@@ -170,7 +170,13 @@ class WorldContentTest {
     String suffix = "}}},";
     String atLimit = source.replaceFirst("\\{", things + starts + suffix);
     assertThat(
-            WorldContent.parse(atLimit).things().things().get("lamp").starts().values().stream()
+            WorldContent.parse(atLimit)
+                .things()
+                .things()
+                .get("lamp")
+                .starts()
+                .values()
+                .stream()
                 .mapToInt(Integer::intValue)
                 .sum())
         .isEqualTo(10_000);
