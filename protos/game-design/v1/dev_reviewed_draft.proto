@@ -22,7 +22,7 @@ service DevReviewedDraftPhaseService {
       returns (DevCommittedDraftPublishResponse);
 }
 
-// Game Design accepts HELP and zone parts. Zone fields match the World staging call.
+// Game Design accepts HELP, things, and zone parts. A things part is required. Zone fields match the World staging call.
 message StageWorldPartRequest {
   // HELP and the first zone part open their respective receiver's upload.
   bytes canonical_draft_binding = 1;
