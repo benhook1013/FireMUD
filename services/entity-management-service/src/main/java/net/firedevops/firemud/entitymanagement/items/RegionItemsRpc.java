@@ -20,6 +20,7 @@ import net.firedevops.firemud.entitymanagement.v1.ReadCarriedRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadCarriedResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsResponse;
+import net.firedevops.firemud.entitymanagement.v1.RegionHealthServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionResponse;
@@ -59,12 +60,16 @@ public final class RegionItemsRpc extends RegionItemsServiceGrpc.RegionItemsServ
                         RegionItemsServiceGrpc.getReadCarriedMethod().getFullMethodName()),
                 PrivateMethodAccess.workload(FirstWalkWorkload.NAMESPACE, "game-session-service"),
                     Set.of(
+                        RegionHealthServiceGrpc.getReadRegionHealthMethod().getFullMethodName(),
                         RegionItemsServiceGrpc.getApplyItemBatchMethod().getFullMethodName(),
                         RegionItemsServiceGrpc.getSetUpWorldItemsMethod().getFullMethodName(),
                         RegionItemsServiceGrpc.getSettleRegionMethod().getFullMethodName())));
     var look = new RegionLookRpc(access::requireCaller, new RegionLookEntities(dsl));
     return access.bind(
-        List.of(look.bindService(), new RegionItemsRpc(access, items, dsl, setup).bindService()));
+        List.of(
+            look.bindService(),
+            new RegionItemsRpc(access, items, dsl, setup).bindService(),
+            new RegionHealthRpc(access, dsl).bindService()));
   }
 
   @Override

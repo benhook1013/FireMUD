@@ -11,6 +11,7 @@ import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
+import net.firedevops.firemud.gamesession.client.RegionHealthClient;
 import net.firedevops.firemud.gamesession.client.RegionLookClient;
 import net.firedevops.firemud.gamesession.region.CommandHistory;
 import net.firedevops.firemud.gamesession.region.PostgresRegionCommands;
@@ -167,6 +168,14 @@ class RegionalPlayConfiguration {
         settings.workers(), Thread.ofVirtual().name("player-command-", 0).factory());
   }
 
+  @Bean(initMethod = "init", destroyMethod = "close")
+  RegionHealthClient regionHealthClient(FirstWalkWorkload workload) {
+    var endpoints = new ServiceEndpointsProperties();
+    endpoints.setEntityManagementService(
+        FirstWalkWorkload.endpoint("entity-management-service", FirstWalkPorts.ENTITY_REGION_LOOK));
+    return new RegionHealthClient(endpoints, workload.tls(), workload.channels());
+  }
+
   @Bean(initMethod = "recover")
   RegionalPlay regionalPlay(
       RegionRoster roster,
@@ -178,6 +187,7 @@ class RegionalPlayConfiguration {
       AdmittedSessions admissions,
       DSLContext db,
       RegionLookClient client,
+      RegionHealthClient health,
       @Value("${firemud.movement.post-move-look-enabled:true}") boolean postMoveLook,
       @Value("${firemud.movement.step-delay-ms:1000}") long delay) {
     return new RegionalPlay(
@@ -189,6 +199,7 @@ class RegionalPlayConfiguration {
         scheduler,
         admissions,
         new RegionPlayerLook(RecoveryConnections.bounded(db), client, postMoveLook),
-        delay);
+        delay,
+        health::read);
   }
 }

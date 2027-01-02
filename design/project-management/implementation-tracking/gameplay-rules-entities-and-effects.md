@@ -6,6 +6,8 @@ This is a non-normative implementation tracker for gameplay rules, entities, and
 
 ## Current Status
 
+The regional HP preparation stores exact plans, Entity allocations and answers under the original tick. The owner proof uses Game Logic's existing fight resolver to supply damage for both targets and exercises Entity's atomic apply and readback before the Game Session batch finishes. Regional STATUS and its prompt use the same current Entity HP snapshot. Live combat dispatch and content-driven HP initialization remain integration work. See the [allocation handoff](../../architecture/system-architecture-transactions.md#command-atomicity-and-outcome-aggregation).
+
 ### Ordinary Entity publication digest convergence
 
 The old-stack receiving preparation carries the ordinary numeric Draft schema-2 producer from #2872, scoped equipment-slot/body-layout definition reads and the matching ordinary Game Design gate. It includes normalized item slot-group constraints and canonical optional effect JSON. Selected-full Entity schema 3 and the existing historical attestation mappings remain unchanged. Unit sources cover semantic changes, equivalent normalization, scope isolation and ordinary mixed-schema refusal; the recorded-baseline regression requires an old schema-1 row to remain unchanged and fail closed even when its digest text equals the new schema-2 result.

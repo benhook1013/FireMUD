@@ -1,5 +1,9 @@
 # Game Session Service API Contracts
 
+## Regional STATUS
+
+An admitted player can ask for `STATUS` with no arguments. Game Session reads the player's current HP through [Entity's regional health read](../entity-management-service/api-contracts.md#regional-health-read) and sends the status and health prompt from the same verified snapshot. The answer goes to the current admitted connection and respects its prompt setting. An unavailable or unprovisioned health record yields an unavailable status.
+
 Player-facing controller binding and takeover are owned by [Session Behavior](../../system-architecture-session-behavior.md#namespace-scoped-controller-transfer-session-02), fresh-edge reconstruction is owned by [Reconnection](../../system-architecture-reconnection.md#client-reconnection-behaviour), and versioned output/late rendering are owned by [Input, Output, and Presentation](../../system-architecture-input-output-and-presentation.md#output-model). The APIs below record only Game Session's local control-plane and forwarding consequences; they do not duplicate those player-facing contracts.
 
 ## Original NEW capacity execution read

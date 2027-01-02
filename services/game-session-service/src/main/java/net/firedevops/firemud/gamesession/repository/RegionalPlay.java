@@ -42,6 +42,7 @@ public final class RegionalPlay {
   private final AdmittedSessions admissions;
   private final RegionIntake intake;
   private final RegionPlayerLook look;
+  private final RegionPlayerCommands.Health health;
   private final long stepDelayMs;
 
   RegionalPlay(
@@ -54,6 +55,30 @@ public final class RegionalPlay {
       AdmittedSessions admissions,
       RegionPlayerLook look,
       long stepDelayMs) {
+    this(
+        roster,
+        commands,
+        recovery,
+        connections,
+        workers,
+        scheduler,
+        admissions,
+        look,
+        stepDelayMs,
+        null);
+  }
+
+  RegionalPlay(
+      RegionRoster roster,
+      PostgresRegionCommands commands,
+      PostgresRegionCommands recovery,
+      RegionConnections connections,
+      ScheduledExecutorService workers,
+      RegionScheduler scheduler,
+      AdmittedSessions admissions,
+      RegionPlayerLook look,
+      long stepDelayMs,
+      RegionPlayerCommands.Health health) {
     if (stepDelayMs < 0) throw new IllegalArgumentException("Negative step delay");
     this.roster = roster;
     this.commands = commands;
@@ -64,6 +89,7 @@ public final class RegionalPlay {
     this.admissions = admissions;
     this.intake = new RegionIntake(connections::serves, commands::save, workers, 64);
     this.look = look;
+    this.health = health;
     this.stepDelayMs = stepDelayMs;
   }
 
@@ -177,7 +203,8 @@ public final class RegionalPlay {
             intake,
             look,
             workers,
-            refresh);
+            refresh,
+            health);
     connections.open(result);
     return result;
   }

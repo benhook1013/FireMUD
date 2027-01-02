@@ -28,7 +28,9 @@ class FixedDemoEntitySqlCoverageTest {
             "npcs",
             "item_visible_ref_counters",
             "entity_item",
-            "entity_room_population");
+            "entity_room_population",
+          "entity_player_fact",
+            "entity_region_health_state");
     ids.remove("entity_item");
     assertThatIllegalArgumentException().isThrownBy(() -> installation(ids));
     assertThat(installation.relationIds()).containsKey("entity_item");
@@ -65,7 +67,7 @@ class FixedDemoEntitySqlCoverageTest {
             "room_ground_inventory",
             "entity_item",
             "entity_room_population",
-            "entity_player_fact",
+            "entity_region_health_state",
             "npcs",
             "item_visible_ref_counters",
             "entity_preseeded_actor_runtime_projections",
