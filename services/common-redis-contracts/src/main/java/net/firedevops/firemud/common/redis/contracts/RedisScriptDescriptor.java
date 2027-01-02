@@ -119,15 +119,23 @@ public record RedisScriptDescriptor(
       throw new IllegalArgumentException(
           "full-key anchor slot binding requires exactly an anchor then its tagged companion");
     }
-    if (fullKeyCompanion
-        && (!FULL_KEY_ANCHOR_SCRIPT_ID.equals(scriptId)
-            || !FULL_KEY_ANCHOR_OWNER.equals(owner)
-            || role != RedisRole.COORDINATION
-            || category != ScriptCategory.ACCOUNT_TENANT_CREATION_ADMISSION
-            || !FULL_KEY_ANCHOR_TOKEN_PREFIX.equals(keys.get(0).ownedPrefix())
-            || !FULL_KEY_ANCHOR_RECEIPT_PREFIX.equals(keys.get(1).ownedPrefix()))) {
-      throw new IllegalArgumentException(
-          "full-key anchor slot binding is reserved for the Account tenant-creation admission descriptor");
+    if (fullKeyCompanion) {
+      boolean creation =
+          FULL_KEY_ANCHOR_SCRIPT_ID.equals(scriptId)
+              && FULL_KEY_ANCHOR_OWNER.equals(owner)
+              && category == ScriptCategory.ACCOUNT_TENANT_CREATION_ADMISSION
+              && FULL_KEY_ANCHOR_TOKEN_PREFIX.equals(keys.get(0).ownedPrefix())
+              && FULL_KEY_ANCHOR_RECEIPT_PREFIX.equals(keys.get(1).ownedPrefix());
+      boolean accountMember =
+          "game-session.account-member-repair-add.v2".equals(scriptId)
+              && "game-session-service".equals(owner)
+              && category == ScriptCategory.SESSION_ACCOUNT_INDEX
+              && "session:game:index:account:".equals(keys.get(0).ownedPrefix())
+              && "session:game:index:account:retired:".equals(keys.get(1).ownedPrefix());
+      if (role != RedisRole.COORDINATION || !(creation || accountMember)) {
+        throw new IllegalArgumentException(
+            "full-key anchor slot binding is reserved for exact owner pairs");
+      }
     }
     if (!fullKeyCompanion
         && keys.size() > 1

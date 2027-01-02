@@ -50,7 +50,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from kind_coordination_live_readback import expected_installed_configuration
-from kind_coordination_tls import installed_issuer_partition_key
+from kind_coordination_tls import REDIS_MAXMEMORY, installed_issuer_partition_key
 from kind_play_check_window import RECEIPT
 
 A, B, C, D, E = (f"{n}{n}{n}{n}{n}{n}{n}{n}-1111-4111-8111-111111111111" for n in "abcde")
@@ -318,6 +318,8 @@ class KeysTest(unittest.TestCase):
         execution = f"session:game:capacity-execution:{tag}:{one}"
         region_tag = "{r1-" + "-".join(("a" * 32,) * 3) + "}"
         region = f"tick:{region_tag}:session-binding:7"
+        retired_bindings = f"tick:{region_tag}:retired-session-bindings"
+        retired_members = f"session:game:index:account:retired:{{{account}}}"
         lease, meta = f"tick-executor-lease:{region_tag}", f"tick:{region_tag}:meta"
         move = f"tick:{region_tag}:pending-movement"
         issuer = installed_issuer_partition_key()
@@ -326,14 +328,21 @@ class KeysTest(unittest.TestCase):
             ("EVALSHA", "x", "4", *closing), ("EVALSHA", "x", "5", *closing, execution),
             ("EVALSHA_RO", "x", "5", *closing, execution), ("SET", session, "closed"), ("DEL", character),
             *(("SREM", key, one) for key in (*members, account)), ("SISMEMBER", account, one),
+            ("EVALSHA", "x", "2", account, retired_members),
+            ("EVALSHA", "x", "4", lease, meta, region, retired_bindings),
+            *(("SADD", key, one) for key in (retired_bindings, retired_members)),
+            *(("SISMEMBER", key, one) for key in (retired_bindings, retired_members)),
             ("EVALSHA", "x", "1", region), ("HLEN", region), ("HGET", region, "session_id"), ("DEL", region),
             ("EVALSHA", "x", "1", issuer), ("HGET", issuer, "x"), ("HDEL", issuer, "x"),
             ("EVALSHA", "x", "3", lease, meta, move), ("HSET", move, "x", "1"), ("HGET", move, "x"),
             ("HLEN", move), ("DEL", move), ("HDEL", meta, "x"),
+            ("DEL", f"session:game:initial-context:v1:{one}"),
         ):
             with self.subTest(command=command):
                 self.assertEqual(dry_run(*command), "OK")
         for command in (("DEL", session), ("DEL", execution), ("DEL", issuer), ("SREM", issuer, one),
+                        ("SREM", retired_members, one), ("SREM", retired_bindings, one),
+                        ("DEL", retired_members), ("DEL", retired_bindings),
                         ("HDEL", execution, "x"), ("DEL", lease), ("DEL", meta)):
             with self.subTest(refused=command):
                 self.assertIn("no permissions", dry_run(*command))
@@ -353,7 +362,15 @@ class KeysTest(unittest.TestCase):
         for member in ("redis-coord", "redis-coord-replica"):
             lines = shared_keys().redis_files(member, base_config())["redis.conf"].decode().splitlines()
             self.assertEqual([line for line in lines if line.startswith("maxmemory")],
-                             ["maxmemory 268435456", "maxmemory-policy noeviction"])
+                             ["maxmemory 536870912", "maxmemory-policy noeviction"])
+
+    def test_a_full_coordination_redis_refuses_writes_before_its_container_is_killed(self):
+        import yaml
+        documents = yaml.safe_load_all((layout.OVERLAY / "backing.yaml").read_text())
+        workloads = {document["metadata"]["name"]: document for document in documents if document["kind"] == "Deployment"}
+        for member in ("redis-coord", "redis-coord-replica"):
+            container = workloads[member]["spec"]["template"]["spec"]["containers"][0]
+            self.assertEqual(container["resources"]["limits"]["memory"], f"{2 * REDIS_MAXMEMORY // 1024 ** 3}Gi")
 
     def test_the_names_of_the_people_differ_in_every_installation(self):
         keys = shared_keys()

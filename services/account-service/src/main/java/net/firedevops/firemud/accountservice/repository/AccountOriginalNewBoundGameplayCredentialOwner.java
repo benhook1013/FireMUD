@@ -611,11 +611,14 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
    * Requires one confirmed original lineage to be ACTIVE now. This is a read: it confirms, renews
    * and repairs nothing, and returning grants no admission.
    *
-   * <p>The certificate-verified Game Session workload is the caller. The initial LOGIN is not
-   * presented because it may expire before the admitted session does.
+   * <p>The certificate-verified Game Session workload is the caller, and it presents no token: the
+   * LOGIN token and the bound one both expire long before a player who keeps playing leaves. After
+   * admission the bound token opens nothing, so its expiry and the end of the resume window do not
+   * end the lineage. Every revocation is a durable SQL fact and does; the registry entry is
+   * required only for as long as the token lives.
    *
-   * @throws LineageNotActiveException when the lineage is definitely revoked, superseded, expired
-   *     or not the exact confirmed one; any other failure is unknown state
+   * @throws LineageNotActiveException when the lineage is definitely revoked, superseded or not the
+   *     exact confirmed one; any other failure is unknown state
    */
   public void requireActiveLineage(OriginalNewLineage lineage) {
     requireActiveLineage(lineage, Deadline.after(MAX_LINEAGE_READ_MILLIS, TimeUnit.MILLISECONDS));
@@ -656,9 +659,11 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
               return exact;
             });
     lineageRemainingMillis(deadline);
-    tokenRegistry.requireExactOriginalNewActiveRecord(active, deadline);
-    lineageRemainingMillis(deadline);
-    requireContinuity(active);
+    long nowMillis = clock.millis();
+    if (nowMillis <= 0L) throw unavailable();
+    if (Math.floorDiv(nowMillis, 1_000L) < active.expiresAtEpochSecond()) {
+      tokenRegistry.requireExactOriginalNewActiveRecord(active, deadline);
+    }
     lineageRemainingMillis(deadline);
   }
 
@@ -673,8 +678,6 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
   public LineageCheck checkLineages(List<OriginalNewLineage> lineages) {
     GrpcPeerIdentity peer = requireGameSessionCaller();
     requireNoAmbientSql();
-    long nowMillis = clock.millis();
-    if (nowMillis <= 0L) throw unavailable();
     Deadline deadline = Deadline.after(MAX_LINEAGE_READ_MILLIS, TimeUnit.MILLISECONDS);
     var result =
         inLineageReadTransaction(
@@ -682,12 +685,10 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
             LineageRead.BATCH,
             dsl -> {
               stopWithCaller(dsl, deadline);
-              return new AccountOriginalNewLineageCheckRepository(dsl)
-                  .check(lineages, peer.uri(), nowMillis);
+              return new AccountOriginalNewLineageCheckRepository(dsl).check(lineages, peer.uri());
             });
     return completeLineageCheck(
         result,
-        clock,
         (lineage, cutoff) -> {
           long budget =
               Math.min(
@@ -700,7 +701,6 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
   /** Only proven answers are returned, even when an exact fallback remains blocked. */
   static LineageCheck completeLineageCheck(
       AccountOriginalNewLineageCheckRepository.Result result,
-      Clock clock,
       BiConsumer<OriginalNewLineage, Deadline> fallback) {
     Context caller = Context.current();
     Deadline inbound = caller.getDeadline();
@@ -722,13 +722,6 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       if (answer.isEmpty()) continue;
       if (answer.get()) active.add(lineage);
       else ended.add(lineage);
-    }
-    // A connection wait or a slow fallback can cross either expiry even for a batch hit.
-    long answeredAt = clock.millis();
-    if (answeredAt <= 0L) throw unavailable();
-    for (var entry : result.expiresAtMillis().entrySet()) {
-      if (answeredAt >= entry.getValue() && active.remove(entry.getKey()))
-        ended.add(entry.getKey());
     }
     return new LineageCheck(active, ended);
   }
@@ -971,17 +964,6 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
                 exact.issuanceFence()))) {
       throw new LineageNotActiveException();
     }
-    requireContinuity(exact);
-  }
-
-  private void requireContinuity(Genesis exact) {
-    long nowMillis = clock.millis();
-    if (nowMillis <= 0L) throw unavailable();
-    // No refresh replaces the bound token, so its own expiry ends the lineage too. The registry
-    // keeps the record past that expiry only for cleanup.
-    if (nowMillis >= exact.confirmedContinuityExpiresAtMillis()
-        || Math.floorDiv(nowMillis, 1_000L) >= exact.expiresAtEpochSecond())
-      throw new LineageNotActiveException();
   }
 
   // One source stage can run several statements while retaining the Account lock. Preserve

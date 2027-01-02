@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -430,6 +431,64 @@ class CanonicalGameplayOriginalNewCapacityExecutionRedisCommandTest {
     verifyNoInteractions(fixture.time, fixture.evaluation, fixture.redis);
     assertThat(fixture.timeSubmissions).hasValue(0);
     verify(fixture.connection).closeAsync();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void finalAdmissionRefusalKeepsRedisDetailsOutOfLogsAndCaller(boolean failedCommand)
+      throws Exception {
+    var fixture = new Fixture();
+    if (failedCommand) {
+      fixture.completeWhoami(() -> {});
+      fixture.completeScriptLoad(() -> {});
+      when(fixture.evaluation.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
+          .thenThrow(
+              new ExecutionException(
+                  "key=session:game:private", new IllegalArgumentException("value=private")));
+    } else {
+      when(fixture.whoami.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
+          .thenReturn("private-principal");
+    }
+    var logger =
+        (ch.qos.logback.classic.Logger)
+            org.slf4j.LoggerFactory.getLogger(
+                CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.class);
+    var events =
+        new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+    events.start();
+    logger.addAppender(events);
+    try {
+      var refusal =
+          assertThrows(
+              IllegalStateException.class,
+              () ->
+                  fixture
+                      .scoped(() -> 500L)
+                      .closeCapacityExecutionOnce(
+                          fixture.execution,
+                          fixture.candidate,
+                          fixture.assignment,
+                          fixture.deadline));
+      String message = "Original NEW final admission Redis readback is unavailable";
+      assertThat(refusal).hasMessage(message).hasNoCause();
+      assertThat(refusal.getSuppressed()).isEmpty();
+      assertThat(events.list).hasSize(1);
+      var event = events.list.getFirst();
+      assertThat(event.getThrowableProxy()).isNull();
+      if (failedCommand) {
+        assertThat(event.getArgumentArray())
+            .containsExactly(message, "ExecutionException", "IllegalArgumentException");
+        assertThat(event.getFormattedMessage())
+            .isEqualTo(message + ": ExecutionException caused by IllegalArgumentException");
+      } else {
+        assertThat(event.getArgumentArray()).hasSize(2).startsWith(message);
+        assertThat(event.getFormattedMessage())
+            .matches(message + ": refused at requirePrincipal:[0-9]+");
+      }
+    } finally {
+      logger.detachAppender(events);
+      events.stop();
+    }
   }
 
   @Test

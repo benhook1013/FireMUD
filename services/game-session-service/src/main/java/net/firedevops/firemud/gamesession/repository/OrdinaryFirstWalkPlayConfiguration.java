@@ -53,6 +53,7 @@ import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayOriginal
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcService;
 import net.firedevops.firemud.gamesession.v1.OriginalNewCapacityExecutionReadServiceGrpc;
 import org.jooq.DSLContext;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
@@ -243,7 +244,8 @@ class OrdinaryFirstWalkPlayConfiguration {
       PinnedRedisClient firstWalkCoordinationRedis,
       GrpcFirstWalkIssuerCohortSourceClient cohorts,
       OrdinaryFirstWalkIssuerBootstrap issuers,
-      AccountTenantCapacityClient capacity) {
+      AccountTenantCapacityClient capacity,
+      ObjectProvider<ConnectedAdmissions> connected) {
     // A finished admission has no public target any more, so its issuer is World's current one.
     BudgetedCurrentIssuerStateSource current =
         budget ->
@@ -264,6 +266,8 @@ class OrdinaryFirstWalkPlayConfiguration {
         tags(cleanup),
         current,
         capacity,
+        // The open connections use this teardown themselves, so they are looked up when asked.
+        () -> connected.getObject().transitionIds(),
         Clock.systemUTC());
   }
 

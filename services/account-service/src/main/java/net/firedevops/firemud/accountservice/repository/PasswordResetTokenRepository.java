@@ -5,7 +5,13 @@ import static net.firedevops.firemud.accountservice.jooq.Tables.PASSWORD_RESET_T
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.LocalDateTime;
+import java.util.HexFormat;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import net.firedevops.firemud.accountservice.entity.PasswordResetToken;
 import org.jooq.DSLContext;
 import org.jooq.Record;
@@ -18,10 +24,89 @@ import org.springframework.transaction.annotation.Transactional;
     value = "EI_EXPOSE_REP2",
     justification = "Injected DSLContext is an internal Spring collaborator.")
 public class PasswordResetTokenRepository {
+  private static final int LOOKUP_TIMEOUT_SECONDS = 1;
   private final DSLContext dsl;
+  private final Semaphore preflights = new Semaphore(4);
 
   public PasswordResetTokenRepository(DSLContext dsl) {
     this.dsl = dsl;
+  }
+
+  public enum PasswordWork {
+    HASH,
+    VERIFY,
+    REJECT,
+    UNAVAILABLE
+  }
+
+  /** Only selects password work. The owner must still resolve and lock the exact operation. */
+  public PasswordWork passwordWork(String token, String tokenHash) {
+    if (token.length() > 64 || token.indexOf(0) >= 0) return PasswordWork.REJECT;
+    var read = new FutureTask<>(() -> readPasswordWork(token, tokenHash));
+    if (!preflights.tryAcquire()) return PasswordWork.UNAVAILABLE;
+    try {
+      Thread.ofVirtual()
+          .name("account-reset-preflight")
+          .start(() -> {
+            try {
+              read.run();
+            } finally {
+              // A cancelled JDBC call can outlive its caller. Keep its place until it really exits.
+              preflights.release();
+            }
+          });
+    } catch (RuntimeException | Error failure) {
+      preflights.release();
+      throw failure;
+    }
+    try {
+      return read.get(LOOKUP_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      return PasswordWork.UNAVAILABLE;
+    } catch (ExecutionException | TimeoutException unavailable) {
+      return PasswordWork.UNAVAILABLE;
+    } finally {
+      read.cancel(true);
+    }
+  }
+
+  private PasswordWork readPasswordWork(String token, String tokenHash) {
+    // A WAITING intent still requires an exact password comparison to settle or abort, even
+    // after expiry or cleanup of its original token. A receipt takes precedence over the intent.
+    return dsl.connectionResult(connection -> {
+      try (var statement =
+          connection.prepareStatement(
+              """
+              SELECT CASE
+                WHEN receipt.token_hash IS NOT NULL THEN
+                  CASE WHEN receipt.token_expires_at > ?
+                        AND receipt.password_verifier_digest = sha256(convert_to(a.password_hash, 'UTF8'))
+                       THEN 'VERIFY' ELSE 'REJECT' END
+                WHEN intent.status = 'WAITING' THEN 'VERIFY'
+                WHEN intent.token_hash IS NOT NULL THEN 'REJECT'
+                WHEN EXISTS (SELECT 1 FROM password_reset_token WHERE token = ? AND expires_at > ?)
+                  THEN 'HASH'
+                ELSE 'REJECT'
+              END
+              FROM (VALUES (?::bytea)) AS candidate(token_hash)
+              LEFT JOIN account_password_reset_operation_receipts receipt ON receipt.token_hash = candidate.token_hash
+              LEFT JOIN accounts a ON a.id = receipt.account_id
+              LEFT JOIN account_password_reset_draft_source_changes intent ON intent.token_hash = candidate.token_hash
+              """)) {
+        statement.setQueryTimeout(LOOKUP_TIMEOUT_SECONDS);
+        var now = LocalDateTime.now();
+        statement.setObject(1, now);
+        statement.setString(2, token);
+        statement.setObject(3, now);
+        statement.setBytes(4, HexFormat.of().parseHex(tokenHash));
+        try (var result = statement.executeQuery()) {
+          return result.next()
+              ? PasswordWork.valueOf(result.getString(1))
+              : PasswordWork.UNAVAILABLE;
+        }
+      }
+    });
   }
 
   public Optional<PasswordResetToken> findByToken(String token) {

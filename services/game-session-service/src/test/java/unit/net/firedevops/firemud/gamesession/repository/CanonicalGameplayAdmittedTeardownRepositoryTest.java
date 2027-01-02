@@ -68,9 +68,9 @@ class CanonicalGameplayAdmittedTeardownRepositoryTest {
             () -> repository.read(id),
             () -> repository.readUnresolvedFinal(id),
             () -> repository.retainedReceipt(work),
-            () -> repository.claim(Duty.FINAL, 1),
-            () -> repository.claim(Duty.RELEASE, 1),
-            () -> repository.claim(Duty.RECEIPT, 1),
+            () -> repository.claim(Duty.FINAL, 1, java.util.Set.of()),
+            () -> repository.claim(Duty.RELEASE, 1, java.util.Set.of()),
+            () -> repository.claim(Duty.RECEIPT, 1, java.util.Set.of()),
             () -> repository.claimReceipt(id));
 
     for (Runnable attempt : attempts) {

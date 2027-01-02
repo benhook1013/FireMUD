@@ -41,6 +41,9 @@ import org.springframework.scheduling.annotation.Scheduled;
  *
  * <p>Account compares each lineage with the generations it was granted on, which only rise. So a
  * ban that was lifted again before the check still ends the sessions from before it.
+ *
+ * <p>Time alone ends no session here. The continuity of an admission only bounds how long a player
+ * without a connection may return.
  */
 public final class AdmittedSessions implements AutoCloseable {
   /**
@@ -117,8 +120,6 @@ public final class AdmittedSessions implements AutoCloseable {
     ENDED_BY_ACCOUNT,
     /** Account did not confirm the admission in time. */
     UNCONFIRMED,
-    /** The session's own time is over. */
-    CONTINUITY_OVER,
     /** The player left, or this process does not know the session or has already ended it. */
     NOT_SERVED
   }
@@ -131,30 +132,20 @@ public final class AdmittedSessions implements AutoCloseable {
    */
   public Session serve(
       OrdinaryGameplayAdmissionOwner.Admitted admitted, Consumer<EndReason> onEnded) {
-    return serve(
-        admitted.binding(),
-        admitted.lineage(),
-        admitted.continuityExpiresAtMillis(),
-        admitted.confirmedAtNanos(),
-        onEnded);
+    return serve(admitted.binding(), admitted.lineage(), admitted.confirmedAtNanos(), onEnded);
   }
 
   synchronized Session serve(
-      Binding binding,
-      OriginalNewLineage lineage,
-      long continuityExpiresAtMillis,
-      Consumer<EndReason> onEnded) {
-    return serve(binding, lineage, continuityExpiresAtMillis, nanos.getAsLong(), onEnded);
+      Binding binding, OriginalNewLineage lineage, Consumer<EndReason> onEnded) {
+    return serve(binding, lineage, nanos.getAsLong(), onEnded);
   }
 
   private synchronized Session serve(
       Binding binding,
       OriginalNewLineage lineage,
-      long continuityExpiresAtMillis,
       long confirmedAtNanos,
       Consumer<EndReason> onEnded) {
-    var session =
-        new Session(binding, lineage, continuityExpiresAtMillis, confirmedAtNanos, onEnded);
+    var session = new Session(binding, lineage, confirmedAtNanos, onEnded);
     if (sessions.putIfAbsent(session.id, session) != null) {
       throw new IllegalStateException("This admission is already served");
     }
@@ -441,14 +432,10 @@ public final class AdmittedSessions implements AutoCloseable {
     private final UUID id;
     private final Binding binding;
     private final OriginalNewLineage lineage;
-    private final long continuityExpiresAtMillis;
     private final Consumer<EndReason> onEnded;
     private final AtomicReference<EndReason> over = new AtomicReference<>();
-    // A command can observe the wall-clock expiry before a sweep. Keep
-    // that terminal observation even if the wall clock later rolls back;
-    // the sweep still owns removal and the exactly-once end callback.
-    private final AtomicBoolean continuityOver = new AtomicBoolean();
-    // Like continuity expiry, an observed confirmation expiry cannot be reversed.
+    // A command can observe that the confirmation ran out before a sweep does. A later answer
+    // cannot reverse it; the sweep still owns removal and the exactly-once end callback.
     private final AtomicBoolean unconfirmedOver = new AtomicBoolean();
     private long doubt;
     private boolean retry;
@@ -457,14 +444,12 @@ public final class AdmittedSessions implements AutoCloseable {
     private Session(
         Binding binding,
         OriginalNewLineage lineage,
-        long continuityExpiresAtMillis,
         long confirmedAtNanos,
         Consumer<EndReason> onEnded) {
       this.confirmedAt = confirmedAtNanos;
       this.id = UUID.fromString(binding.identity().sessionId());
       this.binding = binding;
       this.lineage = Objects.requireNonNull(lineage);
-      this.continuityExpiresAtMillis = continuityExpiresAtMillis;
       this.onEnded = Objects.requireNonNull(onEnded);
     }
 
@@ -475,15 +460,10 @@ public final class AdmittedSessions implements AutoCloseable {
     private Current current() {
       var reason = over.get();
       if (reason != null) return new Ended(reason);
-      long now = clock.millis();
-      if (now >= continuityExpiresAtMillis) continuityOver.set(true);
-      if (continuityOver.get()) return new Ended(EndReason.CONTINUITY_OVER);
       long left = UNCONFIRMED_LIMIT.toNanos() - unconfirmedFor();
       if (left <= 0) unconfirmedOver.set(true);
       if (unconfirmedOver.get()) return new Ended(EndReason.UNCONFIRMED);
-      var until = Instant.ofEpochMilli(now).plusNanos(left);
-      var continuityEnds = Instant.ofEpochMilli(continuityExpiresAtMillis);
-      return new Served(binding, until.isBefore(continuityEnds) ? until : continuityEnds);
+      return new Served(binding, Instant.ofEpochMilli(clock.millis()).plusNanos(left));
     }
 
     /**
@@ -502,8 +482,7 @@ public final class AdmittedSessions implements AutoCloseable {
      * was already observed keeps its own reason and callback.
      */
     public void close() {
-      if (continuityOver.get()) end(EndReason.CONTINUITY_OVER);
-      else if (unconfirmedOver.get()) end(EndReason.UNCONFIRMED);
+      if (unconfirmedOver.get()) end(EndReason.UNCONFIRMED);
       over.compareAndSet(null, EndReason.NOT_SERVED);
       remove(this);
     }

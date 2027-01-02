@@ -1722,13 +1722,18 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
               () -> expiredReader.readActualOriginalFinalAdmission(credential.selector(), "test"))
           .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
           .hasMessage("Finalized original admission is outside its retained current time bounds");
-      assertThatThrownBy(() ->
-              expiredReader.readMovementBinding(transitionId, "test", actual.finalSessionSha256()))
-          .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
-          .hasMessage("Finalized original admission is outside its retained current time bounds");
-      assertThatThrownBy(() -> expiredReader.readOrdinaryAdmission(credential.selector(), "test"))
-          .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
-          .hasMessage("Finalized original admission is outside its retained current time bounds");
+      // A player who stayed connected is still served; only a resume has a time limit.
+      assertThat(
+              expiredReader
+                  .readMovementBinding(transitionId, "test", actual.finalSessionSha256())
+                  .identity())
+          .isEqualTo(movementBinding.identity());
+      assertThat(
+              expiredReader
+                  .readOrdinaryAdmission(credential.selector(), "test")
+                  .result()
+                  .canonicalSessionSha256())
+          .isEqualTo(actual.finalSessionSha256());
       assertThat(
               fixture
                   .dsl()

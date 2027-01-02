@@ -104,6 +104,57 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
   }
 
   @Test
+  void sameLiveGrantCannotReapplyAnEndedSessionEvenWhenTheKeyIsAbsent() throws Exception {
+    try (RedisFixture redis = RedisFixture.open()) {
+      var owner = new CanonicalGameplayRegionLeaseRedisOwner(redis.ownerClient(), redis.catalog());
+      var source = source();
+      var runtime = runtimeIdentity("instance-a");
+      seedMeta(redis.admin(), source, "1");
+      var grant = owner.acquire(source, 1L, Duration.ofSeconds(30), runtime);
+      var status = status(source, grant, runtime);
+      var entity = readActualEntityReference().runtimeEntityId();
+      var one = java.math.BigInteger.ONE;
+      var ended =
+          new net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity(
+              UUID.randomUUID(),
+              TENANT_ID,
+              NAMESPACE_ID,
+              UUID.randomUUID(),
+              "SHARED",
+              GAME_INSTANCE_ID,
+              1L,
+              SESSION_ID.toString(),
+              REGION_ID,
+              one,
+              "firemud-account-service",
+              one,
+              one,
+              one,
+              one);
+      var teardown =
+          new CanonicalGameplayAdmittedTeardownRedisOwner(
+              redis.ownerClient(),
+              redis.catalog(),
+              new CanonicalGameplayTenantGameplayTagRepository(
+                  org.jooq.impl.DSL.using(org.jooq.SQLDialect.POSTGRES), NAMESPACE, 1));
+      byte[] key =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.sessionBinding(
+                  TENANT_ID, GAME_INSTANCE_ID, REGION_ID, entity.value()));
+      owner.applySessionBinding(grant, status, entity, ended.sessionId(), one);
+      teardown.retireRegionBinding(ended, one, entity.value());
+      assertThatThrownBy(
+              () -> owner.applySessionBinding(grant, status, entity, ended.sessionId(), one))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(redis.admin().type(key)).isEqualTo("none");
+      String successor = UUID.randomUUID().toString();
+      owner.applySessionBinding(grant, status, entity, successor, java.math.BigInteger.TWO);
+      teardown.retireRegionBinding(ended, one, entity.value());
+      assertThat(redis.admin().hget(key, ascii("session_id"))).containsExactly(ascii(successor));
+    }
+  }
+
+  @Test
   void sameGrantAppliesAndReadsBackExactTypedEntityBindingThenPreservesForeignState()
       throws Exception {
     try (RedisFixture redis = RedisFixture.open()) {
@@ -214,7 +265,10 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
       byte[][] keys = {
         grantKey,
         ascii(CanonicalGameplayRegionRedisKeys.meta(TENANT_ID, GAME_INSTANCE_ID, REGION_ID)),
-        key
+        key,
+        ascii(
+            CanonicalGameplayRegionRedisKeys.retiredSessionBindings(
+                TENANT_ID, GAME_INSTANCE_ID, REGION_ID))
       };
       byte[] token = redis.admin().get(grantKey);
       java.util.function.LongUnaryOperator applyWithRedisCutoff =
@@ -225,7 +279,7 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
                       script,
                       io.lettuce.core.ScriptOutputType.INTEGER,
                       keys,
-                      ascii("gs_region_binding_bridge/v2"),
+                      ascii("gs_region_binding_bridge/v3"),
                       ascii("APPLY"),
                       token,
                       ascii("1"),
@@ -812,13 +866,18 @@ class CanonicalGameplayRegionBindingBridgeRedisOwnerIntegrationTest {
               .addCommand(CommandType.PEXPIRE)
               .addCommand(CommandType.HGET)
               .addCommand(CommandType.HLEN)
+              .addCommand(CommandType.SADD)
+              .addCommand(CommandType.SISMEMBER)
+              .addCommand(CommandType.DEL)
               .addCommand(CommandType.HSET));
       RedisClient ownerClient = createClient(PRINCIPAL, PASSWORD);
       RedisScriptCatalog catalog =
           RedisScriptCatalog.fromContributions(
               List.of(
                   new CanonicalGameplayRegionLeaseRedisScriptContribution(),
-                  new CanonicalGameplayRegionBindingBridgeRedisScriptContribution()));
+                  new CanonicalGameplayRegionBindingBridgeRedisScriptContribution(),
+                  new net.firedevops.firemud.gamesession.service
+                      .CanonicalGameplayAdmittedRegionBindingRetireRedisScriptContribution()));
       return new RedisFixture(administrator, ownerClient, adminConnection, admin, catalog);
     }
 

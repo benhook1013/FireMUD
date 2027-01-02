@@ -33,6 +33,7 @@ import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayBindingInventoryConflictException;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
@@ -151,10 +152,31 @@ public final class AuthenticatedDirectTextCommandReceiver {
   }
 
   public TextCommandInterpretationResult receive(WebSocketSession socket, TextCommand command) {
+    return receive(socket, command, () -> false).orElseThrow();
+  }
+
+  /** Count the command once. A region that takes it will deliver its own answer. */
+  Optional<TextCommandInterpretationResult> receive(
+      WebSocketSession socket, TextCommand command, BooleanSupplier receiveRegional) {
     final AuthenticatedDirectTextSessions.Connection connection;
-    final OrdinaryGameplayAdmissionOwner ordinary;
     try {
       connection = sessions.require(socket);
+    } catch (RuntimeException unavailable) {
+      return Optional.of(failure("UNAVAILABLE", "Authenticated gameplay authority unavailable"));
+    }
+    if (!connection.touch()) {
+      return Optional.of(failure("RATE_LIMIT", "Too many commands at once; wait a moment"));
+    }
+    if (receiveRegional.getAsBoolean()) return Optional.empty();
+    return Optional.of(receiveLocal(socket, command, connection));
+  }
+
+  private TextCommandInterpretationResult receiveLocal(
+      WebSocketSession socket,
+      TextCommand command,
+      AuthenticatedDirectTextSessions.Connection connection) {
+    final OrdinaryGameplayAdmissionOwner ordinary;
+    try {
       ordinary = ordinaryOwner();
     } catch (RuntimeException unavailable) {
       return failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
@@ -165,7 +187,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
       // Ordinary admission already uses its exact per-connection fail-fast command lease.
       return receiveCurrent(socket, command, connection, ordinary, true);
     }
-    // The fixture and non-admitting route serialize commands, not the connection lifecycle.
+    // Fixture and non-admitting routes keep their monitor serialization. All local
+    // commands also take the command lease used by the idle sweep.
     // External close and generation replacement can still invalidate and drain borrowed LOGIN.
     synchronized (connection) {
       return receiveCurrent(socket, command, connection, ordinary, false);
@@ -184,7 +207,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
       if (ordinary != null && !connection.isOrdinaryTransport()) {
         return failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
       }
-      if (serialize && !connection.beginCommand()) {
+      if (!connection.beginCommand()) {
         return failure("UNAVAILABLE", "Another gameplay command is still running");
       }
       try {
@@ -343,10 +366,15 @@ public final class AuthenticatedDirectTextCommandReceiver {
           default -> failure("FEATURE_UNAVAILABLE", "Command unavailable");
         };
       } finally {
-        if (serialize) connection.endCommand();
+        connection.endCommand();
       }
     } catch (OrdinaryGameplayAdmissionOwner.RegionStartingException starting) {
       return failure("UNAVAILABLE", "The region is still starting. Try PLAY again shortly.");
+    } catch (CanonicalGameplayBindingInventoryConflictException.CharacterInPlay playing) {
+      return failure(
+          "ADMISSION_UNAVAILABLE",
+          "This character is already in play on another connection. If that connection was lost,"
+              + " wait two minutes and try PLAY again.");
     } catch (OrdinaryGameplayAdmissionOwner.DurableCapacityDeniedException denied) {
       LOG.warn(
           "Gameplay admission unresolved command={} causes={}",

@@ -113,14 +113,18 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
   }
 
   /**
-   * Returns actual readback only after full source, physical Redis, and post-read SQL agreement.
+   * Returns actual readback only after full source, physical Redis, and post-read SQL agreement,
+   * and only while the admission could still be resumed.
    */
   public FinalResult readActualOriginalFinalAdmission(
       Selector selector, String requestedNamespace) {
     return readExactAdmission(selector, requestedNamespace, false).result();
   }
 
-  /** Private serving identity, never derived from a command, transport ID or fixture source. */
+  /**
+   * Private serving identity, never derived from a command, transport ID or fixture source. The
+   * resume window is no limit here: only a player who is still connected is served.
+   */
   OrdinaryAdmissionRead readOrdinaryAdmission(Selector selector, String requestedNamespace) {
     return readExactAdmission(selector, requestedNamespace, true);
   }
@@ -147,7 +151,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
         },
         (source, physical) ->
             new OrdinaryAdmissionRead(
-                parseAndMatchFinalSession(selector, source, physical),
+                parseAndMatchFinalSession(selector, source, physical, !ordinaryOnly),
                 source.candidate().bindingIdentity(),
                 source.issuerOperationId()));
   }
@@ -170,6 +174,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
             readCurrentFinalized(
                 source,
                 physical,
+                false,
                 (finalized, receipt) ->
                     new MovementBinding(
                         finalized.candidate().bindingIdentity(),
@@ -982,10 +987,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
   }
 
   private FinalResult parseAndMatchFinalSession(
-      Selector selector, SourceSnapshot source, byte[] physical) {
+      Selector selector, SourceSnapshot source, byte[] physical, boolean mustBeResumable) {
     return readCurrentFinalized(
         source,
         physical,
+        mustBeResumable,
         (finalized, receipt) -> {
           var expectedCandidate = source.candidate();
           var lease = expectedCandidate.leaseEvidence();
@@ -1051,6 +1057,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
   private <T> T readCurrentFinalized(
       SourceSnapshot source,
       byte[] physical,
+      boolean mustBeResumable,
       BiFunction<CanonicalGameplayOriginalNewAuthenticatedSession.Finalized, FinalReceipt, T>
           reader) {
     var expectedCandidate = source.candidate();
@@ -1092,7 +1099,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
       throw unavailable("Current clock cannot observe the finalized original admission instant");
     }
     if (BigInteger.valueOf(receipt.admissionAtMillis()).compareTo(leaseExpiryMillis) > 0
-        || nowMillis >= receipt.continuityExpiresAtMillis()) {
+        || (mustBeResumable && nowMillis >= receipt.continuityExpiresAtMillis())) {
       throw conflict("Finalized original admission is outside its retained current time bounds");
     }
     return result;

@@ -141,6 +141,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private Server server;
   private volatile boolean originReceivingEnabled;
   private volatile long sessionDurationMillis = 120_000L;
+  private volatile ConnectedAdmissions connected = java.util.Set::of;
 
   public static CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture open(
       DriverManagerDataSource accountDataSource,
@@ -725,6 +726,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     return admission;
   }
 
+  /** The only admissions whose players count as connected to teardown owners composed from now. */
+  public void connectedPlayers(UUID... transitionIds) {
+    connected = () -> java.util.Set.of(transitionIds);
+  }
+
   /**
    * Start after the caller retained its intent and disappeared. Only the 5,000 other FINALs are
    * projections: one indexed PostgreSQL read per unknown outcome and no artificial network delay.
@@ -788,7 +794,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                     duty == AdmittedTeardownSweep.Duty.RELEASE
                             && released.get() == 0
                             && !completed.isDone()
-                        ? claims.claim(duty, CLOCK.millis())
+                        ? claims.claim(duty, CLOCK.millis(), java.util.Set.of())
                         : null,
                 (duty, selected) -> {
                   try {
@@ -1015,6 +1021,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         tags,
         binding.currentIssuerSource(),
         account,
+        connected,
         clock);
   }
 
@@ -1089,8 +1096,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       owner.sweep(new UUID(0, 0));
     }
 
-    public boolean isSettled(UUID transitionId) {
-      return owner.isSettled(transitionId);
+    public boolean excludesAdmission(UUID transitionId) {
+      return owner.excludesAdmission(transitionId);
     }
   }
 
@@ -1116,7 +1123,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   public Set<String> servingIndexImage() {
     var commands = administration.sync();
     Set<String> image = new java.util.TreeSet<>();
-    for (byte[] key : commands.keys("session:game:index:account:*")) {
+    for (byte[] key :
+        commands.keys("session:game:index:account:????????-????-????-????-????????????")) {
       String index = new String(key, StandardCharsets.US_ASCII);
       commands
           .smembers(key)

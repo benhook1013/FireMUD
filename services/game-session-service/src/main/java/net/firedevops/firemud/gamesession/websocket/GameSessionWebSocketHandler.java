@@ -210,13 +210,19 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
     if (authenticatedDirectText(session)) {
       TextCommand command = parser.parse(message.getPayload());
       if (command.type() == TextCommandType.NOOP) return;
-      if (authenticatedSessions.receiveRegional(
-          session,
-          command,
-          resolveLocaleTag(session),
-          result -> sendRegional(session, command, result),
-          () -> reportMoveWait(session))) return;
-      var interpretation = authenticatedReceiver.receive(session, command);
+      var response =
+          authenticatedReceiver.receive(
+              session,
+              command,
+              () ->
+                  authenticatedSessions.receiveRegional(
+                      session,
+                      command,
+                      resolveLocaleTag(session),
+                      result -> sendRegional(session, command, result),
+                      () -> reportMoveWait(session)));
+      if (response.isEmpty()) return;
+      var interpretation = response.orElseThrow();
       // Only an accepted LOGOUT stops earlier output. A refused one waits behind it.
       boolean loggedOut =
           command.type() == TextCommandType.LOGOUT && interpretation.commandResult().accepted();
@@ -241,6 +247,9 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
         }
       } finally {
         if (loggedOut) authenticatedSessions.close(session, new CloseStatus(1000, "logout"));
+        else if (command.type() == TextCommandType.LOGIN
+            && authenticatedSessions.refusedTooManyLogins(session))
+          authenticatedSessions.close(session, new CloseStatus(1008, "policy_violation"));
       }
       return;
     }

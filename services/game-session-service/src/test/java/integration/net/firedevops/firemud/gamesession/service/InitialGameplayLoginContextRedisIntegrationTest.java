@@ -189,6 +189,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
               "6379");
   private static final PostgreSQLContainer<?> POSTGRES =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
+  private static final String CONTEXT_KEYS = "session:game:initial-context:v1:*";
   private static RedisClient bootstrap;
   private static RedisClient writer;
   private static RedisClient administrator;
@@ -226,6 +227,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
               .addCommand(CommandType.EVALSHA)
               .addCommand(CommandType.GET)
               .addCommand(CommandType.SET)
+              .addCommand(CommandType.DEL)
               .addCommand(CommandType.TYPE)
               .addCommand(CommandType.PTTL)
               .addCommand(CommandType.PEXPIRETIME));
@@ -247,6 +249,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
               .addCommand(CommandType.GET)
               .addCommand(CommandType.SET)
               .addCommand(CommandType.DEL)
+              .addCommand(CommandType.KEYS)
               .addCommand(CommandType.PEXPIRE)
               .addCommand(CommandType.PEXPIRETIME));
       byte[] probe = ascii(InitialGameplayLoginContextRedisKeys.contextKey(UUID.randomUUID()));
@@ -656,6 +659,58 @@ class InitialGameplayLoginContextRedisIntegrationTest {
   }
 
   @Test
+  void aThousandRefusedLoginsLeaveNoContextOnceAccountFinishedThem() throws Exception {
+    int logins = 1_000;
+    var account = mock(CanonicalGameplayLoginAccountClient.class);
+    when(account.authenticate(any(AuthenticateRequest.class), any()))
+        .thenThrow(new IllegalStateException("Controlled refusal"));
+    var guardExpired = new AtomicBoolean();
+    when(account.retireInitialGameplayLogin(any()))
+        .thenAnswer(invocation -> {
+          var request = invocation.getArgument(0, RetireInitialGameplayLoginRequest.class);
+          var requestId = UUID.fromString(request.getRequestId());
+          boolean expired = guardExpired.get();
+          return new InitialGameplayLoginDisposalResult(
+              requestId,
+              UUID.fromString(request.getCallerContextId()),
+              requestId,
+              expired ? Disposition.EXPIRED : Disposition.PENDING,
+              expired ? ProofKind.GUARD_WINDOW_ELAPSED : ProofKind.NONE);
+        });
+    var contexts =
+        client(
+            new TracedProvider(writer),
+            new ControlledAuthority(),
+            new AcknowledgementPolicy(Profile.REPLICATED, 1, 1, 3_000));
+    var cleanup = cleanup(contexts, account);
+    var owner = new InitialGameplayLoginOwner(contexts, cleanup, account);
+    int before = admin.keys(CONTEXT_KEYS).size();
+    for (int login = 0; login < logins; login++) {
+      try (var outcome =
+          owner.receive(
+              new InitialGameplayLoginCredentialPresentation(
+                  "player@example.test", "203.0.113.10", "wrong".toCharArray()))) {
+        assertThat(outcome.status())
+            .isEqualTo(InitialGameplayLoginOwner.Status.CLEANUP_ACCOUNT_PENDING);
+      }
+    }
+    var kept = admin.keys(CONTEXT_KEYS);
+    kept.forEach(key -> ownedKeys.add(new String(key, StandardCharsets.US_ASCII)));
+    assertThat(kept).hasSize(before + logins);
+
+    guardExpired.set(true);
+    var sql = DSL.using(journalDataSource, SQLDialect.POSTGRES);
+    // One sweep stops after a few seconds, also halfway through a login. That login and the rest of
+    // its page then wait a minute, which this skips; the next sweep carries on with them.
+    for (int sweep = 0; sweep < 60 && admin.keys(CONTEXT_KEYS).size() > before; sweep++) {
+      sql.execute(
+          "UPDATE game_session_initial_gameplay_login_journal SET next_try_at = clock_timestamp()");
+      cleanup.resumeUnfinished();
+    }
+    assertThat(admin.keys(CONTEXT_KEYS)).hasSize(before);
+  }
+
+  @Test
   void ownerComposesDurableOriginalWithPhysicalPendingAndExactNonAdmittingInstall()
       throws Exception {
     var authority = new ControlledAuthority();
@@ -910,7 +965,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
   }
 
   @Test
-  void refusalDefersTheExactRetryAndTheClosedContextRejectsLateInstallationAfterCleanup()
+  void refusalDefersTheExactRetryAndTheForgottenContextRejectsLateInstallationAfterCleanup()
       throws Exception {
     var contexts =
         client(
@@ -985,8 +1040,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
             .isOne();
         assertThat(journal.readCommitted(original)).isEmpty();
         assertThat(contexts.install(original, late)).isEmpty();
-        assertThat(admin.get(key(original)))
-            .containsExactly(InitialGameplayLoginContextState.closed(original).encode());
+        assertThat(admin.get(key(original))).isNull();
         owner.resumeUnfinishedCleanup();
         assertThat(calls.get()).isEqualTo(2);
       }
@@ -1090,20 +1144,17 @@ class InitialGameplayLoginContextRedisIntegrationTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"absent", "replaced", "newer-attempt"})
-  void originalClosureCannotCreateAbsentOrTouchReplacementAndNewContext(String condition) {
+  @ValueSource(strings = {"replaced", "newer-attempt"})
+  void originalClosureCannotTouchReplacementAndNewContext(String condition) {
     var original = coordinates();
     own(original);
-    byte[] before = null;
-    if (!condition.equals("absent")) {
-      var replacement =
-          new InitialGameplayLoginAttemptCoordinates(
-              UUID.randomUUID(),
-              original.callerContextId(),
-              condition.equals("newer-attempt") ? 8 : 7);
-      before = InitialGameplayLoginContextState.pending(replacement).encode();
-      admin.set(key(original), before);
-    }
+    var replacement =
+        new InitialGameplayLoginAttemptCoordinates(
+            condition.equals("newer-attempt") ? original.requestId() : UUID.randomUUID(),
+            original.callerContextId(),
+            condition.equals("newer-attempt") ? 8 : 7);
+    byte[] before = InitialGameplayLoginContextState.pending(replacement).encode();
+    admin.set(key(original), before);
     var newContext = coordinates();
     seed(newContext);
     var called = new AtomicBoolean();
@@ -1119,10 +1170,38 @@ class InitialGameplayLoginContextRedisIntegrationTest {
                 }))
         .isEmpty();
     assertThat(called).isFalse();
-    if (before == null) assertThat(admin.get(key(original))).isNull();
-    else assertThat(admin.get(key(original))).containsExactly(before);
+    assertThat(admin.get(key(original))).containsExactly(before);
     assertThat(admin.get(key(newContext)))
         .containsExactly(InitialGameplayLoginContextState.pending(newContext).encode());
+  }
+
+  @Test
+  void anAbsentOriginalIsClosedAgainstLateWritesAndForgottenOnlyWhileClosed() throws Exception {
+    var original = coordinates();
+    own(original);
+    var client =
+        client(
+            new TracedProvider(writer),
+            new ControlledAuthority(),
+            new AcknowledgementPolicy(Profile.REPLICATED, 1, 1, 3_000));
+    var closure = new InitialGameplayLoginRedisAttemptClosure(client);
+    byte[] closed = InitialGameplayLoginContextState.closed(original).encode();
+    assertThat(closure.withAcknowledgedClosure(original, ignored -> true)).contains(true);
+    assertThat(admin.get(key(original))).containsExactly(closed);
+    assertThat(client.createPending(original)).isEmpty();
+    assertThat(client.install(original, validatedResult(original, UUID.randomUUID()))).isEmpty();
+    assertThat(admin.get(key(original))).containsExactly(closed);
+
+    closure.forget(original);
+    assertThat(admin.get(key(original))).isNull();
+    assertThat(client.install(original, validatedResult(original, UUID.randomUUID()))).isEmpty();
+    assertThat(admin.get(key(original))).isNull();
+
+    var open = coordinates();
+    seed(open);
+    closure.forget(open);
+    assertThat(admin.get(key(open)))
+        .containsExactly(InitialGameplayLoginContextState.pending(open).encode());
   }
 
   @Test

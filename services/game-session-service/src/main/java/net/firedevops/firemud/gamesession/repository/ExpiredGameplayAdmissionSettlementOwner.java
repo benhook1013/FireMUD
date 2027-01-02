@@ -147,8 +147,8 @@ final class ExpiredGameplayAdmissionSettlementOwner {
     }
   }
 
-  boolean isSettled(UUID transitionId) {
-    return settlements.isSettled(transitionId);
+  boolean excludesAdmission(UUID transitionId) {
+    return settlements.excludesAdmission(transitionId);
   }
 
   /** Settles at most one page after {@code after} and returns the next start. */

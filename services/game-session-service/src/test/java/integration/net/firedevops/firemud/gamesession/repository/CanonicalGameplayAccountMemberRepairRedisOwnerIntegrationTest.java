@@ -112,6 +112,7 @@ class CanonicalGameplayAccountMemberRepairRedisOwnerIntegrationTest {
             .addCommand(CommandType.EVALSHA)
             .addCommand(CommandType.TYPE)
             .addCommand(CommandType.PTTL)
+            .addCommand(CommandType.SREM)
             .addCommand(CommandType.SADD)
             .addCommand(CommandType.SISMEMBER));
     ownerClient = createClient(PRINCIPAL, PASSWORD);
@@ -158,6 +159,22 @@ class CanonicalGameplayAccountMemberRepairRedisOwnerIntegrationTest {
     assertThat(admin.sismember(key, ascii(newer))).isTrue();
     assertThat(admin.scard(key)).isEqualTo(3L);
     assertThat(admin.pttl(key)).isEqualTo(-1L);
+
+    // A duplicate repair may have already read this exact SQL operation before retirement.
+    var teardown =
+        new CanonicalGameplayAdmittedTeardownRedisOwner(
+            ownerClient,
+            catalog,
+            new CanonicalGameplayTenantGameplayTagRepository(
+                org.jooq.impl.DSL.using(org.jooq.SQLDialect.POSTGRES), "game-session-test", 1));
+    teardown.retireAccountMember(operation.accountId(), operation.member());
+    teardown.retireAccountMember(operation.accountId(), operation.member());
+    assertThatThrownBy(() -> owner.projectAndRead(operation))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(admin.sismember(key, ascii(operation.member()))).isFalse();
+    assertThat(admin.sismember(key, ascii(unrelated))).isTrue();
+    assertThat(admin.sismember(key, ascii(newer))).isTrue();
+    assertThat(admin.scard(key)).isEqualTo(2L);
   }
 
   @Test
@@ -201,23 +218,33 @@ class CanonicalGameplayAccountMemberRepairRedisOwnerIntegrationTest {
       source = input.readAllBytes();
     }
     String sha = admin.scriptLoad(source);
+    assertThat(
+            admin.<Long>evalsha(
+                sha,
+                ScriptOutputType.INTEGER,
+                new byte[][] {key, ascii("session:game:index:account:retired:{other}")},
+                arguments(operation)))
+        .isEqualTo(-2L);
+    byte[][] keys = {
+      key, CanonicalGameplayAccountMemberRepairRedisOwner.retiredMembersKey(operation.accountId())
+    };
     byte[][] arguments = arguments(operation);
     arguments[5] = ascii(operation.member() + "-conflict");
 
-    Long reply = admin.evalsha(sha, ScriptOutputType.INTEGER, new byte[][] {key}, arguments);
+    Long reply = admin.evalsha(sha, ScriptOutputType.INTEGER, keys, arguments);
 
     assertThat(reply).isEqualTo(-2L);
     assertThat(admin.type(key)).isEqualTo("none");
 
     arguments = arguments(operation);
     arguments[0] = ascii(UUID.randomUUID().toString());
-    reply = admin.evalsha(sha, ScriptOutputType.INTEGER, new byte[][] {key}, arguments);
+    reply = admin.evalsha(sha, ScriptOutputType.INTEGER, keys, arguments);
     assertThat(reply).isEqualTo(-2L);
     assertThat(admin.type(key)).isEqualTo("none");
 
     arguments = arguments(operation);
     arguments[1] = ascii(UUID.randomUUID().toString());
-    reply = admin.evalsha(sha, ScriptOutputType.INTEGER, new byte[][] {key}, arguments);
+    reply = admin.evalsha(sha, ScriptOutputType.INTEGER, keys, arguments);
     assertThat(reply).isEqualTo(-2L);
     assertThat(admin.type(key)).isEqualTo("none");
   }

@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
@@ -90,7 +91,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           "absoluteLeaseExpiryMillis",
           "mayCreateFromAbsence",
           "absoluteDeadlineMillis");
-  private static final String BRIDGE_SCHEMA = "gs_region_binding_bridge/v2";
+  private static final String BRIDGE_SCHEMA = "gs_region_binding_bridge/v3";
   private static final List<String> BRIDGE_ARGUMENTS =
       List.of(
           "schema",
@@ -109,7 +110,11 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           new RedisScriptDescriptor.KeySpec(
               "regionMeta", "tick:", RedisScriptDescriptor.HashTagDeclaration.REQUIRED),
           new RedisScriptDescriptor.KeySpec(
-              "regionSessionBinding", "tick:", RedisScriptDescriptor.HashTagDeclaration.REQUIRED));
+              "regionSessionBinding", "tick:", RedisScriptDescriptor.HashTagDeclaration.REQUIRED),
+          new RedisScriptDescriptor.KeySpec(
+              "retiredSessionBindings",
+              "tick:",
+              RedisScriptDescriptor.HashTagDeclaration.REQUIRED));
 
   private static final String MOVEMENT_SCHEMA = "gs_region_movement_pending/v1";
   private static final List<String> MOVEMENT_ARGUMENTS =
@@ -1582,7 +1587,10 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
                   grant.source.tenantId(),
                   grant.source.gameInstanceId(),
                   grant.source.regionId(),
-                  runtimeEntityId.value()))
+                  runtimeEntityId.value())),
+          ascii(
+              CanonicalGameplayRegionRedisKeys.retiredSessionBindings(
+                  grant.source.tenantId(), grant.source.gameInstanceId(), grant.source.regionId()))
         };
     byte[][] arguments =
         new byte[][] {
@@ -1811,13 +1819,17 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
                 if (unansweredRenewal != null) unansweredRenewal.set(true);
                 return commands.evalsha(loadedSha, ScriptOutputType.INTEGER, keys, arguments);
               },
-              budget);
+              budget,
+              // The renewal script has three definite replies. Only 1 is success. Settle before
+              // the deadline is checked again: a late operation still fails, but was answered.
+              (Long reply) -> {
+                if (unansweredRenewal != null
+                    && reply != null
+                    && (reply == 1L || reply == 0L || reply == -1L)) {
+                  unansweredRenewal.set(false);
+                }
+              });
       if (result == null) throw unavailable();
-      // The renewal script has three definite replies. Only 1 is success. Settle
-      // before closeAfter, which can fail independently of the command.
-      if (unansweredRenewal != null && (result == 1L || result == 0L || result == -1L)) {
-        unansweredRenewal.set(false);
-      }
       return result;
     } catch (RuntimeException failure) {
       primary = unavailable(failure);
@@ -1992,12 +2004,21 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
   private <T> T awaitWithinHandoff(
       Supplier<RedisFuture<T>> operation,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    if (budget == null || handoffDeadline == null) return await(operation, budget);
+    return awaitWithinHandoff(operation, budget, reply -> {});
+  }
+
+  /** {@code onReply} sees every reply that arrived, also when the operation is then too late. */
+  private <T> T awaitWithinHandoff(
+      Supplier<RedisFuture<T>> operation,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      Consumer<T> onReply) {
+    if (budget == null || handoffDeadline == null) return await(operation, budget, onReply);
     long before = Math.min(COMMAND_TIMEOUT_MILLIS, remainingHandoffMillis(budget));
     RedisFuture<T> future = operation.get();
     if (future == null) throw unavailable();
     try {
       T result = await(future, Math.min(before, remainingHandoffMillis(budget)));
+      onReply.accept(result);
       remainingHandoffMillis(budget);
       return result;
     } catch (RuntimeException failure) {
@@ -2162,17 +2183,23 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     return Math.addExact(Math.multiplyExact(seconds, 1_000L), microseconds / 1_000L);
   }
 
-  private static <T> T await(RedisFuture<T> future) {
-    return await(future, COMMAND_TIMEOUT_MILLIS);
+  private static <T> T await(
+      Supplier<RedisFuture<T>> operation,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return await(operation, budget, reply -> {});
   }
 
   private static <T> T await(
       Supplier<RedisFuture<T>> operation,
-      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    if (budget == null) return await(operation.get());
-    long timeout = Math.min(COMMAND_TIMEOUT_MILLIS, budget.remainingMillis());
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      Consumer<T> onReply) {
+    long timeout =
+        budget == null
+            ? COMMAND_TIMEOUT_MILLIS
+            : Math.min(COMMAND_TIMEOUT_MILLIS, budget.remainingMillis());
     T result = await(operation.get(), timeout);
-    budget.check();
+    onReply.accept(result);
+    if (budget != null) budget.check();
     return result;
   }
 

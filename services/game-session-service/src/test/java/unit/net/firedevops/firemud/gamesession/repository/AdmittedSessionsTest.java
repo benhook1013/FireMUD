@@ -17,7 +17,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -40,7 +39,7 @@ import net.firedevops.firemud.gamesession.service.PlayerCommandHistoryStorageSer
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.core.env.MapPropertySource;
@@ -50,7 +49,6 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 final class AdmittedSessionsTest {
   private static final Instant NOW = Instant.parse("2026-12-26T00:00:00Z");
-  private static final long CONTINUITY = NOW.plus(Duration.ofHours(1)).toEpochMilli();
 
   private final AtomicLong nanos = new AtomicLong();
   private final List<List<OriginalNewLineage>> asked = new ArrayList<>();
@@ -82,9 +80,9 @@ final class AdmittedSessionsTest {
   void noticesSelectOnlyTheirScopeAndNearbyChangesShareOneQuestion() {
     var account = UUID.randomUUID();
     var tenant = UUID.randomUUID();
-    var both = new Player(account, tenant, CONTINUITY);
-    var sameAccount = new Player(account, UUID.randomUUID(), CONTINUITY);
-    var sameTenant = new Player(UUID.randomUUID(), tenant, CONTINUITY);
+    var both = new Player(account, tenant);
+    var sameAccount = new Player(account, UUID.randomUUID());
+    var sameTenant = new Player(UUID.randomUUID(), tenant);
     var other = new Player();
     var all = List.of(both.lineage, sameAccount.lineage, sameTenant.lineage, other.lineage);
     sessions.recheck();
@@ -428,11 +426,9 @@ final class AdmittedSessionsTest {
   }
 
   @Test
-  void theDeadlineMovesOnlyWithAConfirmationAndNeverPastTheSessionsOwnTime() {
+  void theDeadlineMovesOnlyWithAConfirmation() {
     var player = new Player();
-    var ending = new Player(NOW.plusSeconds(30).toEpochMilli());
     assertThat(until(player)).isEqualTo(NOW.plus(AdmittedSessions.UNCONFIRMED_LIMIT));
-    assertThat(until(ending)).isEqualTo(NOW.plusSeconds(30));
 
     answer = lineages -> new LineageCheck(Set.of(), Set.of());
     pass(AdmittedSessions.RECHECK_AFTER);
@@ -564,7 +560,6 @@ final class AdmittedSessionsTest {
         .thenReturn(
             new OriginalNewLineage(
                 UUID.randomUUID(), UUID.randomUUID(), 1, "a".repeat(64), "b".repeat(64), 1, 1));
-    when(admitted.continuityExpiresAtMillis()).thenReturn(CONTINUITY);
     when(admitted.confirmedAtNanos()).thenReturn(nanos.get());
     pass(Duration.ofSeconds(49));
     var ended = new CountDownLatch(1);
@@ -579,79 +574,12 @@ final class AdmittedSessionsTest {
     assertThat(ended.await(5, TimeUnit.SECONDS)).isTrue();
   }
 
-  @Test
-  void aSessionWhoseTimeIsOverEndsWithoutAskingAccount() throws Exception {
-    var player = new Player(NOW.toEpochMilli());
-    assertThat(sessions.current(player.session)).isEqualTo(new Ended(EndReason.CONTINUITY_OVER));
-    sessions.recheck();
-    assertThat(asked).isEmpty();
-    assertThat(player.ended.await(5, TimeUnit.SECONDS)).isTrue();
-    assertThat(player.reason).isEqualTo(EndReason.CONTINUITY_OVER);
-  }
-
-  @Test
-  void observedContinuityExpirySurvivesClockRollbackAndEndsExactlyOnce() throws Exception {
-    var wall = new AtomicLong(NOW.toEpochMilli());
-    var clock = mock(Clock.class);
-    when(clock.millis()).thenAnswer(ignored -> wall.get());
-    var accountCalls = new AtomicInteger();
-    try (var registry =
-        new AdmittedSessions(
-            lineages -> {
-              accountCalls.incrementAndGet();
-              return new LineageCheck(new HashSet<>(lineages), Set.of());
-            },
-            clock,
-            nanos::get)) {
-      var session = UUID.randomUUID();
-      var identity = mock(CanonicalGameplayBindingIdentity.class);
-      when(identity.accountId()).thenReturn(UUID.randomUUID());
-      when(identity.tenantId()).thenReturn(UUID.randomUUID());
-      when(identity.issuerId()).thenReturn(GameSessionAccountDelegationProfile.ISSUER);
-      when(identity.sessionId()).thenReturn(session.toString());
-      var binding = new AdmittedSessions.Binding(identity, BigInteger.ONE);
-      var lineage =
-          new OriginalNewLineage(
-              UUID.randomUUID(), UUID.randomUUID(), 1, "a".repeat(64), "b".repeat(64), 1, 1);
-      var reasons = new ConcurrentLinkedQueue<EndReason>();
-      var ended = new CountDownLatch(1);
-      var served =
-          registry.serve(
-              binding,
-              lineage,
-              CONTINUITY,
-              reason -> {
-                reasons.add(reason);
-                ended.countDown();
-              });
-
-      assertThat(registry.current(session)).isInstanceOf(Served.class);
-      wall.set(CONTINUITY);
-      assertThat(registry.current(session)).isEqualTo(new Ended(EndReason.CONTINUITY_OVER));
-      // The wall clock rolls back before the periodic sweep; monotonic
-      // confirmation time has not advanced at all.
-      wall.set(NOW.toEpochMilli());
-      assertThat(registry.current(session)).isEqualTo(new Ended(EndReason.CONTINUITY_OVER));
-      assertThat(reasons).isEmpty();
-
-      registry.recheck();
-      assertThat(ended.await(5, TimeUnit.SECONDS)).isTrue();
-      assertThat(registry.current(session)).isEqualTo(new Ended(EndReason.NOT_SERVED));
-      assertThat(registry.indexEmpty()).isTrue();
-      assertThat(accountCalls).hasValue(0);
-      served.close();
-      registry.recheck();
-      assertThat(reasons).containsExactly(EndReason.CONTINUITY_OVER);
-    }
-  }
-
   @ParameterizedTest
-  @CsvSource({"true,true", "true,false", "false,true", "false,false"})
-  void anExpirySeenBeforeTheSweepIsNotLostToADisconnect(boolean unconfirmed, boolean asked)
-      throws Exception {
-    var player = new Player(unconfirmed ? CONTINUITY : NOW.toEpochMilli());
-    if (unconfirmed) pass(AdmittedSessions.UNCONFIRMED_LIMIT);
-    var expected = unconfirmed ? EndReason.UNCONFIRMED : EndReason.CONTINUITY_OVER;
+  @ValueSource(booleans = {true, false})
+  void anExpirySeenBeforeTheSweepIsNotLostToADisconnect(boolean asked) throws Exception {
+    var player = new Player();
+    pass(AdmittedSessions.UNCONFIRMED_LIMIT);
+    var expected = EndReason.UNCONFIRMED;
     assertThat(sessions.current(player.session)).isEqualTo(new Ended(expected));
     if (asked) assertThat(player.served.endingByCallback()).isTrue();
 
@@ -763,14 +691,10 @@ final class AdmittedSessionsTest {
     private volatile EndReason reason;
 
     private Player() {
-      this(CONTINUITY);
+      this(UUID.randomUUID(), UUID.randomUUID());
     }
 
-    private Player(long continuityExpiresAtMillis) {
-      this(UUID.randomUUID(), UUID.randomUUID(), continuityExpiresAtMillis);
-    }
-
-    private Player(UUID account, UUID tenant, long continuityExpiresAtMillis) {
+    private Player(UUID account, UUID tenant) {
       this.account = account;
       var identity = mock(CanonicalGameplayBindingIdentity.class);
       when(identity.accountId()).thenReturn(account);
@@ -782,7 +706,6 @@ final class AdmittedSessionsTest {
           sessions.serve(
               binding,
               lineage,
-              continuityExpiresAtMillis,
               why -> {
                 reason = why;
                 calls.incrementAndGet();

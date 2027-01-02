@@ -41,6 +41,7 @@ public final class BrowserPlayFixture {
     var context = mock(ContextClaims.class);
     when(connection.connectContext()).thenReturn(Optional.of(context));
     when(connection.isCurrent()).thenReturn(true);
+    when(connection.touch()).thenReturn(true);
     when(connection.beginCommand()).thenReturn(true);
     when(connection.permits(any())).thenReturn(true);
     when(connection.withLogin(any()))

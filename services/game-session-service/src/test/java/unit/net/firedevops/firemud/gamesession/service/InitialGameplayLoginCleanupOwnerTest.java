@@ -340,6 +340,7 @@ class InitialGameplayLoginCleanupOwnerTest {
     assertThat(observation.status()).isEqualTo(Status.HELD);
     assertThat(observation.currentCallReceipt()).isEmpty();
     verify(fixture.account).retireInitialGameplayLogin(any());
+    verify(fixture.closure, never()).forget(any());
   }
 
   @Test
@@ -406,6 +407,26 @@ class InitialGameplayLoginCleanupOwnerTest {
     assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1); // Account still answers PENDING.
     fixture.response = receipt(Disposition.RETIRED);
     assertThat(fixture.owner.resumeUnfinished()).isZero();
+    assertThat(fixture.snapshot.retainedReceipt()).contains(fixture.response);
+  }
+
+  @Test
+  void onlyATerminalAnswerLetsTheClosedRecordGoAndAFailureToRemoveItChangesNothing() {
+    Fixture fixture = new Fixture();
+    assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.ACCOUNT_PENDING);
+    verify(fixture.closure, never()).forget(any());
+    fixture.response =
+        new InitialGameplayLoginDisposalResult(
+            fixture.response.requestId(),
+            fixture.response.callerContextId(),
+            fixture.response.disposalOperationId(),
+            Disposition.EXPIRED,
+            ProofKind.GUARD_WINDOW_ELAPSED);
+    doThrow(new IllegalStateException("Controlled Redis failure"))
+        .when(fixture.closure)
+        .forget(ORIGINAL);
+    assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.ACCOUNT_EXPIRED);
+    verify(fixture.closure).forget(ORIGINAL);
     assertThat(fixture.snapshot.retainedReceipt()).contains(fixture.response);
   }
 

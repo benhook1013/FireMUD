@@ -13,7 +13,7 @@ import tools.jackson.databind.json.JsonMapper;
 /** Passive owner-local registration for the binding-local account member projection script. */
 public final class CanonicalGameplayAccountMemberRepairRedisScriptContribution
     implements RedisScriptContribution {
-  public static final String SCRIPT_ID = "game-session.account-member-repair-add.v1";
+  public static final String SCRIPT_ID = "game-session.account-member-repair-add.v2";
   public static final String RESOURCE_PATH = "redis/lua/game-session-account-member-repair-add.lua";
   private static final String DESCRIPTOR_PATH =
       "/redis/scripts/game-session-account-member-repair-add.json";

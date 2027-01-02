@@ -137,9 +137,7 @@ class AdmittedRegionWalkIntegrationTest
           var receipt = reader().readActualOriginalFinalAdmission(proof, "test");
           assertThat(receipt.admissionAtMillis()).isEqualTo(actual.admissionAtMillis());
           var binding = new AdmittedSessions.Binding(identity, decision.bindingGeneration());
-          var session =
-              admissions.serve(
-                  binding, credential.lineage(), actual.continuityExpiresAtMillis(), ignored -> {});
+          var session = admissions.serve(binding, credential.lineage(), ignored -> {});
           regionBinding.installation().grant.handoffTo(leases);
           var region =
               CommandRegion.newBuilder()

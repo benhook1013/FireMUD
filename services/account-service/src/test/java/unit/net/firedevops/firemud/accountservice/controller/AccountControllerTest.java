@@ -21,7 +21,6 @@ import java.util.UUID;
 import net.firedevops.firemud.accountservice.dto.AccountDataExportDto;
 import net.firedevops.firemud.accountservice.dto.AccountDto;
 import net.firedevops.firemud.accountservice.dto.AccountLoginAuthModesDto;
-import net.firedevops.firemud.accountservice.dto.CompletePasswordResetRequest;
 import net.firedevops.firemud.accountservice.dto.CreateAccountRequest;
 import net.firedevops.firemud.accountservice.dto.TenantDataExportDto;
 import net.firedevops.firemud.accountservice.dto.UpdateAccountLoginAuthModesRequest;
@@ -135,22 +134,13 @@ class AccountControllerTest {
   }
 
   @Test
-  void publicRegistrationAndResetShareTheSameAnonymousPasswordPlace() {
+  void publicRegistrationDoesNotReachTheServiceWhileAnonymousPasswordWorkIsAdmitted() {
     var limits = AccountPlayerSignInLimits.concurrencyOnly();
     var controller = new AccountController(accountService, limits, new MockEnvironment());
     var request = new CreateAccountRequest("demo", "demo@example.com", "password");
-    var reset = new CompletePasswordResetRequest("unknown-token", "password");
-    var auth = new AuthController(accountService, limits);
 
     limits.boundedAnonymousPasswordWork(() -> {
       assertThatThrownBy(() -> controller.createAccount(request))
-          .isInstanceOfSatisfying(
-              AuthenticationException.class,
-              refusal -> {
-                assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER");
-                assertThat(refusal.getRetryAfterMillis()).isEqualTo(2_000L);
-              });
-      assertThatThrownBy(() -> auth.completePasswordReset(reset))
           .isInstanceOfSatisfying(
               AuthenticationException.class,
               refusal -> {
@@ -162,9 +152,7 @@ class AccountControllerTest {
     });
 
     controller.createAccount(request);
-    auth.completePasswordReset(reset);
     verify(accountService).createAccountWithBoundedLockWait(request);
-    verify(accountService).completePasswordResetWithBoundedLockWait(reset);
   }
 
   @Test

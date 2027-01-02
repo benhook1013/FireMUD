@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -107,5 +108,19 @@ class InitialGameplayLoginRedisAttemptClosureTest {
         .hasMessage("Account unavailable");
     assertThat(calls).hasValue(1);
     verify(held).close();
+  }
+
+  @Test
+  void forgettingRunsUnderTheSameExclusionAndDoesNothingWithoutIt() {
+    var client = mock(InitialGameplayLoginContextRedisClient.class);
+    var held = mock(HeldQualification.class);
+    when(client.acquireQualification()).thenReturn(Optional.empty(), Optional.of(held));
+    var adapter = new InitialGameplayLoginRedisAttemptClosure(client);
+    adapter.forget(ORIGINAL);
+    verify(client, never()).forgetClosed(any(), any());
+    adapter.forget(ORIGINAL);
+    var order = inOrder(client, held);
+    order.verify(client).forgetClosed(ORIGINAL, held);
+    order.verify(held).close();
   }
 }

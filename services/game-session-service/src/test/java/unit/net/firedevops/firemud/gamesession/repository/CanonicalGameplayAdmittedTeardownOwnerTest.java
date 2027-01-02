@@ -14,6 +14,7 @@ import static org.mockito.Mockito.when;
 import io.lettuce.core.RedisClient;
 import java.time.Clock;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
@@ -31,6 +32,7 @@ class CanonicalGameplayAdmittedTeardownOwnerTest {
   void sweepDefersBusyIssuerStepButForegroundRetries(boolean retirementBusy) {
     UUID blocked = new UUID(0, 1);
     UUID unrelated = new UUID(0, 2);
+    var connected = Set.of(new UUID(0, 3));
     Work blockedWork = work(State.SETTLING);
     Work unrelatedWork = work(State.SETTLING);
     Work blockedTerminal = work(State.TERMINAL);
@@ -63,6 +65,7 @@ class CanonicalGameplayAdmittedTeardownOwnerTest {
                   CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource
                       .class),
               delivery,
+              () -> connected,
               Clock.systemUTC());
       var teardowns = teardownOwners.constructed().getFirst();
       var physical = physicalOwners.constructed().getFirst();
@@ -72,7 +75,7 @@ class CanonicalGameplayAdmittedTeardownOwnerTest {
       var retirementRedis = retirementRedisOwners.constructed().getFirst();
       var release = mock(CanonicalGameplayIssuerBindingLocalReleaseOperation.class);
       var retirement = mock(CanonicalGameplayIssuerBindingLocalRetirementOperation.class);
-      when(teardowns.claim(eq(Duty.RELEASE), anyLong()))
+      when(teardowns.claim(eq(Duty.RELEASE), anyLong(), eq(connected)))
           .thenReturn(blocked)
           .thenReturn(unrelated)
           .thenReturn(null);

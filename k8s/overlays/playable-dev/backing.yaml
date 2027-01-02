@@ -103,7 +103,7 @@ spec:
           readinessProbe:
             tcpSocket: {port: 6380}
             periodSeconds: 2
-          resources: {limits: {memory: 512Mi}}
+          resources: {requests: {memory: 512Mi}, limits: {memory: 1Gi}}
       volumes:
         - {name: data, persistentVolumeClaim: {claimName: redis-coord-data}}
         - {name: tls, secret: {secretName: redis-coord-tls, defaultMode: 0440}}
@@ -143,7 +143,7 @@ spec:
           volumeMounts:
             - {name: data, mountPath: /data}
             - {name: tls, mountPath: /etc/firemud/coordination-redis, readOnly: true}
-          resources: {limits: {memory: 512Mi}}
+          resources: {requests: {memory: 512Mi}, limits: {memory: 1Gi}}
       volumes:
         - {name: data, persistentVolumeClaim: {claimName: redis-coord-replica-data}}
         - {name: tls, secret: {secretName: redis-coord-replica-tls, defaultMode: 0440}}
