@@ -153,7 +153,7 @@ class RegionalHealthOwnerProofTest {
                   .hasInstalledWithoutMoves())
           .isTrue();
       installEntity(calls, original);
-      var plants =
+      var proofActors =
           damageProof(db, scope, player.getPlayableStateNamespaceId(), player.getCharacterId());
       var journal = new RegionHealthJournal(db);
       var batch =
@@ -161,25 +161,40 @@ class RegionalHealthOwnerProofTest {
               .seal(
                   pick,
                   calls.plan(pick, limit()),
-                  roots -> targets(plants, roots.get(command.getCommandId())))
+                  roots -> targets(proofActors, roots.get(command.getCommandId())))
               .orElseThrow();
       var plan = journal.read(original, batch.id()).plan();
       services.allocateHealth(plan, original); // Allocation committed and reply lost.
       var resume = new RegionHealthJournal(db);
       assertThat(resume.read(original, batch.id()).allocation()).isEmpty();
+      assertThatThrownBy(() ->
+              resume.dispatch(
+                  original,
+                  batch.id(),
+                  (ignored, allocation, writer) -> {
+                    throw new AssertionError("Dispatch before allocation commit");
+                  }))
+          .hasMessage("No durable Entity health allocation");
       var world = batch.world().orElseThrow();
       var moved =
           calls.apply(ApplyMoveBatchRequest.newBuilder().setBatch(world).build(), limit(), false);
       assertThat(moved.hasStored()).isTrue();
       assertThatThrownBy(() -> store.finish(original, batch, Optional.of(moved.getStored())))
           .isInstanceOf(RuntimeException.class);
-      assertThat(hp(db, plants.getFirst())).isEqualTo(plants.getFirst().before());
+      assertThat(hp(db, proofActors.getFirst())).isEqualTo(proofActors.getFirst().before());
       var recovered = services.allocateHealth(plan, original);
       resume.recordAllocation(original, plan, recovered);
       var exact = resume.read(original, batch.id()).allocation().orElseThrow();
       assertThat(exact).isEqualTo(recovered);
-      services.applyHealth(
-          plan, exact, original); // Entity committed, but Game Session got no reply.
+      assertThatThrownBy(() ->
+              resume.dispatch(
+                  original,
+                  batch.id(),
+                  (originalPlan, allocation, writer) -> {
+                    services.applyHealth(originalPlan, allocation, writer);
+                    throw io.grpc.Status.UNAVAILABLE.asRuntimeException(); // After Entity commits.
+                  }))
+          .isInstanceOf(io.grpc.StatusRuntimeException.class);
       assertThat(resume.read(original, batch.id()).receipt()).isEmpty();
       assertThatThrownBy(() -> store.finish(original, batch, Optional.of(moved.getStored())))
           .isInstanceOf(RuntimeException.class);
@@ -192,9 +207,13 @@ class RegionalHealthOwnerProofTest {
       installEntity(calls, newOwner);
       var bound = takeover.read(newOwner, batch.id());
       assertThat(bound.plan()).isEqualTo(plan);
-      var receipt = services.applyHealth(bound.plan(), bound.allocation().orElseThrow(), newOwner);
+      assertThat(bound.allocation()).contains(exact);
+      var receipt = takeover.dispatch(newOwner, batch.id(), services::applyHealth);
       assertThat(receipt.getAnswersCount()).isEqualTo(3);
-      takeover.recordReceipt(newOwner, plan, receipt);
+      assertThat(takeover.read(newOwner, batch.id()).receipt()).contains(receipt);
+      assertThat(takeover.dispatch(newOwner, batch.id(), (ignored, allocation, writer) -> {
+        throw new AssertionError("Dispatch after recording the receipt");
+      })).isEqualTo(receipt);
       var settled =
           calls.settle(
               SettleRegionRequest.newBuilder().setInstalling(newOwner).setOpenBatch(world).build(),
@@ -204,7 +223,7 @@ class RegionalHealthOwnerProofTest {
       assertThat(store.finish(newOwner, batch, Optional.of(settled.getSettled())))
           .isEqualTo(finished);
       assertThat(store.activate(newOwner, Map.of())).isTrue();
-      for (var target : plants) {
+      for (var target : proofActors) {
         assertThat(hp(db, target)).isEqualTo(target.after());
         assertThat(receipt.getAnswersList())
             .anySatisfy(answer -> {
@@ -213,7 +232,7 @@ class RegionalHealthOwnerProofTest {
               assertThat(answer.getValue().getRevision()).isOne();
             });
       }
-      var neutral = plants.getLast();
+      var neutral = proofActors.getLast();
       assertThat(neutral.before()).isEqualTo(neutral.after());
       assertThat(
               db.fetchSingle("select count(*) from entity_region_health_tick_guard")
@@ -360,8 +379,8 @@ class RegionalHealthOwnerProofTest {
         slot);
   }
 
-  private static List<HealthTarget> targets(List<TargetHealth> plants, String root) {
-    return plants.stream()
+  private static List<HealthTarget> targets(List<TargetHealth> proofActors, String root) {
+    return proofActors.stream()
         .sorted(Comparator.comparing(p -> p.actor().getActorId()))
         .map(p -> {
           var target = HealthTarget.newBuilder().setActor(p.actor()).setExpectedRevision(0);

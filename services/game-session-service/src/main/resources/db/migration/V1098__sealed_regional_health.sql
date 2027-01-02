@@ -1,3 +1,4 @@
+-- [jooq ignore start]
 ALTER TABLE gs_command_batch
     ADD COLUMN health_plan BYTEA CHECK (octet_length(health_plan) > 0),
     ADD COLUMN health_allocation BYTEA CHECK (octet_length(health_allocation) > 0),
@@ -6,7 +7,6 @@ ALTER TABLE gs_command_batch
     ADD CHECK (health_allocation IS NOT NULL OR health_receipt IS NULL),
     ADD CHECK (health_plan IS NULL OR health_receipt IS NOT NULL OR finished_at IS NULL);
 
--- [jooq ignore start]
 DO $migration$
 DECLARE definition text; original text; replacement text;
 BEGIN

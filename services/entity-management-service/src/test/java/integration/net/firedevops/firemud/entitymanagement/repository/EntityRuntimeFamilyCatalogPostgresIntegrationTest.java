@@ -97,6 +97,12 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
           .containsKeys("entity_item", "entity_room_population", "entity_region_health_state");
       assertFamily(
           catalog,
+          "entity_region_health_state",
+          Role.RUNTIME_PAYLOAD,
+          StateClass.CONDITIONAL_S1_S2,
+          FreshDisposition.BLOCKING_NAMESPACE_REMAP);
+      assertFamily(
+          catalog,
           "entity_item",
           Role.RUNTIME_PAYLOAD,
           StateClass.CONDITIONAL_HOLDER,

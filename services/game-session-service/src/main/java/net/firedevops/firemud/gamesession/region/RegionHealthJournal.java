@@ -105,7 +105,25 @@ final class RegionHealthJournal {
         });
   }
 
-  void recordReceipt(RegionOwner writer, SealedHealthPlan plan, HealthReceipt receipt) {
+  @FunctionalInterface
+  interface Apply {
+    HealthReceipt send(SealedHealthPlan plan, HealthAllocation allocation, RegionOwner writer);
+  }
+
+  HealthReceipt dispatch(RegionOwner writer, String id, Apply apply) {
+    var bound = read(writer, id);
+    if (bound.receipt().isPresent()) return bound.receipt().orElseThrow();
+    var allocation =
+        bound
+            .allocation()
+            .orElseThrow(() -> new IllegalStateException("No durable Entity health allocation"));
+    // Leave SQL before sending. Entity rechecks the writer and the exact allocation.
+    var receipt = apply.send(bound.plan(), allocation, writer);
+    recordReceipt(writer, bound.plan(), receipt);
+    return receipt;
+  }
+
+  private void recordReceipt(RegionOwner writer, SealedHealthPlan plan, HealthReceipt receipt) {
     transaction(
         db,
         tx -> {
