@@ -165,22 +165,12 @@ public final class RegionPlayerLook {
 
   public Outcome attempt(
       Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
-    return attempt(target, room, locale, deadline, stillServed, "");
-  }
-
-  Outcome attempt(
-      Target target,
-      long room,
-      String locale,
-      Deadline deadline,
-      BooleanSupplier stillServed,
-      String examination) {
-    return read(target, room, locale, deadline, stillServed, false, examination);
+    return read(target, room, locale, deadline, stillServed, false);
   }
 
   public Outcome inventory(
       Target target, long room, Deadline deadline, BooleanSupplier stillServed) {
-    return read(target, room, "", deadline, stillServed, true, "");
+    return read(target, room, "", deadline, stillServed, true);
   }
 
   boolean away(PlayerExecutionContext player, Address address, boolean value) {
@@ -210,13 +200,12 @@ public final class RegionPlayerLook {
       String locale,
       Deadline deadline,
       BooleanSupplier stillServed,
-      boolean inventory,
-      String examination) {
+      boolean inventory) {
     if (deadline.isExpired()) return Pending.STEP_UNDER_WAY;
     return bounded(
         target,
         deadline,
-        () -> resolve(target, room, false, locale, deadline, stillServed, inventory, examination));
+        () -> resolve(target, room, false, locale, deadline, stillServed, inventory));
   }
 
   private ReadSlots world(Target target) {
@@ -339,15 +328,13 @@ public final class RegionPlayerLook {
       String locale,
       Deadline deadline,
       BooleanSupplier stillServed,
-      boolean inventory,
-      String examination) {
+      boolean inventory) {
     if (!stillServed.getAsBoolean()) return Pending.STOPPED;
     var player = target.player();
     var holder = target.holder();
     // Saved steps survive transfer, but the sequence restarts on the new binding. Only
     // steps from this binding can have been typed after this LOOK.
     // The same statement names the other people here, so they belong to the tick we describe.
-    // EXAMINE selects a name by the same PostgreSQL lower() rule as RegionalWords.sameName.
     if (deadline.isExpired()) return Pending.STEP_UNDER_WAY;
     var rows =
         timed(deadline)
@@ -391,7 +378,6 @@ public final class RegionPlayerLook {
                     AND o.display_name IS NOT NULL AND NOT o.place_stale
                     AND o.open_binding_generation IS NOT NULL
                     AND o.open_binding_generation = os.binding_generation
-                    AND (? OR lower(o.display_name) = lower(?))
                   ORDER BY o.actor_id LIMIT 20
                 ) here ON true
                 WHERE r.tenant_id = ? AND r.game_instance_id = ? AND r.region_id = ? AND r.region_epoch = ?
@@ -404,8 +390,6 @@ public final class RegionPlayerLook {
                 corrected,
                 room,
                 room,
-                examination.isEmpty(),
-                examination.strip(),
                 UUID.fromString(player.getTenantId()),
                 UUID.fromString(player.getGameInstanceId()),
                 target.regionId(),
@@ -449,26 +433,20 @@ public final class RegionPlayerLook {
     var others =
         rows.stream().filter(r -> r.get("actor_id") != null).map(RegionAudience::actor).toList();
     var request = request(target, floor, row, locale);
-    if (!examination.isEmpty()) request = request.toBuilder().setInspect(true).build();
     var response = typed.look(request, deadline);
     if (!stillServed.getAsBoolean()) return Pending.STOPPED;
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
     long actual = response.getCorrectedRoomInstanceId();
     if (actual == 0) {
       int more = others.isEmpty() ? 0 : row.get("total", Integer.class) - others.size();
-      var view =
-          view(request, response, RegionalText.players(others, more), target.postMove(), finished);
-      if (examination.isEmpty()) return view;
-      return new View(
-          view.room(),
-          RoomInspection.output(examination, response.getSubjectsList(), others),
-          finished);
+      return view(
+          request, response, RegionalText.players(others, more), target.postMove(), finished);
     }
     // World knows the player is elsewhere. The people read above belong to the wrong room, so
     // read once more from the start with the right one.
     if (corrected || actual < 0 || actual == room)
       throw Status.FAILED_PRECONDITION.asRuntimeException();
-    return resolve(target, actual, true, locale, deadline, stillServed, false, examination);
+    return resolve(target, actual, true, locale, deadline, stillServed, false);
   }
 
   private static LookDecision decide(Record row, long lastStepSequence, Deadline deadline) {

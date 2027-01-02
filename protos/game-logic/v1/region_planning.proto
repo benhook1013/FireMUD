@@ -3,7 +3,6 @@ syntax = "proto3";
 package game_logic.v1;
 
 import "entity-management/v1/region_items.proto";
-import "entity-management/v1/region_look.proto";
 import "game-logic/v1/game_logic_service.proto";
 import "game-session/v1/region_command.proto";
 import "shared/v1/player_execution_context.proto";
@@ -55,7 +54,8 @@ message ResolveRegionLookRequest {
   game_session.v1.LookWorkSpan world = 3;
   game_session.v1.LookWorkSpan entity = 4;
   string preferred_locale = 5;
-  bool inspect = 6;
+  reserved 6;
+  reserved "inspect";
 }
 
 message ResolveInventoryRequest {
@@ -73,7 +73,8 @@ message ResolveRegionLookResponse {
   game_session.v1.LookProof world = 2;
   game_session.v1.LookProof entity = 3;
   int64 corrected_room_instance_id = 4;
-  repeated entity_management.v1.RoomSubject subjects = 5;
+  reserved 5;
+  reserved "subjects";
   repeated string room_details = 6;
 }
 

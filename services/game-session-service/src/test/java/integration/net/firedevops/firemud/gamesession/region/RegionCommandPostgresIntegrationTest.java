@@ -2061,6 +2061,77 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
+  void sealedExaminationKeepsItsPrivateReplyThroughLogoutAndFinishReplay() {
+    var ash = player(OWNER, 4);
+    var bryn = player(OWNER, 4);
+    place(ash, "Ash", 101, 5);
+    place(bryn, "Bryn", 101, 5);
+    store.entityReady(OWNER);
+    assertThatThrownBy(() ->
+            RegionIntake.normalize(
+                PlayerAction.newBuilder()
+                    .setKind(PlayerAction.Kind.KIND_CREATE)
+                    .setItem("coin")
+                    .setQuantity(6)
+                    .build()))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Invalid player action");
+    var action =
+        PlayerAction.newBuilder().setKind(PlayerAction.Kind.KIND_EXAMINE).setItem("gauge").build();
+    store.save(List.of(action(ash, action), step(next(ash, 2))));
+    var picked = pick(OWNER, 0);
+    assertThat(picked.getMovesList()).singleElement().matches(PickedMove::hasAction);
+    var plan =
+        PlanMovesResponse.newBuilder()
+            .setTurn(picked.getTurn())
+            .addPlans(
+                MovePlan.newBuilder()
+                    .setMove(picked.getMoves(0))
+                    .setCost(1)
+                    .setPresentation(RegionalLine.newBuilder().setKind("EXAMINE"))
+                    .setItem(
+                        net.firedevops.firemud.entitymanagement.v1.ItemMutation.newBuilder()
+                            .setExaminePlayer("")))
+            .build();
+    var sealed = store.seal(picked, plan).orElseThrow();
+    var subset = sealed.entity().orElseThrow();
+    var member = subset.getMembers(0);
+    store.end(address(ash), EndReason.LOGOUT);
+    var answer =
+        ItemBatchAnswers.newBuilder()
+            .setBatchId(sealed.id())
+            .setDigest(subset.getDigest())
+            .addAnswers(
+                ItemAnswer.newBuilder()
+                    .setOrdinal(member.getOrdinal())
+                    .setCommandId(ash.getCommandId())
+                    .setEffectId(member.getEffectId())
+                    .setExamination("The gauge has a crack."))
+            .build();
+    var nextOwner = installNext(connect(), sealed);
+    var finish = connect().finishItems(nextOwner, sealed, Optional.empty(), answer);
+    assertThat(finish).singleElement().matches(outcome -> outcome.state() == State.APPLIED);
+    assertThat(connect().finishItems(nextOwner, sealed, Optional.empty(), answer))
+        .isEqualTo(finish);
+    var notices = store.pending(20);
+    assertThat(
+            notices.stream()
+                .flatMap(notice -> notice.results().stream())
+                .filter(result -> result.commandId().equals(ash.getCommandId())))
+        .singleElement()
+        .satisfies(
+            result -> {
+              assertThat(result.address()).contains(address(ash));
+              assertThat(result.line().orElseThrow().getText()).isEqualTo("The gauge has a crack.");
+            });
+    assertThat(notices.stream().flatMap(notice -> notice.observers().stream()))
+        .noneMatch(
+            line ->
+                line.line().getKind().equals("EXAMINE")
+                    && line.recipients().contains(address(bryn)));
+  }
+
+  @Test
   void mixedBatchRecoversExactSubsetsAcrossMissingAnswersAndLostFinish() {
     var ash = player(OWNER, 4);
     var bryn = player(OWNER, 4);

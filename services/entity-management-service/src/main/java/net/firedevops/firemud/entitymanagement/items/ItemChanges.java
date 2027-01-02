@@ -29,6 +29,7 @@ final class ItemChanges {
   private final Predicate<SealedItem> readable;
   private final int carryLimit;
   private final int groundLimit;
+  private final RoomFactInspection examination;
   private final Map<String, ItemHolder> touched = new LinkedHashMap<>();
   private final ArrayNode audit = JsonNodeFactory.instance.arrayNode();
 
@@ -37,12 +38,14 @@ final class ItemChanges {
       Map<String, ItemKind> kinds,
       Predicate<SealedItem> readable,
       int carryLimit,
-      int groundLimit) {
+      int groundLimit,
+      RoomFactInspection examination) {
     this.holders = holders;
     this.kinds = kinds;
     this.readable = readable;
     this.carryLimit = carryLimit;
     this.groundLimit = groundLimit;
+    this.examination = examination;
   }
 
   ItemBatchAnswers apply(ItemBatch batch) {
@@ -54,6 +57,19 @@ final class ItemChanges {
               .setOrdinal(member.getOrdinal())
               .setEffectId(member.getEffectId())
               .setCommandId(member.getMove().getCommandId());
+      var pick = member.getMove();
+      if (pick.getAction().getKind() == Kind.KIND_EXAMINE) {
+        if (!readable.test(member)) answer.setRefusedReason("ITEMS_UNREADABLE");
+        else
+          answer.setExamination(
+              examination.examine(
+                  pick,
+                  member.getMutation().getExaminePlayer(),
+                  items(carried(pick)).values(),
+                  items(ground(pick)).values()));
+        answers.addAnswers(answer);
+        continue;
+      }
       String refusal = change(member);
       if (refusal == null) {
         answer.setApplied(Empty.getDefaultInstance());

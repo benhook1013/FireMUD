@@ -29,6 +29,7 @@ class FixedDemoEntitySqlCoverageTest {
             "item_visible_ref_counters",
             "entity_item",
             "entity_room_population",
+            "entity_player_fact",
             "entity_region_health_state");
     ids.remove("entity_item");
     assertThatIllegalArgumentException().isThrownBy(() -> installation(ids));
@@ -67,6 +68,7 @@ class FixedDemoEntitySqlCoverageTest {
             "entity_item",
             "entity_room_population",
             "entity_region_health_state",
+            "entity_player_fact",
             "npcs",
             "item_visible_ref_counters",
             "entity_preseeded_actor_runtime_projections",

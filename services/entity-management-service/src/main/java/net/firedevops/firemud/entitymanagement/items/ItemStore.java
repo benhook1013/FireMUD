@@ -241,6 +241,19 @@ final class ItemStore {
       awards.clear();
     }
     var held = load(tenant, keys, version);
+    var exams =
+        moves.stream()
+            .filter(world::has)
+            .filter(move -> move.getAction().getKind() == Kind.KIND_EXAMINE)
+            .toList();
+    var region = batch.getTurn().getOwner().getRegion();
+    var inspection =
+        new RoomFactInspection(
+            dsl,
+            UUID.fromString(tenant),
+            UUID.fromString(region.getGameInstanceId()),
+            version,
+            exams);
     var changes =
         new ItemChanges(
             held.items(),
@@ -252,9 +265,11 @@ final class ItemStore {
                         ground(member.getMove()),
                         inside(member.getMutation().getContainerId())),
             carryLimit,
-            groundLimit);
+            groundLimit,
+            inspection);
     var result = changes.apply(batch);
     changes.persist(this, batch);
+    inspection.persist(dsl);
     return result;
   }
 

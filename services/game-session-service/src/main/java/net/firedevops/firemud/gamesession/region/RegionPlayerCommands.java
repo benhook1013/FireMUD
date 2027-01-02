@@ -142,6 +142,9 @@ public final class RegionPlayerCommands {
   private long latestItemSequence;
   // WEAR can finish before an earlier GET, so the latest sequence doesn't show every change.
   private long itemRevision;
+  // EXAMINE can reveal facts used by LOOK, but never changes carried items.
+  private long latestFactSequence;
+  private long factRevision;
   private boolean saving;
   // A TELL can come from any region of the world, and each counts its own ticks.
   private final Map<String, Source> lastHeard = new HashMap<>();
@@ -268,6 +271,12 @@ public final class RegionPlayerCommands {
     };
   }
 
+  private static boolean examines(Step step) {
+    return step.direction().isEmpty()
+        && RegionIntake.decode(step.command().getNormalizedRequest()).getKind()
+            == PlayerAction.Kind.KIND_EXAMINE;
+  }
+
   /** Five lines at once, then one a second. */
   private boolean maySpeak() {
     long now = System.nanoTime();
@@ -383,7 +392,7 @@ public final class RegionPlayerCommands {
     synchronized (inputLock) {
       if (stopped) return false;
       switch (command.type()) {
-        case MOVE, SAY, WHISPER, TELL, GET, DROP, PUT, TAKE, WEAR, REMOVE -> {
+        case MOVE, SAY, WHISPER, TELL, GET, DROP, PUT, TAKE, WEAR, REMOVE, EXAMINE -> {
           String direction = "";
           PlayerAction action = null;
           if (command.type() == TextCommandType.MOVE) {
@@ -455,13 +464,8 @@ public final class RegionPlayerCommands {
               TimeUnit.NANOSECONDS);
           read.running.start();
         }
-        case LOOK, INVENTORY, EXAMINE -> {
-          String examination =
-              command.type() == TextCommandType.EXAMINE ? String.join(" ", command.args()) : "";
-          if (command.type() == TextCommandType.EXAMINE) {
-            if (!RoomInspection.hasReference(examination))
-              return immediate(reply, failure("INVALID_ARGUMENT", "Usage: EXAMINE <name>"));
-          } else if (!command.args().isEmpty())
+        case LOOK, INVENTORY -> {
+          if (!command.args().isEmpty())
             return immediate(reply, failure("INVALID_ARGUMENT", "Usage: " + command.type().name()));
           if (reads.size() >= MAX_OUTSTANDING)
             return immediate(reply, failure("BUSY", "Too many room requests."));
@@ -471,8 +475,7 @@ public final class RegionPlayerCommands {
                   locale,
                   owner.getRegionEpoch(),
                   sequence,
-                  command.type() == TextCommandType.INVENTORY,
-                  examination);
+                  command.type() == TextCommandType.INVENTORY);
           reads.add(read);
           read.wake();
           workers.schedule(read::expire, 2, TimeUnit.SECONDS);
@@ -815,6 +818,9 @@ public final class RegionPlayerCommands {
           if (result.state() == State.APPLIED && changesItems(step)) {
             itemRevision++;
             latestItemSequence = Math.max(latestItemSequence, step.command().getSessionSequence());
+          } else if (result.state() == State.APPLIED && examines(step)) {
+            factRevision++;
+            latestFactSequence = Math.max(latestFactSequence, step.command().getSessionSequence());
           }
           results.put(id, result);
         }
@@ -992,19 +998,11 @@ public final class RegionPlayerCommands {
     private RegionPlayerLook.View awaitingNotice;
     private long observedRevision;
     private long observedItemRevision;
+    private long observedFactRevision;
 
     private final boolean inventory;
 
-    private final String examination;
-
-    Read(
-        Answer reply,
-        String locale,
-        long epoch,
-        long lastStep,
-        boolean inventory,
-        String examination) {
-      this.examination = examination;
+    Read(Answer reply, String locale, long epoch, long lastStep, boolean inventory) {
       this.inventory = inventory;
       this.reply = reply;
       this.locale = locale == null ? "" : locale;
@@ -1072,6 +1070,7 @@ public final class RegionPlayerCommands {
         if (awaitingNotice == null) {
           observedRevision = roomRevision;
           observedItemRevision = itemRevision;
+          observedFactRevision = factRevision;
         }
       }
       RegionPlayerLook.Outcome result;
@@ -1082,12 +1081,7 @@ public final class RegionPlayerCommands {
                 : inventory
                     ? look.inventory(target, hint, deadline, RegionPlayerCommands.this::served)
                     : look.attempt(
-                        target,
-                        hint,
-                        locale,
-                        deadline,
-                        RegionPlayerCommands.this::served,
-                        examination);
+                        target, hint, locale, deadline, RegionPlayerCommands.this::served);
       } catch (RuntimeException failure) {
         synchronized (inputLock) {
           if (!reads.remove(this)) return;
@@ -1121,6 +1115,9 @@ public final class RegionPlayerCommands {
         return false;
       // What a player carries doesn't depend on the room.
       if (inventory) return true;
+      // Newly remembered facts can change visible subjects and LOOK descriptions.
+      if (observedFactRevision != factRevision && latestFactSequence > view.finishedThrough())
+        return false;
       // A snapshot can cover delayed predecessor notices, but never a correction
       // by another LOOK or a later step that happens to end in the same room.
       return observedRevision == roomRevision

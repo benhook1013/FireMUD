@@ -408,6 +408,7 @@ final class RegionBatch {
     require(open.batch().equals(batch) && open.healthReady());
     var ends = new ArrayList<End>();
     var outcomes = new ArrayList<Outcome>();
+    var examinations = new HashMap<String, String>();
     var steps = new ArrayList<Step>();
     int sent = 0;
     int itemIndex = 0;
@@ -430,7 +431,10 @@ final class RegionBatch {
       if (plan.hasItem()) {
         var answer = items.orElseThrow().getAnswers(itemIndex++);
         if (answer.hasApplied()) state = State.APPLIED;
-        else if (answer.hasNever()) state = State.NEVER;
+        else if (answer.hasExamination()) {
+          state = State.APPLIED;
+          examinations.put(plan.getMove().getCommandId(), answer.getExamination());
+        } else if (answer.hasNever()) state = State.NEVER;
         else reason = answer.getRefusedReason();
       }
       long broken = 0;
@@ -471,7 +475,7 @@ final class RegionBatch {
               broken));
       outcomes.add(new Outcome(command, state, reason, Optional.ofNullable(version)));
     }
-    var lines = RegionAudience.lines(tx, batch, outcomes, open.listeners());
+    var lines = RegionAudience.lines(tx, batch, outcomes, open.listeners(), examinations);
     if (!steps.isEmpty()) adjustSteps(tx, writer, tick, steps, ends);
     CommandCompletion.archive(tx, ends, tick, true, List.of(), lines);
     require(

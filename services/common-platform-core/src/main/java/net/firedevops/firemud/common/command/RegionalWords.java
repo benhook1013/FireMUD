@@ -43,6 +43,7 @@ public final class RegionalWords {
       case KIND_WEAR -> "WEAR";
       case KIND_REMOVE -> "REMOVE";
       case KIND_CREATE -> "CREATE";
+      case KIND_EXAMINE -> "EXAMINE";
       case KIND_UNSPECIFIED -> "UNSPECIFIED";
       case UNRECOGNIZED -> "UNRECOGNIZED";
     };

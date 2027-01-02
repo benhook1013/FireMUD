@@ -20,6 +20,12 @@ final class RegionalInput {
       case SAY -> speech(Kind.KIND_SAY, args);
       case WHISPER -> speech(Kind.KIND_WHISPER, args);
       case TELL -> speech(Kind.KIND_TELL, args);
+      case EXAMINE -> {
+        String name = String.join(" ", args);
+        if (name.length() > 128 || words(name).isEmpty() || !name.equals(singleLine(name)))
+          throw new IllegalArgumentException("Usage: EXAMINE <name>");
+        yield PlayerAction.newBuilder().setKind(Kind.KIND_EXAMINE).setItem(name).build();
+      }
       case GET -> item(Kind.KIND_GET, args);
       case DROP -> item(Kind.KIND_DROP, args);
       case PUT -> item(Kind.KIND_PUT, args);

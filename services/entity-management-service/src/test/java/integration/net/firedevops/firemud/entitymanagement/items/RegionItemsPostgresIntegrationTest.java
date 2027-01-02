@@ -15,6 +15,7 @@ import com.google.protobuf.Empty;
 import io.grpc.Context;
 import io.grpc.StatusRuntimeException;
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -655,7 +656,7 @@ class RegionItemsPostgresIntegrationTest {
   }
 
   @Test
-  void populatedRoomsAndExamineShareOneGroundPerRoom() {
+  void populatedRoomsShareOneGroundPerRoom() {
     var village = UUID.randomUUID();
     var release = UUID.randomUUID();
     String source =
@@ -686,11 +687,113 @@ class RegionItemsPostgresIntegrationTest {
     int hall = batch.getAnswers(0).getGround();
     assertThat(batch.getAnswers(1).getGround()).isEqualTo(hall);
     assertThat(batch.getGrounds(hall).getSubjectsList())
-        .extracting(
-            subject -> subject.getName() + " / " + subject.getLook() + " / " + subject.getExamine())
-        .containsExactly(
-            "An attendant / An attendant waits. / A neat uniform.", "a tag /  / It is round.");
+        .extracting(subject -> subject.getName() + " / " + subject.getLook())
+        .containsExactly("An attendant / An attendant waits.");
+    assertThat(batch.getGrounds(hall).getItemsList())
+        .singleElement()
+        .satisfies(item -> assertThat(item.getKind().getName()).isEqualTo("a tag"));
     assertThat(batch.getGrounds(batch.getAnswers(2).getGround()).getSubjectsList()).isEmpty();
+  }
+
+  @Test
+  void examineWritesOnlyItsPublishedFactAndKeepsTheReplyThroughReplayAndExpiry() {
+    var village = UUID.randomUUID();
+    var release = UUID.randomUUID();
+    var source =
+        WorldContentFixture.villageJson()
+            .replace(
+                "{\"when\":[\"has:tag\"],\"say\":\"A nod.\"}",
+                """
+                {"when":["player:noticed"],"say":"A nod."},
+                {"when":["has:tag"],"say":"The attendant notices your tag."}
+                """)
+            .replace(
+                "{\"say\":\"A neat uniform.\"}",
+                """
+                {"when":["has:tag"],"say":"A tag pocket.","remember":["player:wrong-line"]},
+                {"say":"A neat uniform.","remember":["player:noticed for 2 minutes"]}
+                """);
+    var part = WorldContent.parse(source).things();
+    setup.install(
+        WorldItemPlan.request(
+            tenant, village, release, part, room -> room.equals("hall") ? 9L : 10L));
+    var viewer =
+        ItemPlayers.assign(characters, tenant, village, release, realm, UUID.randomUUID(), 3);
+    var neighbor =
+        ItemPlayers.assign(
+            characters,
+            tenant,
+            village,
+            release,
+            realm,
+            UUID.fromString(viewer.getPlayableStateNamespaceId()),
+            4);
+    var region = nextRegion().toBuilder();
+    region.getRegionBuilder().setGameInstanceId(village.toString());
+    install(region.build());
+
+    var examiner = create(viewer, lamp, 1).toBuilder();
+    examiner
+        .getMoveBuilder()
+        .setAction(PlayerAction.newBuilder().setKind(Kind.KIND_EXAMINE).setItem("attendant"));
+    examiner.setMutation(ItemMutation.newBuilder().setExaminePlayer(""));
+    var inspected = batch(examiner.build());
+    var before = dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class);
+    var first = items.apply(inspected).getStored();
+    var afterApply = dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class);
+    assertThat(first.getAnswers(0).getExamination()).isEqualTo("A neat uniform.");
+    var expiration =
+        dsl.fetchSingle(
+                "SELECT expires_at FROM entity_player_fact WHERE tenant_id=? AND fact_key='noticed'",
+                tenant)
+            .get(0, OffsetDateTime.class);
+    assertThat(expiration).isNotNull().isBetween(before.plusMinutes(2), afterApply.plusMinutes(2));
+    var same = new RegionItemRepository(dsl, transactions, 100, 200);
+    var next = successor(owner);
+    same.settle(settle(next, inspected));
+    owner = next;
+
+    var look = new RegionLookEntities(dsl);
+    var seen =
+        look.readAll(
+            ReadLookContentsRequest.newBuilder()
+                .addReads(read(viewer, tick.get() - 1))
+                .addReads(read(neighbor, tick.get() - 1))
+                .build());
+    assertThat(seen.getGrounds(seen.getAnswers(0).getGround()).getSubjects(0).getLook())
+        .isEqualTo("A nod.");
+    assertThat(seen.getGrounds(seen.getAnswers(1).getGround()).getSubjects(0).getLook())
+        .isEqualTo("An attendant waits.");
+    dsl.execute(
+        "UPDATE entity_player_fact SET expires_at=transaction_timestamp()-interval '1 second' WHERE tenant_id=?",
+        tenant);
+    assertThat(same.apply(inspected).getStored()).isEqualTo(first);
+    var after =
+        look.read(
+            ReadLookEntitiesRequest.newBuilder().setRead(read(viewer, tick.get() - 1)).build());
+    assertThat(after.getSubjects(0).getLook()).isEqualTo("An attendant waits.");
+    assertThat(
+            dsl.fetchSingle(
+                    "SELECT count(*) FROM entity_player_fact WHERE tenant_id=? AND fact_key='noticed' AND expires_at < now()",
+                    tenant)
+                .get(0, Long.class))
+        .isOne();
+    assertThat(
+            dsl.fetchSingle("SELECT count(*) FROM entity_player_fact WHERE tenant_id=?", tenant)
+                .get(0, Long.class))
+        .isOne();
+    var tag =
+        ItemKind.newBuilder()
+            .setKindId(
+                net.firedevops.firemud.common.authoring.WorldThings.kindId(tenant, "tag")
+                    .toString())
+            .addWords("tag")
+            .build();
+    ok(create(viewer, tag, 1));
+    var holding =
+        look.read(
+            ReadLookEntitiesRequest.newBuilder().setRead(read(viewer, tick.get() - 1)).build());
+    assertThat(holding.getSubjects(0).getLook()).isEqualTo("The attendant notices your tag.");
   }
 
   @Test
@@ -1056,6 +1159,42 @@ class RegionItemsPostgresIntegrationTest {
     assertThat(items.settle(empty).hasStaleOwner()).isTrue();
     assertThat(items.apply(award)).isEqualTo(answer);
     assertThat(total(coins)).isEqualTo(13);
+  }
+
+  @Test
+  void aLostAwardReplyAndNewOwnerGiveExactlyOneItemAndOneStack() {
+    var grant = batch(create(ash, lamp, 1), create(bryn, coins, 6));
+    var committed = items.apply(grant).getStored();
+    assertThat(committed.getAnswersList()).hasSize(2).allMatch(ItemAnswer::hasApplied);
+    var lampHolder = carried(ash);
+    var coinHolder = carried(bryn);
+    assertThat(lampHolder).singleElement().isEqualTo(find(lampHolder, lamp));
+    assertThat(coinHolder).singleElement().isEqualTo(find(coinHolder, coins));
+    assertThat(lampHolder.getFirst().getQuantity()).isOne();
+    assertThat(coinHolder.getFirst().getQuantity()).isEqualTo(6);
+
+    // Discard the response, replace the command owner and resume from the retained batch.
+    var restarted = new RegionItemRepository(dsl, transactions, 100, 200);
+    var replacement = successor(owner);
+    assertThat(restarted.settle(settle(replacement, grant)).getSettled()).isEqualTo(committed);
+    owner = replacement;
+    assertThat(restarted.apply(grant).getStored()).isEqualTo(committed);
+    var changed =
+        seal(
+            grant.toBuilder()
+                .setMembers(
+                    1,
+                    grant.getMembers(1).toBuilder()
+                        .setMove(
+                            grant.getMembers(1).getMove().toBuilder()
+                                .setAction(
+                                    grant.getMembers(1).getMove().getAction().toBuilder()
+                                        .setQuantity(7)))
+                        .setMutation(
+                            grant.getMembers(1).getMutation().toBuilder().setQuantity(7))));
+    assertThat(restarted.apply(changed).hasDigestConflict()).isTrue();
+    assertThat(carried(ash)).containsExactlyElementsOf(lampHolder);
+    assertThat(carried(bryn)).containsExactlyElementsOf(coinHolder);
   }
 
   @Test

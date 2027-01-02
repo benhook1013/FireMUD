@@ -11,6 +11,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Supplier;
+import net.firedevops.firemud.common.authoring.PlayerFactRules;
+import net.firedevops.firemud.common.authoring.WorldThings;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder;
@@ -42,22 +44,41 @@ public final class ItemReads {
   // carries its visible subjects, including rooms with no ground items.
   private static final String POPULATION =
       """
-      SELECT i.*, p.subjects::text AS subjects
+      SELECT i.*, p.subjects::text AS subjects,
+          v.keys AS fact_keys, held.kinds AS held_kinds
       FROM (SELECT items.*, row_number() OVER (PARTITION BY n ORDER BY item_id) AS row_number
             FROM (%s) items) i
       LEFT JOIN LATERAL (
         SELECT jsonb_agg(jsonb_build_object(
             'name', coalesce(definition->>'name', definition->'names'->>0),
-            'names', definition->'names',
-            'look', jsonb_path_query_first(definition->'look', '$[*] ? (!exists(@.when[0]))')->>'say',
-            'examine', jsonb_path_query_first(definition->'examine', '$[*] ? (!exists(@.when[0]))')->>'say'
+            'present', definition->'present',
+            'look', definition->'look'
           ) ORDER BY is_person DESC, source_key) AS subjects
         FROM entity_room_population
         WHERE i.n=i.lead AND i.row_number=1 AND tenant_id=i.read_tenant
           AND game_instance_id=i.world AND game_version_id=i.canonical_version_uuid
           AND room_instance_id=i.room
-          AND coalesce(definition->'present', '[]'::jsonb) = '[]'::jsonb
       ) p ON true
+      LEFT JOIN LATERAL (
+        SELECT array_agg(f.fact_key ORDER BY f.fact_key) AS keys
+        FROM (
+          SELECT fact_key FROM entity_player_fact
+          WHERE i.row_number=1 AND tenant_id=i.read_tenant AND namespace_id=i.read_namespace
+            AND character_id=i.reader AND (expires_at IS NULL OR expires_at>statement_timestamp())
+          ORDER BY fact_key LIMIT 257
+        ) f
+      ) v ON true
+      LEFT JOIN LATERAL (
+        SELECT array_agg(k.kind_id::text ORDER BY k.kind_id) AS kinds
+        FROM (
+          SELECT item.kind_id FROM entity_item item
+          JOIN entity_item_kind kind ON kind.tenant_id=item.tenant_id AND kind.kind_id=item.kind_id
+              AND kind.game_version_id=i.canonical_version_uuid AND kind.stacks=item.stacks
+          WHERE i.row_number=1 AND item.tenant_id=i.read_tenant AND item.namespace_id=i.read_namespace
+            AND item.character_id=i.reader
+          ORDER BY item.item_id LIMIT 201
+        ) k
+      ) held ON true
       ORDER BY i.n, i.item_id
       """;
   // The existing Game Logic client receive limit for this unary response.
@@ -169,13 +190,10 @@ public final class ItemReads {
                  UNION ALL SELECT 1 FROM item_instances WHERE game_instance_id=q.world::text
                  UNION ALL SELECT 1 FROM item_stacks WHERE game_instance_id=q.world::text)
           )
-          SELECT h.n, h.lead, h.tenant AS read_tenant, h.world, h.room, h.runtime_entity_id, h.projection_generation, h.projection_fence, h.applied,
+          SELECT h.n, h.lead, h.tenant AS read_tenant, h.ns AS read_namespace, h.actor AS reader, h.world, h.room, h.runtime_entity_id, h.projection_generation, h.projection_fence, h.applied,
                  h.canonical_version_uuid, f.*
           FROM h LEFT JOIN LATERAL (
           """;
-  private static final String INSPECTION_DETAILS =
-      DETAILS.replace(
-          "k.game_version_id, k.unusable", "k.game_version_id, k.unusable, k.examine_description");
   private static final String END = KIND + ") f ON true ORDER BY h.n, f.item_id";
   // The first player in each room brings its ground for everyone else there.
   private static final String SHARED_GROUND =
@@ -232,45 +250,62 @@ public final class ItemReads {
         response.empty();
         continue;
       }
+      var viewer = Viewer.of(own.getFirst(), lead);
+      if (viewer.facts().size() > 256) {
+        response.empty();
+        continue;
+      }
       response.add(
-          lead,
+          viewer,
           proof(reads.get(n), own),
           () ->
               LookGround.newBuilder()
                   .addAllItems(facts(rows.get(lead), Holder.HOLDER_GROUND))
-                  .addAllSubjects(subjects(rows.get(lead)))
+                  .addAllSubjects(subjects(rows.get(lead), viewer))
                   .build());
     }
     return response.build();
   }
 
-  private static List<RoomSubject> subjects(List<Record> rows) {
+  private record Viewer(
+      int lead, UUID tenant, java.util.Set<String> facts, java.util.Set<String> kinds) {
+    static Viewer of(Record row, int lead) {
+      return new Viewer(
+          lead,
+          row.get("read_tenant", UUID.class),
+          values(row.get("fact_keys", String[].class)),
+          values(row.get("held_kinds", String[].class)));
+    }
+
+    private static java.util.Set<String> values(String[] values) {
+      return values == null ? java.util.Set.of() : java.util.Set.copyOf(Arrays.asList(values));
+    }
+  }
+
+  private static List<RoomSubject> subjects(List<Record> rows, Viewer viewer) {
+    var visible =
+        PlayerFactRules.visible(
+            viewer.facts(),
+            key -> viewer.kinds().contains(WorldThings.kindId(viewer.tenant(), key).toString()));
     var result = new java.util.ArrayList<RoomSubject>();
     String authored = rows.getFirst().get("subjects", String.class);
     if (authored != null) {
       for (var definition : JSON.readTree(authored)) {
+        if (!PlayerFactRules.applies(
+            definition.get("present").isNull() ? null : definition.get("present"), visible))
+          continue;
         var subject =
             RoomSubject.newBuilder()
                 .setName(definition.get("name").asText())
-                .setLook(definition.get("look").asText())
-                .setExamine(definition.get("examine").asText());
-        definition.get("names").forEach(alias -> subject.addNames(alias.asText()));
+                .setLook(text(PlayerFactRules.firstLine(definition.get("look"), visible)));
         result.add(subject.build());
       }
     }
-    var kinds = new java.util.HashSet<String>();
-    for (var row : rows) {
-      if (row.get("item_id") == null || !kinds.add(row.get("kind_id", String.class))) continue;
-      var kind = kind(row);
-      result.add(
-          RoomSubject.newBuilder()
-              .setName(kind.getName())
-              .addNames(kind.getPlural())
-              .addAllNames(kind.getWordsList())
-              .setExamine(row.get("examine_description", String.class))
-              .build());
-    }
     return result;
+  }
+
+  private static String text(tools.jackson.databind.JsonNode line) {
+    return line == null ? "" : line.get("say").asText();
   }
 
   /** A complete room and answer fit together, or this player gets the existing empty answer. */
@@ -280,7 +315,7 @@ public final class ItemReads {
         CodedOutputStream.computeMessageSize(ReadLookContentsResponse.ANSWERS_FIELD_NUMBER, EMPTY);
 
     private final ReadLookContentsResponse.Builder response = ReadLookContentsResponse.newBuilder();
-    private final Map<Integer, Integer> grounds = new HashMap<>();
+    private final Map<Object, Integer> grounds = new HashMap<>();
     private long remaining;
 
     GroundResponseBudget(int reads, int limit) {
@@ -293,7 +328,7 @@ public final class ItemReads {
       response.addAnswers(EMPTY);
     }
 
-    void add(int lead, LookProof proof, Supplier<LookGround> groundSource) {
+    void add(Object lead, LookProof proof, Supplier<LookGround> groundSource) {
       Integer index = grounds.get(lead);
       var ground = index == null ? groundSource.get() : null;
       int position = index == null ? response.getGroundsCount() : index;
@@ -350,7 +385,7 @@ public final class ItemReads {
     boolean room = holder == Holder.HOLDER_GROUND;
     String query =
         room
-            ? POPULATION.formatted(SNAPSHOT + INSPECTION_DETAILS + SHARED_GROUND + END)
+            ? POPULATION.formatted(SNAPSHOT + DETAILS + SHARED_GROUND + END)
             : SNAPSHOT + DETAILS + CARRIED + END;
     return dsl.resultQuery(
             query,

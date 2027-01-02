@@ -94,7 +94,7 @@ class RegionLookResolverTest {
   }
 
   @Test
-  void lookShowsAuthoredLinesAndExamineGetsSubjectsFromTheSameReads() {
+  void lookShowsAuthoredLinesFromTheSameReads() {
     var subject =
         net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
             .setName("A miller")
@@ -111,10 +111,6 @@ class RegionLookResolverTest {
             projection);
     var ordinary = resolver.resolve(LOOK);
     assertThat(ordinary.getRoomDetailsList()).containsExactly("A miller waits.");
-    assertThat(ordinary.getSubjectsList()).isEmpty();
-    var inspecting = resolver.resolve(LOOK.toBuilder().setInspect(true).build());
-    assertThat(inspecting.getSubjectsList()).containsExactly(subject);
-    assertThat(inspecting.getEntity()).isEqualTo(ordinary.getEntity());
   }
 
   @Test
@@ -392,7 +388,7 @@ class RegionLookResolverTest {
   }
 
   @Test
-  void batchLookShowsAuthoredLinesAndExamineGetsSubjectsFromTheSameGround() {
+  void batchLookShowsAuthoredLinesFromSharedGround() {
     var subject =
         net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
             .setName("A miller")
@@ -400,12 +396,10 @@ class RegionLookResolverTest {
             .setLook("A miller waits.")
             .setExamine("Her coat is dusty.")
             .build();
-    var inspecting =
+    var otherViewer =
         LOOK.toBuilder()
             .setPlayer(
-                LOOK.getPlayer().toBuilder()
-                    .setCharacterId(java.util.UUID.randomUUID().toString()))
-            .setInspect(true)
+                LOOK.getPlayer().toBuilder().setCharacterId(java.util.UUID.randomUUID().toString()))
             .build();
     var resolver =
         batches(
@@ -426,13 +420,11 @@ class RegionLookResolverTest {
     var answers =
         resolver
             .resolveAll(
-                ResolveRegionLooksRequest.newBuilder().addLooks(LOOK).addLooks(inspecting).build())
+                ResolveRegionLooksRequest.newBuilder().addLooks(LOOK).addLooks(otherViewer).build())
             .getAnswersList();
     assertThat(answers).hasSize(2);
     assertThat(answers.get(0).getRoomDetailsList()).containsExactly("A miller waits.");
-    assertThat(answers.get(0).getSubjectsList()).isEmpty();
     assertThat(answers.get(1).getRoomDetailsList()).containsExactly("A miller waits.");
-    assertThat(answers.get(1).getSubjectsList()).containsExactly(subject);
   }
 
   @Test
