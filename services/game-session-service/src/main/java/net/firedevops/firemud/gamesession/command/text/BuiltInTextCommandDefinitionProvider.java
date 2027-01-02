@@ -268,6 +268,15 @@ final class BuiltInTextCommandDefinitionProvider implements TextCommandDefinitio
         TextCommandType.LOOK);
     registerGroup(
         definitions,
+        List.of("examine"),
+        TextCommandDispatchGroup.LOOK,
+        TextCommandStageRequirement.GAMEPLAY,
+        TextCommandPromptPolicy.WHEN_GAMEPLAY,
+        TextCommandActionCategory.META,
+        List.of(TextCommandActionTag.UI),
+        TextCommandType.EXAMINE);
+    registerGroup(
+        definitions,
         List.of("quicklook", "qlook"),
         TextCommandDispatchGroup.LOOK,
         TextCommandStageRequirement.GAMEPLAY,

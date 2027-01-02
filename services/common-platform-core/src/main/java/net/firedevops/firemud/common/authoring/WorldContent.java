@@ -71,6 +71,7 @@ public final class WorldContent {
           "wear",
           "remove",
           "look",
+          "examine",
           "l",
           "quicklook",
           "qlook",

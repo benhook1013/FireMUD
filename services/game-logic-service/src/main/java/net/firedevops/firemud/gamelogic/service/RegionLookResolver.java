@@ -176,6 +176,7 @@ public final class RegionLookResolver implements RegionPlanningRpc.RegionLook {
     return ReadLookEntitiesResponse.newBuilder()
         .setProof(here.getProof())
         .addAllItems(ground.getItemsList())
+        .addAllSubjects(ground.getSubjectsList())
         .setUnknownFields(ground.getUnknownFields())
         .build();
   }
@@ -232,6 +233,7 @@ public final class RegionLookResolver implements RegionPlanningRpc.RegionLook {
         read(request, request.getEntity()),
         response.getRoom(),
         contents,
+        request.getInspect(),
         deadline);
   }
 
@@ -240,6 +242,7 @@ public final class RegionLookResolver implements RegionPlanningRpc.RegionLook {
       LookRead entityRead,
       LookRoomSnapshot view,
       Supplier<ReadLookEntitiesResponse> contents,
+      boolean inspect,
       Deadline deadline) {
     var floor = roomRead.getFloor();
     var snapshot = view.getSnapshot();
@@ -281,8 +284,16 @@ public final class RegionLookResolver implements RegionPlanningRpc.RegionLook {
                 .build(),
             viewId);
     checkTime(deadline);
-    return ResolveRegionLookResponse.newBuilder()
-        .setLook(result.toBuilder().setGround(ground(entities)))
+    var details = result.toBuilder().setGround(ground(entities));
+    var response = ResolveRegionLookResponse.newBuilder();
+    for (var subject : entities.getSubjectsList()) {
+      if (!subject.getUnknownFields().asMap().isEmpty() || subject.getName().isBlank())
+        throw Status.FAILED_PRECONDITION.asRuntimeException();
+      if (!subject.getLook().isEmpty()) response.addRoomDetails(subject.getLook());
+      if (inspect) response.addSubjects(subject);
+    }
+    return response
+        .setLook(details)
         .setWorld(view.getProof())
         .setEntity(entities.getProof())
         .build();

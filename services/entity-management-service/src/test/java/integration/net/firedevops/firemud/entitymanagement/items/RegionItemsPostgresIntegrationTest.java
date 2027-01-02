@@ -506,6 +506,45 @@ class RegionItemsPostgresIntegrationTest {
   }
 
   @Test
+  void populatedRoomsAndExamineShareOneGroundPerRoom() {
+    var village = UUID.randomUUID();
+    var release = UUID.randomUUID();
+    String source =
+        WorldContentFixture.villageJson()
+            .replace("\"carry\":true", "\"carry\":true,\"starts\":{\"hall\":1}");
+    var part = WorldContent.parse(source).things();
+    setup.install(
+        WorldItemPlan.request(
+            tenant, village, release, part, key -> key.equals("hall") ? 9L : 10L));
+    var first =
+        ItemPlayers.assign(characters, tenant, village, release, realm, UUID.randomUUID(), 3);
+    var second =
+        ItemPlayers.assign(characters, tenant, village, release, realm, UUID.randomUUID(), 4);
+    var region = nextRegion().toBuilder();
+    region.getRegionBuilder().setGameInstanceId(village.toString());
+    install(region.build());
+    var garden = read(first, -1).toBuilder();
+    garden.getFloorBuilder().setRoomInstanceId(10);
+    var batch =
+        new RegionLookEntities(dsl)
+            .readAll(
+                ReadLookContentsRequest.newBuilder()
+                    .addReads(read(first, -1))
+                    .addReads(read(second, -1))
+                    .addReads(garden)
+                    .build());
+    assertThat(batch.getGroundsList()).hasSize(2);
+    int hall = batch.getAnswers(0).getGround();
+    assertThat(batch.getAnswers(1).getGround()).isEqualTo(hall);
+    assertThat(batch.getGrounds(hall).getSubjectsList())
+        .extracting(
+            subject -> subject.getName() + " / " + subject.getLook() + " / " + subject.getExamine())
+        .containsExactly(
+            "An attendant / An attendant waits. / A neat uniform.", "a tag /  / It is round.");
+    assertThat(batch.getGrounds(batch.getAnswers(2).getGround()).getSubjectsList()).isEmpty();
+  }
+
+  @Test
   void theLaunchedWalkPlacesItsThingsOnce() {
     var other = UUID.randomUUID();
     var published = UUID.randomUUID();

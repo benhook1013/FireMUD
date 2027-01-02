@@ -165,12 +165,22 @@ public final class RegionPlayerLook {
 
   public Outcome attempt(
       Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
-    return read(target, room, locale, deadline, stillServed, false);
+    return attempt(target, room, locale, deadline, stillServed, "");
+  }
+
+  Outcome attempt(
+      Target target,
+      long room,
+      String locale,
+      Deadline deadline,
+      BooleanSupplier stillServed,
+      String examination) {
+    return read(target, room, locale, deadline, stillServed, false, examination);
   }
 
   public Outcome inventory(
       Target target, long room, Deadline deadline, BooleanSupplier stillServed) {
-    return read(target, room, "", deadline, stillServed, true);
+    return read(target, room, "", deadline, stillServed, true, "");
   }
 
   boolean away(PlayerExecutionContext player, Address address, boolean value) {
@@ -200,12 +210,13 @@ public final class RegionPlayerLook {
       String locale,
       Deadline deadline,
       BooleanSupplier stillServed,
-      boolean inventory) {
+      boolean inventory,
+      String examination) {
     if (deadline.isExpired()) return Pending.STEP_UNDER_WAY;
     return bounded(
         target,
         deadline,
-        () -> resolve(target, room, false, locale, deadline, stillServed, inventory));
+        () -> resolve(target, room, false, locale, deadline, stillServed, inventory, examination));
   }
 
   private ReadSlots world(Target target) {
@@ -328,7 +339,8 @@ public final class RegionPlayerLook {
       String locale,
       Deadline deadline,
       BooleanSupplier stillServed,
-      boolean inventory) {
+      boolean inventory,
+      String examination) {
     if (!stillServed.getAsBoolean()) return Pending.STOPPED;
     var player = target.player();
     var holder = target.holder();
@@ -433,20 +445,26 @@ public final class RegionPlayerLook {
     var others =
         rows.stream().filter(r -> r.get("actor_id") != null).map(RegionAudience::actor).toList();
     var request = request(target, floor, row, locale);
+    if (!examination.isEmpty()) request = request.toBuilder().setInspect(true).build();
     var response = typed.look(request, deadline);
     if (!stillServed.getAsBoolean()) return Pending.STOPPED;
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
     long actual = response.getCorrectedRoomInstanceId();
     if (actual == 0) {
       int more = others.isEmpty() ? 0 : row.get("total", Integer.class) - others.size();
-      return view(
-          request, response, RegionalText.players(others, more), target.postMove(), finished);
+      var view =
+          view(request, response, RegionalText.players(others, more), target.postMove(), finished);
+      if (examination.isEmpty()) return view;
+      return new View(
+          view.room(),
+          RoomInspection.output(examination, response.getSubjectsList(), others),
+          finished);
     }
     // World knows the player is elsewhere. The people read above belong to the wrong room, so
     // read once more from the start with the right one.
     if (corrected || actual < 0 || actual == room)
       throw Status.FAILED_PRECONDITION.asRuntimeException();
-    return resolve(target, actual, true, locale, deadline, stillServed, false);
+    return resolve(target, actual, true, locale, deadline, stillServed, false, examination);
   }
 
   private static LookDecision decide(Record row, long lastStepSequence, Deadline deadline) {
@@ -704,7 +722,7 @@ public final class RegionPlayerLook {
                     postMove
                         ? LookViewOutput.RefreshReason.MOVE_REFRESH
                         : LookViewOutput.RefreshReason.EXPLICIT_LOOK)
-                .withPlayers(players)),
+                .withRoomSubjects(players, response.getRoomDetailsList())),
         finished);
   }
 }
