@@ -3117,6 +3117,11 @@ class RegionCommandPostgresIntegrationTest {
       autovacuum(false);
       player(OWNER, 1);
       crowd(single, 500, 0);
+      // Use the same valid waiting service-command fixture for each copied actor.
+      // A scan of the entire crowd's queue must not slip under the per-save limit.
+      saveServiceCommand();
+      assertThat(scalar("select count(*) from gs_region_command where state='WAITING'"))
+          .isEqualTo(501);
       db.execute("analyze " + CROWDED);
       single.execute(
           """
