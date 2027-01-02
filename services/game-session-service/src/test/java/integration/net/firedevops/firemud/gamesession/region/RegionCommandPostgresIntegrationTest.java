@@ -1040,7 +1040,11 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   private static void saveServiceCommand() {
-    db.execute(
+    saveServiceCommand(db);
+  }
+
+  private static void saveServiceCommand(DSLContext context) {
+    context.execute(
         """
         insert into gs_region_command(tenant_id,game_instance_id,region_id,region_epoch,namespace_id,actor_id,
              command_id,command_revision,actor_order,due_tick_id,first_tick,accepted_at,priority,cost,
@@ -3059,7 +3063,7 @@ class RegionCommandPostgresIntegrationTest {
       autovacuum(false);
       player(OWNER, 1);
       if (!fresh) db.execute("analyze " + CROWDED);
-      crowd(single, otherWorlds);
+      crowd(single, 20000, otherWorlds);
       if (fresh) db.execute("analyze " + CROWDED);
       rowsRead(single);
       // The driver keeps a statement prepared after five uses. PostgreSQL can then reuse its plan.
@@ -3102,12 +3106,91 @@ class RegionCommandPostgresIntegrationTest {
               + (enabled ? " reset (autovacuum_enabled)" : " set (autovacuum_enabled=false)"));
   }
 
-  /** Copies the only player into this world 20,000 times and into each other world 100 times. */
-  private static void crowd(DSLContext single, int otherWorlds) {
+  /** In a world this small, PostgreSQL would rather read everybody, and all their history. */
+  @Test
+  void savingOneStepInASmallWorldReadsOnlyThatPlayersRows() throws Exception {
+    try (var one = new HikariDataSource()) {
+      one.setJdbcUrl(POOL.getJdbcUrl());
+      one.setUsername(POOL.getUsername());
+      one.setPassword(POOL.getPassword());
+      one.setMaximumPoolSize(1);
+      var single = DSL.using(one, SQLDialect.POSTGRES);
+      store =
+          new PostgresRegionCommands(
+              single, "commands", () -> List.of(target(OWNER)), Duration.ofSeconds(5));
+      autovacuum(false);
+      player(OWNER, 1);
+      crowd(single, 500, 0);
+      // Use the same valid waiting service-command fixture for each copied actor.
+      // A scan of the entire crowd's queue must not slip under the per-save limit.
+      // Keep the setup reads and measured writes on the backend flushed by rowsRead.
+      saveServiceCommand(single);
+      assertThat(
+              single
+                  .fetchSingle("select count(*) from gs_region_command where state='WAITING'")
+                  .get(0, Integer.class))
+          .isEqualTo(501);
+      single.execute("analyze " + CROWDED);
+      single.execute(
+          """
+          insert into gs_command_history(tenant_id,game_instance_id,command_id,actor_id,region_id,region_epoch,
+            finished_at,content_fingerprint,state,reason)
+          select tenant_id,game_instance_id,uuidv7(),actor_id,region_id,region_epoch,now(),sha256('old'),
+            'LOST_BEFORE_STAGING','OLD' from gs_command_actor
+          """);
+      for (int i = 0; i < 12; i++) {
+        var input = step(player(OWNER, 4));
+        rowsRead(single);
+        assertThat(store.save(List.of(input)).getFirst().orElseThrow().decision())
+            .isEqualTo(Admission.ACCEPT);
+        assertThat(rowsRead(single)).isLessThan(50);
+      }
+    } finally {
+      autovacuum(true);
+    }
+  }
+
+  @Test
+  void pickingOneRegionDoesNotReadOtherRegionsWaitingCommands() throws Exception {
+    try (var one = new HikariDataSource()) {
+      one.setJdbcUrl(POOL.getJdbcUrl());
+      one.setUsername(POOL.getUsername());
+      one.setPassword(POOL.getPassword());
+      one.setMaximumPoolSize(1);
+      var single = DSL.using(one, SQLDialect.POSTGRES);
+      store =
+          new PostgresRegionCommands(
+              single, "commands", () -> List.of(target(OWNER)), Duration.ofSeconds(5));
+      autovacuum(false);
+      var other = OWNER.toBuilder().setRegion(REGION.toBuilder().setRegionId(uuid())).build();
+      activate(other);
+      player(other, 1);
+      saveServiceCommand(single);
+      single.execute(
+          """
+          insert into gs_region_command
+          select (jsonb_populate_record(c,jsonb_build_object('command_id',uuidv7(),
+            'actor_id',gen_random_uuid(),'depends_on_place',n%2=0))).*
+          from gs_region_command c cross join generate_series(1,2000) n
+          """);
+      var input = step(player(OWNER, 4));
+      assertThat(store.save(List.of(input)).getFirst().orElseThrow().decision())
+          .isEqualTo(Admission.ACCEPT);
+      single.execute("analyze " + CROWDED);
+      rowsRead(single);
+      assertThat(pick(OWNER, 0).getMovesCount()).isOne();
+      assertThat(rowsRead(single)).isLessThan(100);
+    } finally {
+      autovacuum(true);
+    }
+  }
+
+  /** Copies the only player into this world many times and into each other world 100 times. */
+  private static void crowd(DSLContext single, int people, int otherWorlds) {
     single.execute(
         """
         with worlds as materialized (
-          select tenant_id t,game_instance_id i,region_id r,namespace_id ns,20000 people from gs_command_actor
+          select tenant_id t,game_instance_id i,region_id r,namespace_id ns,?::int people from gs_command_actor
           union all select gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),100
           from generate_series(1,?)
         ), regions as (
@@ -3124,6 +3207,7 @@ class RegionCommandPostgresIntegrationTest {
         insert into gs_command_actor(tenant_id,game_instance_id,region_id,region_epoch,namespace_id,actor_id,
           open_binding_generation) select t,i,r,1,ns,a,1 from people
         """,
+        people,
         otherWorlds);
   }
 
@@ -3134,7 +3218,8 @@ class RegionCommandPostgresIntegrationTest {
     long now =
         db.fetchSingle(
                 "select sum(seq_tup_read+idx_tup_fetch) from pg_stat_user_tables"
-                    + " where schemaname=current_schema() and relname=any(string_to_array(?,','))",
+                    + " where schemaname=current_schema()"
+                    + " and (relname=any(string_to_array(?,',')) or relname like 'gs_history_%')",
                 CROWDED)
             .get(0, Long.class);
     long read = now - lastRowsRead;

@@ -130,7 +130,7 @@ class OrdinaryFirstWalkWorldConfiguration {
               workload.logging(),
               workload.metrics(),
               workload.tracing(),
-              List.of(RegionMovesGrpcService.bind(NS, moves, Optional.of(rooms::read)))));
+              List.of(RegionMovesGrpcService.bind(NS, moves, Optional.of(rooms)))));
       listeners.add(
           WorldFirstWalkReadRpcRegistration.createUnstarted(
               true,

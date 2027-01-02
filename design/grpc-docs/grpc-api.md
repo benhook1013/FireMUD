@@ -752,6 +752,10 @@ for conventions on schema evolution and error handling. See each service's
     - [RegionItemsService](#entity_management-v1-RegionItemsService)
 
 - [entity-management/v1/region_look.proto](#entity-management_v1_region_look-proto)
+    - [LookContents](#entity_management-v1-LookContents)
+    - [LookGround](#entity_management-v1-LookGround)
+    - [ReadLookContentsRequest](#entity_management-v1-ReadLookContentsRequest)
+    - [ReadLookContentsResponse](#entity_management-v1-ReadLookContentsResponse)
     - [ReadLookEntitiesRequest](#entity_management-v1-ReadLookEntitiesRequest)
     - [ReadLookEntitiesResponse](#entity_management-v1-ReadLookEntitiesResponse)
 
@@ -1042,6 +1046,8 @@ for conventions on schema evolution and error handling. See each service's
     - [ResolveInventoryResponse](#game_logic-v1-ResolveInventoryResponse)
     - [ResolveRegionLookRequest](#game_logic-v1-ResolveRegionLookRequest)
     - [ResolveRegionLookResponse](#game_logic-v1-ResolveRegionLookResponse)
+    - [ResolveRegionLooksRequest](#game_logic-v1-ResolveRegionLooksRequest)
+    - [ResolveRegionLooksResponse](#game_logic-v1-ResolveRegionLooksResponse)
     - [SpeechPlan](#game_logic-v1-SpeechPlan)
 
     - [RegionPlanningService](#game_logic-v1-RegionPlanningService)
@@ -1519,6 +1525,8 @@ for conventions on schema evolution and error handling. See each service's
     - [MoveRouteAnswer](#world_management-v1-MoveRouteAnswer)
     - [ReadLookRoomRequest](#world_management-v1-ReadLookRoomRequest)
     - [ReadLookRoomResponse](#world_management-v1-ReadLookRoomResponse)
+    - [ReadLookRoomsRequest](#world_management-v1-ReadLookRoomsRequest)
+    - [ReadLookRoomsResponse](#world_management-v1-ReadLookRoomsResponse)
     - [ReadMoveRoutesRequest](#world_management-v1-ReadMoveRoutesRequest)
     - [ReadMoveRoutesResponse](#world_management-v1-ReadMoveRoutesResponse)
     - [SealedMove](#world_management-v1-SealedMove)
@@ -12592,6 +12600,68 @@ Only Game Logic reads. Only Game Session sets up, applies and settles.
 
 
 
+<a name="entity_management-v1-LookContents"></a>
+
+### LookContents
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| proof | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
+| ground | [int32](#int32) |  | Position in grounds, from zero. |
+
+
+
+
+
+
+<a name="entity_management-v1-LookGround"></a>
+
+### LookGround
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| items | [ItemFact](#entity_management-v1-ItemFact) | repeated |  |
+
+
+
+
+
+
+<a name="entity_management-v1-ReadLookContentsRequest"></a>
+
+### ReadLookContentsRequest
+1 to 64 players of one region, at one tick.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| reads | [game_session.v1.LookRead](#game_session-v1-LookRead) | repeated |  |
+
+
+
+
+
+
+<a name="entity_management-v1-ReadLookContentsResponse"></a>
+
+### ReadLookContentsResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| answers | [LookContents](#entity_management-v1-LookContents) | repeated | One per read, in request order. Without a proof, Entity has no answer for that player. |
+| grounds | [LookGround](#entity_management-v1-LookGround) | repeated | Each room&#39;s ground once, however many of these players stand there. |
+
+
+
+
+
+
 <a name="entity_management-v1-ReadLookEntitiesRequest"></a>
 
 ### ReadLookEntitiesRequest
@@ -12639,6 +12709,7 @@ Entity owns this read. Only Game Logic may request it.
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | ReadLookEntities | [ReadLookEntitiesRequest](#entity_management-v1-ReadLookEntitiesRequest) | [ReadLookEntitiesResponse](#entity_management-v1-ReadLookEntitiesResponse) |  |
+| ReadLookContents | [ReadLookContentsRequest](#entity_management-v1-ReadLookContentsRequest) | [ReadLookContentsResponse](#entity_management-v1-ReadLookContentsResponse) |  |
 
 
 
@@ -17080,6 +17151,36 @@ Either the complete view or only the room where World says the player really is.
 
 
 
+<a name="game_logic-v1-ResolveRegionLooksRequest"></a>
+
+### ResolveRegionLooksRequest
+What the players moved by one batch see: 1 to 64 players of one region, at one tick.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| looks | [ResolveRegionLookRequest](#game_logic-v1-ResolveRegionLookRequest) | repeated |  |
+
+
+
+
+
+
+<a name="game_logic-v1-ResolveRegionLooksResponse"></a>
+
+### ResolveRegionLooksResponse
+One answer per player, in request order. An empty answer means that player has no view.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| answers | [ResolveRegionLookResponse](#game_logic-v1-ResolveRegionLookResponse) | repeated |  |
+
+
+
+
+
+
 <a name="game_logic-v1-SpeechPlan"></a>
 
 ### SpeechPlan
@@ -17111,6 +17212,7 @@ Game Logic owns these messages. These calls are for Game Session only.
 | PlanMoves | [PlanMovesRequest](#game_logic-v1-PlanMovesRequest) | [PlanMovesResponse](#game_logic-v1-PlanMovesResponse) |  |
 | ResolveInventory | [ResolveInventoryRequest](#game_logic-v1-ResolveInventoryRequest) | [ResolveInventoryResponse](#game_logic-v1-ResolveInventoryResponse) |  |
 | ResolveRegionLook | [ResolveRegionLookRequest](#game_logic-v1-ResolveRegionLookRequest) | [ResolveRegionLookResponse](#game_logic-v1-ResolveRegionLookResponse) |  |
+| ResolveRegionLooks | [ResolveRegionLooksRequest](#game_logic-v1-ResolveRegionLooksRequest) | [ResolveRegionLooksResponse](#game_logic-v1-ResolveRegionLooksResponse) |  |
 
 
 
@@ -24745,6 +24847,36 @@ Standalone authenticated readback of World-owned publication terminal state.
 
 
 
+<a name="world_management-v1-ReadLookRoomsRequest"></a>
+
+### ReadLookRoomsRequest
+1 to 64 players of one region, at one tick.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| reads | [ReadLookRoomRequest](#world_management-v1-ReadLookRoomRequest) | repeated |  |
+
+
+
+
+
+
+<a name="world_management-v1-ReadLookRoomsResponse"></a>
+
+### ReadLookRoomsResponse
+One answer per read, in request order. Without an outcome, World has none for that player.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| answers | [ReadLookRoomResponse](#world_management-v1-ReadLookRoomResponse) | repeated |  |
+
+
+
+
+
+
 <a name="world_management-v1-ReadMoveRoutesRequest"></a>
 
 ### ReadMoveRoutesRequest
@@ -24849,6 +24981,7 @@ may apply or settle. These methods have no public or player-direct route.
 | ApplyMoveBatch | [ApplyMoveBatchRequest](#world_management-v1-ApplyMoveBatchRequest) | [ApplyMoveBatchResponse](#world_management-v1-ApplyMoveBatchResponse) |  |
 | SettleRegion | [SettleRegionRequest](#world_management-v1-SettleRegionRequest) | [SettleRegionResponse](#world_management-v1-SettleRegionResponse) |  |
 | ReadLookRoom | [ReadLookRoomRequest](#world_management-v1-ReadLookRoomRequest) | [ReadLookRoomResponse](#world_management-v1-ReadLookRoomResponse) |  |
+| ReadLookRooms | [ReadLookRoomsRequest](#world_management-v1-ReadLookRoomsRequest) | [ReadLookRoomsResponse](#world_management-v1-ReadLookRoomsResponse) |  |
 
 
 

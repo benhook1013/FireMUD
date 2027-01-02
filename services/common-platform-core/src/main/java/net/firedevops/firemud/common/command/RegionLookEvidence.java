@@ -4,12 +4,16 @@ import static net.firedevops.firemud.common.command.MoveBatchContract.uuid;
 
 import io.grpc.Deadline;
 import io.grpc.Status;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.gamesession.v1.LookProof;
 import net.firedevops.firemud.gamesession.v1.LookRead;
 
 /** Validation at each boundary of an admitted player's regional presentation read. */
 public final class RegionLookEvidence {
+  /** The most players one batched read may cover. */
+  public static final int MAX_BATCH = 64;
+
   private RegionLookEvidence() {}
 
   /** Bound the statement after pool checkout and preparation. Zero would disable the timeout. */
@@ -52,6 +56,22 @@ public final class RegionLookEvidence {
         || !work.hasNoLaterWorkThroughTick()
         || work.getNoLaterWorkThroughTick() != floor.getCommittedTick()) {
       throw Status.INVALID_ARGUMENT.asRuntimeException();
+    }
+  }
+
+  /** One batch reads one region at one tick. Only the players and their rooms differ. */
+  public static void requireReads(List<LookRead> reads) {
+    if (reads.isEmpty() || reads.size() > MAX_BATCH)
+      throw Status.INVALID_ARGUMENT.asRuntimeException();
+    var first = reads.getFirst();
+    for (var read : reads) {
+      requireRead(read);
+      if (!read.getFloor().getRegion().equals(first.getFloor().getRegion())
+          || read.getFloor().getRegionEpoch() != first.getFloor().getRegionEpoch()
+          || read.getFloor().getCommittedTick() != first.getFloor().getCommittedTick()
+          || !read.getWork().equals(first.getWork())) {
+        throw Status.INVALID_ARGUMENT.asRuntimeException();
+      }
     }
   }
 
