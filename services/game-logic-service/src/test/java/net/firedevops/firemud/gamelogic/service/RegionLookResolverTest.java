@@ -399,8 +399,7 @@ class RegionLookResolverTest {
     var otherViewer =
         LOOK.toBuilder()
             .setPlayer(
-                LOOK.getPlayer().toBuilder()
-                    .setCharacterId(java.util.UUID.randomUUID().toString()))
+                LOOK.getPlayer().toBuilder().setCharacterId(java.util.UUID.randomUUID().toString()))
             .build();
     var resolver =
         batches(

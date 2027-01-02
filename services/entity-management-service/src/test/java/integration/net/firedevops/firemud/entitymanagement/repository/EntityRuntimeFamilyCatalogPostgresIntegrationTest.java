@@ -94,7 +94,11 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
           new Installation("dev", "entity_fixture", 1, f.schema, 2, 3, "observer", 4, roster);
       assertThat(installation.relationIds())
           .hasSize(18)
-          .containsKeys("entity_item", "entity_room_population", "entity_region_health_state");
+          .containsKeys(
+              "entity_item",
+              "entity_room_population",
+              "entity_region_health_state",
+              "entity_player_fact");
       assertFamily(
           catalog,
           "entity_region_health_state",
@@ -249,6 +253,42 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
           Role.RUNTIME_PAYLOAD,
           StateClass.CONDITIONAL_S1_S2,
           FreshDisposition.BLOCKING_NAMESPACE_REMAP);
+    }
+  }
+
+  @Test
+  void playerFactMigrationPreservesHealthAndConvertsPortableInspectionText() {
+    try (var f = fixture("1034", HISTORY)) {
+      f.dsl.execute(
+          """
+          INSERT INTO entity_region_health_state VALUES
+          (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),
+           gen_random_uuid(),0,3,5,1)
+          """);
+      f.dsl.execute(
+          """
+          INSERT INTO entity_item_kind (tenant_id,kind_id,game_version_id,name,plural,words,
+              stacks,can_carry,holds,examine_description)
+          VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'lamp','lamps',
+              ARRAY['lamp'],false,true,0,'A green lamp.')
+          """);
+      var health = f.rows("entity_region_health_state");
+      var epochs = f.rows("entity_runtime_family_catalog_epoch");
+      var execution = migration(f.source(), f.schema(), HISTORY, null).load().migrate();
+      assertThat(execution.migrationsExecuted).isOne();
+      assertThat(f.rows("entity_region_health_state")).isEqualTo(health);
+      assertThat(f.rows("entity_runtime_family_catalog_epoch")).containsAll(epochs).hasSize(11);
+      assertThat(
+              f.dsl
+                  .fetchSingle("SELECT examine_lines->0->>'say' FROM entity_item_kind")
+                  .get(0, String.class))
+          .isEqualTo("A green lamp.");
+      assertFamily(
+          f.owner().read(request()).catalog(),
+          "entity_player_fact",
+          Role.RUNTIME_PAYLOAD,
+          StateClass.S1,
+          FreshDisposition.PROVISIONAL_NAMESPACE);
     }
   }
 

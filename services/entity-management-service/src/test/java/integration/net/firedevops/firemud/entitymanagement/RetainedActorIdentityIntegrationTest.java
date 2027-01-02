@@ -507,7 +507,8 @@ class RetainedActorIdentityIntegrationTest {
             "V1031__region_items.sql",
             "V1032__room_population.sql",
             "V1033__item_examine_description.sql",
-            "V1034__regional_health.sql", "V1035__regional_player_facts.sql");
+            "V1034__regional_health.sql",
+            "V1035__regional_player_facts.sql");
     assertThat(flyway.info().current().getVersion())
         .isEqualTo(MigrationVersion.fromVersion("1035"));
     assertThat(flyway.info().applied())

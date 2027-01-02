@@ -725,6 +725,20 @@ for conventions on schema evolution and error handling. See each service's
     - [CanonicalPreseededActorAssignmentService](#entity_management-v1-CanonicalPreseededActorAssignmentService)
     - [OrdinaryDevPreseededActorAssignmentService](#entity_management-v1-OrdinaryDevPreseededActorAssignmentService)
 
+- [entity-management/v1/region_health.proto](#entity-management_v1_region_health-proto)
+    - [HealthActor](#entity_management-v1-HealthActor)
+    - [HealthAllocation](#entity_management-v1-HealthAllocation)
+    - [HealthAnswer](#entity_management-v1-HealthAnswer)
+    - [HealthContribution](#entity_management-v1-HealthContribution)
+    - [HealthReceipt](#entity_management-v1-HealthReceipt)
+    - [HealthTarget](#entity_management-v1-HealthTarget)
+    - [HealthValue](#entity_management-v1-HealthValue)
+    - [ReadRegionHealthRequest](#entity_management-v1-ReadRegionHealthRequest)
+    - [ReadRegionHealthResponse](#entity_management-v1-ReadRegionHealthResponse)
+    - [SealedHealthPlan](#entity_management-v1-SealedHealthPlan)
+
+    - [RegionHealthService](#entity_management-v1-RegionHealthService)
+
 - [entity-management/v1/region_items.proto](#entity-management_v1_region_items-proto)
     - [ApplyItemBatchRequest](#entity_management-v1-ApplyItemBatchRequest)
     - [ApplyItemBatchResponse](#entity_management-v1-ApplyItemBatchResponse)
@@ -12193,6 +12207,200 @@ run-owned fixture grant. The read is the Account owner&#39;s distinct settlement
 | ReadAssignmentReceipt | [AssignPreseededActorRequest](#entity_management-v1-AssignPreseededActorRequest) | [OrdinaryDevPreseededActorAssignmentReceipt](#entity_management-v1-OrdinaryDevPreseededActorAssignmentReceipt) |  |
 | ResolveExpiredAssignment | [AssignPreseededActorRequest](#entity_management-v1-AssignPreseededActorRequest) | [OrdinaryDevPreseededActorAssignmentOutcome](#entity_management-v1-OrdinaryDevPreseededActorAssignmentOutcome) | Account only. After the original order expired, either finds the committed assignment or records a permanent refusal that also blocks every later write. |
 | ReadAssignmentOutcome | [AssignPreseededActorRequest](#entity_management-v1-AssignPreseededActorRequest) | [OrdinaryDevPreseededActorAssignmentOutcome](#entity_management-v1-OrdinaryDevPreseededActorAssignmentOutcome) | Account only. Returns what is already recorded; absence is NOT_FOUND and decides nothing. |
+
+
+
+
+
+<a name="entity-management_v1_region_health-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## entity-management/v1/region_health.proto
+
+
+
+<a name="entity_management-v1-HealthActor"></a>
+
+### HealthActor
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| namespace_id | [string](#string) |  |  |
+| actor_id | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-HealthAllocation"></a>
+
+### HealthAllocation
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| plan_digest | [bytes](#bytes) |  |  |
+| effect_ids | [string](#string) | repeated | One opaque Entity-allocated UUIDv7 for each target, in plan order. |
+
+
+
+
+
+
+<a name="entity_management-v1-HealthAnswer"></a>
+
+### HealthAnswer
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| actor | [HealthActor](#entity_management-v1-HealthActor) |  |  |
+| effect_id | [string](#string) |  |  |
+| value | [HealthValue](#entity_management-v1-HealthValue) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-HealthContribution"></a>
+
+### HealthContribution
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| command_root_effect_id | [string](#string) |  |  |
+| admitted_action_id | [string](#string) |  |  |
+| slot | [uint32](#uint32) | optional |  |
+| delta | [sint32](#sint32) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-HealthReceipt"></a>
+
+### HealthReceipt
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| allocation | [HealthAllocation](#entity_management-v1-HealthAllocation) |  |  |
+| answers | [HealthAnswer](#entity_management-v1-HealthAnswer) | repeated |  |
+
+
+
+
+
+
+<a name="entity_management-v1-HealthTarget"></a>
+
+### HealthTarget
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| actor | [HealthActor](#entity_management-v1-HealthActor) |  |  |
+| expected_revision | [int64](#int64) | optional |  |
+| contributions | [HealthContribution](#entity_management-v1-HealthContribution) | repeated |  |
+
+
+
+
+
+
+<a name="entity_management-v1-HealthValue"></a>
+
+### HealthValue
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| current | [int32](#int32) |  |  |
+| maximum | [int32](#int32) |  |  |
+| revision | [int64](#int64) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-ReadRegionHealthRequest"></a>
+
+### ReadRegionHealthRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| owner | [game_session.v1.RegionOwner](#game_session-v1-RegionOwner) |  |  |
+| player | [shared.v1.PlayerExecutionContext](#shared-v1-PlayerExecutionContext) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-ReadRegionHealthResponse"></a>
+
+### ReadRegionHealthResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| owner | [game_session.v1.RegionOwner](#game_session-v1-RegionOwner) |  |  |
+| actor | [HealthActor](#entity_management-v1-HealthActor) |  |  |
+| value | [HealthValue](#entity_management-v1-HealthValue) |  |  |
+
+
+
+
+
+
+<a name="entity_management-v1-SealedHealthPlan"></a>
+
+### SealedHealthPlan
+Game Session retains these exact bytes in the sealed work. The original turn never changes.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema | [uint32](#uint32) |  |  |
+| turn | [game_session.v1.CommandTurn](#game_session-v1-CommandTurn) |  |  |
+| batch_id | [string](#string) |  |  |
+| targets | [HealthTarget](#entity_management-v1-HealthTarget) | repeated | In namespace and actor order. Slots in each target are in source and slot order. |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="entity_management-v1-RegionHealthService"></a>
+
+### RegionHealthService
+Private read for the admitted connection holder. Only Game Session can call it.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| ReadRegionHealth | [ReadRegionHealthRequest](#entity_management-v1-ReadRegionHealthRequest) | [ReadRegionHealthResponse](#entity_management-v1-ReadRegionHealthResponse) |  |
 
 
 

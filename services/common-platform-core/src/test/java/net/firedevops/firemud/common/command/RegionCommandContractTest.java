@@ -47,14 +47,22 @@ class RegionCommandContractTest {
 
   @Test
   void examinationChoosesAWholeNameAndReportsAnAmbiguousAlias() {
-    var first = net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
-        .setName("Copper dial").addNames("dial").build();
-    var second = net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
-        .setName("Steel dial").addNames("dial").build();
+    var first =
+        net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
+            .setName("Copper dial")
+            .addNames("dial")
+            .build();
+    var second =
+        net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
+            .setName("Steel dial")
+            .addNames("dial")
+            .build();
     assertEquals(0, InspectionNames.match("the copper dial", List.of(first, second), "").index());
-    assertEquals("Which do you mean? Copper dial or Steel dial.",
+    assertEquals(
+        "Which do you mean? Copper dial or Steel dial.",
         InspectionNames.match("the dial", List.of(first, second), "").reply());
-    assertEquals("Ari is here.", InspectionNames.match("Ari", List.of(first, second), "Ari").reply());
+    assertEquals(
+        "Ari is here.", InspectionNames.match("Ari", List.of(first, second), "Ari").reply());
   }
 
   @Test

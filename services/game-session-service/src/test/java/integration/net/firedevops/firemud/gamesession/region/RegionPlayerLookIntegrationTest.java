@@ -20,15 +20,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.common.command.InspectionNames;
 import net.firedevops.firemud.common.command.RegionCommandExamples;
-import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
-import net.firedevops.firemud.gamesession.v1.ActorPlace;
-import net.firedevops.firemud.gamesession.v1.PickedMove;
-import net.firedevops.firemud.gamesession.v1.PlayerAction;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.gamelogic.v1.LookExit;
 import net.firedevops.firemud.gamelogic.v1.LookResult;
+import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLooksRequest;
@@ -42,8 +39,11 @@ import net.firedevops.firemud.gamesession.presentation.TextPlayerOutputRenderer;
 import net.firedevops.firemud.gamesession.region.RegionPlayerLook.Pending;
 import net.firedevops.firemud.gamesession.region.RegionPlayerLook.Target;
 import net.firedevops.firemud.gamesession.region.RegionPlayerLook.View;
+import net.firedevops.firemud.gamesession.v1.ActorPlace;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.LookRead;
+import net.firedevops.firemud.gamesession.v1.PickedMove;
+import net.firedevops.firemud.gamesession.v1.PlayerAction;
 import net.firedevops.firemud.shared.v1.RoomInstanceRef;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
@@ -487,14 +487,18 @@ class RegionPlayerLookIntegrationTest {
             .filter(name -> !names.contains(name))
             .findFirst()
             .orElseThrow();
-    var move = PickedMove.newBuilder().setPlayer(target(0).player())
-        .setPlace(ActorPlace.newBuilder().setRoomInstanceId(101))
-        .setAction(PlayerAction.newBuilder().setKind(PlayerAction.Kind.KIND_EXAMINE).setItem(omitted))
-        .build();
-    var pick = PlanMovesRequest.newBuilder().setTurn(RegionCommandExamples.TURN)
-        .addMoves(move).build();
-    assertThat(InspectionNames.player(
-        pick.toBuilder().addAllActors(RegionAudience.forPlanning(db, pick)).build(), move))
+    var move =
+        PickedMove.newBuilder()
+            .setPlayer(target(0).player())
+            .setPlace(ActorPlace.newBuilder().setRoomInstanceId(101))
+            .setAction(
+                PlayerAction.newBuilder().setKind(PlayerAction.Kind.KIND_EXAMINE).setItem(omitted))
+            .build();
+    var pick =
+        PlanMovesRequest.newBuilder().setTurn(RegionCommandExamples.TURN).addMoves(move).build();
+    assertThat(
+            InspectionNames.player(
+                pick.toBuilder().addAllActors(RegionAudience.forPlanning(db, pick)).build(), move))
         .isEqualTo(omitted);
     assertThat(shown((View) attempt(0)).players()).isEqualTo(line);
   }
