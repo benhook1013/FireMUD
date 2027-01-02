@@ -22,6 +22,9 @@ final class LookTextCommandDispatchHandler implements TextCommandDispatchHandler
 
   @Override
   public TextCommandInterpretationResult handle(TextCommandDispatchRequest request) {
+    if (request.command().type() == TextCommandType.EXAMINE) {
+      return stageFailure("FEATURE_UNAVAILABLE", "EXAMINE requires a regional game.");
+    }
     net.firedevops.firemud.gamesession.dto.CommandEnqueueResult enqueueResult =
         commandService.enqueue(
             request.sessionId(), request.command().rawLine(), request.requiresSoloTick());
