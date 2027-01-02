@@ -66,7 +66,7 @@ Once `images` finishes, use a clean checkout of that same commit to resume, walk
 
 | Command | Use |
 | --- | --- |
-| `status` | Shows the installed version, each step and the registration last recorded in the local journal, also while the game is open. It does not query World's current registration. |
+| `status` | Shows the installed version, each step and the registration last recorded in the local journal, also while the game is open. It does not query World's current registration. When a complete published image set is recorded, `recorded-service-release` is the SHA-256 of its release schema, commit and all image references (sorted-key compact JSON, UTF-8); otherwise it is `unavailable`. This is the retained installer receipt, not live readiness or web-image proof. Existing incomplete-update and restore notices still apply. |
 | `walk` | Repeats the walking proof. Like a repeat `install`, it checks both positions before moving either player. If someone has explored farther, use `play` to walk them back to either room named by the tool and try again. |
 | `play` | Keeps the game open so that you can log in and walk by hand; see below. |
 | `update` | Moves the installation to another version and keeps the world; see [Update](#update). |
@@ -121,11 +121,17 @@ Data that was put back is marked before Game Session starts, so that it keeps ev
 | --- | --- |
 | 0 | The new version runs, or exactly these images were already installed. Other images of the installed commit count as a new version. |
 | 1 | It stopped before it changed anything, for a reason that can be fixed: a missing image, a wrong checkout, too little disk space. |
-| 10 | This version can't keep the installed world. Nothing was changed and the old version still runs. |
+| 10 | The installer refused this version on its compatibility checks. Nothing was changed and the old version still runs. |
 | 20 | The new version failed. The old version is back on its old data. |
 | 30 | The tool could not confirm the final journal write or finish putting the old version back. Keep the installation folder and the node. If the required copy is missing, recover it before retrying. Otherwise run `update` again to check the recorded version or finish recovery. |
 
-**Exit 10** has one of these causes: the installation was made before characters had names, which also means before the services kept coordination records and caches in separate Redis servers, a migration that was already applied has changed or disappeared, a new migration would run before one that was applied, Game Session's Redis scripts changed, Coordination Redis has other settings, Coordination Redis or PostgreSQL has another version, the version needs a key that is only made at installation, the namespace, a volume or a volume claim would change, or Kubernetes refuses to change an installed object that way. Before v1 those changes are allowed and need a new world ([ADR 0185](../../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)). An update or restore that would apply Account V1064, Game Design V1040, V1041 or V1042, or World V1082 or V1083 requires a new installation. These migrations change how the services read published worlds and leave the previous records in their old format. V1042 requires an item digest and byte count in the world header, even for a world without items. Later updates can keep a world already using the new format.
+**Exit 10** means the installer refused the release and left the installed version running. It refuses installations made before characters had names and before coordination records and caches moved to separate Redis servers. It also refuses a release if an applied migration has changed or disappeared, or a new migration would run before one already applied. Other causes include a change to Game Session's Redis scripts, the settings or version of Coordination Redis, or the major version of PostgreSQL. A release can also require a key made only at installation, a change to the namespace, a volume or a volume claim, or a change that Kubernetes refuses to make to an installed object.
+
+Passing these checks and the post-update smoke verifies the checked migration and installation compatibility conditions, and that both players can log in, look around and remain at their previous positions. It is not proof that every saved item or other progress was preserved. The existing [service-owned migration and data-preservation requirements](../../../../design/architecture/system-architecture-database-migrations.md#version-aware-migration-checklist) still apply to releases that change saved data.
+
+An update or restore that would apply Account V1064, Game Design V1040, V1041 or V1042, or World V1082 or V1083 requires a new installation. These migrations change how the services read published worlds and leave the previous records in their old format. V1042 requires an item digest and byte count in the world header, even for a world without items. Later updates can keep a world already using the new format.
+
+Once the [kept playtest world](../../../../design/architecture/decisions/adr-0188-one-kept-playtest-world-before-v1.md) is installed, the usual fix is a release that passes these checks and [converts the data once](../../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md#decision) during the update if needed. Starting a new world is a fallback that needs the owner's agreement.
 
 An update that would apply Game Design V1039 also stops with exit 10. Game Session's saved realm policy uses an older format that the migration cannot rewrite. The tool checks this before shutdown and also refuses to restore a backup across that change.
 
@@ -248,7 +254,7 @@ A backup returns only to the installation it came from. World's launch is tied t
       KIND_EXPERIMENTAL_PROVIDER=docker /path/to/kind-0.33.0 delete cluster --name firemud-playable-dev
   ```
 
-- **After `publish`**, never delete the cluster by hand: it holds the world.
+- **After `publish`**, never delete the cluster by hand: it holds the world. The separately documented [owner-approved new-world procedure](../../playtest/README.md#start-a-new-world) is subject to its explicit confirmation and reset-safety checks.
 
 ## Stuck moves
 
@@ -269,7 +275,7 @@ On a cloud machine, an installation went through every step without help in abou
 
 `play --service` was tried on the same installation. It let both players in through its ports and closed within seconds when it was stopped. After World's Pod was killed it ended by itself, and the next start had the game open again in less than two minutes. `backup` took two and a half minutes. After it a player walked to the other room, and `restore` brought the player back to where the backup had them.
 
-A second installation was then run the way the playtest server runs it: as another user than the owner of the checkout, with the server's HAProxy configuration in front and a public name set. `update` brought it from an earlier commit to a newer one with three new migrations in six minutes. One player walked over Telnet through HAProxy, TCP Proxy and Gateway, and another signed in and played on `/play` in Chromium through the same HAProxy. TCP Proxy refused a connection without a client certificate, with another service's certificate and without a PROXY header, took IPv4 and IPv6 addresses from the header, and closed the sixth connection of one address while another address could still connect. A `backup` and a `restore` that were killed while they copied data were both repaired by the next start of `play --service`, and a backup without Redis's data was refused before anything changed. The cluster used at most 6.2 GB of memory and the whole machine 6.7 GB, both during the update.
+A second installation was then run the way the playtest server runs it: as another user than the owner of the checkout, with [the server's HAProxy configuration](../../playtest/README.md) in front and a public name set. `update` brought it from an earlier commit to a newer one with three new migrations in six minutes. One player walked over Telnet through HAProxy, TCP Proxy and Gateway, and another signed in and played on `/play` in Chromium through the same HAProxy. TCP Proxy refused a connection without a client certificate, with another service's certificate and without a PROXY header, took IPv4 and IPv6 addresses from the header, and closed the sixth connection of one address while another address could still connect. A `backup` and a `restore` that were killed while they copied data were both repaired by the next start of `play --service`, and a backup without Redis's data was refused before anything changed. The cluster used at most 6.2 GB of memory and the whole machine 6.7 GB, both during the update.
 
 CI repeats an installation and a walk on both connections with `first_walk_smoke.py`; see [PR Smoke](../../../../design/developer-workflows/validation-and-runtime-proof.md#pr-smoke).
 

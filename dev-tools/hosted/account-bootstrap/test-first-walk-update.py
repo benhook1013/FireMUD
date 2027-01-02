@@ -63,6 +63,47 @@ class ReleaseFileTest(unittest.TestCase):
                 self.read(wrong)
 
 
+class RecordedServiceReleaseTest(unittest.TestCase):
+    def test_identity_is_stable_for_the_complete_recorded_image_set(self):
+        body = release()
+        receipt = {"head": body["commit"], "release": body["images"], "local": {"ignored": "local"}}
+        expected = "sha256:" + sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.assertEqual(releases.recorded_service_release_identity(receipt), expected)
+        self.assertEqual(releases.recorded_service_release_identity(
+            {**receipt, "release": dict(reversed(list(body["images"].items())))}), expected)
+        rebuilt = dict(body["images"])
+        rebuilt[layout.WORLD] = f"ghcr.io/x/{layout.WORLD}@sha256:{'1' * 64}"
+        rebuilt_identity = releases.recorded_service_release_identity({**receipt, "release": rebuilt})
+        self.assertIsNotNone(rebuilt_identity)
+        self.assertNotEqual(rebuilt_identity, expected)
+        changed_commit = releases.recorded_service_release_identity({**receipt, "head": OLD})
+        self.assertIsNotNone(changed_commit)
+        self.assertNotEqual(changed_commit, expected)
+        self.assertEqual(receipt["release"], release()["images"])
+
+    def test_local_or_incomplete_receipts_report_unavailable(self):
+        body = release()
+        for receipt in ({"head": NEW}, {"head": NEW, "release": None},
+                        {"head": NEW, "release": {}}, {"head": "develop", "release": body["images"]}):
+            self.assertIsNone(releases.recorded_service_release_identity(receipt))
+
+    def test_status_only_reports_the_recorded_service_identity(self):
+        body = release()
+        receipt = {"head": NEW, "release": body["images"]}
+        for value in (receipt, {"head": NEW, "release": None}):
+            messages = []
+            journal = SimpleNamespace(
+                state=lambda name: "DONE" if name == "images" else None,
+                receipt=lambda name, value=value: value if name == "images" else None,
+                registration=None)
+            tool = SimpleNamespace(journal=journal, out=messages.append,
+                                   address=SimpleNamespace(origin=None), keys=SimpleNamespace(complete=False))
+            installer.FirstWalkInstall.status(tool)
+            self.assertIn(f"version: {NEW}", messages)
+            expected = releases.recorded_service_release_identity(value) or "unavailable"
+            self.assertIn(f"recorded-service-release: {expected}", messages)
+
+
 class MigrationTest(unittest.TestCase):
     def test_checksum_is_flyways_own(self):
         """The row Flyway 11 wrote for this repository's own file."""

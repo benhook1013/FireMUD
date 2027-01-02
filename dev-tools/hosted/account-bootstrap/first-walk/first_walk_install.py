@@ -36,7 +36,7 @@ from first_walk_open import keep_open, serve, still_starting
 from first_walk_proof import TELNET_PORT, WEBSOCKET_PORT, join_world, walking_proof
 from first_walk_public import PROXY_PORT, PublicAddress, require_origin
 from first_walk_registration import Registration, observe, processes
-from first_walk_release import DRIVER, read_release
+from first_walk_release import DRIVER, read_release, recorded_service_release_identity
 from first_walk_signer import SignerLifecycle, trust_config
 from first_walk_state import Journal, OutcomeUnknown, install_lock, private_folder
 from first_walk_wire import decode_initial_draft_receipt, digest, launch_request, target_descriptor
@@ -713,7 +713,10 @@ SELECT json_build_object(
         for name in STEPS:
             self.out(f"{name}: {self.journal.state(name) or 'NOT STARTED'}")
         if self.journal.state("images") == "DONE":
-            self.out(f"version: {self.journal.receipt('images')['head']}")
+            receipt = self.journal.receipt("images")
+            self.out(f"version: {receipt['head']}")
+            identity = recorded_service_release_identity(receipt)
+            self.out(f"recorded-service-release: {identity or 'unavailable'}")
         if self.address.origin:
             self.out(f"public name: {self.address.origin}")
         if self.keys.complete:
