@@ -38,7 +38,7 @@ from first_walk_public import PROXY_PORT, PublicAddress, require_origin
 from first_walk_registration import Registration, observe, processes
 from first_walk_release import DRIVER, read_release
 from first_walk_signer import SignerLifecycle, trust_config
-from first_walk_state import Journal, OutcomeUnknown, install_lock, private_folder
+from first_walk_state import Journal, OutcomeUnknown, install_lock, private_folder, require_maintenance_publication_idle
 from first_walk_wire import decode_initial_draft_receipt, digest, launch_request, successor_request, target_descriptor
 from kind_coordination_tls import REDIS_IMAGE
 from kind_native_backing import require, run
@@ -843,6 +843,7 @@ def main(argv=None):
             folder, publishing=options.command == "publish-world")
         with lock as allow_publication:
             tool = FirstWalkInstall(folder, options)
+            require_maintenance_publication_idle(folder, options.command, tool.journal)
             if options.command == "play":
                 tool.allow_publication = allow_publication
             if options.command not in ("status", "discard", "update"):
