@@ -1656,14 +1656,20 @@ class PublishWorldTest(unittest.TestCase):
             with self.assertRaises(RuntimeError), state.install_lock(self.folder, publishing=True):
                 self.fail()
             allow()
-            with state.install_lock(self.folder, publishing=True):
-                with self.assertRaises(RuntimeError), state.install_lock(self.folder, publishing=True):
-                    self.fail()
+            with (
+                state.install_lock(self.folder, publishing=True),
+                self.assertRaises(RuntimeError),
+                state.install_lock(self.folder, publishing=True),
+            ):
+                self.fail()
             with self.assertRaises(RuntimeError), state.install_lock(self.folder):
                 self.fail()
-        with state.install_lock(self.folder, publishing=True):
-            with self.assertRaises(RuntimeError), state.install_lock(self.folder):
-                self.fail()
+        with (
+            state.install_lock(self.folder, publishing=True),
+            self.assertRaises(RuntimeError),
+            state.install_lock(self.folder),
+        ):
+            self.fail()
 
     def test_changed_creator_answer_never_reaches_delivery(self):
         self.operators.create_initial_draft = lambda request: draft_receipt()
