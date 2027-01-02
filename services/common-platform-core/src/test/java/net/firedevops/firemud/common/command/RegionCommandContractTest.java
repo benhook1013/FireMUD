@@ -23,14 +23,18 @@ import net.firedevops.firemud.common.command.CommandTransitions.LookDecision;
 import net.firedevops.firemud.common.command.CommandTransitions.Queued;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
 import net.firedevops.firemud.common.command.CommandTransitions.Step;
+import net.firedevops.firemud.entitymanagement.v1.ItemAnswer;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
+import net.firedevops.firemud.entitymanagement.v1.ItemMutation;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
+import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamesession.v1.CommandNoticeEntry;
 import net.firedevops.firemud.gamesession.v1.LookProof;
 import net.firedevops.firemud.gamesession.v1.PlayerAction;
+import net.firedevops.firemud.gamesession.v1.RegionalLine;
 import net.firedevops.firemud.gamesession.v1.TickNoticePayload;
 import org.junit.jupiter.api.Test;
 
@@ -1050,6 +1054,64 @@ class RegionCommandContractTest {
     assertFalse(CommandTransitions.shouldAnswer(notice.getEntries(1), HOLDER_B, true));
     assertTrue(CommandTransitions.shouldAnswer(notice.getEntries(1), HOLDER_B, false));
     assertEquals(2, CommandTransitions.recordBreak(2, notice.getEntries(0).getBrokenPath()));
+  }
+
+  @Test
+  void examinationAndFollowingItemAnswerFinishAfterSavedReplyRecovery() {
+    var examine =
+        NORTH.toBuilder()
+            .clearDirection()
+            .setAction(
+                PlayerAction.newBuilder().setKind(PlayerAction.Kind.KIND_EXAMINE).setItem("gauge"))
+            .setPlace(GET_LAMP.getPlace())
+            .build();
+    var plan =
+        MovePlan.newBuilder()
+            .setMove(examine)
+            .setCost(1)
+            .setItem(ItemMutation.newBuilder().setExaminePlayer(""))
+            .setPresentation(RegionalLine.newBuilder().setKind("EXAMINE"))
+            .build();
+    var first =
+        ITEMS.getMembers(0).toBuilder()
+            .setOrdinal(0)
+            .setEffectId(BATCH.getMembers(0).getEffectId())
+            .setMove(examine)
+            .setMutation(plan.getItem())
+            .build();
+    var batch = ITEMS.toBuilder().addMembers(0, first).build();
+    batch = batch.toBuilder().setDigest(ItemBatchContract.digest(batch)).build();
+    var answered =
+        PICKED_UP.toBuilder()
+            .setDigest(batch.getDigest())
+            .addAnswers(
+                0,
+                ItemAnswer.newBuilder()
+                    .setOrdinal(first.getOrdinal())
+                    .setEffectId(first.getEffectId())
+                    .setCommandId(examine.getCommandId())
+                    .setExamination("The gauge has a crack.")
+                    .build())
+            .build();
+
+    assertTrue(ItemBatchContract.valid(batch));
+    assertFalse(answered.getAnswers(0).hasApplied());
+    assertTrue(answered.getAnswers(1).hasApplied());
+    assertTrue(ItemBatchContract.answersMatch(batch, answered));
+
+    var sealed =
+        new Sealed(
+            batch.getBatchId(), TURN, List.of(plan, PICKUP), Optional.empty(), Optional.of(batch));
+    var current = new Progress(SEVEN, TURN.getTickId() - 1, Optional.of(sealed.id()));
+    var stored = Optional.of(answered);
+    assertEquals(
+        Apply.RETURN_STORED,
+        BatchTransitions.apply(Optional.of(SEVEN), TURN.getTickId(), batch, stored));
+    assertEquals(
+        Finish.COMMIT, BatchTransitions.finish(current, SEVEN, sealed, false, Optional.empty(), stored));
+    assertEquals(
+        Finish.RETURN_STORED,
+        BatchTransitions.finish(current, SEVEN, sealed, true, Optional.empty(), stored));
   }
 
   @Test
