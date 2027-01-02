@@ -94,7 +94,7 @@ class RecordedServiceReleaseTest(unittest.TestCase):
             messages = []
             journal = SimpleNamespace(
                 state=lambda name: "DONE" if name == "images" else None,
-                receipt=lambda name: value if name == "images" else None,
+                receipt=lambda name, value=value: value if name == "images" else None,
                 registration=None)
             tool = SimpleNamespace(journal=journal, out=messages.append,
                                    address=SimpleNamespace(origin=None), keys=SimpleNamespace(complete=False))
