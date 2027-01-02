@@ -25,6 +25,23 @@ class RoomInspectionTest {
   }
 
   @Test
+  void acceptsEquivalentAsciiAndSupplementaryLetterNames() {
+    String ascii = "A".repeat(70);
+    String letter = new String(Character.toChars(0x10400));
+    String supplementary = letter.repeat(70);
+    for (String name : List.of(ascii, supplementary)) {
+      var players = List.of(ConnectedActor.newBuilder().setName(name).build());
+      assertThat(RoomInspection.hasReference(name)).isTrue();
+      assertThat(RoomInspection.output(name, List.of(), players))
+          .isEqualTo(PlayerOutput.message(name + " is here."));
+    }
+    assertThat(RoomInspection.hasReference("A".repeat(128))).isTrue();
+    assertThat(RoomInspection.hasReference(letter.repeat(128))).isTrue();
+    assertThat(RoomInspection.hasReference("A".repeat(129))).isFalse();
+    assertThat(RoomInspection.hasReference(letter.repeat(129))).isFalse();
+  }
+
+  @Test
   void rejectsMissingReferenceAndDoesNotMatchEmptySubjectVocabulary() {
     var subjects = List.of(RoomSubject.newBuilder().setName("lamp").build());
 

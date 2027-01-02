@@ -459,7 +459,7 @@ public final class RegionPlayerCommands {
           String examination =
               command.type() == TextCommandType.EXAMINE ? String.join(" ", command.args()) : "";
           if (command.type() == TextCommandType.EXAMINE) {
-            if (examination.length() > 128 || !RoomInspection.hasReference(examination))
+            if (!RoomInspection.hasReference(examination))
               return immediate(reply, failure("INVALID_ARGUMENT", "Usage: EXAMINE <name>"));
           } else if (!command.args().isEmpty())
             return immediate(reply, failure("INVALID_ARGUMENT", "Usage: " + command.type().name()));
