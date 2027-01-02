@@ -439,7 +439,8 @@ public final class RegionPlayerLook {
     long actual = response.getCorrectedRoomInstanceId();
     if (actual == 0) {
       int more = others.isEmpty() ? 0 : row.get("total", Integer.class) - others.size();
-      return view(request, response, RegionalText.players(others, more), target.postMove(), finished);
+      return view(
+          request, response, RegionalText.players(others, more), target.postMove(), finished);
     }
     // World knows the player is elsewhere. The people read above belong to the wrong room, so
     // read once more from the start with the right one.

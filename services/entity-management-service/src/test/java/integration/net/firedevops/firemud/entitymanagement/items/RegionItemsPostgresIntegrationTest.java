@@ -539,7 +539,8 @@ class RegionItemsPostgresIntegrationTest {
     assertThat(batch.getGrounds(hall).getSubjectsList())
         .extracting(subject -> subject.getName() + " / " + subject.getLook())
         .containsExactly("An attendant / An attendant waits.");
-    assertThat(batch.getGrounds(hall).getItemsList()).singleElement()
+    assertThat(batch.getGrounds(hall).getItemsList())
+        .singleElement()
         .satisfies(item -> assertThat(item.getKind().getName()).isEqualTo("a tag"));
     assertThat(batch.getGrounds(batch.getAnswers(2).getGround()).getSubjectsList()).isEmpty();
   }

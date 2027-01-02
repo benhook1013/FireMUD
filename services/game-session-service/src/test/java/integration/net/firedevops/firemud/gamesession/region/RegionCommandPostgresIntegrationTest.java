@@ -2046,9 +2046,15 @@ class RegionCommandPostgresIntegrationTest {
     place(ash, "Ash", 101, 5);
     place(bryn, "Bryn", 101, 5);
     store.entityReady(OWNER);
-    assertThatThrownBy(() -> RegionIntake.normalize(
-        PlayerAction.newBuilder().setKind(PlayerAction.Kind.KIND_CREATE).setItem("coin").setQuantity(6).build()))
-        .isInstanceOf(IllegalArgumentException.class).hasMessage("Invalid player action");
+    assertThatThrownBy(() ->
+            RegionIntake.normalize(
+                PlayerAction.newBuilder()
+                    .setKind(PlayerAction.Kind.KIND_CREATE)
+                    .setItem("coin")
+                    .setQuantity(6)
+                    .build()))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Invalid player action");
     var action =
         PlayerAction.newBuilder().setKind(PlayerAction.Kind.KIND_EXAMINE).setItem("gauge").build();
     store.save(List.of(action(ash, action), step(next(ash, 2))));

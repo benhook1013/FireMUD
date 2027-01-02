@@ -983,11 +983,7 @@ public final class RegionPlayerCommands {
                 : inventory
                     ? look.inventory(target, hint, deadline, RegionPlayerCommands.this::served)
                     : look.attempt(
-                        target,
-                        hint,
-                        locale,
-                        deadline,
-                        RegionPlayerCommands.this::served);
+                        target, hint, locale, deadline, RegionPlayerCommands.this::served);
       } catch (RuntimeException failure) {
         synchronized (inputLock) {
           if (!reads.remove(this)) return;
