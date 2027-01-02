@@ -4,6 +4,7 @@ import io.grpc.ConnectivityState;
 import io.grpc.ManagedChannel;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -15,26 +16,31 @@ public final class GrpcReconnects {
 
   private GrpcReconnects() {}
 
-  /** Tries the connection again at least every three seconds until it works or is shut down. */
+  /** Caps the reconnect backoff in TRANSIENT_FAILURE; it does not time out connection attempts. */
   public static ManagedChannel capWait(ManagedChannel channel) {
-    watch(channel);
+    return capWait(
+        channel, CompletableFuture.delayedExecutor(MAX_WAIT.toMillis(), TimeUnit.MILLISECONDS));
+  }
+
+  static ManagedChannel capWait(ManagedChannel channel, Executor retryAfterWait) {
+    watch(channel, retryAfterWait);
     return channel;
   }
 
-  private static void watch(ManagedChannel channel) {
+  private static void watch(ManagedChannel channel, Executor retryAfterWait) {
     var state = channel.getState(false);
     if (state == ConnectivityState.SHUTDOWN) return;
-    if (state == ConnectivityState.TRANSIENT_FAILURE) retryLater(channel);
-    else channel.notifyWhenStateChanged(state, () -> watch(channel));
+    if (state == ConnectivityState.TRANSIENT_FAILURE) retryLater(channel, retryAfterWait);
+    else channel.notifyWhenStateChanged(state, () -> watch(channel, retryAfterWait));
   }
 
   // The channel reports the failure once and stays in it through every later attempt.
-  private static void retryLater(ManagedChannel channel) {
-    CompletableFuture.delayedExecutor(MAX_WAIT.toMillis(), TimeUnit.MILLISECONDS)
-        .execute(() -> {
+  private static void retryLater(ManagedChannel channel, Executor retryAfterWait) {
+    retryAfterWait.execute(
+        () -> {
           if (channel.getState(false) == ConnectivityState.TRANSIENT_FAILURE)
             channel.resetConnectBackoff();
-          watch(channel);
+          watch(channel, retryAfterWait);
         });
   }
 }

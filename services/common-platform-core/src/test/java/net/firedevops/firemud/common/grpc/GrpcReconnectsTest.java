@@ -2,18 +2,46 @@ package net.firedevops.firemud.common.grpc;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import io.grpc.ConnectivityState;
+import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 class GrpcReconnectsTest {
+  @Test
+  void persistentBackoffResetsRepeatedlyAndShutdownStopsScheduling() {
+    var channel = mock(ManagedChannel.class);
+    var state = new AtomicReference<>(ConnectivityState.TRANSIENT_FAILURE);
+    when(channel.getState(false)).thenAnswer(ignored -> state.get());
+    var scheduled = new ArrayDeque<Runnable>();
+
+    assertThat(GrpcReconnects.capWait(channel, scheduled::addLast)).isSameAs(channel);
+    for (int round = 0; round < 3; round++) {
+      assertThat(scheduled).hasSize(1);
+      scheduled.removeFirst().run();
+    }
+    verify(channel, times(3)).resetConnectBackoff();
+
+    state.set(ConnectivityState.SHUTDOWN);
+    assertThat(scheduled).hasSize(1);
+    scheduled.removeFirst().run();
+    assertThat(scheduled).isEmpty();
+    verify(channel, times(3)).resetConnectBackoff();
+  }
+
   @Test
   void aChannelReconnectsSoonAfterALongOutage() throws Exception {
     int port;

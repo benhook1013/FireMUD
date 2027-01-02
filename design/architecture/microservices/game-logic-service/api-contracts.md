@@ -141,7 +141,7 @@ Speech uses the visible actors in the instance. A private message needs exactly 
 
 The [regional LOOK contract](../../system-architecture-ticks.md#look-and-contract-checks) has a separate read implementation for the new command path. Game Session supplies the admitted player, last known room, committed tick and both work spans. Within one `ResolveRegionLook`, Game Logic starts World and Entity reads together. A World room correction discards both reads and returns only the corrected room. Game Session then asks once more for that room, within the same deadline. A different scope or incomplete proof stops the read.
 
-Game Logic tries a lost World or Entity connection again at least every three seconds, so a long outage does not leave LOOK refused after the service returns.
+Game Logic caps the reconnect backoff for a lost World or Entity connection at three seconds while the channel reports a transient failure, so an extended backoff does not delay recovery after the service returns. This does not bound the duration of a connection attempt already in progress.
 
 [World](../world-management-service/api-contracts.md#regional-look) and [Entity](../entity-management-service/api-contracts.md#regional-look) each report their own component version. Game Logic validates both proofs against the common floor and keeps both versions in the composite result, as [ADR 0059](../../decisions/adr-0059-causal-floor-cross-service-presentation-reads.md) requires. Game Logic returns one line of ground items, which Game Session shows in the full and the brief view. The result leaves out other players: Game Session holds the connections and [adds them](../game-session-service/api-contracts.md).
 
