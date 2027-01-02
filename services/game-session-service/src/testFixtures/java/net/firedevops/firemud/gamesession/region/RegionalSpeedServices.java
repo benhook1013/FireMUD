@@ -57,6 +57,8 @@ import org.testcontainers.containers.PostgreSQLContainer;
 public final class RegionalSpeedServices implements AutoCloseable {
   private static final Path WORLD_MIGRATIONS =
       Path.of("../world-management-service/src/main/resources/db/migration");
+  private static final Path ENTITY_MIGRATIONS =
+      Path.of("../entity-management-service/src/main/resources/db/migration");
 
   public record AdmittedPlayer(CanonicalGameplayBindingIdentity identity, UUID realm) {}
 
@@ -243,9 +245,19 @@ public final class RegionalSpeedServices implements AutoCloseable {
           """);
       sql.execute(
           prefix(
-              Path.of(
-                  "../entity-management-service/src/main/resources/db/migration/V1031__region_items.sql"),
+              ENTITY_MIGRATIONS.resolve("V1031__region_items.sql"),
               "INSERT INTO entity_runtime_family_classification",
+              "speed"));
+      // LOOK reads the authored population and the EXAMINE description from the same fixture.
+      sql.execute(
+          prefix(
+              ENTITY_MIGRATIONS.resolve("V1032__room_population.sql"),
+              "-- [jooq ignore start]",
+              "speed"));
+      sql.execute(
+          prefix(
+              ENTITY_MIGRATIONS.resolve("V1033__item_examine_description.sql"),
+              "-- [jooq ignore start]",
               "speed"));
       sql.execute(commandSchema("speed"));
       sql.execute(
