@@ -395,6 +395,7 @@
   },
   "prHourlyLimit": 2,
   "prConcurrentLimit": 2,
+  "branchConcurrentLimit": 6,
   "packageRules": [
     {
       "description": "Keep hashed Python requirement locks in the weekly update and refresh them when the branch conflicts",
