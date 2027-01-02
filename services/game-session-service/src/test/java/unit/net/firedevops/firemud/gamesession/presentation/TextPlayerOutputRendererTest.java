@@ -144,7 +144,7 @@ class TextPlayerOutputRendererTest {
   }
 
   @Test
-  void theGroundAndTheOtherPlayersShowInTheFullAndTheBriefView() {
+  void theRoomDetailsGroundAndOtherPlayersShowInTheFullAndTheBriefView() {
     var look =
         net.firedevops.firemud.gamelogic.v1.LookResult.newBuilder()
             .setRoomName("Mill Pond")
@@ -161,18 +161,23 @@ class TextPlayerOutputRendererTest {
                 new PresentationProperties.Prompt(false, true, 150L)));
     var full =
         renderer.render(
-            PlayerOutput.view(LookViewOutput.from(look).withPlayers("Bryn (away) is here.")));
+            PlayerOutput.view(
+                LookViewOutput.from(look)
+                    .withRoomSubjects("Bryn (away) is here.", List.of("A willow shades the bank."))));
     var brief =
         renderer.render(
             PlayerOutput.view(
                 LookViewOutput.from(look, true, LookViewOutput.RefreshReason.MOVE_REFRESH)
-                    .withPlayers("Bryn (away) is here.")));
+                    .withRoomSubjects("Bryn (away) is here.", List.of("A willow shades the bank."))));
 
     assertThat(full)
         .contains(
-            "Long: Reeds line the bank.\nOn the ground: a brass lamp.\nBryn (away) is here.\nExits:");
+            "Long: Reeds line the bank.\nA willow shades the bank.\n"
+                + "On the ground: a brass lamp.\nBryn (away) is here.\nExits:");
     assertThat(brief)
-        .contains("Short: Still water.\nOn the ground: a brass lamp.\nBryn (away) is here.\nExits:")
+        .contains(
+            "Short: Still water.\nA willow shades the bank.\n"
+                + "On the ground: a brass lamp.\nBryn (away) is here.\nExits:")
         .doesNotContain("Reeds");
   }
 

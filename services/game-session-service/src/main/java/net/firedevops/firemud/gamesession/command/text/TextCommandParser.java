@@ -100,6 +100,9 @@ public class TextCommandParser {
           case CONTAINER -> parseContainerView(tokens);
           case GET, DROP, WEAR, REMOVE -> parseItemReference(type, tokens);
           case PUT, TAKE -> parseContainerTransfer(type, tokens);
+          case EXAMINE ->
+              new ParsedCommandData(
+                  parseRemainingTokens(tokens), new TextCommandPayload.ViewRequest("EXAMINE"));
           case LOOK ->
               new ParsedCommandData(List.of(), new TextCommandPayload.ViewRequest("LOOK", true));
           case QUICKLOOK ->

@@ -21,6 +21,7 @@ import net.firedevops.firemud.entitymanagement.v1.ReadCarriedRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadCarriedResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookContentsResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesResponse;
+import net.firedevops.firemud.entitymanagement.v1.RoomSubject;
 import net.firedevops.firemud.gamesession.v1.LookProof;
 import net.firedevops.firemud.gamesession.v1.LookRead;
 import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
@@ -29,12 +30,36 @@ import org.jooq.ExecuteListener;
 import org.jooq.Record;
 import org.jooq.Result;
 import org.postgresql.jdbc.PgStatement;
+import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.JsonNodeFactory;
 import tools.jackson.databind.node.ObjectNode;
 
 /** Read only the projected actors, the exact region and their holders from the same snapshot. */
 public final class ItemReads {
   private static final int MAX_ITEMS = 200;
+  private static final ObjectMapper JSON = new ObjectMapper();
+  // The published population part is byte-bounded. Only the leading row for each room
+  // carries its visible subjects, including rooms with no ground items.
+  private static final String POPULATION =
+      """
+      SELECT i.*, p.subjects::text AS subjects
+      FROM (SELECT items.*, row_number() OVER (PARTITION BY n ORDER BY item_id) AS row_number
+            FROM (%s) items) i
+      LEFT JOIN LATERAL (
+        SELECT jsonb_agg(jsonb_build_object(
+            'name', coalesce(definition->>'name', definition->'names'->>0),
+            'names', definition->'names',
+            'look', jsonb_path_query_first(definition->'look', '$[*] ? (!exists(@.when[0]))')->>'say',
+            'examine', jsonb_path_query_first(definition->'examine', '$[*] ? (!exists(@.when[0]))')->>'say'
+          ) ORDER BY is_person DESC, source_key) AS subjects
+        FROM entity_room_population
+        WHERE i.n=i.lead AND i.row_number=1 AND tenant_id=i.read_tenant
+          AND game_instance_id=i.world AND game_version_id=i.canonical_version_uuid
+          AND room_instance_id=i.room
+          AND coalesce(definition->'present', '[]'::jsonb) = '[]'::jsonb
+      ) p ON true
+      ORDER BY i.n, i.item_id
+      """;
   // The existing Game Logic client receive limit for this unary response.
   private static final int MAX_LOOK_RESPONSE_BYTES = 4 * 1024 * 1024;
   private static final String ACTOR_QUERY =
@@ -144,11 +169,13 @@ public final class ItemReads {
                  UNION ALL SELECT 1 FROM item_instances WHERE game_instance_id=q.world::text
                  UNION ALL SELECT 1 FROM item_stacks WHERE game_instance_id=q.world::text)
           )
-          SELECT h.n, h.lead, h.runtime_entity_id, h.projection_generation, h.projection_fence, h.applied,
+          SELECT h.n, h.lead, h.tenant AS read_tenant, h.world, h.room, h.runtime_entity_id, h.projection_generation, h.projection_fence, h.applied,
                  h.canonical_version_uuid, f.*
           FROM h LEFT JOIN LATERAL (
-          """
-          + DETAILS;
+          """;
+  private static final String INSPECTION_DETAILS =
+      DETAILS.replace(
+          "k.game_version_id, k.unusable", "k.game_version_id, k.unusable, k.examine_description");
   private static final String END = KIND + ") f ON true ORDER BY h.n, f.item_id";
   // The first player in each room brings its ground for everyone else there.
   private static final String SHARED_GROUND =
@@ -191,6 +218,7 @@ public final class ItemReads {
     return ReadLookEntitiesResponse.newBuilder()
         .setProof(answer.getProof())
         .addAllItems(contents.getGrounds(answer.getGround()).getItemsList())
+        .addAllSubjects(contents.getGrounds(answer.getGround()).getSubjectsList())
         .build();
   }
 
@@ -210,9 +238,39 @@ public final class ItemReads {
           () ->
               LookGround.newBuilder()
                   .addAllItems(facts(rows.get(lead), Holder.HOLDER_GROUND))
+                  .addAllSubjects(subjects(rows.get(lead)))
                   .build());
     }
     return response.build();
+  }
+
+  private static List<RoomSubject> subjects(List<Record> rows) {
+    var result = new java.util.ArrayList<RoomSubject>();
+    String authored = rows.getFirst().get("subjects", String.class);
+    if (authored != null) {
+      for (var definition : JSON.readTree(authored)) {
+        var subject =
+            RoomSubject.newBuilder()
+                .setName(definition.get("name").asText())
+                .setLook(definition.get("look").asText())
+                .setExamine(definition.get("examine").asText());
+        definition.get("names").forEach(alias -> subject.addNames(alias.asText()));
+        result.add(subject.build());
+      }
+    }
+    var kinds = new java.util.HashSet<String>();
+    for (var row : rows) {
+      if (row.get("item_id") == null || !kinds.add(row.get("kind_id", String.class))) continue;
+      var kind = kind(row);
+      result.add(
+          RoomSubject.newBuilder()
+              .setName(kind.getName())
+              .addNames(kind.getPlural())
+              .addAllNames(kind.getWordsList())
+              .setExamine(row.get("examine_description", String.class))
+              .build());
+    }
+    return result;
   }
 
   /** A complete room and answer fit together, or this player gets the existing empty answer. */
@@ -289,8 +347,13 @@ public final class ItemReads {
       q.put("room", reads.get(n).getFloor().getRoomInstanceId());
       player(q, reads.get(n).getPlayer());
     }
+    boolean room = holder == Holder.HOLDER_GROUND;
+    String query =
+        room
+            ? POPULATION.formatted(SNAPSHOT + INSPECTION_DETAILS + SHARED_GROUND + END)
+            : SNAPSHOT + DETAILS + CARRIED + END;
     return dsl.resultQuery(
-            SNAPSHOT + (holder == Holder.HOLDER_GROUND ? SHARED_GROUND : CARRIED) + END,
+            query,
             players.toString(),
             UUID.fromString(floor.getRegion().getRegionId()),
             floor.getRegionEpoch())

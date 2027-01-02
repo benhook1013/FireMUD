@@ -63,7 +63,7 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
   void actualCombinedMigrationsYieldExactCompleteCensusIncludingOwnInfrastructure() {
     try (var f = fixture(null, HISTORY)) {
       var catalog = f.owner().read(request()).catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(8);
+      assertThat(catalog.catalogEpoch()).isEqualTo(9);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -154,7 +154,7 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
               "1", "1000", "1001", "1002", "1003", "1004", "1005", "1006", "1007", "1008", "1009",
               "1010", "1011", "1012", "1014", "1015", "1016", "1017", "1018", "1019", "1020",
               "1021", "1022", "1023", "1024", "1025", "1026", "1027", "1028", "1029", "1030",
-              "1031", "1032");
+              "1031", "1032", "1033");
     }
   }
 
@@ -209,7 +209,7 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
           "INSERT INTO entity_item_setup VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),sha256('setup'))");
       var setups = f.rows("entity_item_setup");
       var epochs = f.rows("entity_runtime_family_catalog_epoch");
-      migration(f.source(), f.schema(), HISTORY, null).load().migrate();
+      migration(f.source(), f.schema(), HISTORY, "1032").load().migrate();
       assertThat(f.rows("entity_item_setup")).isEqualTo(setups);
       assertThat(f.rows("entity_runtime_family_catalog_epoch")).containsAll(epochs).hasSize(8);
       assertFamily(
@@ -599,11 +599,11 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
           .isInstanceOf(EntityRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       f.dsl.execute(
           "INSERT INTO entity_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
-              + " SELECT 9,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (SELECT entity_runtime_family_catalog_bytes(9) AS bytes) revised");
+              + " SELECT 10,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (SELECT entity_runtime_family_catalog_bytes(10) AS bytes) revised");
       assertThatThrownBy(() -> f.owner().read(read))
           .isInstanceOf(EntityRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       var revised = f.owner().read(request());
-      assertThat(revised.catalog().catalogEpoch()).isEqualTo(9);
+      assertThat(revised.catalog().catalogEpoch()).isEqualTo(10);
       assertThat(revised.catalog().digest()).isNotEqualTo(original.catalog().digest());
       assertThat(
               f.dsl
@@ -760,7 +760,7 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThatThrownBy(() ->
               f.dsl.execute(
                   "INSERT INTO entity_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
-                      + " SELECT 9,catalog_bytes,catalog_digest FROM entity_runtime_family_catalog_epoch WHERE catalog_epoch=8"))
+                      + " SELECT 10,catalog_bytes,catalog_digest FROM entity_runtime_family_catalog_epoch WHERE catalog_epoch=9"))
           .hasMessageContaining("exact classified installed schema");
     }
   }

@@ -361,6 +361,65 @@ class RegionPlayerLookIntegrationTest {
   }
 
   @Test
+  void examineUsesOnlyTheCorrectedRoomAndChecksForTheOriginalSocket() {
+    var subject =
+        net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
+            .setName("Water gauge")
+            .addNames("gauge")
+            .setExamine("A red mark crosses the glass.")
+            .build();
+    var requests = new java.util.ArrayList<ResolveRegionLookRequest>();
+    when(client.look(any(), any()))
+        .thenAnswer(call -> {
+          ResolveRegionLookRequest request = call.getArgument(0);
+          requests.add(request);
+          if (request.getFloor().getRoomInstanceId() == 101)
+            return ResolveRegionLookResponse.newBuilder()
+                .setCorrectedRoomInstanceId(102)
+                .addSubjects(subject.toBuilder().setExamine("Wrong room."))
+                .build();
+          return answer(request, 102).toBuilder().addSubjects(subject).build();
+        });
+    assertThat(look.attempt(target(0), 101, "", patient(), served::get, "the gauge"))
+        .isInstanceOfSatisfying(
+            View.class,
+            view -> {
+              assertThat(view.room()).isEqualTo(102);
+              assertThat(view.output())
+                  .isEqualTo(
+                      net.firedevops.firemud.gamesession.presentation.PlayerOutput.message(
+                          "A red mark crosses the glass."));
+            });
+    assertThat(requests).hasSize(2).allMatch(ResolveRegionLookRequest::getInspect);
+    served.set(false);
+    assertThat(look.attempt(target(0), 101, "", patient(), served::get, "gauge"))
+        .isEqualTo(Pending.STOPPED);
+    assertThat(requests).hasSize(2);
+  }
+
+  @Test
+  void examineDoesNotChooseBetweenSameNamedVisibleObjects() {
+    var a =
+        net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
+            .setName("Copper dial")
+            .addNames("dial")
+            .setExamine("It is warm.");
+    var b =
+        net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
+            .setName("Steel dial")
+            .addNames("dial")
+            .setExamine("It is cold.");
+    when(client.look(any(), any()))
+        .thenAnswer(call ->
+            answer(call.getArgument(0), 101).toBuilder().addSubjects(a).addSubjects(b).build());
+    var view = (View) look.attempt(target(0), 101, "", patient(), served::get, "dial");
+    assertThat(view.output())
+        .isEqualTo(
+            net.firedevops.firemud.gamesession.presentation.PlayerOutput.message(
+                "Which do you mean? Copper dial or Steel dial."));
+  }
+
+  @Test
   void aSecondCorrectionFailsTheReadInsteadOfShowingAnEmptyRoom() {
     when(client.look(any(), any()))
         .thenAnswer(call -> {
@@ -424,6 +483,27 @@ class RegionPlayerLookIntegrationTest {
     var named = List.of(line.replace(" and 2 others are here.", "").split(", "));
     assertThat(named).hasSize(20).doesNotContain("Person2", "Person24", "Person25");
     assertThat(queries.get()).isOne();
+  }
+
+  @Test
+  void examineMatchesTheRoomPopulationWithoutChangingTheLookDisplayLimit() {
+    crowd();
+    when(client.look(any(), any())).thenAnswer(call -> answer(call.getArgument(0), 101));
+    var line = shown((View) attempt(0)).players();
+    // Find one of the ordinary players counted rather than named in the LOOK summary.
+    var names = List.of(line.split("[,\\s]+"));
+    var omitted =
+        java.util.stream.IntStream.rangeClosed(2, 23)
+            .mapToObj(n -> "Person" + n)
+            .filter(name -> !names.contains(name))
+            .findFirst()
+            .orElseThrow();
+    var view = (View) look.attempt(target(0), 101, "", patient(), served::get, omitted);
+    assertThat(view.output())
+        .isEqualTo(
+            net.firedevops.firemud.gamesession.presentation.PlayerOutput.message(
+                omitted + " is here."));
+    assertThat(shown((View) attempt(0)).players()).isEqualTo(line);
   }
 
   @Test

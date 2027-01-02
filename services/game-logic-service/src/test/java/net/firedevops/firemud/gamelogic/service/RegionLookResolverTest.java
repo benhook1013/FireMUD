@@ -94,6 +94,30 @@ class RegionLookResolverTest {
   }
 
   @Test
+  void lookShowsAuthoredLinesAndExamineGetsSubjectsFromTheSameReads() {
+    var subject =
+        net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
+            .setName("A miller")
+            .addNames("miller")
+            .setLook("A miller waits.")
+            .setExamine("Her coat is dusty.")
+            .build();
+    var resolver =
+        resolver(
+            (request, deadline) -> completedFuture(room(request.getRead())),
+            (request, deadline) ->
+                completedFuture(
+                    entities(request.getRead()).toBuilder().addSubjects(subject).build()),
+            projection);
+    var ordinary = resolver.resolve(LOOK);
+    assertThat(ordinary.getRoomDetailsList()).containsExactly("A miller waits.");
+    assertThat(ordinary.getSubjectsList()).isEmpty();
+    var inspecting = resolver.resolve(LOOK.toBuilder().setInspect(true).build());
+    assertThat(inspecting.getSubjectsList()).containsExactly(subject);
+    assertThat(inspecting.getEntity()).isEqualTo(ordinary.getEntity());
+  }
+
+  @Test
   void returnsOnlyTheCorrectedRoomAfterOnePairOfReads() {
     var discarded = new CompletableFuture<ReadLookEntitiesResponse>();
     var resolver =
@@ -365,6 +389,50 @@ class RegionLookResolverTest {
     assertThat(answers.subList(2, 4)).containsOnly(ResolveRegionLookResponse.getDefaultInstance());
     assertThat(answers.get(4).getLook().getRoomInstance().getRoomInstanceId()).isEqualTo("R-202");
     assertThat(answers.get(4).getLook().getGround()).isEmpty();
+  }
+
+  @Test
+  void batchLookShowsAuthoredLinesAndExamineGetsSubjectsFromTheSameGround() {
+    var subject =
+        net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
+            .setName("A miller")
+            .addNames("miller")
+            .setLook("A miller waits.")
+            .setExamine("Her coat is dusty.")
+            .build();
+    var inspecting =
+        LOOK.toBuilder()
+            .setPlayer(
+                LOOK.getPlayer().toBuilder()
+                    .setCharacterId(java.util.UUID.randomUUID().toString()))
+            .setInspect(true)
+            .build();
+    var resolver =
+        batches(
+            request -> {
+              var response = ReadLookRoomsResponse.newBuilder();
+              for (var read : request.getReadsList()) response.addAnswers(room(read.getRead()));
+              return response.build();
+            },
+            request -> {
+              var response =
+                  ReadLookContentsResponse.newBuilder()
+                      .addGrounds(LookGround.newBuilder().addSubjects(subject));
+              for (var read : request.getReadsList())
+                response.addAnswers(
+                    LookContents.newBuilder().setProof(entities(read).getProof()).setGround(0));
+              return response.build();
+            });
+    var answers =
+        resolver
+            .resolveAll(
+                ResolveRegionLooksRequest.newBuilder().addLooks(LOOK).addLooks(inspecting).build())
+            .getAnswersList();
+    assertThat(answers).hasSize(2);
+    assertThat(answers.get(0).getRoomDetailsList()).containsExactly("A miller waits.");
+    assertThat(answers.get(0).getSubjectsList()).isEmpty();
+    assertThat(answers.get(1).getRoomDetailsList()).containsExactly("A miller waits.");
+    assertThat(answers.get(1).getSubjectsList()).containsExactly(subject);
   }
 
   @Test

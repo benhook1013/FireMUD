@@ -114,10 +114,19 @@ public final class WorldItemSetup {
         throw new IllegalArgumentException("Invalid item kind");
       }
     }
+    var closeDescriptions = new HashMap<String, String>();
+    if (part != null) {
+      part.things()
+          .keySet()
+          .forEach(key ->
+              closeDescriptions.put(
+                  WorldThings.kindId(tenant, key).toString(),
+                  part.population().portableExamine(key)));
+    }
     var setup = JsonNodeFactory.instance.objectNode();
     var definitions = setup.putArray("definitions");
     for (var kind : byId.values()) {
-      var words =
+      var definition =
           definitions
               .addObject()
               .put("id", kind.getKindId())
@@ -126,9 +135,11 @@ public final class WorldItemSetup {
               .put("stacks", kind.getStacks())
               .put("portable", kind.getCanCarry())
               .put("holds", kind.getHolds())
-              .put("slot", kind.getWornWhere())
-              .putArray("words");
+              .put("slot", kind.getWornWhere());
+      var words = definition.putArray("words");
       kind.getWordsList().forEach(words::add);
+      String examine = closeDescriptions.getOrDefault(kind.getKindId(), "");
+      if (!examine.isEmpty()) definition.put("examine", examine);
     }
     var placements = setup.putArray("ground");
     var entries = new HashMap<Long, Integer>();
@@ -223,7 +234,7 @@ public final class WorldItemSetup {
               instance);
       if (other.isPresent()
           && !java.util.Objects.equals(
-              other.get().get(0, String.class), part == null ? null : part.digest()))
+              other.get().get(0, String.class), population.isEmpty() ? null : part.digest()))
         throw new IllegalArgumentException("Different population for this game version");
       if (other.isEmpty()) {
         if (dsl.fetchOptional(
@@ -239,9 +250,9 @@ public final class WorldItemSetup {
               "An item kind can't start or stop stacking or holding things");
         dsl.execute(
             """
-            INSERT INTO entity_item_kind (tenant_id,kind_id,game_version_id,name,plural,words,stacks,can_carry,holds,worn_where)
-            SELECT ?,id,?,name,plural,words,stacks,portable,holds,nullif(slot,'')
-            FROM jsonb_to_recordset(?::jsonb) AS k(id uuid,name text,plural text,words text[],stacks boolean,portable boolean,holds int,slot text)
+            INSERT INTO entity_item_kind (tenant_id,kind_id,game_version_id,name,plural,words,stacks,can_carry,holds,worn_where,examine_description)
+            SELECT ?,id,?,name,plural,words,stacks,portable,holds,nullif(slot,''),coalesce(examine,'')
+            FROM jsonb_to_recordset(?::jsonb) AS k(id uuid,name text,plural text,words text[],stacks boolean,portable boolean,holds int,slot text,examine text)
             ORDER BY id ON CONFLICT DO NOTHING
             """,
             tenant,
@@ -256,7 +267,14 @@ public final class WorldItemSetup {
                   """,
                   tenant,
                   version)
-              .map(ItemReads::kind);
+              .map(row -> {
+                var kind = ItemReads.kind(row);
+                if (!row.get("examine_description", String.class)
+                    .equals(closeDescriptions.getOrDefault(kind.getKindId(), "")))
+                  throw new IllegalArgumentException(
+                      "Different item description for this game version");
+                return kind;
+              });
       if (!published.equals(List.copyOf(byId.values())))
         throw new IllegalArgumentException("Different item definitions for this game version");
       int inserted =

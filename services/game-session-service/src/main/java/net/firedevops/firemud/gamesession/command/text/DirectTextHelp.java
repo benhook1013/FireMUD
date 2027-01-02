@@ -29,6 +29,10 @@ public final class DirectTextHelp {
     JOIN("JOIN <world>", "Join the world you chose. You need this before PLAY.", Place.LOBBY),
     PLAY("PLAY <world>", "Enter the world you joined.", Place.LOBBY),
     LOOK("LOOK", "See where you are and the ways out.", Place.WORLD),
+    EXAMINE(
+        "EXAMINE <name>",
+        "Look closely at a person or thing here. Available only in regional games after PLAY.",
+        Place.WORLD),
     MOVE(
         "MOVE <direction>",
         "Walk north, south, east, west, up or down. The direction alone works too, such as NORTH or N.",
