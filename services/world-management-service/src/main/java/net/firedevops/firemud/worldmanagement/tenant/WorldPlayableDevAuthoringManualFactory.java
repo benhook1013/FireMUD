@@ -85,6 +85,43 @@ public final class WorldPlayableDevAuthoringManualFactory {
     boolean matchesIdentity(UUID tenant, UUID version) {
       return tenantId.equals(tenant) && versionId.equals(version);
     }
+  }
+
+  /** The mount stays fixed. Only an immutable association with its very same intake extends it. */
+  private record AuthoringScope(Target mounted, WorldAuthoredVersionIdentityRepository identities) {
+    private boolean matchesIdentity(UUID tenant, UUID version) {
+      return mounted.matchesIdentity(tenant, version) || associated(tenant, version, null);
+    }
+
+    private boolean matches(DraftCommitBinding.TargetProof proof) {
+      return proof != null
+          && "NEW_GAME_ROW".equals(proof.sourceProvenanceKind())
+          && matches(
+              proof.canonicalTenantId(),
+              proof.canonicalVersionId(),
+              proof.gameDesignVersionRowId());
+    }
+
+    private boolean matches(UUID tenant, UUID version, long row) {
+      return mounted.matchesIdentity(tenant, version)
+          ? mounted.gameDesignVersionRowId() == row
+          : associated(tenant, version, row);
+    }
+
+    private boolean associated(UUID tenant, UUID version, Long row) {
+      if (!mounted.tenantId().equals(tenant)) return false;
+      return identities
+          .readByCanonicalTarget(
+              NAMESPACE, tenant, mounted.versionId(), mounted.gameDesignVersionRowId())
+          .map(WorldAuthoredVersionIdentityReceipt::sourceIntakeReceipt)
+          .flatMap(source ->
+              identities
+                  .readByCanonicalVersion(NAMESPACE, tenant, source.worldSlug(), version)
+                  .filter(receipt ->
+                      source.equals(receipt.sourceIntakeReceipt())
+                          && (row == null || receipt.gameDesignVersionId() == row)))
+          .isPresent();
+    }
 
     private boolean matches(DraftAuthorizationFenceBinding account) {
       return matchesIdentity(account.tenantId(), account.versionId())
@@ -234,6 +271,7 @@ public final class WorldPlayableDevAuthoringManualFactory {
         new WorldPublicationTerminalReadGrpcService(
             new WorldPublicationTerminalReadService(terminals, namespace), namespace);
 
+    var scope = new AuthoringScope(target, identities);
     return new Components(
         scoped(
             draftGraph,
@@ -241,15 +279,15 @@ public final class WorldPlayableDevAuthoringManualFactory {
             raw ->
                 switch (raw) {
                   case ApplyOriginalDraftGraphRequest r ->
-                      target.matches(
+                      scope.matches(
                           WorldOriginalDraftGraphApplyGrpcCodec.fromRequest(r).accountBinding());
                   case StageWorldPartRequest part -> {
                     var upload = DevReviewedDraftGrpcCodec.stagedBinding(part);
-                    yield target.matchesIdentity(upload.tenantId(), upload.versionId())
-                        && target.gameDesignVersionRowId() == upload.versionRowId()
+                    yield scope.matches(
+                            upload.tenantId(), upload.versionId(), upload.versionRowId())
                         && upload
                             .header()
-                            .map(header -> target.matches(header.target()))
+                            .map(header -> scope.matches(header.target()))
                             .orElse(true);
                   }
                   default -> false;
@@ -259,7 +297,7 @@ public final class WorldPlayableDevAuthoringManualFactory {
             Set.of(ACCOUNT),
             raw ->
                 raw instanceof ReadWorldDraftTerminalOutcomeRequest r
-                    && target.matches(
+                    && scope.matches(
                         WorldDraftTerminalReadGrpcCodec.fromRequest(r).accountBinding())),
         scoped(
             freezeAndInventory,
@@ -267,9 +305,9 @@ public final class WorldPlayableDevAuthoringManualFactory {
             raw ->
                 switch (raw) {
                   case BeginVersionPublicationFreezeRequest r ->
-                      target.matches(WorldSelectedDraftPublicationFreezeGrpcCodec.fromRequest(r));
+                      scope.matches(WorldSelectedDraftPublicationFreezeGrpcCodec.fromRequest(r));
                   case ReadSelectedPublicationArtifactInventoryRequest r ->
-                      target.matches(
+                      scope.matches(
                           WorldSelectedPublicationArtifactInventoryGrpcCodec.fromRequest(r)
                               .request());
                   default -> false;
@@ -279,7 +317,7 @@ public final class WorldPlayableDevAuthoringManualFactory {
             Set.of("entity-management-service", "automation-scripting-service"),
             raw ->
                 raw instanceof ReadSelectedOwnerWorldInventoryRequest r
-                    && target.matches(
+                    && scope.matches(
                         SelectedOwnerWorldInventoryReadGrpcCodec.fromRequest(r)
                             .freezeEvidence()
                             .request())),
@@ -290,7 +328,7 @@ public final class WorldPlayableDevAuthoringManualFactory {
               if (!(raw instanceof ReadWorldPublishedStartLocationRequest r)) return false;
               var request = WorldPublishedStartLocationGrpcCodec.fromRequest(r);
               return NAMESPACE.equals(request.targetNamespace())
-                  && target.matchesIdentity(
+                  && scope.matchesIdentity(
                       request.canonicalTenantId(), request.canonicalVersionId());
             }),
         scoped(
@@ -298,7 +336,7 @@ public final class WorldPlayableDevAuthoringManualFactory {
             Set.of(GAME_DESIGN),
             raw ->
                 raw instanceof CompleteVersionPublicationRequest r
-                    && target.matchesOperation(
+                    && scope.matchesOperation(
                         WorldPublicationTerminalCompletionGrpcCodec.fromRequest(r)
                             .originalOperation())),
         scoped(
@@ -306,7 +344,7 @@ public final class WorldPlayableDevAuthoringManualFactory {
             Set.of(ACCOUNT),
             raw ->
                 raw instanceof ReadPublicationTerminalRequest r
-                    && target.matchesOperation(
+                    && scope.matchesOperation(
                         WorldPublicationTerminalReadGrpcCodec.fromRequest(r).originalOperation())));
   }
 

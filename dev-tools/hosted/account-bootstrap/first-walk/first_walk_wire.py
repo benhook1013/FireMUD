@@ -59,15 +59,26 @@ def _positive(value):
     return int(value)
 
 
-def decode_initial_draft_receipt(raw):
+def successor_request(installed, journal):
+    """Keep the installation's creator, source and tenant. Only the order and Version change."""
+    first = decode_initial_draft_receipt(installed)
+    fields = unframe(unframe(installed, 26)[1], 25)
+    return frame("dev-revised-draft-creation-request/v1", journal.operation("draft-operator"),
+                 journal.operation("draft-target"), *fields[3:20], "World update", *fields[21:], first["versionId"])
+
+
+def decode_initial_draft_receipt(raw, *, successor=None):
     """The committed receipt of Game Design's initial Draft, checked against its own request copy."""
     parts = unframe(raw, 26)
-    request = [value.decode("utf-8") for value in unframe(parts[1], 25)]
+    if successor is not None:
+        require(parts[1] == successor, "The Draft answered a different update")
+    request = [value.decode("utf-8") for value in unframe(parts[1], 25 if successor is None else 26)]
     target = [value.decode("utf-8") for value in parts[2:12]]
     source = [value.decode("utf-8") for value in parts[12:]]
     require(
         parts[0] == b"dev-initial-draft-creation-receipt/v2"
-        and request[0] == "dev-initial-draft-creation-request/v2"
+        and (request[0] == "dev-initial-draft-creation-request/v2" if successor is None
+             else request[0] == "dev-revised-draft-creation-request/v1" and target[1] != request[25])
         and request[3] == request[10] == source[1] == layout.NAMESPACE
         and request[4] == request[11]
         and request[7] == request[13]

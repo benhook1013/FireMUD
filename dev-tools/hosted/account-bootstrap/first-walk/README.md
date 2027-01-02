@@ -69,6 +69,7 @@ Once `images` finishes, use a clean checkout of that same commit to resume, walk
 | `status` | Shows the installed version, each step and the registration last recorded in the local journal, also while the game is open. It does not query World's current registration. |
 | `walk` | Repeats the walking proof. Like a repeat `install`, it checks both positions before moving either player. If someone has explored farther, use `play` to walk them back to either room named by the tool and try again. |
 | `play` | Keeps the game open so that you can log in and walk by hand; see below. |
+| `publish-world` | Publishes a second content version while the first stays open. See [Publish another version](#publish-another-version). |
 | `update` | Moves the installation to another version and keeps the world; see [Update](#update). |
 | `play --service` | Keeps the game open for a service manager; see [Always on](#always-on). |
 | `public` | Gives the game a public name; see [Always on](#always-on). |
@@ -87,6 +88,19 @@ kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind
 ```
 
 Use `get pods` in place of `logs ...` for an overview. Only read this way; don't change anything by hand, except for [stuck moves](#stuck-moves).
+
+## Publish another version
+
+From the installed checkout, supply the next built file. You can leave `play` or `play --service` running.
+
+```bash
+python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py publish-world \
+    --folder ~/.local/state/firemud-first-walk --world-content /path/to/next.json
+```
+
+The creator publishes a second release of the same game. Players stay in the original release. The command never launches a game, moves a character or changes the entrance. It prints the two version IDs after reading back the sealed release. Only one second release is supported here.
+
+The private `successor` directory holds the new content and its own operation IDs and receipts. Repeat the command after an interruption. Once the copy is recorded you may omit the file. Only an explicit content refusal before commit lets you replace it. The same [publication recovery limits](#steps) apply as for installation. An update, restart, backup or restore needs the publication to finish first. Backups include the directory. As with the original installation, restoring database state from before a publication does not restore local files. A missing release or mismatched receipt needs owner reconciliation.
 
 ## Update
 

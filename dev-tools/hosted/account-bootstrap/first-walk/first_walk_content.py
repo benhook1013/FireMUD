@@ -53,7 +53,7 @@ def _file(path):
         raise RuntimeError(f"The world content file {path} can't be read") from None
 
 
-def retain(folder, path):
+def retain(folder, path, *, walk=True):
     """Copy the file once. A later run no longer needs it. Returns only what identifies it."""
     copy = folder / _COPY
     # Never fall back to the example after another world was chosen here.
@@ -68,7 +68,8 @@ def retain(folder, path):
     require(isinstance(content, dict) and all(part in content for part in _PARTS),
             f"{path} is not a built world content file: it needs {', '.join(_PARTS)}")
     try:
-        route(raw)
+        if walk:
+            route(raw)
     except (AttributeError, KeyError, TypeError):
         raise RuntimeError(f"{path} is not a built world content file: a room or its exits can't be read") from None
     # Keep the previous content available until the private replacement is complete.

@@ -39,7 +39,7 @@ from first_walk_registration import Registration, observe, processes
 from first_walk_release import DRIVER, read_release
 from first_walk_signer import SignerLifecycle, trust_config
 from first_walk_state import Journal, OutcomeUnknown, install_lock, private_folder
-from first_walk_wire import decode_initial_draft_receipt, digest, launch_request, target_descriptor
+from first_walk_wire import decode_initial_draft_receipt, digest, launch_request, successor_request, target_descriptor
 from kind_coordination_tls import REDIS_IMAGE
 from kind_native_backing import require, run
 from kind_smoke_images import install_smoke_image
@@ -72,6 +72,7 @@ class FirstWalkInstall:
     def __init__(self, folder, options, *, runner=run, sleep=time.sleep, out=print):
         self.folder, self.options, self.runner, self._sleep, self.out = folder, options, runner, sleep, out
         self.journal = Journal(folder)
+        self.allow_publication = lambda: None
         self.keys = InstallKeys(folder)
         self.address = PublicAddress(folder)
         self.base_config = (layout.REPO / "config/redis/redis.conf").read_bytes()
@@ -534,6 +535,61 @@ SELECT json_build_object(
 
     # Operator commands
 
+    def publish_world(self):
+        """Publish a second release. Never change the running installation or its journal."""
+        require(self.journal.state("assignment") == "DONE", "Finish the installation first")
+        require(all(self.journal.state(step) != "ATTEMPTED" for step in ("update", "restore", "restart")),
+                "Finish the interrupted maintenance before publishing")
+        self.bind()
+        installed = self._receipt()
+        first = decode_initial_draft_receipt(installed)
+        folder = private_folder(self.folder / "successor")
+        journal = Journal(folder)
+        path = self.options.world_content
+        if journal.state("content") != "DONE":
+            require(path, "Give the next built world with --world-content")
+            journal.finish("content", world_content.retain(folder, path, walk=False))
+        elif path:
+            world_content.require_retained(path, journal.receipt("content"))
+        content = world_content.read(folder, journal.receipt("content"))
+        operators = owners.Operators(self.cluster, self.keys, journal)
+        request = successor_request(installed, journal)
+        if journal.state("draft") != "DONE":
+            raw = operators.create_initial_draft(request)
+            if raw is None:
+                # Use fresh IDs only after a durable refusal of this exact operation.
+                journal.replace_operation("draft-operator")
+                journal.replace_operation("draft-target")
+                raise RuntimeError("The update Draft was never created. Repeat to request another")
+            next_version = decode_initial_draft_receipt(raw, successor=request)
+            require(all(first[key] == next_version[key] for key in (
+                "tenantId", "creatorAccountId", "sourceOperationId", "sourceEvidenceDigest", "worldIntakeRequestId")),
+                "The update belongs to another world")
+            journal.finish("draft", {"receipt": raw.hex()})
+        raw = bytes.fromhex(journal.receipt("draft")["receipt"])
+        version = decode_initial_draft_receipt(raw, successor=request)
+        if journal.state("deliver") != "DONE":
+            journal.finish("deliver", {"worldIdentityReceipt": digest(operators.deliver(raw))})
+        if journal.state("commit") != "DONE":
+            if journal.state("review") != "DONE":
+                try:
+                    draft, reviewed = operators.prepare(raw, content)
+                except owners.ContentRefused as refused:
+                    journal.attempt("content")
+                    raise RuntimeError(f"Correct the file and repeat with --world-content. {refused}") from None
+                world_content.require_prepared(draft, content)
+                journal.finish("review", {"digest": reviewed})
+            reviewed = journal.receipt("review")["digest"]
+            journal.finish("commit", {"commitId": operators.commit(raw, content, reviewed)})
+        if journal.state("publish") != "DONE":
+            operators.publish(raw)
+        release = owners.read_published_release(self.cluster, version, journal.receipt("commit")["commitId"])
+        if journal.state("publish") == "DONE":
+            require(journal.receipt("publish") == release, "The published release has changed")
+        else:
+            journal.finish("publish", release)
+        self.out(f"Published {version['versionId']}. Players still enter {first['versionId']}")
+
     def play(self):
         """Let a person on this machine log in and walk by hand until they stop it."""
         self.require_installed_checkout()
@@ -548,6 +604,7 @@ SELECT json_build_object(
         if self.address.origin:
             wait_for_clock(self.cluster, self.out)
         with self.answering() as attestor:
+            self.allow_publication()
             keep_open(self.cluster, self.keys, attestor, before_play=self._give_up_start_rooms, out=self.out)
 
     def _give_up_start_rooms(self):
@@ -567,6 +624,7 @@ SELECT json_build_object(
         # differs from what was seen, or was seen. Without a restart this changes nothing.
         self.ensure_registered()
         with self.answering() as attestor:
+            self.allow_publication()
             serve(self.cluster, attestor, telnet_port=self.options.telnet_port, gateway_port=self.options.gateway_port,
                   before_play=self._give_up_start_rooms,
                   proxy_port=self.options.telnet_proxy_port if self.address.origin else None,
@@ -751,7 +809,7 @@ def pinned_node_image():
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=(
-        "install", "walk", "play", "restart-services", "reregister", "update", "public", "backup", "restore",
+        "install", "walk", "play", "publish-world", "restart-services", "reregister", "update", "public", "backup", "restore",
         "status", "discard", "clear-clock-hold"))
     parser.add_argument("--folder", type=Path, required=True, help="owner-only folder outside every checkout")
     parser.add_argument("--kind", type=Path, help="absolute path of the kind program (first run, discard)")
@@ -761,7 +819,7 @@ def arguments(argv):
     parser.add_argument("--characters", nargs=len(layout.PLAYERS), metavar="NAME",
                         help="the names of the two players' characters (first run)")
     parser.add_argument("--world-content", type=Path,
-                        help="the built content file of the world to publish (first run; default: the small example)")
+                        help="the built content file of the world to publish (install or publish-world)")
     parser.add_argument("--until", choices=STEPS, default="walk", help="stop after this step")
     parser.add_argument("--accept-creator-terms", action="store_true", help="accept the shown terms as the creator")
     parser.add_argument("--new-launch", action="store_true", help="only after LAUNCH_AUTHORIZATION_LOST")
@@ -782,8 +840,12 @@ def main(argv=None):
     try:
         folder = private_folder(options.folder)
         # Status only reads, so it also answers while the game is kept open.
-        with nullcontext() if options.command == "status" else install_lock(folder):
+        lock = nullcontext() if options.command == "status" else install_lock(
+            folder, publishing=options.command == "publish-world")
+        with lock as allow_publication:
             tool = FirstWalkInstall(folder, options)
+            if options.command == "play":
+                tool.allow_publication = allow_publication
             if options.command not in ("status", "discard", "update"):
                 tool.require_installed_checkout()
             if options.command == "status":
@@ -791,6 +853,8 @@ def main(argv=None):
             elif options.command == "install":
                 require(tool.journal.state("cluster") == "DONE" or options.kind, "The first run needs --kind")
                 tool.install(options.until)
+            elif options.command == "publish-world":
+                tool.publish_world()
             elif options.command == "walk":
                 require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
                 tool.install()

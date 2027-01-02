@@ -4,7 +4,7 @@ import fcntl
 import json
 import os
 import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -37,9 +37,18 @@ def private_folder(path):
 
 
 @contextmanager
-def install_lock(folder):
-    """One changer at a time. The kernel drops the lock if this process dies."""
-    descriptor = os.open(folder / "install.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def install_lock(folder, *, publishing=False):
+    """Play can release the publication lock after startup while retaining the installation lock."""
+    with ExitStack() as installation, ExitStack() as publication:
+        if not publishing:
+            installation.enter_context(_exclusive(folder / "install.lock"))
+        publication.enter_context(_exclusive(folder / "publish.lock"))
+        yield publication.close
+
+
+@contextmanager
+def _exclusive(path):
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)

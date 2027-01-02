@@ -123,7 +123,9 @@ public final class DevReviewedDraftProposal {
   /** The template carries wiring. The commit names its world and HELP by digest. */
   private static String gameTemplate(ProposalRequest request) {
     return TemplateConfigSource.createPayload(
-        TEMPLATE_NAME,
+        request.initial().request().predecessorVersionId() == null
+            ? TEMPLATE_NAME
+            : TEMPLATE_NAME + " " + request.initial().target().canonicalVersionId(),
         new TemplateConfigSource.Config(
             JSON.writeValueAsString(
                 Map.of(

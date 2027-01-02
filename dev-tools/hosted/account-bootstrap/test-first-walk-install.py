@@ -1592,6 +1592,86 @@ FULL_ORDER = [
 ]
 
 
+class PublishWorldTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name)
+        self.path = self.folder / "revision.json"
+        self.path.write_bytes(world_content.EXAMPLE.read_bytes())
+        self.options = installer.arguments(["publish-world", "--folder", str(self.folder),
+                                            "--world-content", str(self.path)])
+        self.events, self.requests = [], []
+        self.cluster = FakeInstallCluster(self.folder, self.events, self.fail)
+        self.operators = FakeServiceOperators(self.events, self.cluster)
+        self.operators.create_initial_draft = self.draft
+        journal = state.Journal(self.folder)
+        journal.finish_together({"assignment": {}, "draft": {"receipt": draft_receipt().hex()},
+                                 "launch": {"operation": C}, "publish": {"releaseDigest": SHA}})
+        self.original = (self.folder / "journal.json").read_bytes()
+
+    def draft(self, request):
+        self.requests.append(request)
+        fields = wire.unframe(draft_receipt(), 26)
+        fields[1], fields[3], fields[4] = request, E, "10"
+        return self.operators._event("draft", wire.frame(*fields))
+
+    def publish(self):
+        tool = installer.FirstWalkInstall(self.folder, self.options, out=lambda _: None)
+        tool.cluster = self.cluster
+        with patch.object(owners, "Operators", return_value=self.operators):
+            tool.publish_world()
+        self.assertEqual((self.folder / "journal.json").read_bytes(), self.original)
+
+    def test_lost_replies_resume_the_same_order_without_changing_the_live_journal(self):
+        for step in ("draft", "deliver", "prepare", "commit", "publish"):
+            self.operators.fail_after = step
+            with self.assertRaisesRegex(state.OutcomeUnknown, step):
+                self.publish()
+            self.options.world_content = None
+        self.publish()
+        self.publish()
+        self.assertEqual(self.requests[0], self.requests[1])
+        request = wire.unframe(self.requests[0], 26)
+        self.assertEqual(request[-1].decode(), D)
+        self.assertEqual(request[21].decode(), D)
+        self.assertEqual(self.events, ["draft", "draft", "deliver", "deliver", "prepare", "prepare",
+                                      "commit", "commit", "publish", "publish"])
+        self.assertEqual(state.Journal(self.folder / "successor").state("publish"), "DONE")
+        self.path.write_bytes(b"{}")
+        self.options.world_content = self.path
+        with self.assertRaisesRegex(RuntimeError, "not the world"):
+            self.publish()
+
+    def test_content_can_be_corrected_only_before_commit(self):
+        self.operators.refuse_content = True
+        with self.assertRaisesRegex(RuntimeError, "Correct the file"):
+            self.publish()
+        self.path.write_bytes(self.path.read_bytes() + b" ")
+        self.publish()
+        self.assertEqual(self.events, ["draft", "deliver", "prepare", "commit", "publish"])
+
+    def test_only_play_after_startup_can_share_with_one_publisher(self):
+        with state.install_lock(self.folder) as allow:
+            with self.assertRaises(RuntimeError), state.install_lock(self.folder, publishing=True):
+                self.fail()
+            allow()
+            with state.install_lock(self.folder, publishing=True):
+                with self.assertRaises(RuntimeError), state.install_lock(self.folder, publishing=True):
+                    self.fail()
+            with self.assertRaises(RuntimeError), state.install_lock(self.folder):
+                self.fail()
+        with state.install_lock(self.folder, publishing=True):
+            with self.assertRaises(RuntimeError), state.install_lock(self.folder):
+                self.fail()
+
+    def test_changed_creator_answer_never_reaches_delivery(self):
+        self.operators.create_initial_draft = lambda request: draft_receipt()
+        with self.assertRaisesRegex(RuntimeError, "different update"):
+            self.publish()
+        self.assertFalse(self.events)
+
+
 class InstallOrderTest(unittest.TestCase):
     def setUp(self):
         self.folder, self.events = private_temporary(self), []

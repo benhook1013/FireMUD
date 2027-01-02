@@ -190,6 +190,12 @@ Before accepting the reviewed proposal, Game Design resolves that exact referenc
 
 Effective command and policy source is reconstructed deterministically from that proved baseline and the canonical commit/revision order. Each typed upsert or explicit deletion names its stable authored key and preserves the original immutable base, complete diff, revision identity, input digest and affected scope epochs. An omitted row is not a deletion. Partial owner applications remain invisible; only the exact fully synchronized owner fence advances the effective snapshot. Publication freezes the complete effective selected snapshot under the same owner serialization boundary, rather than selecting mutable latest rows or treating the last commit's diff as the full source. Exact retry and readback preserve the original source and capture bytes. No source enrollment or capture grants publication, launch or gameplay authority.
 
+### Publishing a second playable-dev version
+
+The [installer](../../../../dev-tools/hosted/account-bootstrap/first-walk/README.md#publish-another-version) uses the creator’s existing private Draft, delivery, review, commit and publication operations. A successor request uses the domain `dev-revised-draft-creation-request/v1` and appends one frame holding the predecessor’s canonical version UUID to the Draft request fields. It has new operator and target operation IDs. Account binds the predecessor to its grant. The initial creation request alone registers a new source.
+
+Game Design locks the Game row and requires the named predecessor to be the latest full published or active version of this installation. It checks the original creator, tenant birth, source and acknowledged World intake. It creates a separate full Draft with its own genesis and template, then retains the request, grant and result in the same transaction. Exact retries recover that receipt even after publication. A competing order cannot reuse it. World verifies the unchanged installation mount and associates the new version with the same source. Each release retains its own content, policy and version-specific references. Publishing never changes runtime admission.
+
 ### World content file
 
 In `playable-dev`, a creator authors a first world in one UTF-8 JSON file. It contains a starting room key in `start`, a map of zone keys to names in `zones`, and keyed `rooms` and HELP `topics`. `WorldContent` in `common-platform-core` checks the file before Account reserves the reviewed commit.
