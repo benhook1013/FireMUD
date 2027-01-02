@@ -11,13 +11,18 @@ import net.firedevops.firemud.gamesession.v1.ConnectedActor;
 final class RoomInspection {
   private RoomInspection() {}
 
+  static boolean hasReference(String reference) {
+    return !RegionalWords.singleLine(reference).isBlank();
+  }
+
   static PlayerOutput output(
       String reference, List<RoomSubject> subjects, List<ConnectedActor> players) {
     var query = RegionalWords.words(reference);
-    if (query.isEmpty()) return PlayerOutput.message("Usage: EXAMINE <name>");
+    if (!hasReference(reference)) return PlayerOutput.message("Usage: EXAMINE <name>");
     var exact = new ArrayList<RoomSubject>();
     var partial = new ArrayList<RoomSubject>();
     for (var subject : subjects) {
+      if (query.isEmpty()) continue;
       var name = RegionalWords.words(subject.getName());
       if (name.equals(query)
           || subject.getNamesList().stream().map(RegionalWords::words).anyMatch(query::equals)) {

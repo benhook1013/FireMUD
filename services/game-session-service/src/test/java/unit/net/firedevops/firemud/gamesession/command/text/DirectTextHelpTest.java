@@ -24,6 +24,21 @@ class DirectTextHelpTest {
   }
 
   @Test
+  void listsExamineInTheWorldAndExplainsItsRegionalScopeInHelp() {
+    String usage = "EXAMINE <name>";
+    String scope = "Available only in regional games after PLAY.";
+    String list = DirectTextHelp.list(DirectTextHelp.Place.WORLD, Map.of());
+    String topic = DirectTextHelp.read("EXAMINE", Map.of()).orElseThrow();
+
+    assertTrue(list.contains("- " + usage + ":"));
+    assertTrue(list.contains(scope));
+    assertTrue(topic.startsWith(usage + "\n"));
+    assertTrue(topic.contains(scope));
+    assertFalse(DirectTextHelp.list(DirectTextHelp.Place.LOBBY, Map.of()).contains(usage));
+    assertFalse(DirectTextHelp.list(DirectTextHelp.Place.SIGNED_OUT, Map.of()).contains(usage));
+  }
+
+  @Test
   void listsTheCloseCommandInEveryPlaceAndRecognizesQuitAsAnAlias() {
     for (DirectTextHelp.Place place : DirectTextHelp.Place.values()) {
       assertTrue(
