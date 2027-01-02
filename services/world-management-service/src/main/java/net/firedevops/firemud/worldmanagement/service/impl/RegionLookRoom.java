@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.service.impl;
 
+import com.google.protobuf.CodedOutputStream;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Context;
 import io.grpc.Status;
@@ -29,6 +30,9 @@ import tools.jackson.databind.node.JsonNodeFactory;
 
 /** Read locations, region progress, rooms and exits from one PostgreSQL statement snapshot. */
 public final class RegionLookRoom implements RegionMovesGrpcService.LookRoomHandler {
+  // Matches the existing regional LOOK client inbound message limit.
+  private static final int MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+
   // As in MOVE, preparation and placement bind the immutable launch evidence. Keep the
   // live lifecycle, actor and progress checks in the same snapshot as the rooms and exits.
   // OFFSET 0 keeps each lookup on its key, whatever old statistics say about the whole table.
@@ -129,9 +133,31 @@ public final class RegionLookRoom implements RegionMovesGrpcService.LookRoomHand
     if (!request.getUnknownFields().asMap().isEmpty()) {
       throw Status.INVALID_ARGUMENT.asRuntimeException();
     }
+    return boundedAnswers(answers(request.getReadsList()), MAX_RESPONSE_BYTES);
+  }
+
+  /** Keep every position, with complete room evidence only when it fits in the response. */
+  static ReadLookRoomsResponse boundedAnswers(
+      List<Optional<ReadLookRoomResponse>> answers, int maxBytes) {
+    var empty = ReadLookRoomResponse.getDefaultInstance();
+    int emptyBytes =
+        CodedOutputStream.computeMessageSize(ReadLookRoomsResponse.ANSWERS_FIELD_NUMBER, empty);
+    // Reserve the repeated-message framing for every positional empty answer first.
+    int remaining = maxBytes - answers.size() * emptyBytes;
+    if (remaining < 0) throw new IllegalArgumentException("LOOK answer positions exceed the bound");
     var response = ReadLookRoomsResponse.newBuilder();
-    for (var answer : answers(request.getReadsList()))
-      response.addAnswers(answer.orElseGet(ReadLookRoomResponse::getDefaultInstance));
+    for (var answer : answers) {
+      var value = answer.orElse(empty);
+      int extra =
+          CodedOutputStream.computeMessageSize(ReadLookRoomsResponse.ANSWERS_FIELD_NUMBER, value)
+              - emptyBytes;
+      if (extra > remaining) {
+        response.addAnswers(empty);
+      } else {
+        response.addAnswers(value);
+        remaining -= extra;
+      }
+    }
     return response.build();
   }
 
