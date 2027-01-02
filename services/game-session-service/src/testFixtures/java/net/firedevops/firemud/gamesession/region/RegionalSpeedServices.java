@@ -262,14 +262,7 @@ public final class RegionalSpeedServices implements AutoCloseable {
       sql.execute(commandSchema("speed"));
       sql.execute(
           prefix(
-              Path.of(
-                  "../entity-management-service/src/main/resources/db/migration/V1033__item_examine_description.sql"),
-              "-- [jooq ignore start]",
-              "speed"));
-      sql.execute(
-          prefix(
-              Path.of(
-                  "../entity-management-service/src/main/resources/db/migration/V1034__regional_health.sql"),
+              ENTITY_MIGRATIONS.resolve("V1034__regional_health.sql"),
               "INSERT INTO entity_runtime_family_classification",
               "speed"));
       sql.execute("analyze");
