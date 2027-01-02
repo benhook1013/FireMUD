@@ -488,13 +488,28 @@ class RegionItemsPostgresIntegrationTest {
     return count;
   }
 
-  /** Counts can include this connection's earlier unflushed work. Compare two readings. */
+  /**
+   * Counts can include this connection's earlier unflushed work. Compare two readings.
+   *
+   * <p>Leaves out the item kinds: PostgreSQL may scan all of that small table for each item,
+   * depending on when it last gathered statistics. {@link #kindRowsRead} counts them where the test
+   * gives that table other kinds and current statistics.
+   */
   private long rowsRead() {
     return dsl.fetchSingle(
             """
             SELECT coalesce(sum(seq_tup_read+idx_tup_fetch),0) FROM pg_stat_xact_user_tables
-            WHERE schemaname=current_schema() AND relname IN ('entity_item_region','entity_item','entity_item_kind',
+            WHERE schemaname=current_schema() AND relname IN ('entity_item_region','entity_item',
               'characters','entity_preseeded_actor_assignment_operations','entity_preseeded_actor_runtime_projections')
+            """)
+        .get(0, Long.class);
+  }
+
+  private long kindRowsRead() {
+    return dsl.fetchSingle(
+            """
+            SELECT coalesce(sum(seq_tup_read+idx_tup_fetch),0) FROM pg_stat_xact_user_tables
+            WHERE schemaname=current_schema() AND relname='entity_item_kind'
             """)
         .get(0, Long.class);
   }
@@ -529,6 +544,15 @@ class RegionItemsPostgresIntegrationTest {
                 tenant,
                 instance))
         .isEqualTo(20000);
+    // Kinds that nobody holds. Reading them for every item would go far past the limit below.
+    dsl.execute(
+        """
+        INSERT INTO entity_item_kind(tenant_id,kind_id,game_version_id,name,plural,words,stacks,can_carry,holds)
+        SELECT ?,gen_random_uuid(),?,'a pebble','pebbles',ARRAY['pebble'],false,true,0 FROM generate_series(1,2000)
+        """,
+        tenant,
+        version);
+    dsl.execute("ANALYZE entity_item_kind");
     var count = countStatements();
     var request =
         ReadItemFactsRequest.newBuilder()
@@ -542,8 +566,10 @@ class RegionItemsPostgresIntegrationTest {
     read.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     read.executeWithoutResult(status -> {
       long before = rowsRead();
+      long kindsBefore = kindRowsRead();
       var response = items.facts(request.build());
       long rows = rowsRead() - before;
+      long kindRows = kindRowsRead() - kindsBefore;
       int bytes = response.getSerializedSize();
       System.out.println(
           "Entity items for 2 TAKE commands in 100 full bags, "
@@ -551,10 +577,13 @@ class RegionItemsPostgresIntegrationTest {
               + " statements, "
               + rows
               + " rows read, "
+              + kindRows
+              + " kind rows read, "
               + bytes
               + " bytes");
       assertThat(count.get()).isEqualTo(one);
       assertThat(rows).isPositive().isLessThan(1500L);
+      assertThat(kindRows).isPositive().isLessThan(1500L);
       assertThat(bytes).isLessThan(200000);
       assertThat(response.getFacts(0)).isEqualTo(first);
       assertThat(response.getFacts(1).getItemsList()).isEqualTo(first.getItemsList());

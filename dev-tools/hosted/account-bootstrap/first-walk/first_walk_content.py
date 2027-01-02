@@ -10,17 +10,14 @@ import subprocess
 import tempfile
 import unicodedata
 from collections import Counter, namedtuple
-from hashlib import sha256
 from pathlib import Path
-from uuid import UUID
 
-import first_walk_layout as layout
 from first_walk_wire import digest
 from kind_native_backing import require, write_private
 
 EXAMPLE = Path(__file__).parent / "example-world.json"
 _COPY = "world-content.json"
-_FILE_BYTES = 256 * 1024
+_FILE_BYTES = 2 * 1024 * 1024
 _PARTS = ("start", "zones", "rooms", "topics")
 
 # The walking proof's own way: from the starting room to a room beside it, and back.
@@ -63,7 +60,7 @@ def retain(folder, path):
     require(path or not copy.exists(), "Name the world to publish again with --world-content")
     path = Path(path or EXAMPLE).absolute()
     raw = _file(path)
-    require(len(raw) <= _FILE_BYTES, f"{path} is larger than 256 KiB")
+    require(len(raw) <= _FILE_BYTES, f"{path} is larger than 2 MiB")
     try:
         content = json.loads(raw.decode("utf-8"))
     except ValueError:
@@ -115,19 +112,24 @@ def read(folder, retained):
 
 
 def route(raw):
-    """A way out of the starting room to a room with another name, also as Telnet shows it: the proof knows rooms by name.
+    """A way out of the starting room and straight back in one region, because MOVE stays in one.
 
-    A name that no other room has comes first, so that another pair of rooms can't pass for these two.
+    LOOK tells the two rooms apart by name, also as Telnet shows it. A name that no other room has comes first,
+    so that another pair of rooms can't pass for these two.
     """
     content = json.loads(raw)
     rooms = content["rooms"]
     start = rooms[content["start"]]
+    regions = {zone: key for key, region in content.get("regions", {}).items() for zone in region["zones"]}
+    origin = regions.get(start["zone"], "region")
     used = Counter(telnet_text(str(room.get("name"))) for room in rooms.values())
     ways = [(direction, rooms[target]["name"]) for direction, target in sorted(start["exits"].items())
-            if telnet_text(rooms[target]["name"]) != telnet_text(start["name"])]
+            if telnet_text(rooms[target]["name"]) != telnet_text(start["name"])
+            and regions.get(rooms[target]["zone"], "region") == origin
+            and rooms[target]["exits"].get(_BACK[direction]) == content["start"]]
     for direction, far in sorted(ways, key=lambda way: used[telnet_text(way[1])] > 1):
         return Route(start["name"], direction.upper(), far, _BACK[direction].upper())
-    raise RuntimeError("The starting room needs a way to a room with another name, also as Telnet shows it, for the walking proof")
+    raise RuntimeError("The walking proof needs a return trip to a room with another name, also as Telnet shows it, in the same region")
 
 
 def topics(raw):
@@ -135,74 +137,22 @@ def topics(raw):
     return {key: topic["title"] for key, topic in json.loads(raw)["topics"].items()}
 
 
-def place_id(tenant, kind, key):
-    """PlayableDevWorldInput.placeId: a version 8 UUID for the permanent key, independent of display text."""
-    identity = "playable-dev-authored-place/v1\n" + kind + "\n" + tenant + "\n" + key
-    raw = bytearray(sha256(identity.encode("ascii")).digest()[:16])
-    raw[6] = (raw[6] & 0x0f) | 0x80
-    raw[8] = (raw[8] & 0x3f) | 0x80
-    return str(UUID(bytes=bytes(raw)))
-
-
-def _authored(content):
-    """WorldContent's projection after Account has validated the file."""
+def source_digest(content):
+    """Match WorldContent's canonical projection of the file (keys and directions are ASCII)."""
     selected = {key: content[key] for key in _PARTS}
     selected["rooms"] = {key: {field: room[field] for field in ("zone", "name", "description", "exits")}
                          for key, room in content["rooms"].items()}
-    return selected
-
-
-def _places(content, tenant):
-    region = place_id(tenant, "region", "region")
-    places = {region: ("REGION", "region", {"name": layout.WORLD_NAME})}
-    for key, name in content["zones"].items():
-        places[place_id(tenant, "zone", key)] = ("ZONE", "zone", {"regionId": region, "name": name})
-    for key, room in content["rooms"].items():
-        origin = place_id(tenant, "room", key)
-        places[origin] = ("ROOM", "room", {"zoneId": place_id(tenant, "zone", room["zone"]),
-                                           "name": room["name"], "description": room["description"]})
-        for direction, target in room["exits"].items():
-            exit_id = place_id(tenant, "exit", key + "/" + direction)
-            places[exit_id] = ("ROOM_EXIT", "roomExit", {"fromRoomId": origin, "direction": direction.upper(),
-                                                       "toRoomId": place_id(tenant, "room", target)})
-    return places
-
-
-def _matches(binding, content):
-    """Only revision payloads and template configJson contain encoded documents. Prose is always text."""
-    tenant = binding["canonicalTenantId"]
-    start = {"tenantId": tenant, "versionId": binding["canonicalVersionId"],
-             "roomTemplateId": place_id(tenant, "room", content["start"])}
-    remaining = _places(content, tenant)
-    templates = []
-    for revision in binding["revisions"]:
-        row = json.loads(revision["payload"])
-        if revision["owner"] == "GAME_DESIGN_CONTROL_PLANE":
-            if row["revisionKind"] == "TEMPLATE_CONFIG" and row["operation"] != "DECLARE_OWNER_SOURCE_INVENTORY":
-                if row["operation"] != "CREATE":
-                    return False
-                templates.append(json.loads(row["configJson"])["content"])
-            continue
-        if revision["owner"] != "WORLD_MANAGEMENT":
-            return False
-        kind, field, expected = remaining.pop(row["aggregateId"])
-        if (row["aggregateType"] != "WORLD_DESIGN_AGGREGATE_TYPE_" + kind
-                or row["operation"] != "WORLD_DESIGN_MUTATION_OPERATION_UPSERT" or row[field] != expected):
-            return False
-        if kind == "REGION":
-            graph = row["freshGraphDeclaration"]
-            if (graph["tenantId"] != tenant or graph["versionId"] != binding["canonicalVersionId"]
-                    or graph["startLocation"] != start):
-                return False
-        elif "freshGraphDeclaration" in row:
-            return False
-    return not remaining and templates == [_authored(content)]
+    if content.get("regions"):
+        regions = {key: {"name": region["name"], "zones": sorted(region["zones"])}
+                   for key, region in content["regions"].items()}
+        if "region" in regions:
+            remaining = set(content["zones"]).difference(*(region["zones"] for region in regions.values()))
+            regions["region"]["zones"] = sorted([*regions["region"]["zones"], *remaining])
+        selected["regions"] = regions
+    return digest(json.dumps(selected, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
 def require_prepared(draft, raw):
-    """Check both the authored template and the graph the owner will commit."""
-    try:
-        matches = _matches(json.loads(draft), json.loads(raw))
-    except (KeyError, TypeError, ValueError, RecursionError):
-        matches = False  # Neither a parser message nor a missing key may disclose private text.
-    require(matches, "The prepared Draft is not the world in your content file")
+    """Account compares the full part list. The operator checks the source fingerprint it covers."""
+    require(json.loads(draft).get("world", {}).get("sourceDigest") == source_digest(json.loads(raw)),
+            "The prepared Draft is not the world in your content file")

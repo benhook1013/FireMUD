@@ -261,10 +261,10 @@ public final class WorldSelectedPublicationArtifactInventory {
                     "World selected inventory requires the exact original inbound source closure declaration"));
     List<FamilyCount> counts = new ArrayList<>();
     for (WorldCanonicalAuthoredGraph.Family family : SUPPORTED_FAMILY_ORDER) {
-      counts.add(new FamilyCount(family.name(), graph.family(family).size()));
+      counts.add(new FamilyCount(family.name(), graph.count(family)));
     }
     int roomCount = familyCount(counts, WorldCanonicalAuthoredGraph.Family.ROOM.name());
-    if (roomCount == 0 || graph.family(WorldCanonicalAuthoredGraph.Family.ROOM).isEmpty()) {
+    if (roomCount == 0) {
       throw unrepresentable(
           UnrepresentableReason.ROOM_TOPOLOGY_REQUIRED,
           "World complete artifact inventory requires the selected fresh graph's typed start room");

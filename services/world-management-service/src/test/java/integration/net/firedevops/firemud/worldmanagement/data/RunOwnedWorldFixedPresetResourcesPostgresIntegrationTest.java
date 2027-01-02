@@ -400,7 +400,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                     "SELECT catalog_epoch FROM world_runtime_family_catalog_epoch"
                         + " ORDER BY catalog_epoch")
                 .getValues(0, Long.class))
-        .containsExactlyElementsOf(LongStream.rangeClosed(1, 28).boxed().toList());
+        .containsExactlyElementsOf(LongStream.rangeClosed(1, 29).boxed().toList());
     // Other tests commit immutable movement receipts into the shared application schema.
     // Prove the empty migration result against independently migrated storage instead.
     String freshSchema = "world_movement_fresh_" + UUID.randomUUID().toString().replace("-", "");
@@ -3704,6 +3704,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     versions.add("1080");
     versions.add("1081");
     versions.add("1082");
+    versions.add("1083");
     return List.copyOf(versions);
   }
 

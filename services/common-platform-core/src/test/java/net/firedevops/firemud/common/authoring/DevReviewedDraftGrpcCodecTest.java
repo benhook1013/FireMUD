@@ -6,13 +6,18 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.UnknownFieldSet;
 import io.grpc.Metadata;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.CommitRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.PublishRequest;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayload;
 import net.firedevops.firemud.common.testing.DevInitialDraftReceiptFixture;
 import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
@@ -30,8 +35,7 @@ class DevReviewedDraftGrpcCodecTest {
   private final UUID operation = UUID.randomUUID();
   private final ProposalRequest proposal =
       new ProposalRequest(operation, initial, WorldContentFixture.twoRooms());
-  private final DraftCommitBinding reviewed =
-      WorldContentFixture.reviewed(initial, proposal.content());
+  private final DraftCommitBinding reviewed = reviewed(initial.target());
 
   @Test
   void proposalRoundTripsOnlyForItsOwnOperationReceiptAndTarget() {
@@ -46,7 +50,9 @@ class DevReviewedDraftGrpcCodecTest {
         () -> DevReviewedDraftGrpcCodec.fromRequest(wire.toBuilder().setSchemaVersion(2).build()));
     refused(() ->
         DevReviewedDraftGrpcCodec.fromRequest(
-            wire.toBuilder().setCanonicalWorldContent(WorldContentFixture.twoRoomsJson()).build()));
+            wire.toBuilder()
+                .setCanonicalWorldManifest(WorldContentFixture.twoRoomsJson())
+                .build()));
     refused(() ->
         DevReviewedDraftGrpcCodec.fromResponse(
             new ProposalRequest(UUID.randomUUID(), initial, proposal.content()), response));
@@ -54,9 +60,9 @@ class DevReviewedDraftGrpcCodecTest {
         DevReviewedDraftGrpcCodec.fromResponse(
             proposal,
             response.toBuilder().setCanonicalDraftBinding(ByteString.copyFromUtf8("{}")).build()));
-    var other =
-        WorldContentFixture.reviewed(DevInitialDraftReceiptFixture.create(), proposal.content());
-    refused(() -> DevReviewedDraftGrpcCodec.toResponse(proposal, other));
+    refused(() ->
+        DevReviewedDraftGrpcCodec.toResponse(
+            proposal, reviewed(DevInitialDraftReceiptFixture.create().target())));
   }
 
   @Test
@@ -68,6 +74,75 @@ class DevReviewedDraftGrpcCodecTest {
 
     refused(() -> DevReviewedDraftGrpcCodec.toResponse(changed, reviewed));
     refused(() -> DevReviewedDraftGrpcCodec.fromResponse(changed, response));
+  }
+
+  @Test
+  void theResponseAndEveryUploadMustMatchTheReviewedSource() {
+    var content = WorldContentFixture.twoRooms();
+    var changed =
+        new ProposalRequest(
+            operation,
+            initial,
+            WorldContent.parse(content.canonicalJson().replace("Test Hall", "Lobby")));
+    var response = DevReviewedDraftGrpcCodec.toResponse(proposal, reviewed);
+    refused(() -> DevReviewedDraftGrpcCodec.fromResponse(changed, response));
+    var renamedParts = new AtomicInteger();
+    WorldManifest.split(
+        content,
+        (ref, bytes) -> {
+          var proposalPart = DevReviewedDraftGrpcCodec.stage(reviewed, ref.digest(), bytes);
+          var wire = DevReviewedDraftGrpcCodec.toWorldRequest(proposalPart);
+          assertThat(wire.toByteArray()).containsExactly(proposalPart.toByteArray());
+          assertThat(
+                  DevReviewedDraftGrpcCodec.proposalReceipt(reviewed.commitId(), ref.digest())
+                      .toByteArray())
+              .containsExactly(
+                  DevReviewedDraftGrpcCodec.receipt(reviewed.commitId(), ref.digest())
+                      .toByteArray());
+          refused(() ->
+              DevReviewedDraftGrpcCodec.toWorldRequest(
+                  proposalPart.toBuilder().setUnknownFields(UNKNOWN).build()));
+          refused(() ->
+              DevReviewedDraftGrpcCodec.toWorldRequest(
+                  proposalPart.toBuilder()
+                      .setCanonicalPart(
+                          ByteString.copyFrom(
+                              new byte[DevReviewedDraftGrpcCodec.MAX_PART_WIRE_BYTES + 1]))
+                      .build()));
+          assertThat(DevReviewedDraftGrpcCodec.stagedBinding(wire).header()).contains(reviewed);
+          refused(() ->
+              DevReviewedDraftGrpcCodec.stagedBinding(
+                  wire.toBuilder().setCommitId(UUID.randomUUID().toString()).build()));
+          refused(() ->
+              DevReviewedDraftGrpcCodec.stagedBinding(
+                  wire.toBuilder().setUnknownFields(UNKNOWN).build()));
+          // Still a valid part of the same size, so only the reviewed digest can refuse it.
+          var renamed =
+              new String(bytes, StandardCharsets.UTF_8)
+                  .replace("Test Hall", "Test Hull")
+                  .getBytes(StandardCharsets.UTF_8);
+          if (!Arrays.equals(renamed, bytes)) {
+            renamedParts.incrementAndGet();
+            assertThat(renamed).hasSameSizeAs(bytes);
+            refused(() ->
+                DevReviewedDraftGrpcCodec.stagedBinding(
+                    wire.toBuilder()
+                        .setCanonicalPart(ByteString.copyFrom(renamed))
+                        .setDigest(DevOperatorAction.sha256(renamed))
+                        .build()));
+          }
+          bytes[0] ^= 1;
+          refused(() ->
+              DevReviewedDraftGrpcCodec.stagedBinding(
+                  wire.toBuilder().setCanonicalPart(ByteString.copyFrom(bytes)).build()));
+          refused(() ->
+              DevReviewedDraftGrpcCodec.stagedBinding(
+                  wire.toBuilder()
+                      .setCanonicalPart(ByteString.copyFrom(bytes))
+                      .setDigest(DevOperatorAction.sha256(bytes))
+                      .build()));
+        });
+    assertThat(renamedParts).hasValue(1);
   }
 
   @Test
@@ -224,6 +299,26 @@ class DevReviewedDraftGrpcCodecTest {
                         new byte[] {1})))
             .withRequiredOwners();
     return new CommitRequest(initial, original);
+  }
+
+  private static DraftCommitBinding reviewed(DraftCommitBinding.TargetProof target) {
+    return DraftCommitBinding.create(
+        target,
+        UUID.randomUUID(),
+        UUID.randomUUID(),
+        "genesis:" + UUID.randomUUID(),
+        List.of(
+            new RevisionPayload(
+                "0", UUID.randomUUID(), DraftCommitBinding.Owner.WORLD_MANAGEMENT, "{}")),
+        List.of(
+            new AffectedUnit(
+                DraftCommitBinding.Owner.WORLD_MANAGEMENT,
+                "REGION",
+                "region",
+                "AGGREGATE",
+                "region",
+                "0")),
+        WorldContentFixture.twoRooms().manifest());
   }
 
   private static void refused(org.assertj.core.api.ThrowableAssert.ThrowingCallable call) {

@@ -13,6 +13,7 @@ import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
 import net.firedevops.firemud.worldmanagement.v1.WorldOriginalDraftGraphApplyServiceGrpc;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -20,7 +21,10 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public final class WorldOriginalDraftGraphApplyClient
     extends AbstractReloadingBlockingGrpcClient<
         WorldOriginalDraftGraphApplyServiceGrpc.WorldOriginalDraftGraphApplyServiceBlockingStub> {
-  private static final long CALL_DEADLINE_SECONDS = 5L;
+  private static final long STAGE_DEADLINE_SECONDS = 5L;
+  // World writes every room and exit in this one call. Game Design makes it outside SQL, and
+  // Account waits 70 seconds for the whole commit.
+  private static final long APPLY_DEADLINE_SECONDS = 30L;
 
   private final String workloadNamespace;
 
@@ -64,7 +68,7 @@ public final class WorldOriginalDraftGraphApplyClient
     }
     var response =
         requireInitializedStub("World original graph apply client is not initialized and available")
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+            .withDeadlineAfter(APPLY_DEADLINE_SECONDS, TimeUnit.SECONDS)
             .applyOriginalDraftGraph(WorldOriginalDraftGraphApplyGrpcCodec.toRequest(request));
     try {
       return WorldOriginalDraftGraphApplyGrpcCodec.fromResponse(request, response);
@@ -72,6 +76,18 @@ public final class WorldOriginalDraftGraphApplyClient
       throw new IllegalStateException(
           "World returned invalid original graph apply evidence", exception);
     }
+  }
+
+  public void stage(StageWorldPartRequest wire, DevReviewedDraftGrpcCodec.Upload upload) {
+    if (TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isSynchronizationActive())
+      throw new IllegalStateException("Part dispatch requires no ambient transaction");
+    var reply =
+        requireInitializedStub("World graph client is unavailable")
+            .withDeadlineAfter(STAGE_DEADLINE_SECONDS, TimeUnit.SECONDS)
+            .stageWorldPart(wire);
+    if (!reply.equals(DevReviewedDraftGrpcCodec.receipt(upload.commitId(), wire.getDigest())))
+      throw new IllegalStateException("World part receipt differs");
   }
 
   @Override

@@ -1552,32 +1552,8 @@ def example_world():
     return json.loads(world_content.EXAMPLE.read_bytes())
 
 
-def prepared_draft(content, *, template=None):
-    """Game Design's template configJson and the separate World revision payloads."""
-    def place(kind, key):
-        return world_content.place_id(C, kind, key)
-
-    def revision(kind, key, **fields):
-        aggregate = "ROOM_EXIT" if kind == "exit" else kind.upper()
-        return {"owner": "WORLD_MANAGEMENT", "payload": json.dumps({
-            "aggregateType": "WORLD_DESIGN_AGGREGATE_TYPE_" + aggregate, "aggregateId": place(kind, key),
-            "operation": "WORLD_DESIGN_MUTATION_OPERATION_UPSERT", "logicalRevisionId": A, **fields})}
-
-    config = {"supportedSettings": [], "content": content if template is None else template}
-    rows = [{"owner": "GAME_DESIGN_CONTROL_PLANE", "payload": json.dumps({
-        "revisionKind": "TEMPLATE_CONFIG", "operation": "CREATE", "configJson": json.dumps(config)})}]
-    rows.append(revision("region", "region", region={"name": layout.WORLD_NAME}, freshGraphDeclaration={
-        "tenantId": C, "versionId": D, "startLocation": {
-            "tenantId": C, "versionId": D, "roomTemplateId": place("room", content["start"])}}))
-    for key, name in content["zones"].items():
-        rows.append(revision("zone", key, zone={"regionId": place("region", "region"), "name": name}))
-    for key, room in content["rooms"].items():
-        rows.append(revision("room", key, room={
-            "zoneId": place("zone", room["zone"]), "name": room["name"], "description": room["description"]}))
-        for direction, target in room["exits"].items():
-            rows.append(revision("exit", key + "/" + direction, roomExit={
-                "fromRoomId": place("room", key), "toRoomId": place("room", target), "direction": direction.upper()}))
-    return wire.canonical({"canonicalTenantId": C, "canonicalVersionId": D, "revisions": rows})
+def prepared_draft(content):
+    return wire.canonical({"world": {"sourceDigest": world_content.source_digest(content)}})
 
 
 TERMS = {
@@ -2152,59 +2128,6 @@ class InstallOrderTest(unittest.TestCase):
 
 
 class InstallRefusalTest(unittest.TestCase):
-    def test_place_id_matches_the_permanent_game_design_vector(self):
-        # PlayableDevWorldInputTest pins this same tenant and room.
-        self.assertEqual(world_content.place_id("11111111-1111-4111-8111-111111111111", "room", "hall"),
-                         "17e12c56-5543-855e-bede-5ef950b70577")
-        for invalid in ((None, "room", "hall"), ("tenant", 1, "hall"), ("tenant", "room", None)):
-            with self.assertRaises(TypeError):
-                world_content.place_id(*invalid)
-        with self.assertRaises(UnicodeEncodeError):
-            world_content.place_id("tenant", "room", "café")
-
-    def test_template_must_match_even_with_the_right_world_revisions(self):
-        world = example_world()
-        raw = example_world()
-        raw.update(step=2, people={}, things={}, defaults={})
-        raw["rooms"]["schoolroom"]["features"] = ["example"]
-        retained = json.dumps(raw).encode()
-        world_content.require_prepared(prepared_draft(world), retained)
-        other = example_world()
-        other["rooms"]["schoolroom"]["description"] = "Different text."
-        with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
-            world_content.require_prepared(prepared_draft(world, template=other), retained)
-        other = example_world()
-        other["zones"]["grounds"] = other["zones"].pop("school")
-        for room in other["rooms"].values():
-            room["zone"] = "grounds"
-        with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
-            world_content.require_prepared(prepared_draft(world, template=other), retained)
-
-    def test_a_matching_template_does_not_excuse_a_swapped_start_or_exit_between_namesakes(self):
-        world = example_world()
-        school = world["rooms"]["schoolroom"]
-        school["exits"]["north"] = "annex"
-        world["rooms"]["annex"] = {**school, "exits": {"south": "schoolroom"}}
-        retained = json.dumps(world).encode()
-        world_content.require_prepared(prepared_draft(world), retained)
-        other = json.loads(retained)
-        other["start"] = "annex"
-        with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
-            world_content.require_prepared(prepared_draft(other, template=world), retained)
-        other["start"] = "schoolroom"
-        other["rooms"]["forest-clearing"]["exits"]["west"] = "annex"
-        with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
-            world_content.require_prepared(prepared_draft(other, template=world), retained)
-
-    def test_missing_duplicate_and_malformed_revisions_are_refused_without_showing_content(self):
-        raw = world_content.EXAMPLE.read_bytes()
-        for alter in (lambda rows: rows.pop(), lambda rows: rows.append(rows[-1]),
-                      lambda rows: rows.append(rows[0]), lambda rows: rows[0].update(payload="private text")):
-            draft = json.loads(prepared_draft(example_world()))
-            alter(draft["revisions"])
-            with self.assertRaisesRegex(RuntimeError, "^The prepared Draft is not the world in your content file$"):
-                world_content.require_prepared(wire.canonical(draft), raw)
-
     def test_json_examples_in_prose_are_not_revisions_or_template_configurations(self):
         world = example_world()
         world["rooms"]["schoolroom"]["description"] = '{"aggregateType":"room","logicalRevisionId":"example"}'
@@ -2227,6 +2150,23 @@ class InstallRefusalTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "not the world in your content file"):
                 world_content.require_prepared(prepared_draft(world), raw)
 
+    def test_walk_stays_in_the_starting_region_and_can_return(self):
+        source = layout.REPO / "services/common-platform-core/src/test/resources/first-walk-regions.json"
+        raw = source.read_bytes()
+        world = json.loads(raw)
+        self.assertEqual(world_content.source_digest(world),
+                         "sha256:d073c5239fa27fb84dc1900a9cabe070225dc0c49ef81fe25ed38dda178393d0")
+        self.assertEqual(world_content.route(raw), ("Hall", "NORTH", "Gate", "SOUTH"))
+        folder, edited = private_temporary(self), private_temporary(self) / "edited.json"
+        crossing = json.loads(raw)
+        crossing["regions"] = {"hills": {"name": "Hills", "zones": ["ridge", "yard"]}}
+        world["rooms"]["gate"]["exits"] = {}
+        for refused in (crossing, world):
+            edited.write_text(json.dumps(refused))
+            with self.assertRaisesRegex(RuntimeError, "same region"):
+                world_content.retain(folder, edited)
+            self.assertFalse((folder / "world-content.json").exists())
+
     def test_the_content_file_is_copied_once_and_none_of_its_text_is_shown(self):
         folder, source = private_temporary(self), private_temporary(self) / "step-1.json"
         source.write_bytes(world_content.EXAMPLE.read_bytes())
@@ -2247,7 +2187,7 @@ class InstallRefusalTest(unittest.TestCase):
         for written, refusal in (
             (b"\xff", "not UTF-8 JSON"), (b"Secret Attic", "not UTF-8 JSON"), (b"[]", "not a built world"),
             (json.dumps(broken).encode(), "can't be read"), (json.dumps(alone).encode(), "walking proof"),
-            (b" " * (256 * 1024 + 1), "larger than 256 KiB"),
+            (b" " * (2 * 1024 * 1024 + 1), "larger than 2 MiB"),
         ):
             source.write_bytes(written)
             with self.assertRaisesRegex(RuntimeError, refusal) as refused:
@@ -2267,21 +2207,22 @@ class InstallRefusalTest(unittest.TestCase):
         world = example_world()
         world["rooms"]["schoolroom"].update(name="\u6e21", exits={"east": "forest-clearing", "north": "attic"})
         world["rooms"]["forest-clearing"]["name"] = "\u5ddd"
-        self.assertRaisesRegex(RuntimeError, "as Telnet shows it", world_content.route,
-                               json.dumps({**world, "rooms": {**world["rooms"], "attic": {"name": "\u5c71"}}}).encode())
-        self.assertEqual(world_content.route(json.dumps({**world, "rooms": {**world["rooms"], "attic": {"name": "\u5c71\u5c71"}}}).encode()),
-                         ("\u6e21", "NORTH", "\u5c71\u5c71", "SOUTH"))
+        attic = world["rooms"]["attic"] = {**world["rooms"]["forest-clearing"], "name": "\u5c71", "exits": {"south": "schoolroom"}}
+        self.assertRaisesRegex(RuntimeError, "as Telnet shows it", world_content.route, json.dumps(world).encode())
+        attic["name"] = "\u5c71\u5c71"
+        self.assertEqual(world_content.route(json.dumps(world).encode()), ("\u6e21", "NORTH", "\u5c71\u5c71", "SOUTH"))
 
     def test_the_walk_prefers_a_room_whose_name_no_other_room_has(self):
         world = example_world()
         rooms = world["rooms"]
         rooms["schoolroom"]["exits"] = {"east": "forest-clearing", "north": "attic"}
-        rooms["attic"] = {"name": "Attic"}
+        zone = rooms["schoolroom"]["zone"]
+        rooms["attic"] = {"name": "Attic", "zone": zone, "exits": {"south": "schoolroom"}}
         # Another pair with the same names and directions: a player there would seem to walk the first one.
-        rooms["old-school"] = {"name": "Schoolroom", "exits": {"east": "old-forest"}}
-        rooms["old-forest"] = {"name": "Forest Clearing"}
+        rooms["old-school"] = {"name": "Schoolroom", "zone": zone, "exits": {"east": "old-forest"}}
+        rooms["old-forest"] = {"name": "Forest Clearing", "zone": zone, "exits": {"west": "old-school"}}
         self.assertEqual(world_content.route(json.dumps(world).encode()), ("Schoolroom", "NORTH", "Attic", "SOUTH"))
-        rooms["loft"] = {"name": "Attic"}  # Names may repeat, so a world without such a room is still accepted.
+        rooms["loft"] = {"name": "Attic", "zone": zone, "exits": {}}  # Names may repeat, so a world without such a room is still accepted.
         self.assertEqual(world_content.route(json.dumps(world).encode()), ("Schoolroom", "EAST", "Forest Clearing", "WEST"))
 
     def test_a_content_file_in_git_is_named_by_its_commit_only_while_unchanged(self):

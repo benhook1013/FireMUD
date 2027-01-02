@@ -121,6 +121,7 @@ public final class DraftCommitBinding {
     }
   }
 
+  private final WorldManifest world;
   private final TargetProof target;
   private final UUID requestId;
   private final UUID commitId;
@@ -138,7 +139,9 @@ public final class DraftCommitBinding {
       UUID commitId,
       String baseCommitId,
       List<RevisionPayload> revisions,
-      List<AffectedUnit> affectedUnits) {
+      List<AffectedUnit> affectedUnits,
+      WorldManifest world) {
+    this.world = world;
     this.target = Objects.requireNonNull(target, "target");
     requireNonNil(requestId, "requestId");
     requireNonNil(commitId, "commitId");
@@ -166,8 +169,24 @@ public final class DraftCommitBinding {
       String baseCommitId,
       List<RevisionPayload> revisions,
       List<AffectedUnit> affectedUnits) {
+    return create(target, requestId, commitId, baseCommitId, revisions, affectedUnits, null);
+  }
+
+  public static DraftCommitBinding create(
+      TargetProof target,
+      UUID requestId,
+      UUID commitId,
+      String baseCommitId,
+      List<RevisionPayload> revisions,
+      List<AffectedUnit> affectedUnits,
+      WorldManifest world) {
     return new DraftCommitBinding(
-        target, requestId, commitId, baseCommitId, revisions, affectedUnits);
+        target, requestId, commitId, baseCommitId, revisions, affectedUnits, world);
+  }
+
+  /** A fresh content-file commit binds every child mutation and its two zero epochs by part. */
+  public java.util.Optional<WorldManifest> world() {
+    return java.util.Optional.ofNullable(world);
   }
 
   /** Reconstructs an immutable binding from owner storage and rejects noncanonical/corrupt rows. */
@@ -213,7 +232,10 @@ public final class DraftCommitBinding {
               UUID.fromString(requiredText(root, "commitId")),
               requiredText(root, "baseCommitId"),
               revisions,
-              affectedUnits);
+              affectedUnits,
+              root.has("world")
+                  ? WorldManifest.parse(JSON.writeValueAsString(root.get("world")))
+                  : null);
       if (!binding.canonicalJson.equals(storedJson)
           || !binding.digest.equals(storedDigest)
           || !Arrays.equals(binding.canonicalBytes, storedJson.getBytes(StandardCharsets.UTF_8))) {
@@ -222,7 +244,8 @@ public final class DraftCommitBinding {
       }
       return binding;
     } catch (RuntimeException exception) {
-      throw new IllegalStateException("Stored Draft commit binding is corrupt", exception);
+      // A parser diagnostic can include the authored text in the stored payload.
+      throw new IllegalStateException("Stored Draft commit binding is corrupt");
     }
   }
 
@@ -292,6 +315,7 @@ public final class DraftCommitBinding {
   private Map<String, Object> toJsonObject() {
     Map<String, Object> object = new LinkedHashMap<>();
     object.put("schemaVersion", "1");
+    if (world != null) object.put("world", world);
     object.put("canonicalTenantId", target.canonicalTenantId().toString());
     object.put("canonicalVersionId", target.canonicalVersionId().toString());
     Map<String, Object> targetObject = new LinkedHashMap<>();

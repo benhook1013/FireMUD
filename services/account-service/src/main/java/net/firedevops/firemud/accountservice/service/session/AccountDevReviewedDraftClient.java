@@ -15,6 +15,9 @@ import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Proposa
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.PublishRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftPhaseCredentials;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import net.firedevops.firemud.common.authoring.WorldContent;
+import net.firedevops.firemud.common.authoring.WorldHelpTopics;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
@@ -26,8 +29,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  */
 final class AccountDevReviewedDraftClient {
   private static final String GDS = "spiffe://firemud/ns/playable-dev/sa/game-design-service";
-  // Covers Game Design's own three bounded five-second owner calls and its short transactions.
-  private static final long COMMIT_DEADLINE_SECONDS = 45;
+  // Covers Game Design's own bounded owner calls, of which World's save may take 30 seconds and the
+  // others five each, and its short transactions.
+  private static final long COMMIT_DEADLINE_SECONDS = 70;
   private static final long PROPOSAL_DEADLINE_SECONDS = 20;
   // A publication calls every owner in turn, each with its own bounded deadline.
   private static final long PUBLISH_DEADLINE_SECONDS = 180;
@@ -58,6 +62,29 @@ final class AccountDevReviewedDraftClient {
           proposals
               .withDeadlineAfter(PROPOSAL_DEADLINE_SECONDS, TimeUnit.SECONDS)
               .prepareReviewedDraft(wire));
+    } catch (StatusRuntimeException failure) {
+      throw sanitized(failure);
+    }
+  }
+
+  /** Stream from the creator's file. The Account reservation never stores room or HELP bytes. */
+  void stage(DraftCommitBinding binding, WorldContent content) {
+    outsideSql();
+    if (!binding.world().orElseThrow().equals(content.manifest()))
+      throw new IllegalStateException("Content differs from the reserved Draft");
+    var topics = WorldHelpTopics.of(content);
+    sendPart(binding, topics.digest(), topics.canonicalBytes());
+    WorldManifest.split(content, (part, bytes) -> sendPart(binding, part.digest(), bytes));
+  }
+
+  private void sendPart(DraftCommitBinding binding, String digest, byte[] bytes) {
+    try {
+      var reply =
+          proposals
+              .withDeadlineAfter(PROPOSAL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+              .stageWorldPart(DevReviewedDraftGrpcCodec.stage(binding, digest, bytes));
+      if (!reply.equals(DevReviewedDraftGrpcCodec.proposalReceipt(binding.commitId(), digest)))
+        throw new IllegalStateException("World part receipt differs");
     } catch (StatusRuntimeException failure) {
       throw sanitized(failure);
     }

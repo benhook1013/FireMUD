@@ -1,15 +1,7 @@
 package net.firedevops.firemud.common.testing;
 
-import java.util.List;
-import java.util.UUID;
-import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
-import net.firedevops.firemud.common.authoring.DraftCommitBinding;
-import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
-import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
-import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayload;
 import net.firedevops.firemud.common.authoring.WorldContent;
 import net.firedevops.firemud.common.authoring.WorldContent.InvalidWorldContentException;
-import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceValues;
 
 /** Small made-up worlds. The words of a real game never belong in this repository. */
 public final class WorldContentFixture {
@@ -18,42 +10,6 @@ public final class WorldContentFixture {
   /** Two rooms, one step apart, and one HELP topic with another name. */
   public static WorldContent twoRooms() {
     return WorldContent.parse(twoRoomsJson());
-  }
-
-  /** A binding with a real template payload for tests that do not run Game Design. */
-  public static DraftCommitBinding reviewed(
-      DevInitialDraftCreationReceipt initial, WorldContent content) {
-    var version = initial.target().canonicalVersionId().toString();
-    var config =
-        """
-        {"schemaVersion":1,"baseVersionId":"%s","world":{"regions":[],"rooms":[]},\
-         "entity":{"items":[],"npcs":[]},"gameLogic":{"inputs":[]},\
-         "automation":{"scripts":[],"scriptPatch":{"presence":"ABSENT"}},\
-         "supportedSettings":[],"content":%s}\
-        """
-            .formatted(version, content.canonicalJson());
-    var payload =
-        TemplateConfigSourceValues.createPayload(
-            "Test world", new TemplateConfigSourceValues.Config(config));
-    var scope = TemplateConfigSourceValues.SCOPE;
-    return DraftCommitBinding.create(
-        initial.target(),
-        UUID.randomUUID(),
-        UUID.randomUUID(),
-        "genesis:" + initial.genesisReceiptId(),
-        List.of(
-            new RevisionPayload("0", UUID.randomUUID(), Owner.GAME_DESIGN_CONTROL_PLANE, payload),
-            new RevisionPayload("1", UUID.randomUUID(), Owner.WORLD_MANAGEMENT, "{}")),
-        List.of(
-            new AffectedUnit(
-                Owner.GAME_DESIGN_CONTROL_PLANE,
-                scope,
-                version,
-                scope,
-                TemplateConfigSourceValues.SCOPE_ID,
-                "0"),
-            new AffectedUnit(
-                Owner.WORLD_MANAGEMENT, "REGION", "region", "AGGREGATE", "region", "0")));
   }
 
   public static String twoRoomsJson() {
@@ -110,13 +66,104 @@ public final class WorldContentFixture {
         "{\"start\":\"room-0\",\"zones\":{\"zone\":\"Zone\"},\"rooms\":{"
             + rooms
             + "},\"topics\":{}}";
-    var largest = WorldContent.parse(json.replace("TEXT", "x"));
-    for (int length = 10; ; length += 10) {
+    int low = 1;
+    int high = 4001;
+    String first = text.equals("\\n") ? "x" : text;
+    while (low + 1 < high) {
+      int length = (low + high) / 2;
       try {
-        largest = WorldContent.parse(json.replace("TEXT", text.repeat(length)));
+        WorldContent.parse(json.replace("TEXT", first + text.repeat(length - 1)));
+        low = length;
       } catch (InvalidWorldContentException tooMuch) {
-        return largest;
+        high = length;
       }
+    }
+    return WorldContent.parse(json.replace("TEXT", first + text.repeat(low - 1)));
+  }
+
+  /**
+   * One oversized zone and many small ones. The first step changes zones, the next changes regions.
+   */
+  public static WorldContent regional(int count) {
+    var rooms = new java.util.TreeMap<String, Object>();
+    var zones = new java.util.TreeMap<String, String>();
+    var north = new java.util.ArrayList<String>();
+    var south = new java.util.ArrayList<String>();
+    for (int i = 0; i < 40; i++) {
+      zones.put("z-" + i, "Zone " + i);
+      if (i < 2 || i >= 3 && i < 13) north.add("z-" + i);
+      else if (i == 2 || i >= 13 && i < 26) south.add("z-" + i);
+    }
+    for (int i = 0; i < count; i++) {
+      var exits = new java.util.TreeMap<String, String>();
+      if (i > 0) exits.put("west", "r-" + (i - 1));
+      if (i + 1 < count) exits.put("east", "r-" + (i + 1));
+      if (i >= 50) exits.put("north", "r-" + (i - 50));
+      if (i + 50 < count) exits.put("south", "r-" + (i + 50));
+      int zone = i >= 40 && i < count / 5 ? 0 : i % 40;
+      String name = i == 0 ? "Selected start" : i == 1 ? "Selected destination" : "Room " + i;
+      rooms.put(
+          "r-" + i,
+          java.util.Map.of(
+              "name",
+              name,
+              "zone",
+              "z-" + zone,
+              "description",
+              "Meadows ".repeat(100),
+              "exits",
+              exits));
+    }
+    return WorldContent.parse(
+        new tools.jackson.databind.ObjectMapper()
+            .writeValueAsString(
+                java.util.Map.of(
+                    "regions",
+                    java.util.Map.of(
+                        "north", java.util.Map.of("name", "North", "zones", north),
+                        "south", java.util.Map.of("name", "South", "zones", south)),
+                    "zones",
+                    zones,
+                    "rooms",
+                    rooms,
+                    "topics",
+                    java.util.Map.of(),
+                    "start",
+                    "r-0")));
+  }
+
+  /** Sample the test JVM only. The high-water mark includes all owners in the process. */
+  public static final class Sample implements AutoCloseable {
+    private final String phase;
+    private final int rooms;
+    private final long started;
+    private final java.lang.management.MemoryMXBean memory =
+        java.lang.management.ManagementFactory.getMemoryMXBean();
+    private final java.util.concurrent.atomic.AtomicLong peak =
+        new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.ScheduledExecutorService sampler;
+
+    public Sample(String phase, WorldContent content) {
+      this.phase = phase;
+      this.rooms = content.rooms().size();
+      this.sampler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+      observe();
+      sampler.scheduleAtFixedRate(this::observe, 5, 5, java.util.concurrent.TimeUnit.MILLISECONDS);
+      started = System.nanoTime();
+    }
+
+    private void observe() {
+      peak.accumulateAndGet(memory.getHeapMemoryUsage().getUsed(), Math::max);
+    }
+
+    @Override
+    public void close() {
+      long elapsed = (System.nanoTime() - started) / 1_000_000;
+      sampler.shutdownNow();
+      observe();
+      System.out.printf(
+          "WORLD_SAMPLE rooms=%d phase=%s ms=%d peakHeapBytes=%d%n",
+          rooms, phase, elapsed, peak.get());
     }
   }
 

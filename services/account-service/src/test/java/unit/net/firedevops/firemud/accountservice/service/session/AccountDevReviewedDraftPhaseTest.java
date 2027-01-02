@@ -28,6 +28,8 @@ import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayload;
 import net.firedevops.firemud.common.authoring.WorldContent;
 import net.firedevops.firemud.common.testing.DevInitialDraftReceiptFixture;
 import net.firedevops.firemud.common.testing.WorldContentFixture;
@@ -47,7 +49,24 @@ class AccountDevReviewedDraftPhaseTest {
   private final UUID operation = UUID.randomUUID();
   private final WorldContent content = WorldContentFixture.twoRooms();
   private final ProposalRequest proposal = new ProposalRequest(operation, initial, content);
-  private final DraftCommitBinding reviewed = WorldContentFixture.reviewed(initial, content);
+  private final DraftCommitBinding reviewed =
+      DraftCommitBinding.create(
+          initial.target(),
+          UUID.randomUUID(),
+          UUID.randomUUID(),
+          "genesis:" + initial.genesisReceiptId(),
+          List.of(
+              new RevisionPayload(
+                  "0", UUID.randomUUID(), DraftCommitBinding.Owner.WORLD_MANAGEMENT, "{}")),
+          List.of(
+              new AffectedUnit(
+                  DraftCommitBinding.Owner.WORLD_MANAGEMENT,
+                  "REGION",
+                  "region",
+                  "AGGREGATE",
+                  "region",
+                  "0")),
+          content.manifest());
   private final CommitRequest original = original();
 
   @Test

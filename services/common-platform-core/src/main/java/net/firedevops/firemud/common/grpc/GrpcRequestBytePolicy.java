@@ -148,6 +148,9 @@ public final class GrpcRequestBytePolicy {
                 WorldAuthoredVersionIdentityServiceGrpc.getAssociateAuthoredWorldVersionMethod(),
                 WorldAuthoredVersionIdentityGrpcCodec.MAX_REQUEST_WIRE_BYTES),
             new MethodBound(
+                WorldOriginalDraftGraphApplyServiceGrpc.getStageWorldPartMethod(),
+                DevReviewedDraftGrpcCodec.MAX_PART_WIRE_BYTES),
+            new MethodBound(
                 WorldOriginalDraftGraphApplyServiceGrpc.getApplyOriginalDraftGraphMethod(),
                 WorldOriginalDraftGraphApplyGrpcCodec.MAX_REQUEST_WIRE_BYTES),
             new MethodBound(
@@ -214,6 +217,9 @@ public final class GrpcRequestBytePolicy {
     return new GrpcRequestBytePolicy(
         DevReviewedDraftGrpcCodec.MAX_PUBLISH_REQUEST_WIRE_BYTES,
         List.of(
+            new MethodBound(
+                DevReviewedDraftProposalServiceGrpc.getStageWorldPartMethod(),
+                DevReviewedDraftGrpcCodec.MAX_PART_WIRE_BYTES),
             new MethodBound(
                 DevReviewedDraftProposalServiceGrpc.getPrepareReviewedDraftMethod(),
                 DevReviewedDraftGrpcCodec.MAX_PROPOSAL_REQUEST_WIRE_BYTES),
