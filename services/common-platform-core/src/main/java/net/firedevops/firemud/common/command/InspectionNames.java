@@ -28,8 +28,17 @@ public final class InspectionNames {
     var query = RegionalWords.words(target);
     var exact = new ArrayList<Integer>();
     var partial = new ArrayList<Integer>();
-    for (int index = 0; index < subjects.size() && !query.isEmpty(); index++) {
+    for (int index = 0; index < subjects.size(); index++) {
       var subject = subjects.get(index);
+      if (query.isEmpty()) {
+        String typed = target.strip();
+        if (RegionalWords.sameName(subject.getName(), typed)
+            || subject.getNamesList().stream()
+                .anyMatch(alias -> RegionalWords.sameName(alias, typed))) {
+          exact.add(index);
+        }
+        continue;
+      }
       var name = RegionalWords.words(subject.getName());
       if (name.equals(query)
           || subject.getNamesList().stream().map(RegionalWords::words).anyMatch(query::equals)) {
