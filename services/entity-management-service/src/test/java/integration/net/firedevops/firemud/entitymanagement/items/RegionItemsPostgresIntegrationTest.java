@@ -15,6 +15,7 @@ import com.google.protobuf.Empty;
 import io.grpc.Context;
 import io.grpc.StatusRuntimeException;
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -737,8 +738,16 @@ class RegionItemsPostgresIntegrationTest {
         .setAction(PlayerAction.newBuilder().setKind(Kind.KIND_EXAMINE).setItem("attendant"));
     examiner.setMutation(ItemMutation.newBuilder().setExaminePlayer(""));
     var inspected = batch(examiner.build());
+    var before = dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class);
     var first = items.apply(inspected).getStored();
+    var afterApply = dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class);
     assertThat(first.getAnswers(0).getExamination()).isEqualTo("A neat uniform.");
+    var expiration =
+        dsl.fetchSingle(
+                "SELECT expires_at FROM entity_player_fact WHERE tenant_id=? AND fact_key='noticed'",
+                tenant)
+            .get(0, OffsetDateTime.class);
+    assertThat(expiration).isNotNull().isBetween(before.plusMinutes(2), afterApply.plusMinutes(2));
     var same = new RegionItemRepository(dsl, transactions, 100, 200);
     var next = successor(owner);
     same.settle(settle(next, inspected));
