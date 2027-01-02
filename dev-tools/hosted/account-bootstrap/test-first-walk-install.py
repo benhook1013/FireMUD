@@ -180,6 +180,47 @@ class FolderTest(unittest.TestCase):
         self.assertEqual((folder / "journal.json").stat().st_mode & 0o777, 0o600)
 
 
+    def test_successor_marker_is_read_only_from_content_to_publication(self):
+        folder = private_temporary(self)
+        self.assertFalse(state.successor_publication_pending(folder))
+        successor = state.private_folder(folder / "successor")
+        self.assertFalse(state.successor_publication_pending(folder))
+        journal = state.Journal(successor)
+        journal.finish("content", {})
+        self.assertFalse(state.successor_publication_pending(folder))
+        journal.operation("draft-operator")
+        before = (successor / "journal.json").read_bytes()
+        self.assertTrue(state.successor_publication_pending(folder))
+        self.assertEqual((successor / "journal.json").read_bytes(), before)
+        journal.operation("draft-target")
+        for step in ("draft", "deliver", "review", "commit", "publish"):
+            journal.finish(step, {})
+        self.assertFalse(state.successor_publication_pending(folder))
+
+    def test_unrecognized_successor_journal_requires_inspection(self):
+        folder = private_temporary(self)
+        successor = state.private_folder(folder / "successor")
+        journal = successor / "journal.json"
+        journal.write_text("{}")
+        with self.assertRaisesRegex(RuntimeError, "manual inspection"):
+            state.successor_publication_pending(folder)
+        self.assertEqual(journal.read_text(), "{}")
+
+    def test_unfinished_successor_holds_new_maintenance_but_not_existing_recovery(self):
+        folder = private_temporary(self)
+        successor = state.Journal(state.private_folder(folder / "successor"))
+        successor.operation("draft-operator")
+        main = state.Journal(folder)
+        for command in ("backup", "restore", "update", "restart-services"):
+            with self.subTest(command=command), self.assertRaisesRegex(RuntimeError, "Finish publish-world"):
+                state.require_maintenance_publication_idle(folder, command, main)
+        for command in ("publish-world", "play", "walk", "reregister", "status", "discard"):
+            state.require_maintenance_publication_idle(folder, command, main)
+        main.attempt("restart")
+        state.require_maintenance_publication_idle(folder, "restart-services", main)
+        main.attempt("update")
+        state.require_maintenance_publication_idle(folder, "update", main)
+
     def test_replacing_related_operations_writes_one_snapshot(self):
         journal = state.Journal.__new__(state.Journal)
         old = {"left": str(uuid4()), "right": str(uuid4()), "other": str(uuid4())}
