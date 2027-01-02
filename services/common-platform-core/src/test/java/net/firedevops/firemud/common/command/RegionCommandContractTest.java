@@ -58,11 +58,12 @@ class RegionCommandContractTest {
             .addNames("dial")
             .build();
     assertEquals(0, InspectionNames.match("the copper dial", List.of(first, second), "").index());
-    assertEquals(
-        "Which do you mean? Copper dial or Steel dial.",
-        InspectionNames.match("the dial", List.of(first, second), "").reply());
-    assertEquals(
-        "Ari is here.", InspectionNames.match("Ari", List.of(first, second), "Ari").reply());
+    var clarification = InspectionNames.match("the dial", List.of(first, second), "");
+    assertTrue(clarification.index() < 0);
+    assertEquals("Which do you mean? Copper dial or Steel dial.", clarification.reply());
+    var player = InspectionNames.match("Ari", List.of(first, second), "Ari");
+    assertTrue(player.index() < 0);
+    assertEquals("Ari is here.", player.reply());
   }
 
   @Test

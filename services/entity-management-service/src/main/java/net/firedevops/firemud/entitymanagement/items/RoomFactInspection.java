@@ -6,7 +6,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 import net.firedevops.firemud.common.authoring.PlayerFactRules;
 import net.firedevops.firemud.common.authoring.WorldThings;
 import net.firedevops.firemud.common.command.InspectionNames;
@@ -21,12 +23,13 @@ import tools.jackson.databind.node.JsonNodeFactory;
 final class RoomFactInspection {
   private static final ObjectMapper JSON = new ObjectMapper();
   private final Map<Long, List<JsonNode>> rooms = new HashMap<>();
-  private final Map<String, JsonNode> portable = new HashMap<>();
+  private final PortableLines portable;
   private final PlayerFactRows facts;
 
   RoomFactInspection(
       DSLContext dsl, UUID tenant, UUID instance, String version, Collection<PickedMove> picks) {
     facts = new PlayerFactRows(dsl, picks);
+    portable = new PortableLines(ids -> portableLines(dsl, tenant, version, ids));
     if (picks.isEmpty()) return;
     var roomNumbers = JsonNodeFactory.instance.arrayNode();
     picks.stream()
@@ -50,15 +53,54 @@ final class RoomFactInspection {
           .computeIfAbsent(row.get(0, Long.class), ignored -> new ArrayList<>())
           .add(JSON.readTree(row.get(1, String.class)));
     }
-    for (var result :
+  }
+
+  private static Map<String, JsonNode> portableLines(
+      DSLContext dsl, UUID tenant, String version, Set<String> ids) {
+    var result = new HashMap<String, JsonNode>();
+    var kindIds = JsonNodeFactory.instance.arrayNode();
+    ids.forEach(kindIds::add);
+    for (var row :
         dsl.fetch(
             """
-            SELECT kind_id::text, examine_lines::text
-            FROM entity_item_kind WHERE tenant_id=? AND game_version_id=?::uuid AND examine_lines IS NOT NULL
+            SELECT kind.kind_id::text, kind.examine_lines::text
+            FROM jsonb_array_elements_text(?::jsonb) AS requested(id)
+            JOIN entity_item_kind kind ON kind.tenant_id=? AND kind.game_version_id=?::uuid
+                AND kind.kind_id=requested.id::uuid
+            WHERE kind.examine_lines IS NOT NULL
             """,
+            kindIds.toString(),
             tenant,
             version)) {
-      portable.put(result.get(0, String.class), JSON.readTree(result.get(1, String.class)));
+      result.put(row.get(0, String.class), JSON.readTree(row.get(1, String.class)));
+    }
+    return result;
+  }
+
+  // Earlier sealed commands can place a new kind on the ground before an EXAMINE.
+  // Read only the actual ground kinds, and remember absent lines as well as present ones.
+  static final class PortableLines {
+    private final Function<Set<String>, Map<String, JsonNode>> load;
+    private final Set<String> seen = new HashSet<>();
+    private final Map<String, JsonNode> lines = new HashMap<>();
+
+    PortableLines(Function<Set<String>, Map<String, JsonNode>> load) {
+      this.load = load;
+    }
+
+    void include(Collection<ItemFact> ground) {
+      var missing = new HashSet<String>();
+      for (var item : ground) {
+        var id = item.getKind().getKindId();
+        if (!seen.contains(id)) missing.add(id);
+      }
+      if (missing.isEmpty()) return;
+      lines.putAll(load.apply(Set.copyOf(missing)));
+      seen.addAll(missing);
+    }
+
+    JsonNode get(String kindId) {
+      return lines.get(kindId);
     }
   }
 
@@ -86,6 +128,7 @@ final class RoomFactInspection {
       subjects.add(subject.build());
       lines.add(PlayerFactRules.firstLine(definition.get("examine"), visible));
     }
+    portable.include(ground);
     var kinds = new HashSet<String>();
     for (var item :
         ground.stream().sorted(java.util.Comparator.comparing(ItemFact::getItemId)).toList()) {
