@@ -34,6 +34,7 @@ import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLooksRequest;
+import net.firedevops.firemud.gamelogic.v1.ResolveRegionLooksResponse;
 import net.firedevops.firemud.gamesession.v1.LookRead;
 import net.firedevops.firemud.worldmanagement.v1.LookRoomSnapshot;
 import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomRequest;
@@ -277,6 +278,33 @@ class RegionLookResolverTest {
                         .build()),
             projection);
     refused(privateItem, LOOK, Status.Code.FAILED_PRECONDITION);
+  }
+
+  @Test
+  void aTinyAnswerBudgetKeepsPositionsAndOnlyCompleteAnswers() {
+    var empty = ResolveRegionLookResponse.getDefaultInstance();
+    var smaller = ResolveRegionLookResponse.newBuilder().setCorrectedRoomInstanceId(101).build();
+    var larger = ResolveRegionLookResponse.newBuilder().setCorrectedRoomInstanceId(300).build();
+    var expected =
+        ResolveRegionLooksResponse.newBuilder()
+            .addAnswers(empty)
+            .addAnswers(smaller)
+            .addAnswers(empty)
+            .build();
+    int emptyBytes =
+        ResolveRegionLooksResponse.newBuilder()
+            .addAnswers(empty)
+            .addAnswers(empty)
+            .addAnswers(empty)
+            .build()
+            .getSerializedSize();
+    int remaining = expected.getSerializedSize() - emptyBytes;
+    var response = ResolveRegionLooksResponse.newBuilder();
+    remaining = RegionLookResolver.appendBoundedAnswer(response, larger, remaining);
+    remaining = RegionLookResolver.appendBoundedAnswer(response, smaller, remaining);
+    remaining = RegionLookResolver.appendBoundedAnswer(response, smaller, remaining);
+    assertThat(remaining).isZero();
+    assertThat(response.build()).isEqualTo(expected);
   }
 
   @Test
