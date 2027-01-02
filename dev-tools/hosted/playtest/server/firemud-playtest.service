@@ -1,0 +1,30 @@
+[Unit]
+Description=FireMUD playtest: keeps the installed game open
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+# The install tool says when players can really get in. After a restart of the server that takes minutes.
+Type=notify
+TimeoutStartSec=30min
+User=firemud
+SupplementaryGroups=docker
+Environment=HOME=/var/lib/firemud-playtest/home PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0
+ExecStart=/usr/bin/python3 /opt/firemud-playtest/playtest_server.py open
+Restart=always
+RestartSec=30
+# Coordination Redis has lost data. Only a restored backup helps, so another start would just repeat it.
+RestartPreventExitStatus=40
+KillMode=mixed
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/firemud-playtest/world /var/lib/firemud-playtest/home
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
