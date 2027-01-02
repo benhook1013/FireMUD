@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamelogic.service;
 
+import com.google.protobuf.CodedOutputStream;
 import io.grpc.Context;
 import io.grpc.Deadline;
 import io.grpc.Status;
@@ -37,6 +38,13 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 /** Both gRPC futures start before either wait. A room correction goes back to Game Session. */
 public final class RegionLookResolver implements RegionPlanningRpc.RegionLook {
+  // Keep the ordinary 4 MiB gRPC inbound ceiling. Reserve positional empty answers
+  // before admitting any complete view; never truncate a proof or a rendered view.
+  private static final int LOOK_ANSWER_BYTES = 4 * 1024 * 1024;
+  private static final ResolveRegionLookResponse EMPTY_ANSWER =
+      ResolveRegionLookResponse.getDefaultInstance();
+  private static final int EMPTY_ANSWER_BYTES = answerBytes(EMPTY_ANSWER);
+
   /** World's and Entity's private reads, for one player or for everyone one batch moved. */
   public interface Sources {
     Future<ReadLookRoomResponse> room(ReadLookRoomRequest request, Deadline deadline);
@@ -113,6 +121,7 @@ public final class RegionLookResolver implements RegionPlanningRpc.RegionLook {
           throw Status.FAILED_PRECONDITION.asRuntimeException();
         }
         var response = ResolveRegionLooksResponse.newBuilder();
+        int remainingAnswerBytes = LOOK_ANSWER_BYTES - EMPTY_ANSWER_BYTES * looks.size();
         for (int n = 0; n < looks.size(); n++) {
           checkTime(deadline);
           var here = lying.getAnswers(n);
@@ -126,7 +135,7 @@ public final class RegionLookResolver implements RegionPlanningRpc.RegionLook {
           // A per-player evidence refusal is local, but a batch deadline or
           // caller cancellation must not become an empty successful answer.
           checkTime(deadline);
-          response.addAnswers(answer);
+          remainingAnswerBytes = appendBoundedAnswer(response, answer, remainingAnswerBytes);
         }
         return response.build();
       } finally {
@@ -135,6 +144,26 @@ public final class RegionLookResolver implements RegionPlanningRpc.RegionLook {
     } finally {
       rooms.cancel(true);
     }
+  }
+
+  // remainingBytes excludes one reserved empty answer for every request position.
+  // A complete answer consumes only its additional bytes, leaving later positions intact.
+  static int appendBoundedAnswer(
+      ResolveRegionLooksResponse.Builder response,
+      ResolveRegionLookResponse answer,
+      int remainingBytes) {
+    int additional = answerBytes(answer) - EMPTY_ANSWER_BYTES;
+    if (additional < 0 || additional > remainingBytes) {
+      response.addAnswers(EMPTY_ANSWER);
+      return remainingBytes;
+    }
+    response.addAnswers(answer);
+    return remainingBytes - additional;
+  }
+
+  private static int answerBytes(ResolveRegionLookResponse answer) {
+    return CodedOutputStream.computeMessageSize(
+        ResolveRegionLooksResponse.ANSWERS_FIELD_NUMBER, answer);
   }
 
   private static ReadLookEntitiesResponse entities(

@@ -2,10 +2,57 @@ package net.firedevops.firemud.worldmanagement.service.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
+import net.firedevops.firemud.worldmanagement.v1.LookRoomSnapshot;
+import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomResponse;
+import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomsResponse;
+import net.firedevops.firemud.worldmanagement.v1.RoomSnapshot;
 import org.junit.jupiter.api.Test;
 
 class RegionLookRoomTest {
+  @Test
+  void boundedAnswersKeepCompleteViewsAndEveryPosition() {
+    var first =
+        ReadLookRoomResponse.newBuilder()
+            .setRoom(
+                LookRoomSnapshot.newBuilder()
+                    .setSnapshot(RoomSnapshot.newBuilder().setRoomName("Garden")))
+            .build();
+    var next =
+        ReadLookRoomResponse.newBuilder()
+            .setRoom(
+                LookRoomSnapshot.newBuilder()
+                    .setSnapshot(
+                        RoomSnapshot.newBuilder()
+                            .setRoomName("Hall")
+                            .setLongDescription("A quiet room")))
+            .build();
+    var corrected = ReadLookRoomResponse.newBuilder().setCorrectedRoomInstanceId(7).build();
+    var empty = ReadLookRoomResponse.getDefaultInstance();
+    var answers =
+        List.of(
+            Optional.of(first),
+            Optional.of(next),
+            Optional.<ReadLookRoomResponse>empty(),
+            Optional.of(corrected));
+    var complete =
+        ReadLookRoomsResponse.newBuilder()
+            .addAllAnswers(List.of(first, next, empty, corrected))
+            .build();
+    assertThat(RegionLookRoom.boundedAnswers(answers, complete.getSerializedSize()))
+        .isEqualTo(complete);
+    int budget =
+        ReadLookRoomsResponse.newBuilder()
+            .addAllAnswers(List.of(first, empty, empty, corrected))
+            .build()
+            .getSerializedSize();
+    var result = RegionLookRoom.boundedAnswers(answers, budget);
+    assertThat(result.getAnswersList()).containsExactly(first, empty, empty, corrected);
+    assertThat(result.getSerializedSize()).isEqualTo(budget);
+  }
+
   @Test
   void planningStaysBoundedForTheActorRoomAndExits() {
     // Count each SELECT separately, including the lookups inside each one.

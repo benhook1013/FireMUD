@@ -1,5 +1,6 @@
 package net.firedevops.firemud.entitymanagement.items;
 
+import com.google.protobuf.CodedOutputStream;
 import io.grpc.Context;
 import io.grpc.Status;
 import java.sql.SQLException;
@@ -9,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder;
@@ -33,6 +35,8 @@ import tools.jackson.databind.node.ObjectNode;
 /** Read only the projected actors, the exact region and their holders from the same snapshot. */
 public final class ItemReads {
   private static final int MAX_ITEMS = 200;
+  // The existing Game Logic client receive limit for this unary response.
+  private static final int MAX_LOOK_RESPONSE_BYTES = 4 * 1024 * 1024;
   private static final String ACTOR_QUERY =
       """
       SELECT a.canonical_version_uuid, p.runtime_entity_id, p.projection_generation, p.projection_fence
@@ -192,26 +196,74 @@ public final class ItemReads {
 
   public static ReadLookContentsResponse ground(DSLContext dsl, List<LookRead> reads) {
     var rows = snapshot(dsl, reads, Holder.HOLDER_GROUND);
-    var response = ReadLookContentsResponse.newBuilder();
-    var grounds = new HashMap<Integer, Integer>();
+    var response = new GroundResponseBudget(reads.size(), MAX_LOOK_RESPONSE_BYTES);
     for (int n = 0; n < reads.size(); n++) {
       var own = rows.get(n);
       int lead = own == null ? n : own.getFirst().get("lead", Integer.class);
       if (own == null || rows.get(lead).size() > MAX_ITEMS) {
-        response.addAnswers(LookContents.getDefaultInstance());
+        response.empty();
         continue;
       }
-      Integer ground = grounds.get(lead);
-      if (ground == null) {
-        ground = response.getGroundsCount();
-        grounds.put(lead, ground);
-        response.addGrounds(
-            LookGround.newBuilder().addAllItems(facts(rows.get(lead), Holder.HOLDER_GROUND)));
-      }
-      response.addAnswers(
-          LookContents.newBuilder().setProof(proof(reads.get(n), own)).setGround(ground));
+      response.add(
+          lead,
+          proof(reads.get(n), own),
+          () ->
+              LookGround.newBuilder()
+                  .addAllItems(facts(rows.get(lead), Holder.HOLDER_GROUND))
+                  .build());
     }
     return response.build();
+  }
+
+  /** A complete room and answer fit together, or this player gets the existing empty answer. */
+  static final class GroundResponseBudget {
+    private static final LookContents EMPTY = LookContents.getDefaultInstance();
+    private static final int EMPTY_BYTES =
+        CodedOutputStream.computeMessageSize(ReadLookContentsResponse.ANSWERS_FIELD_NUMBER, EMPTY);
+
+    private final ReadLookContentsResponse.Builder response = ReadLookContentsResponse.newBuilder();
+    private final Map<Integer, Integer> grounds = new HashMap<>();
+    private long remaining;
+
+    GroundResponseBudget(int reads, int limit) {
+      // Every request keeps its answer position, even if its full answer does not fit.
+      remaining = (long) limit - (long) reads * EMPTY_BYTES;
+      if (remaining < 0) throw Status.RESOURCE_EXHAUSTED.asRuntimeException();
+    }
+
+    void empty() {
+      response.addAnswers(EMPTY);
+    }
+
+    void add(int lead, LookProof proof, Supplier<LookGround> groundSource) {
+      Integer index = grounds.get(lead);
+      var ground = index == null ? groundSource.get() : null;
+      int position = index == null ? response.getGroundsCount() : index;
+      var answer = LookContents.newBuilder().setProof(proof).setGround(position).build();
+      long cost =
+          CodedOutputStream.computeMessageSize(
+                  ReadLookContentsResponse.ANSWERS_FIELD_NUMBER, answer)
+              - EMPTY_BYTES;
+      if (ground != null) {
+        cost +=
+            CodedOutputStream.computeMessageSize(
+                ReadLookContentsResponse.GROUNDS_FIELD_NUMBER, ground);
+      }
+      if (cost > remaining) {
+        empty();
+        return;
+      }
+      remaining -= cost;
+      if (ground != null) {
+        grounds.put(lead, position);
+        response.addGrounds(ground);
+      }
+      response.addAnswers(answer);
+    }
+
+    ReadLookContentsResponse build() {
+      return response.build();
+    }
   }
 
   static ReadCarriedResponse carried(DSLContext dsl, ReadCarriedRequest request) {
