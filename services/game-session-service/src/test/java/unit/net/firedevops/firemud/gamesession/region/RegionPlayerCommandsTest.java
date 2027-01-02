@@ -94,6 +94,83 @@ class RegionPlayerCommandsTest {
     return commands;
   }
 
+  @Test
+  void statusExpiryAnswersOnceAndLateCompletionLeavesReplacementPending() throws Exception {
+    var timer = mock(ScheduledExecutorService.class);
+    var immediate = new LinkedBlockingQueue<Runnable>();
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              immediate.add(call.getArgument(0));
+              return null;
+            })
+        .when(timer)
+        .execute(any(Runnable.class));
+    var expirations = new LinkedBlockingQueue<Runnable>();
+    when(timer.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class)))
+        .thenAnswer(call -> {
+          expirations.add(call.getArgument(0));
+          return null;
+        });
+    var started = new LinkedBlockingQueue<Thread>();
+    var first = new CompletableFuture<net.firedevops.firemud.entitymanagement.v1.HealthValue>();
+    var next = new CompletableFuture<net.firedevops.firemud.entitymanagement.v1.HealthValue>();
+    var calls = new AtomicInteger();
+    var player =
+        FIRST.getPlayer().toBuilder().setSessionId(FIRST_SOCKET.holder().getSessionId()).build();
+    var commands =
+        new RegionPlayerCommands(
+            new RegionPlayerCommands.Binding(FIRST_SOCKET, player, 101, 0, 1, 1000),
+            SEVEN,
+            served::get,
+            waiting::get,
+            new RegionIntake(connections::serves, this::save, workers, 100),
+            look,
+            timer,
+            () -> EIGHT,
+            (ignoredPlayer, owner, deadline) -> {
+              var completion = calls.getAndIncrement() == 0 ? first : next;
+              started.add(Thread.currentThread());
+              return completion.join();
+            });
+    var status = new TextCommand(TextCommandType.STATUS, List.of(), "status");
+    var value =
+        net.firedevops.firemud.entitymanagement.v1.HealthValue.newBuilder()
+            .setCurrent(10)
+            .setMaximum(10)
+            .build();
+    try {
+      assertThat(commands.receive(status, replies::add)).isTrue();
+      var firstThread = started.poll(4, TimeUnit.SECONDS);
+      assertThat(firstThread).isNotNull();
+      expirations.remove().run();
+      assertThat(replies.poll(4, TimeUnit.SECONDS).commandResult().errorCode())
+          .isEqualTo("ACTOR_STATE_UNAVAILABLE");
+
+      assertThat(commands.receive(status, replies::add)).isTrue();
+      var nextThread = started.poll(4, TimeUnit.SECONDS);
+      assertThat(nextThread).isNotNull();
+      first.complete(value);
+      firstThread.join(4000);
+      assertThat(firstThread.isAlive()).isFalse();
+      assertThat(replies).isEmpty();
+
+      assertThat(commands.receive(status, replies::add)).isTrue();
+      immediate.remove().run();
+      assertThat(replies.poll(4, TimeUnit.SECONDS).commandResult().errorCode()).isEqualTo("BUSY");
+      expirations.remove().run();
+      assertThat(replies.poll(4, TimeUnit.SECONDS).commandResult().errorCode())
+          .isEqualTo("ACTOR_STATE_UNAVAILABLE");
+      next.complete(value);
+      nextThread.join(4000);
+      assertThat(nextThread.isAlive()).isFalse();
+      assertThat(replies).isEmpty();
+      assertThat(calls).hasValue(2);
+    } finally {
+      first.complete(value);
+      next.complete(value);
+    }
+  }
+
   /** What the shared read answers for each player a notice moves. Later arrivals see the last. */
   @SafeVarargs
   private void arrivals(Function<RegionPlayerLook.Arrival, RegionPlayerLook.View>... views) {

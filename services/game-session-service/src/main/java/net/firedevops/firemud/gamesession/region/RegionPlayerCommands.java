@@ -4,7 +4,6 @@ import static net.firedevops.firemud.common.command.RegionalWords.commandName;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Deadline;
-import io.grpc.Status;
 import java.math.BigDecimal;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -121,7 +120,7 @@ public final class RegionPlayerCommands {
   private final ScheduledExecutorService workers;
   private final Supplier<RegionOwner> refresh;
   private final Health health;
-  private Thread readingHealth;
+  private HealthRead readingHealth;
   private final ArrayDeque<Step> unsaved = new ArrayDeque<>();
   // The only command IDs eligible for a reply. Remove on acknowledged write, never on timeout.
   private final LinkedHashMap<String, Step> unanswered = new LinkedHashMap<>();
@@ -354,7 +353,10 @@ public final class RegionPlayerCommands {
         if (read.running != null) read.running.interrupt();
       }
       reads.clear();
-      if (readingHealth != null) readingHealth.interrupt();
+      if (readingHealth != null) {
+        readingHealth.running.interrupt();
+        readingHealth = null;
+      }
     }
   }
 
@@ -445,9 +447,13 @@ public final class RegionPlayerCommands {
             return immediate(reply, failure("INVALID_ARGUMENT", "Usage: STATUS"));
           if (readingHealth != null)
             return immediate(reply, failure("BUSY", "A status request is already under way."));
-          var deadline = Deadline.after(2, TimeUnit.SECONDS);
-          readingHealth = Thread.ofVirtual().unstarted(() -> readHealth(reply, deadline));
-          readingHealth.start();
+          var read = new HealthRead(reply);
+          readingHealth = read;
+          workers.schedule(
+              read::expire,
+              read.deadline.timeRemaining(TimeUnit.NANOSECONDS),
+              TimeUnit.NANOSECONDS);
+          read.running.start();
         }
         case LOOK, INVENTORY -> {
           if (!command.args().isEmpty())
@@ -473,21 +479,44 @@ public final class RegionPlayerCommands {
     return true;
   }
 
-  private void readHealth(Answer reply, Deadline deadline) {
-    try {
+  private final class HealthRead implements Runnable {
+    private final Answer reply;
+    private final Deadline deadline = Deadline.after(2, TimeUnit.SECONDS);
+    private final Thread running = Thread.ofVirtual().unstarted(this);
+
+    HealthRead(Answer reply) {
+      this.reply = reply;
+    }
+
+    private TextCommandInterpretationResult unavailable() {
+      return failure("ACTOR_STATE_UNAVAILABLE", "Health is unavailable.");
+    }
+
+    void expire() {
+      synchronized (inputLock) {
+        if (readingHealth != this) return;
+        readingHealth = null;
+        running.interrupt();
+      }
+      Thread.startVirtualThread(() -> {
+        if (served()) reply.write(unavailable());
+      });
+    }
+
+    @Override
+    public void run() {
       TextCommandInterpretationResult result;
       try {
-        var hp = health.read(binding.player(), refresh, deadline);
-        if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
-        result = RegionalHealthOutput.status(hp);
+        result = RegionalHealthOutput.status(health.read(binding.player(), refresh, deadline));
       } catch (RuntimeException unavailable) {
-        result = failure("ACTOR_STATE_UNAVAILABLE", "Health is unavailable.");
+        result = unavailable();
+      }
+      synchronized (inputLock) {
+        if (readingHealth != this) return;
+        readingHealth = null;
+        if (deadline.isExpired()) result = unavailable();
       }
       if (served()) reply.write(result);
-    } finally {
-      synchronized (inputLock) {
-        readingHealth = null;
-      }
     }
   }
 
