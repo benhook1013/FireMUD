@@ -2,6 +2,7 @@ package net.firedevops.firemud.common.grpc;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -16,6 +17,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
@@ -40,6 +42,32 @@ class GrpcReconnectsTest {
     scheduled.removeFirst().run();
     assertThat(scheduled).isEmpty();
     verify(channel, times(3)).resetConnectBackoff();
+  }
+
+  @Test
+  void publicBackoffCapSchedulesAReset() throws Exception {
+    var channel = mock(ManagedChannel.class);
+    var state = new AtomicReference<>(ConnectivityState.TRANSIENT_FAILURE);
+    when(channel.getState(false)).thenAnswer(ignored -> state.get());
+    var reset = new CountDownLatch(1);
+    doAnswer(
+            ignored -> {
+              state.set(ConnectivityState.SHUTDOWN);
+              reset.countDown();
+              return null;
+            })
+        .when(channel)
+        .resetConnectBackoff();
+    try {
+      assertThat(GrpcReconnects.capWait(channel)).isSameAs(channel);
+      assertThat(
+              reset.await(
+                  GrpcReconnects.MAX_WAIT.plusSeconds(2).toMillis(), TimeUnit.MILLISECONDS))
+          .isTrue();
+      verify(channel).resetConnectBackoff();
+    } finally {
+      state.set(ConnectivityState.SHUTDOWN);
+    }
   }
 
   @Test
