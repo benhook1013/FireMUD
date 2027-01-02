@@ -180,6 +180,24 @@ class FolderTest(unittest.TestCase):
         self.assertEqual((folder / "journal.json").stat().st_mode & 0o777, 0o600)
 
 
+    def test_replacing_related_operations_writes_one_snapshot(self):
+        journal = state.Journal.__new__(state.Journal)
+        old = {"left": str(uuid4()), "right": str(uuid4()), "other": str(uuid4())}
+        original = old.copy()
+        body = {"operations": old, "steps": {"example": {"state": "DONE"}}}
+        journal._body = body
+        journal._write = Mock()
+        left, right = uuid4(), uuid4()
+        with patch.object(state, "uuid4", side_effect=[left, right]):
+            journal.replace_operations("left", "right")
+        journal._write.assert_called_once_with({
+            **body, "operations": {**original, "left": str(left), "right": str(right)},
+        })
+        self.assertEqual(journal._body, body)
+        self.assertIs(journal._body["operations"], old)
+        self.assertEqual(old, original)
+
+
 class KeysTest(unittest.TestCase):
     def test_leaves_prove_one_workload_each(self):
         keys = shared_keys()

@@ -558,8 +558,7 @@ SELECT json_build_object(
             raw = operators.create_initial_draft(request)
             if raw is None:
                 # Use fresh IDs only after a durable refusal of this exact operation.
-                journal.replace_operation("draft-operator")
-                journal.replace_operation("draft-target")
+                journal.replace_operations("draft-operator", "draft-target")
                 raise RuntimeError("The update Draft was never created. Repeat to request another")
             next_version = decode_initial_draft_receipt(raw, successor=request)
             require(all(first[key] == next_version[key] for key in (

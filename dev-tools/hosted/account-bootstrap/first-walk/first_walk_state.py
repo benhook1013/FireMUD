@@ -110,6 +110,13 @@ class Journal:
         self._write()
         return self.operation(name)
 
+    def replace_operations(self, *names):
+        """Renew one request's related IDs together after its owner proves it lapsed unused."""
+        operations = self._body["operations"].copy()
+        for name in names:
+            operations[name] = str(uuid4())
+        self._write({**self._body, "operations": operations})
+
     def current_sign_in(self, name, now, seconds):
         """Return the sign-in that can still be repeated, without starting another one."""
         held = self._body["signIns"].get(name)
