@@ -16,6 +16,7 @@ import java.util.UUID;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionAdmissionProtectionSettlementClient;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
+import net.firedevops.firemud.common.authoring.WorldContent;
 import net.firedevops.firemud.common.authoring.WorldManifest;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadClient;
@@ -31,6 +32,7 @@ import net.firedevops.firemud.common.world.WorldOriginalStartSessionProtectedAct
 import net.firedevops.firemud.gamesession.client.GameDesignFreshTenantCreationClient;
 import net.firedevops.firemud.gamesession.client.GameDesignPublishedRealmPolicyClient;
 import net.firedevops.firemud.gamesession.client.WorldCanonicalInitialAdmissionHoldClient;
+import net.firedevops.firemud.gamesession.client.WorldItemSetupClient;
 import net.firedevops.firemud.gamesession.repository.AccountInitialAdmissionProtectionBindingRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunchAssociationRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionIntentRepository;
@@ -90,6 +92,34 @@ class OrdinaryDevLaunchOwnerTest {
   @AfterEach
   void clearTransaction() {
     TransactionSynchronizationManager.setActualTransactionActive(false);
+  }
+
+  @Test
+  void fixedStartsUseThePreparedRoomsEvenWithoutPortableItemsOnTheGround() {
+    var tenant = UUID.randomUUID();
+    var instance = UUID.randomUUID();
+    var version = UUID.randomUUID();
+    var part = WorldContent.parse(WorldContentFixture.villageJson()).things();
+    var design = mock(GameDesignPublishedRealmPolicyClient.class);
+    var world = mock(CanonicalWorldInstancePreparationClient.class);
+    var entity = mock(WorldItemSetupClient.class);
+    var hall = WorldManifest.placeId(tenant, "room", "hall");
+    var garden = WorldManifest.placeId(tenant, "room", "garden");
+    var rooms = Map.of(hall, 11L, garden, 12L);
+    when(design.readPublishedThings(tenant, version)).thenReturn(part);
+    when(world.preparedRooms(tenant, instance, version))
+        .thenReturn(Map.of(hall, 11L))
+        .thenReturn(rooms);
+    var starting = new WorldStartingItems(design, world, entity);
+    assertThatThrownBy(() -> starting.place(tenant, instance, version))
+        .isInstanceOf(IllegalStateException.class);
+    verifyNoInteractions(entity);
+    starting.place(tenant, instance, version);
+    var plan = WorldStartingItems.request(tenant, instance, version, part, rooms);
+    verify(entity).setUp(plan);
+    assertThat(plan.getGroundCount()).isZero();
+    assertThat(plan.getPopulationRoomsMap()).isEqualTo(Map.of("hall", 11L, "garden", 12L));
+    assertThat(plan.getPublishedPopulation().toByteArray()).containsExactly(part.canonicalBytes());
   }
 
   @Test
