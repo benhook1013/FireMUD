@@ -11,6 +11,7 @@ import java.util.Set;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
+import net.firedevops.firemud.common.grpc.GrpcReconnects;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.security.PrivateMethodAccess;
 import net.firedevops.firemud.gamelogic.v1.RegionPlanningServiceGrpc;
@@ -28,25 +29,29 @@ public class RegionalPlanningConfiguration {
 
   @Bean(destroyMethod = "shutdownNow")
   ManagedChannel planningWorldChannel(FirstWalkWorkload workload) throws IOException {
-    return workload
-        .channels()
-        .buildNonRetryingChannel(
-            FirstWalkWorkload.endpoint("world-management-service", WORLD_PORT),
-            WORLD_PORT,
-            workload.tls(),
-            false);
+    var channel =
+        workload
+            .channels()
+            .buildNonRetryingChannel(
+                FirstWalkWorkload.endpoint("world-management-service", WORLD_PORT),
+                WORLD_PORT,
+                workload.tls(),
+                false);
+    return GrpcReconnects.capWait(channel);
   }
 
   @Bean(destroyMethod = "shutdownNow")
   ManagedChannel planningEntityChannel(FirstWalkWorkload workload) throws IOException {
     int port = FirstWalkPorts.ENTITY_REGION_LOOK;
-    return workload
-        .channels()
-        .buildNonRetryingChannel(
-            FirstWalkWorkload.endpoint("entity-management-service", port),
-            port,
-            workload.tls(),
-            false);
+    var channel =
+        workload
+            .channels()
+            .buildNonRetryingChannel(
+                FirstWalkWorkload.endpoint("entity-management-service", port),
+                port,
+                workload.tls(),
+                false);
+    return GrpcReconnects.capWait(channel);
   }
 
   @Bean(destroyMethod = "shutdownNow")
@@ -66,7 +71,8 @@ public class RegionalPlanningConfiguration {
                 Set.of(
                     RegionPlanningServiceGrpc.getPlanMovesMethod().getFullMethodName(),
                     RegionPlanningServiceGrpc.getResolveInventoryMethod().getFullMethodName(),
-                    RegionPlanningServiceGrpc.getResolveRegionLookMethod().getFullMethodName())));
+                    RegionPlanningServiceGrpc.getResolveRegionLookMethod().getFullMethodName(),
+                    RegionPlanningServiceGrpc.getResolveRegionLooksMethod().getFullMethodName())));
     var rpc =
         new RegionPlanningRpc(FirstWalkWorkload.NAMESPACE, access::requireCaller, planner, look);
     var policy = GrpcRequestBytePolicy.ordinary();

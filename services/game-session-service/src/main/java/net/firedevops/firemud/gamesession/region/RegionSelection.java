@@ -38,20 +38,35 @@ final class RegionSelection {
         as d(tenant_id uuid,game_instance_id uuid,region_id uuid,tick bigint))
       """;
   // Look for the typed head before applying its time gate. Independent work is ranked
-  // separately per lane. Once overdue, oldest due work takes precedence over fresh priority.
+  // separately per lane. Match each region-led partial index in a separate bounded lookup.
+  // Once overdue, oldest due work takes precedence over fresh priority.
   private static final String ELIGIBLE =
       DUE
           + """
-          , heads as (
-            select c.*,d.tick,r.entity_ready,
+          , waiting as (
+            select c.*,d.tick,r.entity_ready from due d
+            join gs_command_region r using(tenant_id,game_instance_id,region_id)
+            cross join lateral (select * from gs_region_command c
+              where (c.tenant_id,c.game_instance_id,c.region_id,c.region_epoch)
+                  =(r.tenant_id,r.game_instance_id,r.region_id,r.region_epoch)
+                and c.state='WAITING' and c.depends_on_place
+              order by c.namespace_id,c.actor_id,c.actor_order offset 0) c
+            union all
+            select c.*,d.tick,r.entity_ready from due d
+            join gs_command_region r using(tenant_id,game_instance_id,region_id)
+            cross join lateral (select * from gs_region_command c
+              where (c.tenant_id,c.game_instance_id,c.region_id,c.region_epoch)
+                  =(r.tenant_id,r.game_instance_id,r.region_id,r.region_epoch)
+                and c.state='WAITING' and not c.depends_on_place and c.first_tick<=d.tick
+              order by c.namespace_id,c.actor_id,c.lane,c.priority,c.due_tick_id,c.actor_order,c.source_kind,c.command_id offset 0) c
+          ), heads as (
+            select c.*,
               c.accepted_at<=statement_timestamp()-interval '5 seconds' as timed_out,row_number() over (
               partition by c.tenant_id,c.game_instance_id,c.region_id,c.namespace_id,c.actor_id,c.lane,c.depends_on_place
               order by case when c.depends_on_place then c.actor_order end,
-                case when c.first_tick <= d.tick-8 then c.first_tick end nulls last,
+                case when c.first_tick <= c.tick-8 then c.first_tick end nulls last,
                 c.priority,c.due_tick_id,c.actor_order,c.source_kind,c.command_id) as position
-            from due d join gs_region_command c using(tenant_id,game_instance_id,region_id)
-            join gs_command_region r using(tenant_id,game_instance_id,region_id,region_epoch)
-            where c.state='WAITING' and (c.depends_on_place or c.first_tick<=d.tick)
+            from waiting c
           )
           select h.*,a.deficit,a.last_served_tick,a.room_instance_id,a.location_version,a.lifecycle_epoch,a.place_stale from heads h
             left join gs_command_actor a using(tenant_id,game_instance_id,region_id,region_epoch,namespace_id,actor_id)

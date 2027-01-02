@@ -39,6 +39,7 @@ import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.entitymanagement.v1.ItemMutation;
 import net.firedevops.firemud.entitymanagement.v1.ReadCarriedRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadLookContentsRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesRequest;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
 import net.firedevops.firemud.entitymanagement.v1.SealedItem;
@@ -359,6 +360,39 @@ class RegionItemsPostgresIntegrationTest {
         new RegionLookEntities(dsl)
             .read(ReadLookEntitiesRequest.newBuilder().setRead(read(ash, -1)).build());
     assertThat(seen.getProof().getAppliedWorkTick()).isZero();
+  }
+
+  @Test
+  void aBatchReadsEachRoomsGroundOnceAndLeavesOutOnlyTheUnconfirmedPlayer() {
+    var stranger = ash.toBuilder().setCharacterId(UUID.randomUUID().toString()).build();
+    var nextDoor = read(bryn, -1).toBuilder();
+    nextDoor.getFloorBuilder().setRoomInstanceId(10);
+    var seen =
+        new RegionLookEntities(dsl)
+            .readAll(
+                ReadLookContentsRequest.newBuilder()
+                    .addReads(read(stranger, -1))
+                    .addReads(read(ash, -1))
+                    .addReads(nextDoor)
+                    .addReads(read(bryn, -1))
+                    .build());
+    assertThat(seen.getAnswersCount()).isEqualTo(4);
+    assertThat(seen.getAnswers(0).hasProof()).isFalse();
+    assertThat(seen.getGroundsCount()).isEqualTo(2);
+    assertThat(seen.getAnswers(3).getGround()).isEqualTo(seen.getAnswers(1).getGround());
+    assertThat(seen.getGrounds(seen.getAnswers(2).getGround()).getItemsList()).isEmpty();
+    assertThat(seen.getGrounds(seen.getAnswers(1).getGround()).getItemsList()).hasSize(4);
+    for (var player : List.of(1, 3)) {
+      var alone =
+          new RegionLookEntities(dsl)
+              .read(
+                  ReadLookEntitiesRequest.newBuilder()
+                      .setRead(read(player == 1 ? ash : bryn, -1))
+                      .build());
+      assertThat(seen.getAnswers(player).getProof()).isEqualTo(alone.getProof());
+      assertThat(seen.getGrounds(seen.getAnswers(player).getGround()).getItemsList())
+          .isEqualTo(alone.getItemsList());
+    }
   }
 
   @Test

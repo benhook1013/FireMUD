@@ -115,9 +115,12 @@ final class CommandAdmission {
       with keys as (select distinct * from jsonb_to_recordset(?::jsonb)
         as k(tenant_id uuid,game_instance_id uuid,region_id uuid,namespace_id uuid,actor_id uuid,command_id uuid))
       """;
+
+  /** In the lock order. Look each actor up by key, as {@link CommandSql#lockActors} does. */
   private static final String ACTORS =
       """
-      , actors as (select distinct tenant_id,game_instance_id,namespace_id,actor_id from keys)
+      , actors as (select distinct tenant_id,game_instance_id,namespace_id,actor_id from keys
+        order by tenant_id,game_instance_id,namespace_id,actor_id)
       """;
 
   private static final class Slot {
@@ -328,8 +331,9 @@ final class CommandAdmission {
             KEYS
                 + ACTORS
                 + """
-                select s.* from gs_command_session s join actors using(tenant_id,game_instance_id,namespace_id,actor_id)
-                order by tenant_id,game_instance_id,namespace_id,actor_id for update of s
+                select s.* from actors k cross join lateral (select * from gs_command_session t
+                  where (t.tenant_id,t.game_instance_id,t.namespace_id,t.actor_id)
+                    =(k.tenant_id,k.game_instance_id,k.namespace_id,k.actor_id) offset 0 for update) s
                 """,
             keys)) sessions.put(new Actor(s), s);
     var slots = new LinkedHashMap<Actor, Slot>();
@@ -338,8 +342,9 @@ final class CommandAdmission {
             KEYS
                 + ACTORS
                 + """
-                select a.* from gs_command_actor a join actors using(tenant_id,game_instance_id,namespace_id,actor_id)
-                order by tenant_id,game_instance_id,namespace_id,actor_id for update of a
+                select a.* from actors k cross join lateral (select * from gs_command_actor t
+                  where (t.tenant_id,t.game_instance_id,t.namespace_id,t.actor_id)
+                    =(k.tenant_id,k.game_instance_id,k.namespace_id,k.actor_id) offset 0 for update) a
                 """,
             keys)) {
       var key = new Actor(a);
@@ -365,8 +370,15 @@ final class CommandAdmission {
             KEYS
                 + ACTORS
                 + """
-                select c.* from gs_region_command c join actors using(tenant_id,game_instance_id,namespace_id,actor_id)
-                where c.state='WAITING' and c.session_id is not null
+                select c.* from actors k cross join lateral (select * from gs_command_actor t
+                  where (t.tenant_id,t.game_instance_id,t.namespace_id,t.actor_id)
+                    =(k.tenant_id,k.game_instance_id,k.namespace_id,k.actor_id) offset 0) a
+                cross join lateral (
+                """
+                + CommandSql.waitingWork("a")
+                + """
+                ) c
+                where c.session_id is not null
                 """,
             keys)) {
       var slot = slots.get(new Actor(r));
@@ -464,12 +476,19 @@ final class CommandAdmission {
                         path bigint,broken bigint,used int)
                     cross join lateral jsonb_to_record(i.key) as k(tenant uuid,instance uuid,namespace uuid,actor uuid)
                   ), seats as (
+                    -- Both rows are locked above, so their positions cannot change under us.
                     update gs_command_session s set places_used=u.used from changes u
-                    where (s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id)=(u.tenant,u.instance,u.namespace,u.actor)
+                      cross join lateral (select t.ctid as place from gs_command_session t
+                        where (t.tenant_id,t.game_instance_id,t.namespace_id,t.actor_id)
+                          =(u.tenant,u.instance,u.namespace,u.actor) offset 0) found
+                    where s.ctid=found.place
                   )
                   update gs_command_actor a set last_settled_sequence=u.sequence,last_actor_order=u.actor_order,
                     last_path=u.path,broken_path=greatest(a.broken_path,u.broken)
-                  from changes u where (a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id)=(u.tenant,u.instance,u.namespace,u.actor)
+                  from changes u cross join lateral (select t.ctid as place from gs_command_actor t
+                      where (t.tenant_id,t.game_instance_id,t.namespace_id,t.actor_id)
+                        =(u.tenant,u.instance,u.namespace,u.actor) offset 0) found
+                  where a.ctid=found.place
                   """,
                   json(updates))
               == updates.size());
@@ -495,11 +514,14 @@ final class CommandAdmission {
                 + """
                 , ids as (select distinct tenant_id,game_instance_id,command_id from keys)
                 select c.tenant_id,c.game_instance_id,c.command_id,c.subject_id,c.actor_id,c.content_fingerprint,c.state,
-                  null::text as reason,null::bigint as result_version,c.first_tick from gs_region_command c join ids
-                  using(tenant_id,game_instance_id,command_id)
+                  null::text as reason,null::bigint as result_version,c.first_tick from ids cross join lateral (
+                    select * from gs_region_command w where (w.tenant_id,w.game_instance_id,w.command_id)
+                      =(ids.tenant_id,ids.game_instance_id,ids.command_id) offset 0) c
                 union all
                 select h.tenant_id,h.game_instance_id,h.command_id,h.subject_id,h.actor_id,h.content_fingerprint,h.state,
-                  h.reason,h.result_version,-1 from gs_command_history h join ids using(tenant_id,game_instance_id,command_id)
+                  h.reason,h.result_version,-1 from ids cross join lateral (
+                    select * from gs_command_history w where (w.tenant_id,w.game_instance_id,w.command_id)
+                      =(ids.tenant_id,ids.game_instance_id,ids.command_id) offset 0) h
                 """,
             keys)) {
       var binding =
