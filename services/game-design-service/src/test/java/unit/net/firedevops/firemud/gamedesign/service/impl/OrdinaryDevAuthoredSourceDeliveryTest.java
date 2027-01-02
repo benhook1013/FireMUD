@@ -210,6 +210,47 @@ class OrdinaryDevAuthoredSourceDeliveryTest {
   }
 
   @Test
+  void successorDeliveryUsesInstalledMountAndAssociatesSuccessorVersion() {
+    var installed = scenario();
+    var successor = successorScenario(installed);
+    var pending = new DeliveryClaim(successor.source, successor.intake, Optional.empty());
+    var ack = new DeliveryClaim(successor.source, successor.intake, Optional.of(successor.receipt));
+    preparePending(successor);
+    when(drafts.installedDraft(successor.initial.request())).thenReturn(installed.initial);
+    when(deliveries.read(successor.source.operationId()))
+        .thenReturn(Optional.of(pending), Optional.of(ack));
+    when(world.read(new ReadRequest(successor.intake, successor.sourceReadId)))
+        .thenReturn(successor.receipt);
+    when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+    when(deliveries.acknowledge(pending, successor.receipt)).thenReturn(ack);
+    when(versions.associate(successor.association)).thenReturn(successor.associated);
+
+    assertSame(successor.associated, deliver(successor));
+    var order = org.mockito.Mockito.inOrder(mount, world, deliveries, transactions, versions);
+    order.verify(mount).verify(installed.initial);
+    order.verify(world).read(new ReadRequest(successor.intake, successor.sourceReadId));
+    order.verify(deliveries).acknowledge(pending, successor.receipt);
+    order.verify(transactions).commit(any());
+    order.verify(versions).associate(successor.association);
+    verify(world, never()).intake(any());
+    verify(mount, never()).verify(successor.initial);
+  }
+
+  @Test
+  void successorDeliveryStopsWhenInstalledMountIsUnavailable() {
+    var installed = scenario();
+    var successor = successorScenario(installed);
+    preparePending(successor);
+    when(drafts.installedDraft(successor.initial.request())).thenReturn(installed.initial);
+    doThrow(Status.UNAVAILABLE.asRuntimeException()).when(mount).verify(installed.initial);
+
+    assertThrows(io.grpc.StatusRuntimeException.class, () -> deliver(successor));
+    verify(mount).verify(installed.initial);
+    verifyNoInteractions(world, versions, transactions);
+    verify(deliveries, never()).acknowledge(any(), any());
+  }
+
+  @Test
   void unknownSourceReadDoesNotDispatchAndPreviouslyCommittedReadOnlyRecoversOriginal() {
     var s = scenario();
     preparePending(s);
@@ -414,6 +455,72 @@ class OrdinaryDevAuthoredSourceDeliveryTest {
                 1L));
     return new Scenario(
         created, source, intake, receipt, association, associated, UUID.randomUUID());
+  }
+
+  private static Scenario successorScenario(Scenario installed) {
+    var original = installed.initial.request();
+    var prior = installed.initial.target();
+    var request =
+        new DevInitialDraftCreationRequest(
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            original.tenantOriginal(),
+            original.tenantReceipt(),
+            original.accountTenantCreationReceiptDigest(),
+            "Successor Draft",
+            original.registrationRequestId(),
+            original.tenantSlug(),
+            original.worldSlug(),
+            original.worldDisplayName(),
+            prior.canonicalVersionId());
+    var target =
+        new DraftCommitBinding.TargetProof(
+            prior.canonicalTenantId(),
+            UUID.randomUUID(),
+            prior.gameDesignVersionRowId() + 1,
+            prior.gameDesignVersionTenantKey(),
+            prior.sourceGameRowId(),
+            prior.sourceGameTenantKey(),
+            prior.sourceProvenanceKind());
+    var created =
+        new DevInitialDraftCreationReceipt(
+            request,
+            target,
+            UUID.randomUUID(),
+            DIGEST,
+            DIGEST,
+            installed.source,
+            installed.intake.intakeRequestId());
+    var association =
+        new WorldAuthoredVersionIdentityEvidence.Request(
+            1,
+            NS,
+            target.canonicalTenantId(),
+            installed.source.worldSlug(),
+            installed.source.operationId(),
+            installed.source.evidenceDigest(),
+            target.canonicalVersionId(),
+            target.gameDesignVersionRowId(),
+            UUID.randomUUID());
+    var associated =
+        new WorldAuthoredVersionIdentityEvidence.Result(
+            association,
+            UUID.randomUUID(),
+            installed.receipt,
+            AuthoredWorldVersionStateEvidence.create(
+                association.versionReadRequest(),
+                installed.source,
+                target.canonicalVersionId(),
+                VersionLifecycleState.VERSION_LIFECYCLE_STATE_DRAFT,
+                1L));
+    return new Scenario(
+        created,
+        installed.source,
+        installed.intake,
+        installed.receipt,
+        association,
+        associated,
+        UUID.randomUUID());
   }
 
   private record Scenario(
