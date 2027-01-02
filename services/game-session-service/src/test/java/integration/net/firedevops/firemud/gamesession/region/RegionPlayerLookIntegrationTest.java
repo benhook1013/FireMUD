@@ -18,6 +18,12 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import net.firedevops.firemud.common.command.InspectionNames;
+import net.firedevops.firemud.common.command.RegionCommandExamples;
+import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
+import net.firedevops.firemud.gamesession.v1.ActorPlace;
+import net.firedevops.firemud.gamesession.v1.PickedMove;
+import net.firedevops.firemud.gamesession.v1.PlayerAction;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
@@ -466,6 +472,31 @@ class RegionPlayerLookIntegrationTest {
     var named = List.of(line.replace(" and 2 others are here.", "").split(", "));
     assertThat(named).hasSize(20).doesNotContain("Person2", "Person24", "Person25");
     assertThat(queries.get()).isOne();
+  }
+
+  @Test
+  void examineMatchesTheRoomPopulationWithoutChangingTheLookDisplayLimit() {
+    crowd();
+    when(client.look(any(), any())).thenAnswer(call -> answer(call.getArgument(0), 101));
+    var line = shown((View) attempt(0)).players();
+    // Find one of the ordinary players counted rather than named in the LOOK summary.
+    var names = List.of(line.split("[,\\s]+"));
+    var omitted =
+        java.util.stream.IntStream.rangeClosed(2, 23)
+            .mapToObj(n -> "Person" + n)
+            .filter(name -> !names.contains(name))
+            .findFirst()
+            .orElseThrow();
+    var move = PickedMove.newBuilder().setPlayer(target(0).player())
+        .setPlace(ActorPlace.newBuilder().setRoomInstanceId(101))
+        .setAction(PlayerAction.newBuilder().setKind(PlayerAction.Kind.KIND_EXAMINE).setItem(omitted))
+        .build();
+    var pick = PlanMovesRequest.newBuilder().setTurn(RegionCommandExamples.TURN)
+        .addMoves(move).build();
+    assertThat(InspectionNames.player(
+        pick.toBuilder().addAllActors(RegionAudience.forPlanning(db, pick)).build(), move))
+        .isEqualTo(omitted);
+    assertThat(shown((View) attempt(0)).players()).isEqualTo(line);
   }
 
   @Test

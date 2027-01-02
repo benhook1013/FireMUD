@@ -1059,7 +1059,7 @@ class RegionCommandPostgresIntegrationTest {
     }
     var recovery = new PostgresRegionCommands(db, "commands", () -> targets, Duration.ofSeconds(5));
     var sample = new ConcurrentLinkedQueue<Long>();
-    var advanced = new ConcurrentLinkedQueue<CommandTurn>();
+    var advanced = new ConcurrentLinkedQueue<QuietAdvance>();
     try (var clock = quietClock(recovery, sample, advanced)) {
       clock.start();
       await()
@@ -1070,6 +1070,21 @@ class RegionCommandPostgresIntegrationTest {
     var last = quietTicks();
     assertThat(before).hasSize(4);
     assertThat(advanced).hasSizeGreaterThanOrEqualTo(48);
+    for (var target : targets) {
+      var ticks =
+          advanced.stream()
+              .filter(a -> a.turn().getOwner().getRegion().equals(target.region()))
+              .limit(12)
+              .toList();
+      assertThat(ticks).as("quiet ticks for %s", target.region()).hasSize(12);
+      // The first quiet tick may be immediate. A delayed clock can catch up for up to a
+      // second before RegionRun reanchors its due time, so measure eleven intervals
+      // with that tolerance instead of a flaky maximum or exact per-tick delay.
+      long minimumNanos = TimeUnit.MILLISECONDS.toNanos(11L * target.intervalMs() - 1000);
+      assertThat(ticks.getLast().observedNanos() - ticks.getFirst().observedNanos())
+          .as("quiet cadence for %s", target.region())
+          .isGreaterThanOrEqualTo(minimumNanos);
+    }
     assertThat(sample).isNotEmpty();
     var sorted = sample.stream().sorted().toList();
     System.out.printf(
@@ -1095,7 +1110,10 @@ class RegionCommandPostgresIntegrationTest {
       var id = UUID.fromString(target.region().getRegionId());
       var oldOwner = target.prior().orElseThrow();
       var commits =
-          advanced.stream().filter(t -> t.getOwner().getRegion().equals(target.region())).toList();
+          advanced.stream()
+              .map(QuietAdvance::turn)
+              .filter(t -> t.getOwner().getRegion().equals(target.region()))
+              .toList();
       assertThat(commits)
           .extracting(CommandTurn::getTickId)
           .containsExactlyElementsOf(
@@ -1123,17 +1141,20 @@ class RegionCommandPostgresIntegrationTest {
             row -> row.get("region_id", UUID.class), row -> row.get("last_tick", Integer.class));
   }
 
+  private record QuietAdvance(CommandTurn turn, long observedNanos) {}
+
   private static RegionScheduler quietClock(
       PostgresRegionCommands store,
       ConcurrentLinkedQueue<Long> sample,
-      ConcurrentLinkedQueue<CommandTurn> advanced) {
+      ConcurrentLinkedQueue<QuietAdvance> advanced) {
     var commands = mock(RegionCommands.class);
     when(commands.pickOrAdvance(any(), any()))
         .thenAnswer(call -> {
           long start = System.nanoTime();
           var result = store.pickOrAdvance(call.getArgument(0), call.getArgument(1));
-          sample.add(System.nanoTime() - start);
-          advanced.addAll(result.keySet());
+          long observed = System.nanoTime();
+          sample.add(observed - start);
+          result.keySet().forEach(t -> advanced.add(new QuietAdvance(t, observed)));
           return result;
         });
     var leases = mock(RegionLeases.class);
