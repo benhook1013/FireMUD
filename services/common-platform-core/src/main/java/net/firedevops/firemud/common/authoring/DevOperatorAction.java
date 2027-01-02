@@ -57,7 +57,9 @@ public record DevOperatorAction(
             actorAccountId)) requireId(id);
     if (operatorOperationId.equals(targetOperationId)) throw invalid();
     if (kind == Kind.CREATE_DRAFT) {
-      if (targetAccountId != null || targetVersionId != null) throw invalid();
+      if (targetAccountId != null) throw invalid();
+      // A later Draft names the published Version it follows. Game Design allocates the new one.
+      if (targetVersionId != null) requireId(targetVersionId);
     } else {
       if (kind == Kind.LAUNCH_FIRST_WALK) {
         if (targetAccountId != null) throw invalid();

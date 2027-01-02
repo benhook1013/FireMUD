@@ -60,15 +60,18 @@ public final class WorldThings {
   }
 
   private final Map<String, Thing> things;
+  private final WorldPopulation population;
   private final byte[] canonicalBytes;
   private final String digest;
 
-  WorldThings(Map<String, Thing> things) {
+  private WorldThings(Map<String, Thing> things, WorldPopulation population) {
+    this.population = population;
     this.things = Collections.unmodifiableMap(new TreeMap<>(things));
+    var part = new TreeMap<String, Object>();
+    part.put("things", Map.of());
+    includeIn(part);
     try {
-      canonicalBytes =
-          Rfc8785CanonicalJson.canonicalizeStrictUtf8(
-              JSON.writeValueAsString(Map.of("things", objects())));
+      canonicalBytes = Rfc8785CanonicalJson.canonicalizeStrictUtf8(JSON.writeValueAsString(part));
     } catch (IOException impossible) {
       throw new IllegalStateException("Checked things are not canonical JSON", impossible);
     }
@@ -77,8 +80,19 @@ public final class WorldThings {
     digest = CommandSource.sha256(canonicalBytes);
   }
 
+  private WorldThings(WorldThings source) {
+    this.things = source.things; // An unmodifiable map of immutable Thing records.
+    this.population = source.population.copy();
+    this.canonicalBytes = source.canonicalBytes.clone();
+    this.digest = source.digest;
+  }
+
+  WorldThings copy() {
+    return new WorldThings(this);
+  }
+
   public static WorldThings empty() {
-    return new WorldThings(Map.of());
+    return parse(JSON.createObjectNode(), WorldContent::isKey);
   }
 
   public static WorldThings fromStored(byte[] stored) {
@@ -94,30 +108,36 @@ public final class WorldThings {
   }
 
   static WorldThings parse(JsonNode root, Predicate<String> isRoom) {
-    if (!root.has("things")) return empty();
+
     var things = new TreeMap<String, Thing>();
     var inRoom = new HashMap<String, Integer>();
     int placed = 0;
-    for (var entry : WorldContent.entries(root, "things", MAX_THINGS)) {
-      String where = "thing " + entry.getKey();
-      var thing = thing(entry.getValue(), where, isRoom);
-      for (var start : thing.starts().entrySet()) {
-        int slots = thing.stacks() ? 1 : start.getValue();
-        placed += slots;
-        if (inRoom.merge(start.getKey(), slots, Integer::sum) > MAX_IN_ROOM)
-          throw invalid(
-              "room " + start.getKey() + ": more than " + MAX_IN_ROOM + " things start here");
-        if (placed > MAX_PLACED)
-          throw invalid("things: more than " + MAX_PLACED + " start in this world");
+    if (root.has("things"))
+      for (var entry : WorldContent.entries(root, "things", MAX_THINGS)) {
+        String where = "thing " + entry.getKey();
+        var value = entry.getValue();
+        if (value.has("room")) {
+          if (value.has("carry") || value.has("starts"))
+            throw invalid(where + ": a fixed thing cannot be carried or have starts");
+          continue;
+        }
+        var thing = thing(value, where, isRoom);
+        for (var start : thing.starts().entrySet()) {
+          int slots = thing.stacks() ? 1 : start.getValue();
+          placed += slots;
+          if (inRoom.merge(start.getKey(), slots, Integer::sum) > MAX_IN_ROOM)
+            throw invalid(
+                "room " + start.getKey() + ": more than " + MAX_IN_ROOM + " things start here");
+          if (placed > MAX_PLACED)
+            throw invalid("things: more than " + MAX_PLACED + " start in this world");
+        }
+        things.put(entry.getKey(), thing);
       }
-      things.put(entry.getKey(), thing);
-    }
-    return new WorldThings(things);
+    return new WorldThings(things, WorldPopulation.parse(root, isRoom, things.keySet()));
   }
 
   private static Thing thing(JsonNode node, String where, Predicate<String> isRoom) {
     WorldContent.object(node, where);
-    if (node.has("room")) throw invalid(where + ": a thing fixed in a room is not supported yet");
     WorldContent.onlyFields(
         node,
         where,
@@ -165,7 +185,7 @@ public final class WorldThings {
     return value.booleanValue();
   }
 
-  private static int number(JsonNode node, String where, int most) {
+  static int number(JsonNode node, String where, int most) {
     if (!node.isIntegralNumber()
         || !node.canConvertToInt()
         || node.intValue() < 1
@@ -174,7 +194,7 @@ public final class WorldThings {
   }
 
   /** Players type these words, so they keep to what every client can send. */
-  private static String label(JsonNode node, String where) {
+  static String label(JsonNode node, String where) {
     String text = WorldContent.text(node, where, WorldContent.MAX_NAME, false);
     if (!text.equals(text.strip())) throw invalid(where + " starts or ends with a space");
     if (text.chars().anyMatch(letter -> letter < 32 || letter > 126))
@@ -182,7 +202,7 @@ public final class WorldThings {
     return text;
   }
 
-  Map<String, Object> objects() {
+  void includeIn(Map<String, Object> content) {
     var objects = new TreeMap<String, Object>();
     things.forEach((key, thing) -> {
       var object = new TreeMap<String, Object>();
@@ -194,9 +214,10 @@ public final class WorldThings {
       if (thing.holds() > 0) object.put("holds", thing.holds());
       if (!thing.worn().isEmpty()) object.put("worn", thing.worn());
       if (!thing.starts().isEmpty()) object.put("starts", thing.starts());
+      population.includeExamine(key, object);
       objects.put(key, object);
     });
-    return objects;
+    population.includeIn(content, objects);
   }
 
   /** The kind's ID is the same in every version of the tenant's game. */
@@ -204,9 +225,14 @@ public final class WorldThings {
     return WorldManifest.placeId(tenant, "thing", key);
   }
 
-  /** Every thing by key, in key order. */
+  /** Every portable thing by key, in key order. */
   public Map<String, Thing> things() {
     return things;
+  }
+
+  /** The people and fixed things in this exact published version. */
+  public WorldPopulation population() {
+    return population;
   }
 
   public byte[] canonicalBytes() {

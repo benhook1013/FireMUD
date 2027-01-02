@@ -104,9 +104,23 @@ public final class WorldPlayableDevAuthoringRegistration {
               var request = WorldAuthoredVersionIdentityGrpcCodec.fromRequest(r);
               return NS.equals(request.targetNamespace())
                   && target.tenantId().equals(request.canonicalTenantId())
-                  && target.versionId().equals(request.expectedCanonicalVersionId())
-                  && target.gameDesignVersionRowId() == request.gameDesignVersionId()
-                  && worldSlug.equals(request.worldSlug());
+                  && worldSlug.equals(request.worldSlug())
+                  && (target.versionId().equals(request.expectedCanonicalVersionId())
+                      ? target.gameDesignVersionRowId() == request.gameDesignVersionId()
+                      : identities
+                          .readByCanonicalTarget(
+                              NS,
+                              target.tenantId(),
+                              target.versionId(),
+                              target.gameDesignVersionRowId())
+                          .map(WorldAuthoredVersionIdentityReceipt::sourceIntakeReceipt)
+                          .filter(intake ->
+                              worldSlug.equals(intake.worldSlug())
+                                  && intake.sourceOperationId().equals(request.sourceOperationId())
+                                  && intake
+                                      .sourceEvidenceDigest()
+                                      .equals(request.sourceEvidenceDigest()))
+                          .isPresent());
             });
     var selectedDigest =
         new WorldPlayableDevSelectedDigest(

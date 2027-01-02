@@ -52,8 +52,14 @@ class RegionalPlayConfiguration {
         if (current == 0 || current > READ_LIMIT_MS)
           loan.setNetworkTimeout(Runnable::run, READ_LIMIT_MS);
         return loan;
-      } catch (SQLException | RuntimeException failure) {
-        release(loan);
+      } catch (SQLException | RuntimeException | Error failure) {
+        try {
+          release(loan);
+        } catch (RuntimeException | Error returnFailure) {
+          if (returnFailure != failure) returnFailure.addSuppressed(failure);
+          throw new RegionalReadReturnUnproven(returnFailure);
+        }
+        if (failure instanceof Error error) throw error;
         throw new DataAccessException("Cannot bound regional recovery reads", failure);
       }
     }

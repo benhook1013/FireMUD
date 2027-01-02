@@ -128,7 +128,8 @@ final class OrdinaryDevAuthoredSourceDelivery {
             target.gameDesignVersionRowId(),
             versionReadId);
     // Authenticate the complete configured World target before any source or ACK effect.
-    worldMount.verify(initial);
+    worldMount.verify(
+        original.predecessorVersionId() == null ? initial : drafts.installedDraft(original));
     // First authenticate the exact source scope at its real target. A lost reply may
     // already have committed; recover its original receipt instead of redispatching.
     var priorAck = claim.acknowledgedReceipt();

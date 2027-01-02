@@ -309,7 +309,7 @@ final class AccountDevOperatorAuthority {
   }
 
   private DevInitialDraftCreationReceipt firstWalkBirthInTransaction() {
-    // Count BOTH owner families before matching. A second settled creation or Draft
+    // Count BOTH owner families before matching. A second settled creation or original Draft
     // cannot be hidden by a filter on the selected tenant. Dedicated install only.
     var row =
         dsl.fetchOne(
@@ -325,7 +325,8 @@ final class AccountDevOperatorAuthority {
                        o.actor_account_uuid,o.tenant_creation_receipt_digest
                 FROM account_dev_operator_operations o
                 JOIN account_dev_operator_settlements s USING (operator_operation_id)
-                WHERE o.kind='CREATE_DRAFT' AND s.outcome='COMMITTED' LIMIT 2)
+                WHERE o.kind='CREATE_DRAFT' AND o.target_version_uuid IS NULL
+                  AND s.outcome='COMMITTED' LIMIT 2)
             SELECT b.result_payload,b.result_digest,d.operator_operation_id
             FROM births b CROSS JOIN drafts d
             WHERE (SELECT count(*) FROM births)=1 AND (SELECT count(*) FROM drafts)=1

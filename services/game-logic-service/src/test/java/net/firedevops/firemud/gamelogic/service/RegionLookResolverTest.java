@@ -4,6 +4,11 @@ import static java.util.concurrent.CompletableFuture.completedFuture;
 import static net.firedevops.firemud.common.command.RegionCommandExamples.LOOK;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.when;
 
 import io.grpc.Context;
 import io.grpc.Deadline;
@@ -13,16 +18,29 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
+import net.firedevops.firemud.entitymanagement.v1.LookContents;
+import net.firedevops.firemud.entitymanagement.v1.LookGround;
+import net.firedevops.firemud.entitymanagement.v1.ReadLookContentsRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadLookContentsResponse;
+import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
+import net.firedevops.firemud.gamelogic.v1.ResolveRegionLooksRequest;
+import net.firedevops.firemud.gamelogic.v1.ResolveRegionLooksResponse;
 import net.firedevops.firemud.gamesession.v1.LookRead;
 import net.firedevops.firemud.worldmanagement.v1.LookRoomSnapshot;
+import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomResponse;
+import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomsRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomsResponse;
 import net.firedevops.firemud.worldmanagement.v1.RoomExitSnapshot;
 import net.firedevops.firemud.worldmanagement.v1.RoomSnapshot;
 import org.junit.jupiter.api.Test;
@@ -39,7 +57,7 @@ class RegionLookResolverTest {
   void startsBothReadsBeforeWaitingAndKeepsIndependentVersionsAndThePreviousText() {
     var first = new CompletableFuture<ReadLookRoomResponse>();
     var resolver =
-        new RegionLookResolver(
+        resolver(
             (request, deadline) -> {
               rooms.add(request.getRead());
               assertThat(request.getPreferredLocale()).isEqualTo("en-NZ");
@@ -79,7 +97,7 @@ class RegionLookResolverTest {
   void returnsOnlyTheCorrectedRoomAfterOnePairOfReads() {
     var discarded = new CompletableFuture<ReadLookEntitiesResponse>();
     var resolver =
-        new RegionLookResolver(
+        resolver(
             (request, deadline) -> {
               rooms.add(request.getRead());
               return completedFuture(correction(102));
@@ -100,7 +118,7 @@ class RegionLookResolverTest {
   void refusesACorrectionThatNamesNoOtherRoom() {
     for (long room : new long[] {0, -1, 101}) {
       refused(
-          new RegionLookResolver(
+          resolver(
               (r, d) -> completedFuture(correction(room)),
               (r, d) -> completedFuture(entities(r.getRead())),
               projection),
@@ -112,7 +130,7 @@ class RegionLookResolverTest {
   @Test
   void refusesAnUnscopedActorOrIncompleteSpanBeforeCallingEitherService() {
     var resolver =
-        new RegionLookResolver(
+        resolver(
             (request, deadline) -> {
               throw new AssertionError();
             },
@@ -154,7 +172,7 @@ class RegionLookResolverTest {
             good.toBuilder()
                 .setSnapshot(good.getSnapshot().toBuilder().setWorldSnapshotId("other")))) {
       refused(
-          new RegionLookResolver(
+          resolver(
               (r, d) -> completedFuture(ReadLookRoomResponse.newBuilder().setRoom(wrong).build()),
               (r, d) -> completedFuture(entities(r.getRead())),
               projection),
@@ -169,7 +187,7 @@ class RegionLookResolverTest {
             seen.getProof().toBuilder().setAppliedWorkTick(2),
             seen.getProof().toBuilder().setFloor(other.setRegionEpoch(1).setRoomInstanceId(102)))) {
       refused(
-          new RegionLookResolver(
+          resolver(
               (r, d) -> completedFuture(room(r.getRead())),
               (r, d) -> completedFuture(seen.toBuilder().setProof(wrong).build()),
               projection),
@@ -182,7 +200,7 @@ class RegionLookResolverTest {
   void failureDoesNotLeakProviderDetailsAndCancelsTheOtherRead() {
     var outstanding = new CompletableFuture<ReadLookEntitiesResponse>();
     var resolver =
-        new RegionLookResolver(
+        resolver(
             (r, d) ->
                 CompletableFuture.failedFuture(
                     Status.UNAVAILABLE.withDescription("source").asRuntimeException()),
@@ -196,7 +214,7 @@ class RegionLookResolverTest {
   void cannotOutliveTheCaller() {
     var outstanding = new CompletableFuture<ReadLookRoomResponse>();
     var resolver =
-        new RegionLookResolver(
+        resolver(
             (r, d) -> outstanding, (r, d) -> completedFuture(entities(r.getRead())), projection);
     try (var timer = Executors.newSingleThreadScheduledExecutor();
         var context = Context.current().withDeadlineAfter(100, TimeUnit.MILLISECONDS, timer)) {
@@ -230,7 +248,7 @@ class RegionLookResolverTest {
             .setQuantity(12)
             .build();
     var resolver =
-        new RegionLookResolver(
+        resolver(
             (query, limit) -> completedFuture(room(query.getRead())),
             (query, limit) ->
                 completedFuture(
@@ -244,7 +262,7 @@ class RegionLookResolverTest {
   @Test
   void privatePossessionsNeverAppearOnTheGround() {
     var privateItem =
-        new RegionLookResolver(
+        resolver(
             (query, limit) -> completedFuture(room(query.getRead())),
             (query, limit) ->
                 completedFuture(
@@ -260,6 +278,191 @@ class RegionLookResolverTest {
                         .build()),
             projection);
     refused(privateItem, LOOK, Status.Code.FAILED_PRECONDITION);
+  }
+
+  @Test
+  void aTinyAnswerBudgetKeepsPositionsAndOnlyCompleteAnswers() {
+    var empty = ResolveRegionLookResponse.getDefaultInstance();
+    var smaller = ResolveRegionLookResponse.newBuilder().setCorrectedRoomInstanceId(101).build();
+    var larger = ResolveRegionLookResponse.newBuilder().setCorrectedRoomInstanceId(300).build();
+    var expected =
+        ResolveRegionLooksResponse.newBuilder()
+            .addAnswers(empty)
+            .addAnswers(smaller)
+            .addAnswers(empty)
+            .build();
+    int emptyBytes =
+        ResolveRegionLooksResponse.newBuilder()
+            .addAnswers(empty)
+            .addAnswers(empty)
+            .addAnswers(empty)
+            .build()
+            .getSerializedSize();
+    int remaining = expected.getSerializedSize() - emptyBytes;
+    var response = ResolveRegionLooksResponse.newBuilder();
+    remaining = RegionLookResolver.appendBoundedAnswer(response, larger, remaining);
+    remaining = RegionLookResolver.appendBoundedAnswer(response, smaller, remaining);
+    remaining = RegionLookResolver.appendBoundedAnswer(response, smaller, remaining);
+    assertThat(remaining).isZero();
+    assertThat(response.build()).isEqualTo(expected);
+  }
+
+  @Test
+  void aBatchKeepsItsOrderAndOnePlayersWrongEvidenceSpoilsNobodyElse() {
+    var looks = new ArrayList<ResolveRegionLookRequest>();
+    for (int n = 0; n < 5; n++) {
+      looks.add(
+          LOOK.toBuilder()
+              .setPlayer(
+                  LOOK.getPlayer().toBuilder()
+                      .setCharacterId(java.util.UUID.randomUUID().toString()))
+              .setFloor(LOOK.getFloor().toBuilder().setRoomInstanceId(n == 4 ? 202 : 101))
+              .setPreferredLocale(n == 1 ? "mi" : "en-NZ")
+              .build());
+    }
+    var lamp =
+        ItemFact.newBuilder()
+            .setKind(ItemKind.newBuilder().setName("a brass lamp").setPlural("brass lamps"))
+            .setHolder(ItemFact.Holder.HOLDER_GROUND)
+            .setQuantity(1);
+    var resolver =
+        batches(
+            request -> {
+              assertThat(request.getReadsList())
+                  .extracting(ReadLookRoomRequest::getPreferredLocale)
+                  .containsExactly("en-NZ", "mi", "en-NZ", "en-NZ", "en-NZ");
+              var reads =
+                  request.getReadsList().stream().map(ReadLookRoomRequest::getRead).toList();
+              var wrong = room(reads.get(2)).getRoom().toBuilder();
+              wrong.setProof(wrong.getProof().toBuilder().setAppliedWorkTick(7));
+              return ReadLookRoomsResponse.newBuilder()
+                  .addAnswers(room(reads.get(0)))
+                  .addAnswers(correction(102))
+                  .addAnswers(ReadLookRoomResponse.newBuilder().setRoom(wrong))
+                  .addAnswers(ReadLookRoomResponse.getDefaultInstance())
+                  .addAnswers(room(reads.get(4)))
+                  .build();
+            },
+            request -> {
+              var response =
+                  ReadLookContentsResponse.newBuilder()
+                      .addGrounds(LookGround.newBuilder().addItems(lamp))
+                      .addGrounds(LookGround.getDefaultInstance());
+              for (int n = 0; n < request.getReadsCount(); n++)
+                response.addAnswers(
+                    LookContents.newBuilder()
+                        .setProof(entities(request.getReads(n)).getProof())
+                        .setGround(n == 4 ? 1 : 0));
+              return response.build();
+            });
+    var answers =
+        resolver
+            .resolveAll(ResolveRegionLooksRequest.newBuilder().addAllLooks(looks).build())
+            .getAnswersList();
+    assertThat(answers).hasSize(5);
+    assertThat(answers.get(0).getLook().getGround()).isEqualTo("On the ground: a brass lamp.");
+    assertThat(answers.get(1).getCorrectedRoomInstanceId()).isEqualTo(102);
+    assertThat(answers.subList(2, 4)).containsOnly(ResolveRegionLookResponse.getDefaultInstance());
+    assertThat(answers.get(4).getLook().getRoomInstance().getRoomInstanceId()).isEqualTo("R-202");
+    assertThat(answers.get(4).getLook().getGround()).isEmpty();
+  }
+
+  @Test
+  void aBatchDoesNotTurnSharedCancellationDuringProjectionIntoAnEmptyAnswer() {
+    try (var context = Context.current().withCancellation()) {
+      var cancellingProjection = spy(projection);
+      doAnswer(
+              call -> {
+                var result = call.callRealMethod();
+                context.cancel(null);
+                return result;
+              })
+          .when(cancellingProjection)
+          .project(any(), any(), any());
+      var resolver =
+          batches(
+              request ->
+                  ReadLookRoomsResponse.newBuilder()
+                      .addAnswers(room(request.getReads(0).getRead()))
+                      .build(),
+              request ->
+                  ReadLookContentsResponse.newBuilder()
+                      .addGrounds(LookGround.getDefaultInstance())
+                      .addAnswers(
+                          LookContents.newBuilder()
+                              .setProof(entities(request.getReads(0)).getProof())
+                              .setGround(0))
+                      .build(),
+              cancellingProjection);
+      context.run(() ->
+          assertThatThrownBy(() ->
+                  resolver.resolveAll(
+                      ResolveRegionLooksRequest.newBuilder().addLooks(LOOK).build()))
+              .isInstanceOfSatisfying(
+                  StatusRuntimeException.class,
+                  failure -> {
+                    assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
+                    assertThat(failure.getStatus().getDescription()).isNull();
+                  }));
+    }
+  }
+
+  @Test
+  void aBatchStaysWithinOneRegionTickAndSixtyFourPlayers() {
+    var resolver =
+        batches(
+            request -> {
+              throw new AssertionError();
+            },
+            request -> {
+              throw new AssertionError();
+            });
+    var elsewhere = LOOK.toBuilder();
+    elsewhere.getFloorBuilder().setRegionEpoch(2);
+    for (var looks :
+        List.of(
+            List.<ResolveRegionLookRequest>of(),
+            java.util.Collections.nCopies(65, LOOK),
+            List.of(LOOK, elsewhere.build()))) {
+      assertThatThrownBy(() ->
+              resolver.resolveAll(
+                  ResolveRegionLooksRequest.newBuilder().addAllLooks(looks).build()))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.INVALID_ARGUMENT));
+    }
+  }
+
+  private static RegionLookResolver resolver(
+      BiFunction<ReadLookRoomRequest, Deadline, Future<ReadLookRoomResponse>> world,
+      BiFunction<ReadLookEntitiesRequest, Deadline, Future<ReadLookEntitiesResponse>> entity,
+      LookAggregationService projection) {
+    var sources = mock(RegionLookResolver.Sources.class);
+    when(sources.room(any(), any()))
+        .thenAnswer(call -> world.apply(call.getArgument(0), call.getArgument(1)));
+    when(sources.entities(any(), any()))
+        .thenAnswer(call -> entity.apply(call.getArgument(0), call.getArgument(1)));
+    return new RegionLookResolver(sources, projection);
+  }
+
+  private RegionLookResolver batches(
+      Function<ReadLookRoomsRequest, ReadLookRoomsResponse> world,
+      Function<ReadLookContentsRequest, ReadLookContentsResponse> entity) {
+    return batches(world, entity, projection);
+  }
+
+  private static RegionLookResolver batches(
+      Function<ReadLookRoomsRequest, ReadLookRoomsResponse> world,
+      Function<ReadLookContentsRequest, ReadLookContentsResponse> entity,
+      LookAggregationService projection) {
+    var sources = mock(RegionLookResolver.Sources.class);
+    when(sources.rooms(any(), any()))
+        .thenAnswer(call -> completedFuture(world.apply(call.getArgument(0))));
+    when(sources.contents(any(), any()))
+        .thenAnswer(call -> completedFuture(entity.apply(call.getArgument(0))));
+    return new RegionLookResolver(sources, projection);
   }
 
   private static LookRead read(ResolveRegionLookRequest request) {

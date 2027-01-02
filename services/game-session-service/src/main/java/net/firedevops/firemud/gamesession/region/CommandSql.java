@@ -238,6 +238,37 @@ final class CommandSql {
         scope.getGameInstanceId());
   }
 
+  private static String waiting(String columns, String actor, String kind, String order) {
+    return "(select "
+        + columns
+        + " from gs_region_command w where"
+        + " (w.tenant_id,w.game_instance_id,w.region_id,w.region_epoch,w.namespace_id,w.actor_id)=("
+        + "%1$s.tenant_id,%1$s.game_instance_id,%1$s.region_id,%1$s.region_epoch,".formatted(actor)
+        + "%1$s.namespace_id,%1$s.actor_id)".formatted(actor)
+        + " and w.state='WAITING' and "
+        + kind
+        + " order by "
+        + order
+        + ")";
+  }
+
+  /**
+   * One actor's waiting place work, for a lateral join to a gs_command_actor row. The working table
+   * is usually almost empty when PostgreSQL measures it, so every index looks equally cheap. Asking
+   * for the order leans it towards the index on the actor, not the one that lists the whole region.
+   */
+  static String waitingPlaceWork(String columns, String actor) {
+    return waiting(columns, actor, "w.depends_on_place", "w.actor_order");
+  }
+
+  /** Everything the actor has waiting. Each half matches one partial index. */
+  static String waitingWork(String actor) {
+    return waitingPlaceWork("*", actor)
+        + " union all "
+        + waiting(
+            "*", actor, "not w.depends_on_place", "w.lane,w.priority,w.due_tick_id,w.actor_order");
+  }
+
   static void require(boolean valid) {
     if (!valid) throw new IllegalStateException("Regional command precondition changed");
   }

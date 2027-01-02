@@ -15,13 +15,16 @@ import net.firedevops.firemud.gamelogic.v1.ResolveInventoryRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveInventoryResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
+import net.firedevops.firemud.gamelogic.v1.ResolveRegionLooksRequest;
+import net.firedevops.firemud.gamelogic.v1.ResolveRegionLooksResponse;
 
 /** Bind once on the private mTLS listener with its exact-method requireCaller function. */
 public final class RegionPlanningRpc
     extends RegionPlanningServiceGrpc.RegionPlanningServiceImplBase {
-  @FunctionalInterface
   public interface RegionLook {
     ResolveRegionLookResponse resolve(ResolveRegionLookRequest request);
+
+    ResolveRegionLooksResponse resolveAll(ResolveRegionLooksRequest request);
   }
 
   private final String namespace;
@@ -65,6 +68,15 @@ public final class RegionPlanningRpc
     serve(
         RegionPlanningServiceGrpc.getResolveRegionLookMethod().getFullMethodName(),
         () -> look.resolve(request),
+        observer);
+  }
+
+  @Override
+  public void resolveRegionLooks(
+      ResolveRegionLooksRequest request, StreamObserver<ResolveRegionLooksResponse> observer) {
+    serve(
+        RegionPlanningServiceGrpc.getResolveRegionLooksMethod().getFullMethodName(),
+        () -> look.resolveAll(request),
         observer);
   }
 

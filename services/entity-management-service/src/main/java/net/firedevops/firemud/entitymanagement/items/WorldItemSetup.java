@@ -8,6 +8,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
+import net.firedevops.firemud.common.authoring.WorldItemPlan;
+import net.firedevops.firemud.common.authoring.WorldPopulation;
+import net.firedevops.firemud.common.authoring.WorldThings;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.entitymanagement.v1.SetUpWorldItemsRequest;
 import org.jooq.DSLContext;
@@ -38,6 +41,26 @@ public final class WorldItemSetup {
     if (!request.getUnknownFields().asMap().isEmpty())
       throw new IllegalArgumentException("Unknown setup fields");
     var kinds = request.getKindsList();
+    WorldThings part = null;
+    if (!request.getPublishedPopulation().isEmpty()) {
+      part = WorldThings.fromStored(request.getPublishedPopulation().toByteArray());
+      var rooms = request.getPopulationRoomsMap();
+      if (new HashSet<>(rooms.values()).size() != rooms.size())
+        throw new IllegalArgumentException("Population rooms must be distinct");
+      try {
+        if (!request.equals(
+            WorldItemPlan.request(
+                UUID.fromString(request.getTenantId()),
+                UUID.fromString(request.getGameInstanceId()),
+                UUID.fromString(request.getGameVersionId()),
+                part,
+                rooms::get))) throw new IllegalArgumentException("Inconsistent launch plan");
+      } catch (IllegalStateException absent) {
+        throw new IllegalArgumentException("Missing population room");
+      }
+    } else if (request.getPopulationRoomsCount() > 0) {
+      throw new IllegalArgumentException("Population rooms without definitions");
+    }
     install(
         UUID.fromString(request.getTenantId()),
         UUID.fromString(request.getGameInstanceId()),
@@ -52,11 +75,24 @@ public final class WorldItemSetup {
                   UUID.fromString(kinds.get(start.getKind()).getKindId()),
                   start.getQuantity());
             })
-            .toList());
+            .toList(),
+        part,
+        request.getPopulationRoomsMap());
   }
 
   public void install(
       UUID tenant, UUID instance, UUID version, List<ItemKind> kinds, List<Placement> ground) {
+    install(tenant, instance, version, kinds, ground, null, Map.of());
+  }
+
+  private void install(
+      UUID tenant,
+      UUID instance,
+      UUID version,
+      List<ItemKind> kinds,
+      List<Placement> ground,
+      WorldThings part,
+      Map<String, Long> rooms) {
     if (nil(tenant) || nil(instance) || nil(version))
       throw new IllegalArgumentException("Missing launch identity");
     Map<String, ItemKind> byId = new TreeMap<>();
@@ -126,6 +162,25 @@ public final class WorldItemSetup {
           .put("stacks", kind.getStacks())
           .put("qty", n);
     }
+    var population = JsonNodeFactory.instance.arrayNode();
+    if (part != null) {
+      var residents = part.population();
+      for (boolean person : List.of(false, true)) {
+        for (WorldPopulation.Entry entry : person ? residents.people() : residents.fixed()) {
+          Long room = rooms.get(entry.room());
+          if (room == null || room <= 0)
+            throw new IllegalArgumentException("Missing population room");
+          population
+              .addObject()
+              .put("person", person)
+              .put("key", entry.key())
+              .put("room", room)
+              .put("definition", entry.definition());
+        }
+      }
+      setup.put("populationDigest", part.digest());
+      setup.set("population", population);
+    }
     int expected = count;
     write.executeWithoutResult(status -> {
       dsl.execute("SET LOCAL lock_timeout = '2s'");
@@ -156,15 +211,21 @@ public final class WorldItemSetup {
       dsl.fetch(
           "SELECT pg_advisory_xact_lock(hashtextextended(?,0))", "entity-item-kinds/" + tenant);
       // The setup receipt distinguishes an empty published version from a new one.
-      if (dsl.fetchOptional(
+      var other =
+          dsl.fetchOptional(
               """
-              SELECT 1 FROM entity_item_setup
-              WHERE tenant_id=? AND game_version_id=? AND game_instance_id<>? LIMIT 1
+              SELECT p.part_digest FROM entity_item_setup s
+              LEFT JOIN entity_room_population p USING (tenant_id,game_instance_id)
+              WHERE s.tenant_id=? AND s.game_version_id=? AND s.game_instance_id<>? LIMIT 1
               """,
               tenant,
               version,
-              instance)
-          .isEmpty()) {
+              instance);
+      if (other.isPresent()
+          && !java.util.Objects.equals(
+              other.get().get(0, String.class), part == null ? null : part.digest()))
+        throw new IllegalArgumentException("Different population for this game version");
+      if (other.isEmpty()) {
         if (dsl.fetchOptional(
                 """
                 SELECT 1 FROM jsonb_to_recordset(?::jsonb) AS n(id uuid,stacks boolean,holds int)
@@ -211,6 +272,23 @@ public final class WorldItemSetup {
               instance,
               placements.toString());
       if (inserted != expected) throw new IllegalStateException("Incomplete starting inventory");
+      if (!population.isEmpty()) {
+        int placed =
+            dsl.execute(
+                """
+                INSERT INTO entity_room_population (tenant_id, game_instance_id, game_version_id, room_instance_id,
+                    is_person, source_key, definition, part_digest)
+                SELECT ?,?,?,room,person,key,definition::jsonb,?
+                FROM jsonb_to_recordset(?::jsonb) AS r(room bigint, person boolean, key text, definition text)
+                """,
+                tenant,
+                instance,
+                version,
+                part.digest(),
+                population.toString());
+        if (placed != population.size())
+          throw new IllegalStateException("Incomplete room population");
+      }
     });
   }
 

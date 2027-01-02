@@ -5,8 +5,11 @@
     "hall": {"zone": "house", "name": "Hall", "description": "A hall.", "exits": {"east": "study"}},
     "study": {"zone": "house", "name": "Study", "description": "A study.", "exits": {"west": "hall"}}
   },
+  "people": {"guide": {"name": "Guide", "names": ["guide"], "room": "hall", "look": [{"say": "A guide waits."}], "examine": [{"say": "A red hat."}]}},
+  "defaults": {"unknown_topic": "Try again."},
   "things": {
-    "tile": {"name": "A", "names": ["tile"], "carry": true, "starts": {"hall": 1.0}},
+    "clock": {"room": "study", "names": ["clock"], "look": [{"say": "A clock ticks."}], "examine": [{"say": "It is late."}]},
+    "tile": {"name": "A", "names": ["tile"], "carry": true, "examine": [{"say": "A blue tile."}], "starts": {"hall": 1.0}},
     "bag": {"name": "bag", "names": ["bag"], "carry": true, "holds": 5e0, "starts": {"study": 1}}
   },
   "topics": {}

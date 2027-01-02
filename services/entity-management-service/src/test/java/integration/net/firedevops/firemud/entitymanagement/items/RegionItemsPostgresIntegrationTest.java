@@ -24,8 +24,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import net.firedevops.firemud.common.authoring.WorldContent;
+import net.firedevops.firemud.common.authoring.WorldItemPlan;
 import net.firedevops.firemud.common.command.ItemBatchContract;
 import net.firedevops.firemud.common.command.RegionCommandExamples;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.entitymanagement.EntityManagementServiceApplication;
 import net.firedevops.firemud.entitymanagement.items.WorldItemSetup.Placement;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
@@ -39,6 +42,7 @@ import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.entitymanagement.v1.ItemMutation;
 import net.firedevops.firemud.entitymanagement.v1.ReadCarriedRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadLookContentsRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesRequest;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
 import net.firedevops.firemud.entitymanagement.v1.SealedItem;
@@ -359,6 +363,146 @@ class RegionItemsPostgresIntegrationTest {
         new RegionLookEntities(dsl)
             .read(ReadLookEntitiesRequest.newBuilder().setRead(read(ash, -1)).build());
     assertThat(seen.getProof().getAppliedWorkTick()).isZero();
+  }
+
+  @Test
+  void publishedPopulationWithoutPortableKindsSurvivesConcurrentSetup() throws Exception {
+    var village = UUID.randomUUID();
+    var release = UUID.randomUUID();
+    var source =
+        WorldContentFixture.twoRoomsJson()
+            .replace(
+                "\"start\":",
+                """
+                "people":{"guide":{"name":"A guide","names":["guide"],"room":"hall",
+                    "look":[{"say":"A guide waits."}],"examine":[{"say":"A red hat."}]}},
+                "start":
+                """);
+    var plan =
+        WorldItemPlan.request(
+            tenant, village, release, WorldContent.parse(source).things(), room -> 51L);
+    assertThat(plan.getKindsList()).isEmpty();
+    var start = new CountDownLatch(1);
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var calls =
+          List.of(setup, new WorldItemSetup(dsl, transactions, 200)).stream()
+              .map(owner ->
+                  pool.submit(() -> {
+                    start.await();
+                    owner.install(plan);
+                    return true;
+                  }))
+              .toList();
+      start.countDown();
+      for (var call : calls) assertThat(call.get(10, TimeUnit.SECONDS)).isTrue();
+    }
+    assertThat(population(village)).singleElement().asString().contains("guide", "A red hat.");
+    assertThatThrownBy(
+            () -> setup.install(tenant, UUID.randomUUID(), release, List.of(), List.of()))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Different population for this game version");
+  }
+
+  @Test
+  void publishedPopulationHasOneDurableStartPerInstance() {
+    var village = UUID.randomUUID();
+    var release = UUID.randomUUID();
+    String source =
+        WorldContentFixture.villageJson()
+            .replace("\"carry\":true", "\"carry\":true,\"starts\":{\"hall\":1}");
+    var part = WorldContent.parse(source).things();
+    var plan =
+        WorldItemPlan.request(
+            tenant, village, release, part, room -> room.equals("hall") ? 51L : 52L);
+    assertThatThrownBy(
+            () -> setup.install(plan.toBuilder().removePopulationRooms("garden").build()))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> setup.install(plan.toBuilder().clearGround().build()))
+        .isInstanceOf(IllegalArgumentException.class);
+    setup.install(plan);
+    var starts = population(village);
+    assertThat(starts).hasSize(2);
+    assertThat(starts.get(0)).contains("attendant", "Good day.", "51", "true");
+    assertThat(starts.get(1)).contains("dial", "It has a needle.", "52", "player:ready");
+    assertThat(
+            dsl.execute(
+                "UPDATE entity_item SET room_instance_id=52 WHERE tenant_id=? AND game_instance_id=?",
+                tenant,
+                village))
+        .isOne();
+    var restarted = new WorldItemSetup(dsl, transactions, 200);
+    restarted.install(plan);
+    assertThat(population(village)).isEqualTo(starts);
+    assertThat(
+            dsl.fetch(
+                    "SELECT room_instance_id FROM entity_item WHERE tenant_id=? AND game_instance_id=?",
+                    tenant,
+                    village)
+                .getValues(0, Long.class))
+        .containsExactly(52L);
+    assertThatThrownBy(
+            () -> restarted.install(plan.toBuilder().putPopulationRooms("garden", 53L).build()))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Different setup for this instance");
+
+    var other = UUID.randomUUID();
+    var changed = WorldContent.parse(source.replace("Good day.", "Hello.")).things();
+    assertThatThrownBy(() ->
+            restarted.install(
+                WorldItemPlan.request(
+                    tenant, other, release, changed, room -> room.equals("hall") ? 61L : 62L)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Different population for this game version");
+    assertThat(population(other)).isEmpty();
+    restarted.install(
+        WorldItemPlan.request(
+            tenant, other, release, part, room -> room.equals("hall") ? 61L : 62L));
+    assertThat(population(other)).hasSize(2);
+    assertThat(population(village)).isEqualTo(starts);
+  }
+
+  private List<String> population(UUID village) {
+    return dsl.fetch(
+            """
+            SELECT to_jsonb(p)::text||':'||xmin::text FROM entity_room_population p
+            WHERE tenant_id=? AND game_instance_id=? ORDER BY source_key
+            """,
+            tenant,
+            village)
+        .getValues(0, String.class);
+  }
+
+  @Test
+  void aBatchReadsEachRoomsGroundOnceAndLeavesOutOnlyTheUnconfirmedPlayer() {
+    var stranger = ash.toBuilder().setCharacterId(UUID.randomUUID().toString()).build();
+    var nextDoor = read(bryn, -1).toBuilder();
+    nextDoor.getFloorBuilder().setRoomInstanceId(10);
+    var seen =
+        new RegionLookEntities(dsl)
+            .readAll(
+                ReadLookContentsRequest.newBuilder()
+                    .addReads(read(stranger, -1))
+                    .addReads(read(ash, -1))
+                    .addReads(nextDoor)
+                    .addReads(read(bryn, -1))
+                    .build());
+    assertThat(seen.getAnswersCount()).isEqualTo(4);
+    assertThat(seen.getAnswers(0).hasProof()).isFalse();
+    assertThat(seen.getGroundsCount()).isEqualTo(2);
+    assertThat(seen.getAnswers(3).getGround()).isEqualTo(seen.getAnswers(1).getGround());
+    assertThat(seen.getGrounds(seen.getAnswers(2).getGround()).getItemsList()).isEmpty();
+    assertThat(seen.getGrounds(seen.getAnswers(1).getGround()).getItemsList()).hasSize(4);
+    for (var player : List.of(1, 3)) {
+      var alone =
+          new RegionLookEntities(dsl)
+              .read(
+                  ReadLookEntitiesRequest.newBuilder()
+                      .setRead(read(player == 1 ? ash : bryn, -1))
+                      .build());
+      assertThat(seen.getAnswers(player).getProof()).isEqualTo(alone.getProof());
+      assertThat(seen.getGrounds(seen.getAnswers(player).getGround()).getItemsList())
+          .isEqualTo(alone.getItemsList());
+    }
   }
 
   @Test

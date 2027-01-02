@@ -81,7 +81,7 @@ final class WorldPlayableDevSelectedDigest {
         || !request.getUnknownFields().asMap().isEmpty()
         || request.getScopeCase() != GetDraftDesignDigestRequest.ScopeCase.VERSION_ID
         || !target.tenantId().toString().equals(request.getTenantId())
-        || !Long.toString(target.gameDesignVersionRowId()).equals(request.getVersionId())) {
+        || !request.getVersionId().matches("[1-9][0-9]{0,18}")) {
       throw new IllegalArgumentException("Exact selected World digest target required");
     }
     var binding =
@@ -93,11 +93,22 @@ final class WorldPlayableDevSelectedDigest {
             request.getScriptPatchVersion(),
             request.getPublishRequestId());
     binding.validateSupplied(request.getDerivedWorkflowIdentity(), request.getRequestDigest());
-    var identity =
+    var mounted =
         identities
             .readByCanonicalTarget(
                 NS, target.tenantId(), target.versionId(), target.gameDesignVersionRowId())
             .orElseThrow();
+    long row = Long.parseLong(request.getVersionId());
+    var identity =
+        row == target.gameDesignVersionRowId()
+            ? mounted
+            : identities
+                .readByGameDesignVersion(NS, target.tenantId(), worldSlug, row)
+                .filter(next -> mounted.sourceIntakeReceipt().equals(next.sourceIntakeReceipt()))
+                .orElseThrow();
+    var selectedTarget =
+        new WorldPlayableDevAuthoringManualFactory.Target(
+            target.tenantId(), identity.canonicalVersionId(), row);
     var intake = identity.sourceIntakeReceipt();
     if (!worldSlug.equals(intake.worldSlug())
         || !"NEW_GAME_ROW".equals(intake.source().provenanceKind())) {
@@ -120,9 +131,9 @@ final class WorldPlayableDevSelectedDigest {
     var retained = authorization.readCommitted(attempt).orElseThrow();
     var selected = retained.input().selection();
     var checkpoint = attempt.checkpoint();
-    if (!target.matches(selected.target())
+    if (!selectedTarget.matches(selected.target())
         || !target.tenantId().equals(selected.intent().canonicalTenantId())
-        || !target.versionId().equals(selected.intent().canonicalVersionId())
+        || !selectedTarget.versionId().equals(selected.intent().canonicalVersionId())
         || !binding.publishRequestId().equals(selected.intent().publishRequestId())
         || !Long.toString(attempt.request().versionStateEpoch())
             .equals(selected.intent().expectedVersionStateEpoch())

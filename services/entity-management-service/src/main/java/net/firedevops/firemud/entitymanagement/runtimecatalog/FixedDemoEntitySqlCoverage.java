@@ -25,6 +25,7 @@ public final class FixedDemoEntitySqlCoverage {
           "item_stacks",
           "room_ground_inventory",
           "entity_item",
+          "entity_room_population",
           "npcs",
           "item_visible_ref_counters",
           "entity_preseeded_actor_runtime_projections",

@@ -103,7 +103,7 @@ final class RegionGrpcCalls implements RegionCalls, AutoCloseable {
     return itemRecovery.withDeadline(deadline).settleRegion(request);
   }
 
-  private static void check() {
+  static void check() {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw new IllegalStateException("Regional RPC inside transaction");

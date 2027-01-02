@@ -17,6 +17,7 @@ service RegionPlanningService {
   rpc PlanMoves(PlanMovesRequest) returns (PlanMovesResponse);
   rpc ResolveInventory(ResolveInventoryRequest) returns (ResolveInventoryResponse);
   rpc ResolveRegionLook(ResolveRegionLookRequest) returns (ResolveRegionLookResponse);
+  rpc ResolveRegionLooks(ResolveRegionLooksRequest) returns (ResolveRegionLooksResponse);
 }
 
 message PlanMovesRequest {
@@ -70,4 +71,14 @@ message ResolveRegionLookResponse {
   game_session.v1.LookProof world = 2;
   game_session.v1.LookProof entity = 3;
   int64 corrected_room_instance_id = 4;
+}
+
+// What the players moved by one batch see: 1 to 64 players of one region, at one tick.
+message ResolveRegionLooksRequest {
+  repeated ResolveRegionLookRequest looks = 1;
+}
+
+// One answer per player, in request order. An empty answer means that player has no view.
+message ResolveRegionLooksResponse {
+  repeated ResolveRegionLookResponse answers = 1;
 }

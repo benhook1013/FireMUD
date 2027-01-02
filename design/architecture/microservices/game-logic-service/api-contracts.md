@@ -129,7 +129,7 @@ grpcurl -plaintext -d '{"tenant_id":"demo","session_id":"demo","command":"look"}
 
 ## LOOK Aggregation and Formatting
 
-In `playable-dev`, Game Session calls `PlanMoves`, `ResolveRegionLook` and `ResolveInventory` on Game Logic's private listener on port 17651 over mutual TLS. Only Game Session has permission to call these methods.
+In `playable-dev`, Game Session calls `PlanMoves`, `ResolveRegionLook`, `ResolveRegionLooks` and `ResolveInventory` on Game Logic's private listener on port 17651 over mutual TLS. Only Game Session has permission to call these methods.
 
 For each [regional turn](../../system-architecture-ticks.md#planning-sealing-and-finishing), Game Logic starts at most one World route read and one Entity item read together. The Entity read is [proposed for ADR 0056, pending human review](../../decisions/adr-0056-one-hot-path-fan-out-owner.md#proposed-revision-of-27-december-2026). It combines the replies with the visible connected actors supplied by Game Session and returns one decision in the original position for each command. Only steps carry the [game's step delay](../game-session-service/api-contracts.md). The Entity read ends early enough to return the other plans. A timeout or unavailable service marks just the item plans `ITEM_UNAVAILABLE` so Game Session can defer those unsealed commands. A mismatched turn, missing command or reordered answer invalidates the response.
 
@@ -140,6 +140,10 @@ Speech uses the visible actors in the instance. A private message needs exactly 
 `ResolveInventory` asks Entity for the admitted character's carried items, including worn items, on the same private port as the room read. It verifies the Entity proof against the requested floor and work span and rejects any other holder.
 
 The [regional LOOK contract](../../system-architecture-ticks.md#look-and-contract-checks) has a separate read implementation for the new command path. Game Session supplies the admitted player, last known room, committed tick and both work spans. Within one `ResolveRegionLook`, Game Logic starts World and Entity reads together. A World room correction discards both reads and returns only the corrected room. Game Session then asks once more for that room, within the same deadline. A different scope or incomplete proof stops the read.
+
+`ResolveRegionLooks` does the same for 1 to 64 players of one region at one tick, with one World read and one Entity read between them. It answers in request order. A player whose evidence is missing or wrong gets an empty answer and the others keep theirs. A failed World or Entity read fails the whole call.
+
+Game Logic caps the reconnect backoff for a lost World or Entity connection at three seconds while the channel reports a transient failure, so an extended backoff does not delay recovery after the service returns. This does not bound the duration of a connection attempt already in progress.
 
 [World](../world-management-service/api-contracts.md#regional-look) and [Entity](../entity-management-service/api-contracts.md#regional-look) each report their own component version. Game Logic validates both proofs against the common floor and keeps both versions in the composite result, as [ADR 0059](../../decisions/adr-0059-causal-floor-cross-service-presentation-reads.md) requires. Game Logic returns one line of ground items, which Game Session shows in the full and the brief view. The result leaves out other players: Game Session holds the connections and [adds them](../game-session-service/api-contracts.md).
 

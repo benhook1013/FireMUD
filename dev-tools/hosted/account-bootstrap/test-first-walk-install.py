@@ -180,6 +180,90 @@ class FolderTest(unittest.TestCase):
         self.assertEqual((folder / "journal.json").stat().st_mode & 0o777, 0o600)
 
 
+    def test_successor_marker_is_read_only_from_content_to_publication(self):
+        folder = private_temporary(self)
+        self.assertFalse(state.successor_publication_pending(folder))
+        successor = state.private_folder(folder / "successor")
+        self.assertFalse(state.successor_publication_pending(folder))
+        journal = state.Journal(successor)
+        journal.finish("content", {})
+        self.assertFalse(state.successor_publication_pending(folder))
+        journal.operation("draft-operator")
+        before = (successor / "journal.json").read_bytes()
+        self.assertTrue(state.successor_publication_pending(folder))
+        self.assertEqual((successor / "journal.json").read_bytes(), before)
+        journal.operation("draft-target")
+        for step in ("draft", "deliver", "review", "commit", "publish"):
+            journal.finish(step, {})
+        self.assertFalse(state.successor_publication_pending(folder))
+
+    def test_unrecognized_successor_journal_requires_inspection(self):
+        folder = private_temporary(self)
+        successor = state.private_folder(folder / "successor")
+        journal = successor / "journal.json"
+        journal.write_text("{}")
+        with self.assertRaisesRegex(RuntimeError, "manual inspection"):
+            state.successor_publication_pending(folder)
+        self.assertEqual(journal.read_text(), "{}")
+
+    def test_unfinished_successor_holds_new_maintenance_but_not_existing_recovery(self):
+        folder = private_temporary(self)
+        successor = state.Journal(state.private_folder(folder / "successor"))
+        successor.operation("draft-operator")
+        main = state.Journal(folder)
+        for command in ("backup", "restore", "update", "restart-services", "public"):
+            with self.subTest(command=command), self.assertRaisesRegex(RuntimeError, "Finish publish-world"):
+                state.require_maintenance_publication_idle(folder, command, main)
+        for command in ("publish-world", "play", "walk", "reregister", "status", "discard"):
+            state.require_maintenance_publication_idle(folder, command, main)
+        main.attempt("restart")
+        state.require_maintenance_publication_idle(folder, "restart-services", main)
+        main.attempt("update")
+        state.require_maintenance_publication_idle(folder, "update", main)
+
+    def test_maintenance_methods_hold_new_work_before_side_effects(self):
+        # Exercise only the method-entry check; no services or address changes.
+        tool = Mock()
+        tool.journal.state.return_value = None
+        with patch.object(state, "successor_publication_pending", return_value=True):
+            for method in (installer.FirstWalkInstall.restart_services, installer.FirstWalkInstall.public):
+                with self.subTest(method=method.__name__), self.assertRaisesRegex(RuntimeError, "Finish publish-world"):
+                    method(tool)
+            tool.require_installed_checkout.assert_not_called()
+            tool.bind.assert_not_called()
+            tool.journal.attempt.assert_not_called()
+
+    def test_retained_restart_can_reach_existing_recovery_entry(self):
+        tool = Mock()
+        tool.journal.state.return_value = "ATTEMPTED"
+        tool.require_installed_checkout.side_effect = RuntimeError("fixture stop")
+        with patch.object(state, "successor_publication_pending", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "fixture stop"):
+                installer.FirstWalkInstall.restart_services(tool)
+            with self.assertRaisesRegex(RuntimeError, "Finish publish-world"):
+                installer.FirstWalkInstall.public(tool)
+        tool.require_installed_checkout.assert_called_once_with()
+        tool.bind.assert_not_called()
+        tool.journal.attempt.assert_not_called()
+
+    def test_replacing_related_operations_writes_one_snapshot(self):
+        journal = state.Journal.__new__(state.Journal)
+        old = {"left": str(uuid4()), "right": str(uuid4()), "other": str(uuid4())}
+        original = old.copy()
+        body = {"operations": old, "steps": {"example": {"state": "DONE"}}}
+        journal._body = body
+        journal._write = Mock()
+        left, right = uuid4(), uuid4()
+        with patch.object(state, "uuid4", side_effect=[left, right]):
+            journal.replace_operations("left", "right")
+        journal._write.assert_called_once_with({
+            **body, "operations": {**original, "left": str(left), "right": str(right)},
+        })
+        self.assertEqual(journal._body, body)
+        self.assertIs(journal._body["operations"], old)
+        self.assertEqual(old, original)
+
+
 class KeysTest(unittest.TestCase):
     def test_leaves_prove_one_workload_each(self):
         keys = shared_keys()
@@ -1592,6 +1676,92 @@ FULL_ORDER = [
 ]
 
 
+class PublishWorldTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name)
+        self.path = self.folder / "revision.json"
+        self.path.write_bytes(world_content.EXAMPLE.read_bytes())
+        self.options = installer.arguments(["publish-world", "--folder", str(self.folder),
+                                            "--world-content", str(self.path)])
+        self.events, self.requests = [], []
+        self.cluster = FakeInstallCluster(self.folder, self.events, self.fail)
+        self.operators = FakeServiceOperators(self.events, self.cluster)
+        self.operators.create_initial_draft = self.draft
+        journal = state.Journal(self.folder)
+        journal.finish_together({"assignment": {}, "draft": {"receipt": draft_receipt().hex()},
+                                 "launch": {"operation": C}, "publish": {"releaseDigest": SHA}})
+        self.original = (self.folder / "journal.json").read_bytes()
+
+    def draft(self, request):
+        self.requests.append(request)
+        fields = wire.unframe(draft_receipt(), 26)
+        fields[1], fields[3], fields[4] = request, E, "10"
+        return self.operators._event("draft", wire.frame(*fields))
+
+    def publish(self):
+        tool = installer.FirstWalkInstall(self.folder, self.options, out=lambda _: None)
+        tool.cluster = self.cluster
+        with patch.object(owners, "Operators", return_value=self.operators):
+            tool.publish_world()
+        self.assertEqual((self.folder / "journal.json").read_bytes(), self.original)
+
+    def test_lost_replies_resume_the_same_order_without_changing_the_live_journal(self):
+        for step in ("draft", "deliver", "prepare", "commit", "publish"):
+            self.operators.fail_after = step
+            with self.assertRaisesRegex(state.OutcomeUnknown, step):
+                self.publish()
+            self.options.world_content = None
+        self.publish()
+        self.publish()
+        self.assertEqual(self.requests[0], self.requests[1])
+        request = wire.unframe(self.requests[0], 26)
+        self.assertEqual(request[-1].decode(), D)
+        self.assertEqual(request[21].decode(), D)
+        self.assertEqual(self.events, ["draft", "draft", "deliver", "deliver", "prepare", "prepare",
+                                      "commit", "commit", "publish", "publish"])
+        self.assertEqual(state.Journal(self.folder / "successor").state("publish"), "DONE")
+        self.path.write_bytes(b"{}")
+        self.options.world_content = self.path
+        with self.assertRaisesRegex(RuntimeError, "not the world"):
+            self.publish()
+
+    def test_content_can_be_corrected_only_before_commit(self):
+        self.operators.refuse_content = True
+        with self.assertRaisesRegex(RuntimeError, "Correct the file"):
+            self.publish()
+        self.path.write_bytes(self.path.read_bytes() + b" ")
+        self.publish()
+        self.assertEqual(self.events, ["draft", "deliver", "prepare", "commit", "publish"])
+
+    def test_only_play_after_startup_can_share_with_one_publisher(self):
+        with state.install_lock(self.folder) as allow:
+            with self.assertRaises(RuntimeError), state.install_lock(self.folder, publishing=True):
+                self.fail()
+            allow()
+            with (
+                state.install_lock(self.folder, publishing=True),
+                self.assertRaises(RuntimeError),
+                state.install_lock(self.folder, publishing=True),
+            ):
+                self.fail()
+            with self.assertRaises(RuntimeError), state.install_lock(self.folder):
+                self.fail()
+        with (
+            state.install_lock(self.folder, publishing=True),
+            self.assertRaises(RuntimeError),
+            state.install_lock(self.folder),
+        ):
+            self.fail()
+
+    def test_changed_creator_answer_never_reaches_delivery(self):
+        self.operators.create_initial_draft = lambda request: draft_receipt()
+        with self.assertRaisesRegex(RuntimeError, "different update"):
+            self.publish()
+        self.assertFalse(self.events)
+
+
 class InstallOrderTest(unittest.TestCase):
     def setUp(self):
         self.folder, self.events = private_temporary(self), []
@@ -2147,12 +2317,31 @@ class InstallOrderTest(unittest.TestCase):
 class InstallRefusalTest(unittest.TestCase):
     def test_item_counts_have_the_same_digest_as_the_prepared_world(self):
         raw = (layout.REPO / "services/common-platform-core/src/test/resources/first-walk-things.json").read_bytes()
-        expected = "sha256:bc002b73c84c4ba53697966bee2aa99b010b46a7d45ec52df561125ad70d8f34"
+        expected = "sha256:44db88b842a8e3042d5acef216b9ebf4fae51f2889c4082b316f0b4c71d630ff"
         draft = wire.canonical({"world": {"sourceDigest": expected}})
         world_content.require_prepared(draft, raw)
         world_content.require_prepared(draft, raw.replace(b"1.0", b"1").replace(b"5e0", b"5"))
         with self.assertRaisesRegex(RuntimeError, "not the world"):
             world_content.require_prepared(draft, raw.replace(b"1.0", b"1.5"))
+
+    def test_placement_and_responses_are_part_of_the_reviewed_world(self):
+        raw = (layout.REPO / "services/common-platform-core/src/test/resources/first-walk-things.json").read_bytes()
+        world = json.loads(raw)
+        world["people"]["guide"]["talk"] = [{"say": "Here.", "give": {"tile": 1.0}}]
+        draft = prepared_draft(world)
+        world["people"]["guide"]["talk"][0]["give"]["tile"] = 1
+        world_content.require_prepared(draft, json.dumps(world).encode())
+        for change in (
+            lambda w: w["people"]["guide"].update(room="study"),
+            lambda w: w["people"]["guide"]["talk"][0]["give"].update(tile=2),
+            lambda w: w["things"]["clock"].update(room="hall"),
+            lambda w: w["things"]["tile"]["examine"][0].update(say="A green tile."),
+            lambda w: w["defaults"].update(unknown_topic="Another time."),
+        ):
+            changed = json.loads(json.dumps(world))
+            change(changed)
+            with self.assertRaisesRegex(RuntimeError, "not the world"):
+                world_content.require_prepared(draft, json.dumps(changed).encode())
 
     def test_json_examples_in_prose_are_not_revisions_or_template_configurations(self):
         world = example_world()

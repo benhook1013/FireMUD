@@ -239,6 +239,8 @@ import net.firedevops.firemud.worldmanagement.service.impl.WorldDraftDesignDiges
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceEvidence.OwnerBinding;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomResponse;
+import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomsRequest;
 import net.firedevops.firemud.worldmanagement.v1.RegionDesignMutation;
 import net.firedevops.firemud.worldmanagement.v1.RoomDesignMutation;
 import net.firedevops.firemud.worldmanagement.v1.RoomExitDesignMutation;
@@ -4042,6 +4044,25 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           var corrected = reader.read(request.toBuilder().setRead(stale).build());
           assertThat(corrected.getCorrectedRoomInstanceId()).isEqualTo(room);
           assertThat(corrected.hasRoom()).isFalse();
+          // One player who can't be confirmed has no answer. The others keep theirs, in order.
+          var stranger =
+              read.toBuilder()
+                  .setPlayer(player.toBuilder().setCharacterId(UUID.randomUUID().toString()));
+          assertThat(
+                  reader
+                      .readAll(
+                          ReadLookRoomsRequest.newBuilder()
+                              .addReads(request.toBuilder().setRead(stranger))
+                              .addReads(request)
+                              .addReads(request.toBuilder().setRead(stale))
+                              .addReads(request.toBuilder().setPreferredLocale("mi"))
+                              .build())
+                      .getAnswersList())
+              .containsExactly(
+                  ReadLookRoomResponse.getDefaultInstance(),
+                  reader.read(request),
+                  corrected,
+                  reader.read(request.toBuilder().setPreferredLocale("mi").build()));
           for (var wrong :
               List.of(
                   read.toBuilder().setFloor(floor.toBuilder().setRegionEpoch(epoch + 1)),

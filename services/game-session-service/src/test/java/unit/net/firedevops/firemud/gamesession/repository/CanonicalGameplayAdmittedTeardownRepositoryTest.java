@@ -7,6 +7,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -48,6 +49,25 @@ class CanonicalGameplayAdmittedTeardownRepositoryTest {
     }
     assertThatThrownBy(recovery::acquire).hasCauseInstanceOf(SQLTimeoutException.class);
     verify(failed).close();
+  }
+
+  @Test
+  void acquisitionRefusalIsDistinctFromAnUnconfirmedReturn() throws Exception {
+    var unavailable = mock(DataSource.class);
+    when(unavailable.getConnection()).thenThrow(new SQLTimeoutException());
+    var refused = new RegionalPlayConfiguration.RecoveryConnections(unavailable);
+    assertThatThrownBy(refused::acquire)
+        .isInstanceOf(DataAccessException.class)
+        .isNotInstanceOf(RegionalReadReturnUnproven.class);
+
+    var pool = mock(DataSource.class);
+    var loan = mock(Connection.class);
+    when(pool.getConnection()).thenReturn(loan);
+    when(loan.getNetworkTimeout()).thenThrow(new SQLTimeoutException());
+    doThrow(new java.sql.SQLException("return not confirmed")).when(loan).close();
+    var unproven = new RegionalPlayConfiguration.RecoveryConnections(pool);
+    assertThatThrownBy(unproven::acquire).isInstanceOf(RegionalReadReturnUnproven.class);
+    verify(loan).close();
   }
 
   @ParameterizedTest

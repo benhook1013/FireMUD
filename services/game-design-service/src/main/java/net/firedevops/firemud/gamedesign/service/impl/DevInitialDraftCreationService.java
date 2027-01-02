@@ -10,6 +10,7 @@ import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.gamedesign.entity.Version;
+import net.firedevops.firemud.gamedesign.model.VersionLifecycleState;
 import net.firedevops.firemud.gamedesign.repository.AccountAuthorizedTenantCreationRepository;
 import net.firedevops.firemud.gamedesign.repository.DevInitialDraftCreationRepository;
 import net.firedevops.firemud.gamedesign.repository.GameRepository;
@@ -111,9 +112,24 @@ public final class DevInitialDraftCreationService {
           if (raced.isPresent()) return raced.orElseThrow();
           if (!drafts.current(grant))
             throw new IllegalStateException("Initial Draft order expired before owner write");
-          if (versions
-              .findTopByTenantIdOrderByVersionNumberDesc(source.sourceGameTenantKey())
-              .isPresent()) {
+          var latest =
+              versions.findTopByTenantIdOrderByVersionNumberDesc(source.sourceGameTenantKey());
+          if (request.predecessorVersionId() != null) {
+            var prior = latest.orElseThrow();
+            if (!request.predecessorVersionId().equals(prior.getCanonicalVersionId())
+                || !source.canonicalTenantId().equals(prior.getCanonicalTenantId())
+                || prior.isScriptOnly()
+                || (prior.getVersionState() != VersionLifecycleState.PUBLISHED
+                    && prior.getVersionState() != VersionLifecycleState.ACTIVE)) {
+              throw new IllegalStateException("Expected the latest published full Version");
+            }
+            var next = new Version();
+            next.setTenantId(source.sourceGameTenantKey());
+            next.setVersionNumber(Math.incrementExact(prior.getVersionNumber()));
+            next.setNotes(request.notes());
+            return drafts.retainSuccessor(request, grant, versions.save(next));
+          }
+          if (latest.isPresent()) {
             throw new IllegalStateException(
                 "Existing Version cannot be adopted into an initial Draft request");
           }
@@ -189,6 +205,11 @@ public final class DevInitialDraftCreationService {
       DevInitialDraftCreationRequest request) {
     requireCommittedSource(request);
     return drafts.read(request);
+  }
+
+  DevInitialDraftCreationReceipt installedDraft(DevInitialDraftCreationRequest request) {
+    requireCommittedSource(request);
+    return drafts.installedDraft(request);
   }
 
   private void requireCommittedSource(DevInitialDraftCreationRequest request) {

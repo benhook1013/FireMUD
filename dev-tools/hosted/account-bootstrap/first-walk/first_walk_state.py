@@ -4,7 +4,7 @@ import fcntl
 import json
 import os
 import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -37,9 +37,18 @@ def private_folder(path):
 
 
 @contextmanager
-def install_lock(folder):
-    """One changer at a time. The kernel drops the lock if this process dies."""
-    descriptor = os.open(folder / "install.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def install_lock(folder, *, publishing=False):
+    """Play can release the publication lock after startup while retaining the installation lock."""
+    with ExitStack() as installation, ExitStack() as publication:
+        if not publishing:
+            installation.enter_context(_exclusive(folder / "install.lock"))
+        publication.enter_context(_exclusive(folder / "publish.lock"))
+        yield publication.close
+
+
+@contextmanager
+def _exclusive(path):
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -48,6 +57,65 @@ def install_lock(folder):
         yield
     finally:
         os.close(descriptor)
+
+
+def successor_publication_pending(folder):
+    """Read only the retained successor marker; do not create or repair a journal."""
+    path = folder / "successor"
+    try:
+        directory = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise RuntimeError("The successor publication journal needs manual inspection; maintenance stopped") from error
+    try:
+        require(stat.S_ISDIR(directory.st_mode), "Successor publication journal is unavailable")
+        journal = path / "journal.json"
+        try:
+            meta = journal.lstat()
+        except FileNotFoundError:
+            return False
+        require(stat.S_ISREG(meta.st_mode), "Successor publication journal is unavailable")
+        body = json.loads(journal.read_bytes())
+        require(isinstance(body, dict) and body.get("schema") == _JOURNAL_SCHEMA,
+                "Unknown successor publication journal format")
+        operations, steps = body.get("operations"), body.get("steps")
+        require(isinstance(operations, dict) and isinstance(steps, dict)
+                and isinstance(body.get("signIns"), dict) and "registration" in body,
+                "Invalid successor publication journal")
+        for name, value in operations.items():
+            require(isinstance(name, str) and isinstance(value, str)
+                    and str(UUID(value)) == value and UUID(value).int != 0,
+                    "Invalid successor operation ID")
+        for name, step in steps.items():
+            require(isinstance(name, str) and isinstance(step, dict)
+                    and step.get("state") in ("ATTEMPTED", "DONE")
+                    and (step["state"] != "DONE" or "receipt" in step),
+                    "Invalid successor publication step")
+        started = "draft-operator" in operations or "draft-target" in operations
+        published = steps.get("publish", {}).get("state") == "DONE"
+        require(not published or (
+                    "draft-operator" in operations and "draft-target" in operations
+                    and all(steps.get(name, {}).get("state") == "DONE"
+                            for name in ("content", "draft", "deliver", "review", "commit"))),
+                "Invalid successor publication completion")
+        return started and not published
+    except (OSError, ValueError, TypeError, RuntimeError) as error:
+        raise RuntimeError("The successor publication journal needs manual inspection; maintenance stopped") from error
+
+
+def require_maintenance_publication_idle(folder, command, journal):
+    """Hold new maintenance while the independently journaled successor is unfinished."""
+    if command not in ("update", "restart-services", "backup", "restore", "public"):
+        return
+    if not successor_publication_pending(folder):
+        return
+    # These two commands already recover their own retained attempts without
+    # beginning new work. Backup and restore start a new copy; interrupted
+    # copies can be recovered through the existing reregister/play paths.
+    resuming = ((command == "update" and journal.state("update") == "ATTEMPTED")
+                or (command == "restart-services" and journal.state("restart") == "ATTEMPTED"))
+    require(resuming, "Finish publish-world before starting new maintenance")
 
 
 class Journal:
@@ -100,6 +168,13 @@ class Journal:
         self._body["operations"].pop(name, None)
         self._write()
         return self.operation(name)
+
+    def replace_operations(self, *names):
+        """Renew one request's related IDs together after its owner proves it lapsed unused."""
+        operations = self._body["operations"].copy()
+        for name in names:
+            operations[name] = str(uuid4())
+        self._write({**self._body, "operations": operations})
 
     def current_sign_in(self, name, now, seconds):
         """Return the sign-in that can still be repeated, without starting another one."""
