@@ -68,9 +68,9 @@ VALUES
 DO $body$
 DECLARE
     definition TEXT;
-    marker CONSTANT TEXT := $marker$SELECT 'MIGRATION','catalog-installation:1032','V1032__room_population.sql'$marker$;
-    version_filter CONSTANT TEXT := $filter$AND version IS DISTINCT FROM '1032'$filter$;
-    prerequisite CONSTANT TEXT := $prereq$WHERE version='1032' AND script='V1032__room_population.sql' AND success)$prereq$;
+    marker CONSTANT TEXT := $marker$SELECT 'MIGRATION','catalog-installation:1033','V1033__item_examine_description.sql'$marker$;
+    version_filter CONSTANT TEXT := $filter$AND version IS DISTINCT FROM '1033'$filter$;
+    prerequisite CONSTANT TEXT := $prereq$WHERE version='1033' AND script='V1033__item_examine_description.sql' AND success)$prereq$;
 BEGIN
     SELECT pg_get_functiondef('"${serviceSchema}".entity_runtime_family_catalog_installed()'::REGPROCEDURE)
         INTO STRICT definition;

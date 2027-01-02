@@ -53,7 +53,7 @@ public final class WorldItemPlan {
             .map(entry -> entry.room())
             .distinct()
             .toList();
-    if (!starts.isEmpty()) {
+    if (!starts.isEmpty() || population.hasPortableExamine()) {
       request.setPublishedPopulation(ByteString.copyFrom(things.canonicalBytes()));
       var allRooms = new java.util.TreeSet<>(starts);
       things.things().values().forEach(thing -> allRooms.addAll(thing.starts().keySet()));

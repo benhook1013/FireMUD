@@ -25,6 +25,7 @@ message ReadLookEntitiesResponse {
   repeated RoomEntity entities = 2;
   repeated RoomGroundInventoryItem ground = 3;
   repeated ItemFact items = 4;
+  repeated RoomSubject subjects = 5;
 }
 
 // 1 to 64 players of one region, at one tick.
@@ -47,4 +48,13 @@ message LookContents {
 
 message LookGround {
   repeated ItemFact items = 1;
+  repeated RoomSubject subjects = 2;
+}
+
+// One visible authored person, fixed object or portable kind.
+message RoomSubject {
+  string name = 1;
+  repeated string names = 2;
+  string look = 3;
+  string examine = 4;
 }

@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.region;
 
 import static net.firedevops.firemud.common.command.RegionalWords.commandName;
+import static net.firedevops.firemud.common.command.RegionalWords.words;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Deadline;
@@ -448,8 +449,13 @@ public final class RegionPlayerCommands {
           readingHealth = Thread.ofVirtual().unstarted(() -> readHealth(reply, deadline));
           readingHealth.start();
         }
-        case LOOK, INVENTORY -> {
-          if (!command.args().isEmpty())
+        case LOOK, INVENTORY, EXAMINE -> {
+          String examination =
+              command.type() == TextCommandType.EXAMINE ? String.join(" ", command.args()) : "";
+          if (command.type() == TextCommandType.EXAMINE) {
+            if (examination.length() > 128 || words(examination).isEmpty())
+              return immediate(reply, failure("INVALID_ARGUMENT", "Usage: EXAMINE <name>"));
+          } else if (!command.args().isEmpty())
             return immediate(reply, failure("INVALID_ARGUMENT", "Usage: " + command.type().name()));
           if (reads.size() >= MAX_OUTSTANDING)
             return immediate(reply, failure("BUSY", "Too many room requests."));
@@ -459,7 +465,8 @@ public final class RegionPlayerCommands {
                   locale,
                   owner.getRegionEpoch(),
                   sequence,
-                  command.type() == TextCommandType.INVENTORY);
+                  command.type() == TextCommandType.INVENTORY,
+                  examination);
           reads.add(read);
           read.wake();
           workers.schedule(read::expire, 2, TimeUnit.SECONDS);
@@ -959,7 +966,16 @@ public final class RegionPlayerCommands {
 
     private final boolean inventory;
 
-    Read(Answer reply, String locale, long epoch, long lastStep, boolean inventory) {
+    private final String examination;
+
+    Read(
+        Answer reply,
+        String locale,
+        long epoch,
+        long lastStep,
+        boolean inventory,
+        String examination) {
+      this.examination = examination;
       this.inventory = inventory;
       this.reply = reply;
       this.locale = locale == null ? "" : locale;
@@ -1037,7 +1053,12 @@ public final class RegionPlayerCommands {
                 : inventory
                     ? look.inventory(target, hint, deadline, RegionPlayerCommands.this::served)
                     : look.attempt(
-                        target, hint, locale, deadline, RegionPlayerCommands.this::served);
+                        target,
+                        hint,
+                        locale,
+                        deadline,
+                        RegionPlayerCommands.this::served,
+                        examination);
       } catch (RuntimeException failure) {
         synchronized (inputLock) {
           if (!reads.remove(this)) return;

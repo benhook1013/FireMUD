@@ -758,6 +758,7 @@ for conventions on schema evolution and error handling. See each service's
     - [ReadLookContentsResponse](#entity_management-v1-ReadLookContentsResponse)
     - [ReadLookEntitiesRequest](#entity_management-v1-ReadLookEntitiesRequest)
     - [ReadLookEntitiesResponse](#entity_management-v1-ReadLookEntitiesResponse)
+    - [RoomSubject](#entity_management-v1-RoomSubject)
 
     - [RegionLookService](#entity_management-v1-RegionLookService)
 
@@ -12625,6 +12626,7 @@ Only Game Logic reads. Only Game Session sets up, applies and settles.
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | items | [ItemFact](#entity_management-v1-ItemFact) | repeated |  |
+| subjects | [RoomSubject](#entity_management-v1-RoomSubject) | repeated |  |
 
 
 
@@ -12689,6 +12691,25 @@ Only Game Logic reads. Only Game Session sets up, applies and settles.
 | entities | [RoomEntity](#entity_management-v1-RoomEntity) | repeated |  |
 | ground | [RoomGroundInventoryItem](#entity_management-v1-RoomGroundInventoryItem) | repeated |  |
 | items | [ItemFact](#entity_management-v1-ItemFact) | repeated |  |
+| subjects | [RoomSubject](#entity_management-v1-RoomSubject) | repeated |  |
+
+
+
+
+
+
+<a name="entity_management-v1-RoomSubject"></a>
+
+### RoomSubject
+One visible authored person, fixed object or portable kind.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| name | [string](#string) |  |  |
+| names | [string](#string) | repeated |  |
+| look | [string](#string) |  |  |
+| examine | [string](#string) |  |  |
 
 
 
@@ -17127,6 +17148,7 @@ Standalone and unregistered. Only the same-namespace Account workload may read.
 | world | [game_session.v1.LookWorkSpan](#game_session-v1-LookWorkSpan) |  |  |
 | entity | [game_session.v1.LookWorkSpan](#game_session-v1-LookWorkSpan) |  |  |
 | preferred_locale | [string](#string) |  |  |
+| inspect | [bool](#bool) |  |  |
 
 
 
@@ -17145,6 +17167,8 @@ Either the complete view or only the room where World says the player really is.
 | world | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
 | entity | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
 | corrected_room_instance_id | [int64](#int64) |  |  |
+| subjects | [entity_management.v1.RoomSubject](#entity_management-v1-RoomSubject) | repeated |  |
+| room_details | [string](#string) | repeated |  |
 
 
 

@@ -27,6 +27,7 @@ public enum TextCommandType {
   WEAR,
   REMOVE,
   LOOK,
+  EXAMINE,
   QUICKLOOK,
   SAY,
   WHISPER,
@@ -67,6 +68,7 @@ public enum TextCommandType {
       case "WEAR" -> WEAR;
       case "REMOVE" -> REMOVE;
       case "LOOK", "L" -> LOOK;
+      case "EXAMINE" -> EXAMINE;
       case "QUICKLOOK", "QLOOK" -> QUICKLOOK;
       case "SAY" -> SAY;
       case "WHISPER" -> WHISPER;

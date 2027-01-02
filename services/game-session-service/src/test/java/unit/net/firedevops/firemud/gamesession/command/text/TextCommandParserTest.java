@@ -627,6 +627,13 @@ class TextCommandParserTest {
   }
 
   @Test
+  void parsesAnExaminationWithoutDiscardingTheTarget() {
+    TextCommand command = parser.parse("Examine the water gauge");
+    assertEquals(TextCommandType.EXAMINE, command.type());
+    assertEquals(List.of("the", "water", "gauge"), command.args());
+  }
+
+  @Test
   void parsesLookWithWhitespace() {
     TextCommand command = parser.parse("   LOOK   ");
 

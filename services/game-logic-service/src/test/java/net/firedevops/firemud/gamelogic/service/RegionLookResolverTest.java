@@ -94,6 +94,30 @@ class RegionLookResolverTest {
   }
 
   @Test
+  void lookShowsAuthoredLinesAndExamineGetsSubjectsFromTheSameReads() {
+    var subject =
+        net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
+            .setName("A miller")
+            .addNames("miller")
+            .setLook("A miller waits.")
+            .setExamine("Her coat is dusty.")
+            .build();
+    var resolver =
+        resolver(
+            (request, deadline) -> completedFuture(room(request.getRead())),
+            (request, deadline) ->
+                completedFuture(
+                    entities(request.getRead()).toBuilder().addSubjects(subject).build()),
+            projection);
+    var ordinary = resolver.resolve(LOOK);
+    assertThat(ordinary.getRoomDetailsList()).containsExactly("A miller waits.");
+    assertThat(ordinary.getSubjectsList()).isEmpty();
+    var inspecting = resolver.resolve(LOOK.toBuilder().setInspect(true).build());
+    assertThat(inspecting.getSubjectsList()).containsExactly(subject);
+    assertThat(inspecting.getEntity()).isEqualTo(ordinary.getEntity());
+  }
+
+  @Test
   void returnsOnlyTheCorrectedRoomAfterOnePairOfReads() {
     var discarded = new CompletableFuture<ReadLookEntitiesResponse>();
     var resolver =

@@ -80,7 +80,7 @@ public sealed interface TextCommandPayload
     return switch (type) {
       case NOOP, LOGOUT, BLOCK -> new None();
       case AFK -> new AfkRequest(true);
-      case WORLDS, LOOK, QUICKLOOK, WHO, STATUS, FRIENDS, INVENTORY, EQUIPMENT ->
+      case WORLDS, LOOK, EXAMINE, QUICKLOOK, WHO, STATUS, FRIENDS, INVENTORY, EQUIPMENT ->
           viewRequestFor(type);
       case REALMS ->
           parseRealmBrowseRequest(safeArgs)

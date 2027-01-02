@@ -213,6 +213,20 @@ public final class WorldPopulation {
     if (!defaults.isEmpty()) content.put("defaults", defaults);
   }
 
+  public boolean hasPortableExamine() {
+    return !examine.isEmpty();
+  }
+
+  public String portableExamine(String key) {
+    var lines = examine.get(key);
+    if (lines != null) {
+      for (var line : lines) {
+        if (!line.has("when") || line.get("when").isEmpty()) return line.get("say").asText();
+      }
+    }
+    return "";
+  }
+
   void includeExamine(String key, Map<String, Object> thing) {
     if (examine.containsKey(key)) thing.put("examine", examine.get(key));
   }

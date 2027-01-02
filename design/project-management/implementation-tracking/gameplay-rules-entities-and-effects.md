@@ -155,6 +155,8 @@ World Management is authoritative for room identity, location, exits, and occupa
 
 The live command distinction is intentional: ordinary `LOOK` is room-context prose, while `INV HERE` is the explicit room-ground management view. A room-ground container is shown as one room item, and nested contents are revealed only through `CONTAINER`; they are not expanded into ordinary room prose. Deterministic fixture rooms contain the minimal player/NPC/item data used by the current tests and transcripts. Rich prose, combat/effect annotations, NPC response, localized listening, and broader non-fixture room/entity context are not implemented.
 
+The admitted regional path reads visible authored people and fixed objects alongside ground items. See the [Entity room read](../../architecture/microservices/entity-management-service/api-contracts.md#regional-look) for published-version and snapshot checks.
+
 ### Item Commands and Service Boundaries
 
 The authenticated live item command surface is `INVENTORY`, `INV HERE`, `GET`, `DROP`, `CONTAINER`, `PUT`, `TAKE`, `EQUIPMENT`, `WEAR`, and `REMOVE`. Game Session routes these through one bounded `ItemCommandHandler` seam to Game Logic; Game Logic performs gameplay-facing query, visibility, selector, and context validation; Entity Management remains authoritative for item, holder, equipment, and container persistence. Hidden inventory containers are implementation-owned rather than directly player-addressable. The current flow carries tenant/game/session/character and room context, and uses World Management room identity where required.

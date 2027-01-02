@@ -61,7 +61,8 @@ class GrpcReconnectsTest {
     try {
       assertThat(GrpcReconnects.capWait(channel)).isSameAs(channel);
       assertThat(
-              reset.await(GrpcReconnects.MAX_WAIT.plusSeconds(2).toMillis(), TimeUnit.MILLISECONDS))
+              reset.await(
+                  GrpcReconnects.MAX_WAIT.plusSeconds(2).toMillis(), TimeUnit.MILLISECONDS))
           .isTrue();
       verify(channel).resetConnectBackoff();
     } finally {
