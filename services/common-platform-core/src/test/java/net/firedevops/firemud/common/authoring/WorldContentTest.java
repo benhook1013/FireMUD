@@ -18,6 +18,55 @@ class WorldContentTest {
   private static final String SOURCE = WorldContentFixture.twoRoomsJson();
 
   @Test
+  void publicationKeepsPeopleFixedObjectsAndExamineTextInTheReviewedPart() {
+    var source = WorldContentFixture.villageJson();
+    var content = WorldContent.parse(source);
+    var part = content.things();
+    var stored = WorldThings.fromStored(part.canonicalBytes());
+    assertThat(stored.things()).containsOnlyKeys("tag");
+    assertThat(stored.population().people())
+        .singleElement()
+        .satisfies(entry -> {
+          assertThat(entry.room()).isEqualTo("hall");
+          assertThat(entry.definition()).contains("Good day.", "player:ready", "has:tag");
+          assertThat(entry.toString()).doesNotContain("Good day.");
+        });
+    assertThat(stored.population().fixed())
+        .singleElement()
+        .satisfies(entry -> {
+          assertThat(entry.room()).isEqualTo("garden");
+          assertThat(entry.definition()).contains("It has a needle.");
+        });
+    assertThat(WorldContent.parse(content.canonicalJson()).manifest())
+        .isEqualTo(content.manifest());
+    assertThat(new String(stored.canonicalBytes(), StandardCharsets.UTF_8))
+        .contains("It is round.", "No answer.");
+    for (var text : java.util.List.of("No answer.", "It is round.", "It has a needle.", "A nod.")) {
+      var changed = WorldContent.parse(source.replace(text, "Changed."));
+      assertThat(changed.manifest()).isNotEqualTo(content.manifest());
+      assertThat(changed.things().digest()).isNotEqualTo(part.digest());
+    }
+  }
+
+  @Test
+  void refusesIncompleteOrContradictoryDefinitionsBeforePublication() {
+    var source = WorldContentFixture.villageJson();
+    for (String bad :
+        java.util.List.of(
+            source.replace("\"room\":\"hall\"", "\"room\":\"missing\""),
+            source.replace("\"room\":\"garden\"", "\"room\":\"missing\""),
+            source.replace("has:tag", "has:dial"),
+            source.replace("A nod.", "A\\u0001nod."),
+            source.replace("\"tag\":1", "\"dial\":1"),
+            source.replace(
+                "{\"say\":\"An attendant waits.\"}",
+                "{\"when\":[\"has:tag\"],\"say\":\"Hidden.\"}"))) {
+      assertThatThrownBy(() -> WorldContent.parse(bad))
+          .isInstanceOf(InvalidWorldContentException.class);
+    }
+  }
+
+  @Test
   void readsRoomsWaysStartAndTopicsAndItsOwnCanonicalDocument() {
     var content = WorldContent.parse(SOURCE.getBytes(StandardCharsets.UTF_8));
 
@@ -57,7 +106,7 @@ class WorldContentTest {
       value = {
         "\"start\": \"hall\"|\"start\": \"attic\"|start: must be the key of a room",
         "\"start\": \"hall\"|\"start\": \"hall\", \"start\": \"hall\"|the file is not JSON with unique names",
-        "\"start\": \"hall\"|\"start\": \"hall\", \"people\": {\"a\": {}}|people: not supported yet, so it must be empty",
+        "\"start\": \"hall\"|\"start\": \"hall\", \"people\": {\"a\": {}}|person a: name is missing",
         "\"start\": \"hall\"|\"start\": \"hall\", \"Test\": 1|the file: holds an unknown field",
         "{\"west\": \"hall\"}|{\"west\": \"attic\"}|room garden: exit west leads to no room",
         "{\"east\": \"garden\"}|{\"north\": \"garden\"}|room garden: exit west does not lead back",
@@ -80,7 +129,7 @@ class WorldContentTest {
     var source = Files.readString(Path.of("src/test/resources/first-walk-things.json"));
     var world = WorldContent.parse(source);
     assertThat(world.manifest().sourceDigest())
-        .isEqualTo("sha256:bc002b73c84c4ba53697966bee2aa99b010b46a7d45ec52df561125ad70d8f34");
+        .isEqualTo("sha256:44db88b842a8e3042d5acef216b9ebf4fae51f2889c4082b316f0b4c71d630ff");
     assertThat(WorldContent.parse(source.replace("1.0", "1").replace("5e0", "5"))).isEqualTo(world);
     assertThat(world.things().things().get("tile").names()).containsExactly("tile");
     String tile = source.replace("[\"tile\"]", "[\"A\"]");
@@ -125,7 +174,7 @@ class WorldContentTest {
         "\"stacks\": true|\"stacks\": true, \"worn\": \"back\"|thing coin: a thing that stacks can't hold things or be worn",
         "\"plural\": \"copper coins\",||thing coin: a thing that stacks needs a plural",
         "\"holds\": 5|\"holds\": 201|thing bag: holds must be a number from 1 to 200",
-        "\"holds\": 5|\"holds\": 5, \"room\": \"hall\"|thing bag: a thing fixed in a room is not supported yet",
+        "\"holds\": 5|\"holds\": 5, \"room\": \"hall\"|thing bag: a fixed thing cannot be carried or have starts",
         "\"holds\": 5|\"holds\": 5, \"carry\": false|the file is not JSON with unique names",
         "\"holds\": 5|\"holds\": 5, \"weight\": 2|thing bag: holds an unknown field",
         "[\"lamp\"]|[]|thing lamp: names must list 1 to 20 words",

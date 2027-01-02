@@ -686,7 +686,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     deliverSource();
     var revised =
         WorldContent.parse(
-            WorldContentFixture.twoRoomsJson()
+            WorldContentFixture.villageJson()
                 .replace("The test garden", "Revised garden")
                 .replace("Test Hall", "New Hall"));
     var operation = UUID.randomUUID();

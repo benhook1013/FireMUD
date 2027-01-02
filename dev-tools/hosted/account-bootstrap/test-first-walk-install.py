@@ -2233,12 +2233,31 @@ class InstallOrderTest(unittest.TestCase):
 class InstallRefusalTest(unittest.TestCase):
     def test_item_counts_have_the_same_digest_as_the_prepared_world(self):
         raw = (layout.REPO / "services/common-platform-core/src/test/resources/first-walk-things.json").read_bytes()
-        expected = "sha256:bc002b73c84c4ba53697966bee2aa99b010b46a7d45ec52df561125ad70d8f34"
+        expected = "sha256:44db88b842a8e3042d5acef216b9ebf4fae51f2889c4082b316f0b4c71d630ff"
         draft = wire.canonical({"world": {"sourceDigest": expected}})
         world_content.require_prepared(draft, raw)
         world_content.require_prepared(draft, raw.replace(b"1.0", b"1").replace(b"5e0", b"5"))
         with self.assertRaisesRegex(RuntimeError, "not the world"):
             world_content.require_prepared(draft, raw.replace(b"1.0", b"1.5"))
+
+    def test_placement_and_responses_are_part_of_the_reviewed_world(self):
+        raw = (layout.REPO / "services/common-platform-core/src/test/resources/first-walk-things.json").read_bytes()
+        world = json.loads(raw)
+        world["people"]["guide"]["talk"] = [{"say": "Here.", "give": {"tile": 1.0}}]
+        draft = prepared_draft(world)
+        world["people"]["guide"]["talk"][0]["give"]["tile"] = 1
+        world_content.require_prepared(draft, json.dumps(world).encode())
+        for change in (
+            lambda w: w["people"]["guide"].update(room="study"),
+            lambda w: w["people"]["guide"]["talk"][0]["give"].update(tile=2),
+            lambda w: w["things"]["clock"].update(room="hall"),
+            lambda w: w["things"]["tile"]["examine"][0].update(say="A green tile."),
+            lambda w: w["defaults"].update(unknown_topic="Another time."),
+        ):
+            changed = json.loads(json.dumps(world))
+            change(changed)
+            with self.assertRaisesRegex(RuntimeError, "not the world"):
+                world_content.require_prepared(draft, json.dumps(changed).encode())
 
     def test_json_examples_in_prose_are_not_revisions_or_template_configurations(self):
         world = example_world()
