@@ -59,6 +59,269 @@ class ReleaseFile(unittest.TestCase):
                 playtest.read_release(text)
 
 
+class RecordedReleaseState(unittest.TestCase):
+    def test_desired_rebuild_preserves_installed_manifest(self):
+        commit = "b" * 40
+        old = playtest.read_release(release_text(commit))
+        old_record = playtest.release_record(old, WEB)
+        rebuilt_web = f"{playtest.REGISTRY}/firemud-web-client@sha256:{'b' * 64}"
+        rebuilt = playtest.read_release(release_text(
+            commit, **{"world-management-service": f"{playtest.REGISTRY}/world-management-service@sha256:{'c' * 64}"}))
+        original = {"commit": commit, "installedRelease": old_record, "backup": "fixture"}
+        changed = playtest.with_desired_release(original, rebuilt, rebuilt_web)
+        retained = json.loads(json.dumps(changed))
+        self.assertNotIn("desiredRelease", original)
+        self.assertEqual(retained["installedRelease"], old_record)
+        self.assertEqual(retained["backup"], "fixture")
+        desired = retained["desiredRelease"]
+        self.assertNotEqual(desired["serviceRelease"], old_record["serviceRelease"])
+        self.assertEqual(desired["manifest"], rebuilt)
+        self.assertEqual(desired["webImage"], rebuilt_web)
+        expected = "sha256:" + hashlib.sha256(json.dumps(
+            rebuilt, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        self.assertEqual(desired["serviceRelease"], expected)
+        self.assertEqual(playtest.observed_release_record(retained, expected, rebuilt_web), desired)
+        self.assertEqual(playtest.observed_release_record(retained, old_record["serviceRelease"], WEB), old_record)
+        self.assertIsNone(playtest.observed_release_record(retained, expected, WEB))
+
+    def test_web_only_rebuild_requires_a_web_observation(self):
+        release = playtest.read_release(release_text("b" * 40))
+        old_record = playtest.release_record(release, WEB)
+        rebuilt_web = f"{playtest.REGISTRY}/firemud-web-client@sha256:{'b' * 64}"
+        state = playtest.with_desired_release({"installedRelease": old_record}, release, rebuilt_web)
+        desired = state["desiredRelease"]
+        service = old_record["serviceRelease"]
+        self.assertEqual(service, desired["serviceRelease"])
+        self.assertIsNone(playtest.observed_release_record(state, service, None))
+        self.assertEqual(playtest.observed_release_record(state, service, WEB), old_record)
+        self.assertEqual(playtest.observed_release_record(state, service, rebuilt_web), desired)
+        self.assertIsNone(playtest.observed_release_record({"commit": release["commit"]}, service, WEB))
+
+
+    def test_independent_release_observation_requires_both_reports(self):
+        release = playtest.read_release(release_text("b" * 40))
+        desired = playtest.release_record(release, WEB)
+        state = {"desiredRelease": desired}
+        status = (f"images: DONE\nversion: {release['commit']}\n"
+                  f"recorded-service-release: {desired['serviceRelease']}\n")
+        self.assertIsNone(playtest.match_release_observation(state, status))
+        self.assertEqual(playtest.match_release_observation(state, status, WEB), desired)
+        for incomplete in (f"version: {release['commit']}\n", status + "update: was cut off; notice\n",
+                           status + "restore: incomplete. Notice\n", status + "backup: was cut off; notice\n",
+                           status + "recorded-service-release: unavailable\n"):
+            self.assertIsNone(playtest.match_release_observation(state, incomplete, WEB))
+        self.assertIsNone(playtest.match_release_observation(
+            state, status.replace(release["commit"], "a" * 40), WEB))
+
+
+    def test_owned_web_image_observation_compares_the_running_container(self):
+        identifier = "sha256:" + "b" * 64
+        result = subprocess.CompletedProcess([], 0, f"/firemud-playtest-web true {WEB} {identifier}\n", "")
+        with (mock.patch.object(playtest, "run", return_value=result) as inspect,
+              mock.patch.object(playtest, "image_id", return_value=identifier) as image_id):
+            self.assertEqual(playtest.observed_owned_web_image([WEB]), WEB)
+            inspect.assert_called_once_with(
+                ["docker", "container", "inspect", "--format",
+                 "{{.Name}} {{.State.Running}} {{.Config.Image}} {{.Image}}", "firemud-playtest-web"],
+                check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            image_id.assert_called_once_with(WEB)
+        release = playtest.read_release(release_text("b" * 40))
+        desired = playtest.release_record(release, WEB)
+        status = (f"images: DONE\nversion: {release['commit']}\n"
+                  f"recorded-service-release: {desired['serviceRelease']}\n")
+        with (mock.patch.object(playtest, "run", return_value=result),
+              mock.patch.object(playtest, "image_id", return_value=identifier)):
+            self.assertEqual(playtest.observe_owned_release_record({"desiredRelease": desired}, status),
+                             desired)
+
+    def test_owned_web_observation_remains_unknown_without_matching_identity(self):
+        identifier = "sha256:" + "b" * 64
+        for status in (
+                subprocess.CompletedProcess([], 1, "", ""),
+                subprocess.CompletedProcess([], 0, f"/firemud-playtest-web false {WEB} {identifier}\n", ""),
+                subprocess.CompletedProcess([], 0, f"/different-fixture true {WEB} {identifier}\n", "")):
+            with (mock.patch.object(playtest, "run", return_value=status),
+                  mock.patch.object(playtest, "image_id") as image_id):
+                self.assertIsNone(playtest.observed_owned_web_image([WEB]))
+                image_id.assert_not_called()
+        status = subprocess.CompletedProcess([], 0, f"/firemud-playtest-web true {WEB} {identifier}\n", "")
+        for actual in (None, "sha256:" + "c" * 64):
+            with (mock.patch.object(playtest, "run", return_value=status),
+                  mock.patch.object(playtest, "image_id", return_value=actual)):
+                self.assertIsNone(playtest.observed_owned_web_image([WEB]))
+        with mock.patch.object(playtest, "run", side_effect=OSError("unavailable")):
+            self.assertIsNone(playtest.observed_owned_web_image([WEB]))
+        with mock.patch.object(playtest, "run") as inspect:
+            self.assertIsNone(playtest.observed_owned_web_image([]))
+            inspect.assert_not_called()
+
+
+    def test_release_records_are_persisted_before_candidate_metadata_changes(self):
+        commit = "b" * 40
+        old = playtest.read_release(release_text(commit))
+        old_record = playtest.release_record(old, WEB)
+        rebuilt_web = f"{playtest.REGISTRY}/firemud-web-client@sha256:{'b' * 64}"
+        desired = playtest.release_record(old, rebuilt_web)
+        server = playtest.Server.__new__(playtest.Server)
+        server.state = {"commit": commit, "backup": "fixture"}
+        server.state_file, server.releases = Path("state-fixture"), Path("release-fixture")
+        server.current = server.releases / commit
+        original = dict(server.state)
+        with (mock.patch.object(server, "release_at", return_value=old_record),
+              mock.patch.object(server, "_release_observation", return_value=old_record),
+              mock.patch.object(playtest, "write_atomic") as persist):
+            server.retain_desired_release(old, rebuilt_web)
+            persist.assert_called_once()
+            path, text, mode = persist.call_args.args
+            self.assertEqual((path, mode), (server.state_file, 0o644))
+            self.assertEqual(json.loads(text), server.state)
+        self.assertEqual(server.state["installedRelease"], old_record)
+        self.assertEqual(server.state["previousReleaseMetadata"], old_record)
+        self.assertEqual(server.state["desiredRelease"], desired)
+        self.assertEqual(server.state["backup"], original["backup"])
+
+        with (mock.patch.object(server, "_release_observation", return_value=None),
+              mock.patch.object(playtest, "write_atomic") as persist):
+            server.refresh_recorded_release()
+            persist.assert_not_called()
+        self.assertEqual(server.state["installedRelease"], old_record)
+        self.assertEqual(server.state["desiredRelease"], desired)
+        server.state["desiredDirectory"] = server.current.name
+        with (mock.patch.object(server, "_release_observation", return_value=desired),
+              mock.patch.object(server, "release_at", return_value=desired),
+              mock.patch.object(server, "publish_status"),
+              mock.patch.object(playtest, "write_atomic") as persist):
+            server.refresh_recorded_release()
+            persist.assert_called_once()
+            self.assertEqual(json.loads(persist.call_args.args[1]), server.state)
+        self.assertEqual(server.state["installedRelease"], desired)
+        self.assertEqual(server.state["previousReleaseMetadata"], old_record)
+        self.assertNotIn("desiredRelease", server.state)
+
+    def test_legacy_metadata_is_retained_without_claiming_installation(self):
+        commit = "b" * 40
+        old = playtest.read_release(release_text(commit))
+        previous = playtest.release_record(old, WEB)
+        server = playtest.Server.__new__(playtest.Server)
+        server.state = {"commit": commit}
+        server.state_file, server.releases = Path("state-fixture"), Path("release-fixture")
+        server.current = server.releases / commit
+        with (mock.patch.object(server, "release_at", return_value=previous),
+              mock.patch.object(server, "_release_observation", return_value=None),
+              mock.patch.object(playtest, "write_atomic") as persist):
+            server.retain_desired_release(old, WEB)
+            persist.assert_called_once()
+        self.assertEqual(server.state["previousReleaseMetadata"], previous)
+        self.assertNotIn("installedRelease", server.state)
+
+
+    def test_distinct_release_directory_identity_keeps_same_commit_records_separate(self):
+        commit = "b" * 40
+        old = playtest.read_release(release_text(commit))
+        prior = playtest.release_record(old, WEB)
+        rebuilt_web = f"{playtest.REGISTRY}/firemud-web-client@sha256:{'b' * 64}"
+        web_only = playtest.release_record(old, rebuilt_web)
+        rebuilt = playtest.read_release(release_text(
+            commit, **{"world-management-service": f"{playtest.REGISTRY}/world-management-service@sha256:{'c' * 64}"}))
+        service_only = playtest.release_record(rebuilt, WEB)
+        keys = [playtest.release_directory_name(record) for record in (prior, web_only, service_only)]
+        self.assertEqual(len(set(keys)), 3)
+        self.assertTrue(all(re.fullmatch(commit + r"-[0-9a-f]{64}", key) for key in keys))
+        self.assertEqual(playtest.release_directory_name(json.loads(json.dumps(prior))), keys[0])
+
+        status = (f"images: DONE\nversion: {commit}\n"
+                  f"recorded-service-release: {prior['serviceRelease']}\n")
+        both = {"installedRelease": prior, "desiredRelease": web_only}
+        self.assertEqual(playtest.recorded_service_match(both, status),
+                         ("installedRelease", "desiredRelease"))
+        separate = {"installedRelease": prior, "desiredRelease": service_only}
+        self.assertEqual(playtest.recorded_service_match(separate, status), ("installedRelease",))
+        self.assertEqual(playtest.recorded_service_match(separate,
+                         status.replace(prior["serviceRelease"], service_only["serviceRelease"])),
+                         ("desiredRelease",))
+        self.assertEqual(playtest.recorded_service_match(separate, f"version: {commit}\n"), ())
+
+
+    def test_distinct_existing_commit_directory_is_not_reused_for_rebuilt_web(self):
+        commit = "b" * 40
+        prior = playtest.release_record(playtest.read_release(release_text(commit)), WEB)
+        rebuilt_web = f"{playtest.REGISTRY}/firemud-web-client@sha256:{'b' * 64}"
+        desired = playtest.release_record(prior["manifest"], rebuilt_web)
+        server = playtest.Server.__new__(playtest.Server)
+        server.releases = Path("/fixture/releases")
+        legacy = server.releases / commit
+        expected = server.releases / playtest.release_directory_name(desired)
+        with (mock.patch.object(Path, "exists", lambda path: path in (legacy, legacy / "release.json")),
+              mock.patch.object(Path, "is_symlink", return_value=False),
+              mock.patch.object(server, "release_at", return_value=prior)):
+            self.assertEqual(server.target_for_release(prior), legacy)
+            self.assertEqual(server.target_for_release(desired), expected)
+
+    def test_same_commit_selection_keeps_prior_observation_until_new_readiness(self):
+        commit = "b" * 40
+        previous = playtest.release_record(playtest.read_release(release_text(commit)), WEB)
+        candidate = playtest.release_record(playtest.read_release(release_text(
+            commit, **{"world-management-service": f"{playtest.REGISTRY}/world-management-service@sha256:{'c' * 64}"})), WEB)
+        server = playtest.Server.__new__(playtest.Server)
+        server.releases = Path("/fixture/releases")
+        server.current = server.releases / commit
+        target = server.releases / playtest.release_directory_name(candidate)
+        server.state = {"commit": commit, "installedRelease": previous,
+                        "installedDirectory": commit, "selectedDirectory": commit}
+
+        def save(**changes):
+            server.state.update(changes)
+            server.state = {name: value for name, value in server.state.items() if value is not None}
+
+        def prepare(*args):
+            save(desiredRelease=candidate, desiredDirectory=target.name)
+            return target
+
+        def report(record):
+            return subprocess.CompletedProcess([], 0,
+                f"images: DONE\nversion: {commit}\nrecorded-service-release: {record['serviceRelease']}\n", "")
+
+        responses = [report(previous), subprocess.CompletedProcess([], playtest.UPDATED), report(candidate)]
+        with (mock.patch.object(server, "release_at", return_value=previous),
+              mock.patch.object(server, "fetch_release", return_value=(
+                  candidate["manifest"], json.dumps(candidate["manifest"]), WEB)),
+              mock.patch.object(server, "prepare", side_effect=prepare),
+              mock.patch.object(server, "tool", side_effect=responses),
+              mock.patch.object(server, "save", side_effect=save),
+              mock.patch.object(server, "discard_old_releases"),
+              mock.patch.object(server, "playing", return_value=False),
+              mock.patch.object(server, "stop_game"),
+              mock.patch.object(server, "use") as use,
+              mock.patch.object(server, "stamp", return_value="fixture"),
+              mock.patch.object(server, "start_services"),
+              mock.patch.object(server, "remember_backing")):
+            server.update()
+            use.assert_called_once_with(target)
+        self.assertEqual(server.state["installedRelease"], previous)
+        self.assertEqual(server.state["previousReleaseMetadata"], previous)
+        self.assertEqual(server.state["selectedDirectory"], target.name)
+        self.assertEqual(server.state["desiredRelease"], candidate)
+
+
+    def test_public_status_does_not_claim_unobserved_selected_release(self):
+        old, new = "a" * 40, "b" * 40
+        prior = playtest.release_record(playtest.read_release(release_text(old)), WEB)
+        desired = playtest.release_record(playtest.read_release(release_text(new)), WEB)
+        server = playtest.Server.__new__(playtest.Server)
+        server.public = Path("/fixture/public")
+        server.state = {"commit": new, "installedRelease": prior, "desiredRelease": desired,
+                        "selectedDirectory": new, "desiredDirectory": new}
+        with mock.patch.object(playtest, "write_atomic") as persist:
+            server.publish_status()
+            public = json.loads(persist.call_args.args[1])
+        self.assertEqual((public["commit"], public["state"]), (old, "starting"))
+        server.state = {"commit": new, "installedRelease": desired, "selectedDirectory": new}
+        with mock.patch.object(playtest, "write_atomic") as persist:
+            server.publish_status()
+            public = json.loads(persist.call_args.args[1])
+        self.assertEqual((public["commit"], public["state"]), (new, "ok"))
+
+
 class Tick(unittest.TestCase):
     def setUp(self):
         # The setup guide clones with this one, whatever this test was started with.
@@ -83,6 +346,7 @@ class Tick(unittest.TestCase):
         self.signed, self.built_from = True, None
         self.tags = {}
         self.in_the_journal, self.goes_in = self.commits[0], None
+        self.journal_record, self.running_web = None, WEB
         os.umask(0o077)  # As in firemud-playtest-tick.service.
         real = playtest.run
         patches = (mock.patch.object(playtest, "run", lambda command, **options: self.program(real, command, options)),
@@ -93,7 +357,8 @@ class Tick(unittest.TestCase):
             self.addCleanup(patch.stop)
         self.server = self.new_server()
         self.publish(self.commits[0])
-        self.server.prepare(*self.server.fetch_release())
+        prepared = self.server.prepare(*self.server.fetch_release())
+        self.journal_record = self.server.release_at(prepared)
         self.tag_images(self.commits[0])
         self.server.adopt(self.commits[0])
         (self.root / "entrance.pem").write_text("".join(self.secret), encoding="ascii")
@@ -145,8 +410,14 @@ class Tick(unittest.TestCase):
                 Path(command[-1]).write_text(self.published[command[-2].rsplit("/", 1)[1]], encoding="utf-8")
             if command[1:3] == ["image", "rm"]:
                 self.tags.pop(command[-1], None)
+            elif command[1:3] == ["container", "inspect"]:
+                identifier = "sha256:" + hashlib.sha256(self.running_web.encode()).hexdigest()
+                text = f"/firemud-playtest-web true {self.running_web} {identifier}"
             elif command[1:3] == ["image", "inspect"] and "{{.Id}}" in command:
-                text = self.tags.get(command[-1], "")
+                if "/firemud-web-client@sha256:" in command[-1]:
+                    text = "sha256:" + hashlib.sha256(command[-1].encode()).hexdigest()
+                else:
+                    text = self.tags.get(command[-1], "")
                 return subprocess.CompletedProcess(command, int(not text), text, "")
             elif command[1:3] == ["image", "inspect"]:
                 text = (f"{playtest.REGISTRY}/firemud-playable-release@{DIGEST}" if command[-1] == playtest.POINTER
@@ -179,21 +450,31 @@ class Tick(unittest.TestCase):
             self.calls.append(" ".join(map(str, command[:3])))
             failed = self.calls[-1] == self.broken
             playtest.require(not failed or options.get("check") is False, "systemctl failed (1)")
+            if not failed and command[:3] == ["systemctl", "restart", playtest.WEB_UNIT]:
+                self.running_web = (self.root / "web.env").read_text().strip().removeprefix("WEB_IMAGE=")
             return subprocess.CompletedProcess(command, int(failed), text, "")
         return subprocess.CompletedProcess(command, 0, text, "")
 
     def tool(self, checkout, arguments):
         """`goes_in` says whether an update leaves the new version installed, which its exit code alone doesn't tell."""
         if arguments[0] == "status":
-            return subprocess.CompletedProcess(arguments, 0, f"images: DONE\nversion: {self.in_the_journal}\n")
-        self.calls.append(f"tool {arguments[0]} {Path(checkout).parent.resolve().name[:7]}")
+            record = self.journal_record
+            if not record or record["manifest"]["commit"] != self.in_the_journal:
+                matching = self.server.records_for_commit(self.in_the_journal) if re.fullmatch(r"[0-9a-f]{40}", self.in_the_journal) else []
+                record = matching[0][1] if len(matching) == 1 else None
+            identity = record["serviceRelease"] if record else "unavailable"
+            return subprocess.CompletedProcess(arguments, 0, f"images: DONE\nversion: {self.in_the_journal}\nrecorded-service-release: {identity}\n")
+        record = self.server.release_at(Path(checkout).parent.resolve())
+        commit = record["manifest"]["commit"]
+        self.calls.append(f"tool {arguments[0]} {commit[:7]}")
         if arguments[0] == "backup":
             (Path(arguments[2]) / "world.sql").write_text("world", encoding="utf-8")
         code = self.codes.get(arguments[0], 0)
         if arguments[0] == "update":
-            self.tag_images(Path(checkout).parent.resolve().name)
+            self.tag_images(commit)
         if arguments[0] == "update" and (code == 0 if self.goes_in is None else self.goes_in):
-            self.in_the_journal = Path(checkout).parent.resolve().name
+            self.in_the_journal = commit
+            self.journal_record = record
         return subprocess.CompletedProcess(arguments, code)
 
     def leave_sealed(self, *stamps):
@@ -202,7 +483,7 @@ class Tick(unittest.TestCase):
                 (self.server.backups / f"firemud-playtest-{stamp}.tar.age{end}").write_text("sealed", encoding="utf-8")
 
     def installed(self):
-        return self.server.state["commit"], self.server.current.resolve().name
+        return self.server.state["commit"], self.server.release_at(self.server.current.resolve())["manifest"]["commit"]
 
     def status(self):
         return json.loads((self.root / "public/status.json").read_text(encoding="utf-8"))
@@ -408,7 +689,7 @@ class Tick(unittest.TestCase):
             self.server.discard_old_releases()
         self.assertIn(middle, str(warning.write.call_args_list))
         self.assertTrue(retired.is_dir())
-        self.assertFalse(valid.exists())
+        self.assertTrue(valid.exists())  # The exact explicitly prepared desired release remains retained.
         self.assertTrue({tag for tag in before if tag.endswith((old, middle))} <= set(self.tags))
         (retired / "release.json").write_text("{")
         with mock.patch.object(playtest.sys, "stderr") as warning:
