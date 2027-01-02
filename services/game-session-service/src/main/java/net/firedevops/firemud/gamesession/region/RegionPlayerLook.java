@@ -52,6 +52,7 @@ public final class RegionPlayerLook {
   private final ConcurrentHashMap<String, Semaphore> worlds = new ConcurrentHashMap<>();
   private final DSLContext dsl;
   private final RegionLookClient logic;
+  private final TypedLooks typed;
   private final boolean postMoveLookEnabled;
 
   public RegionPlayerLook(DSLContext dsl, RegionLookClient logic) {
@@ -65,6 +66,7 @@ public final class RegionPlayerLook {
     this.postMoveLookEnabled = postMoveLookEnabled;
     this.dsl = Objects.requireNonNull(dsl);
     this.logic = Objects.requireNonNull(logic);
+    this.typed = new TypedLooks(logic);
   }
 
   boolean postMoveLookEnabled() {
@@ -351,7 +353,7 @@ public final class RegionPlayerLook {
     var others =
         rows.stream().filter(r -> r.get("actor_id") != null).map(RegionAudience::actor).toList();
     var request = request(target, floor, row, locale);
-    var response = logic.look(request, deadline);
+    var response = typed.look(request, deadline);
     if (!stillServed.getAsBoolean()) return Pending.STOPPED;
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
     long actual = response.getCorrectedRoomInstanceId();
