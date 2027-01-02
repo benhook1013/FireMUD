@@ -51,6 +51,10 @@ final class RegionHealthRpc extends RegionHealthServiceGrpc.RegionHealthServiceI
         || !MoveBatchContract.validOwner(owner)
         || !region.getTenantId().equals(player.getTenantId())
         || !region.getGameInstanceId().equals(player.getGameInstanceId())
+        || !MoveBatchContract.uuid(player.getPlayableStateNamespaceId())
+        || !MoveBatchContract.uuid(player.getCharacterId())
+        || !MoveBatchContract.uuid(player.getAccountId())
+        || (!player.getRealmId().isEmpty() && !MoveBatchContract.uuid(player.getRealmId()))
         || !("SHARED".equals(player.getPlayableStateScope())
             || "ISOLATED".equals(player.getPlayableStateScope()))) {
       throw Status.INVALID_ARGUMENT.asRuntimeException();

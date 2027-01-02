@@ -33,7 +33,8 @@ public final class MoveBatchContract {
         && owner.getOwnerCount() > 0;
   }
 
-  static boolean uuid(String value) {
+  /** Whether a regional command identity uses the canonical, nonzero UUID spelling. */
+  public static boolean uuid(String value) {
     try {
       var id = UUID.fromString(value);
       return !id.equals(new UUID(0, 0)) && id.toString().equals(value);

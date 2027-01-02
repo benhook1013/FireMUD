@@ -251,8 +251,10 @@ class RegionItemsPostgresIntegrationTest {
     assertThat(receipt.getAnswersList())
         .allSatisfy(answer -> {
           assertThat(answer.getValue().getRevision()).isOne();
-          assertThat(health(answer.getActor()).get("current_hp", Integer.class))
+          var stored = health(answer.getActor());
+          assertThat(stored.get("current_hp", Integer.class))
               .isEqualTo(answer.getValue().getCurrent());
+          assertThat(stored.get("revision", Long.class)).isEqualTo(answer.getValue().getRevision());
         });
     var secondBatch = plan.toBuilder().setBatchId(UUID.randomUUID().toString()).build();
     assertThatThrownBy(() -> restarted.allocate(secondBatch, owner))
