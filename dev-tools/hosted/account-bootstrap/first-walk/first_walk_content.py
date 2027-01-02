@@ -53,7 +53,7 @@ def _file(path):
         raise RuntimeError(f"The world content file {path} can't be read") from None
 
 
-def retain(folder, path):
+def retain(folder, path, *, walk=True):
     """Copy the file once. A later run no longer needs it. Returns only what identifies it."""
     copy = folder / _COPY
     # Never fall back to the example after another world was chosen here.
@@ -68,7 +68,8 @@ def retain(folder, path):
     require(isinstance(content, dict) and all(part in content for part in _PARTS),
             f"{path} is not a built world content file: it needs {', '.join(_PARTS)}")
     try:
-        route(raw)
+        if walk:
+            route(raw)
     except (AttributeError, KeyError, TypeError):
         raise RuntimeError(f"{path} is not a built world content file: a room or its exits can't be read") from None
     # Keep the previous content available until the private replacement is complete.
@@ -142,6 +143,9 @@ def source_digest(content):
     selected = {key: content[key] for key in _PARTS}
     selected["rooms"] = {key: {field: room[field] for field in ("zone", "name", "description", "exits")}
                          for key, room in content["rooms"].items()}
+    for key in ("people", "defaults"):
+        if content.get(key):
+            selected[key] = _whole_counts(content[key])
     if content.get("things"):
         selected["things"] = {key: _thing(thing) for key, thing in content["things"].items()}
     if content.get("regions"):
@@ -154,17 +158,25 @@ def source_digest(content):
     return digest(json.dumps(selected, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
+def _whole_counts(value):
+    """Match canonical whole quantities in starts, containers and gifts. Never round fractions."""
+    if isinstance(value, dict):
+        return {key: _whole_counts(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_whole_counts(item) for item in value]
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
 def _thing(thing):
     """Like WorldThings: the plural falls back to the name, and what doesn't apply is left out."""
-    # WorldContent canonicalizes numbers before checking the counts. Never round a fraction.
-    def count(value):
-        return int(value) if isinstance(value, float) and value.is_integer() else value
-
-    kept = {field: thing[field] for field in ("stacks", "worn") if thing.get(field)}
+    thing = _whole_counts(thing)
+    if "room" in thing:
+        return thing
+    kept = {field: thing[field] for field in ("stacks", "worn", "examine") if thing.get(field)}
     if thing.get("holds"):
-        kept["holds"] = count(thing["holds"])
+        kept["holds"] = thing["holds"]
     if thing.get("starts"):
-        kept["starts"] = {room: count(amount) for room, amount in thing["starts"].items()}
+        kept["starts"] = thing["starts"]
     return {"name": thing["name"], "plural": thing.get("plural", thing["name"]), "names": thing["names"],
             "carry": True, **kept}
 

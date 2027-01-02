@@ -5,6 +5,7 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevInitialDraftOutcome;
@@ -42,9 +43,14 @@ public final class DevInitialDraftCreationRepository {
 
   public Optional<DevInitialDraftCreationReceipt> read(DevInitialDraftCreationRequest request) {
     var row =
-        dsl.fetchOne(
-            "SELECT * FROM game_design_dev_initial_draft_creation WHERE canonical_tenant_id = ?",
-            request.tenantReceipt().canonicalTenantId());
+        request.predecessorVersionId() != null
+            ? dsl.fetchOne(
+                "SELECT * FROM game_design_dev_successor_draft WHERE target_operation_id=? OR operator_operation_id=?",
+                request.targetOperationId(),
+                request.operatorOperationId())
+            : dsl.fetchOne(
+                "SELECT * FROM game_design_dev_initial_draft_creation WHERE canonical_tenant_id = ?",
+                request.tenantReceipt().canonicalTenantId());
     if (row == null) return Optional.empty();
     if (!request.targetOperationId().equals(row.get("target_operation_id", UUID.class))
         || !request.operatorOperationId().equals(row.get("operator_operation_id", UUID.class))
@@ -67,7 +73,10 @@ public final class DevInitialDraftCreationRepository {
     if (!DraftAuthorizationFenceBinding.digest(grantBytes).equals(grantDigest)) {
       throw new IllegalStateException("Original Account grant digest differs");
     }
-    var claim = readSourceBinding(request, row.get("receipt_digest", String.class));
+    var claim =
+        request.predecessorVersionId() == null
+            ? readSourceBinding(request, row.get("receipt_digest", String.class))
+            : installedSource(request);
     var result = actualReceipt(request, target, grantDigest, claim);
     if (!result.genesisReceiptId().equals(row.get("genesis_receipt_id", UUID.class))
         || !result.reviewedBaseDigest().equals(row.get("reviewed_base_digest", String.class))
@@ -93,6 +102,7 @@ public final class DevInitialDraftCreationRepository {
     try {
       return read(request);
     } catch (OriginalDraftConflictException conflict) {
+      if (request.predecessorVersionId() != null) throw conflict;
       var winner =
           dsl.fetchOne(
               "SELECT target_operation_id, operator_operation_id"
@@ -115,6 +125,72 @@ public final class DevInitialDraftCreationRepository {
       }
       return Optional.empty();
     }
+  }
+
+  /**
+   * Always re-read the installed receipt, even when the immediate predecessor is itself a
+   * successor.
+   */
+  public DevInitialDraftCreationReceipt installedDraft(DevInitialDraftCreationRequest request) {
+    var row =
+        Objects.requireNonNull(
+            dsl.fetchOne(
+                "SELECT request_bytes FROM game_design_dev_initial_draft_creation WHERE canonical_tenant_id=?",
+                request.tenantReceipt().canonicalTenantId()));
+    var birth = DevInitialDraftCreationGrpcCodec.decodeRequest(row.get(0, byte[].class));
+    if (birth.predecessorVersionId() != null
+        || !birth.tenantOriginal().equals(request.tenantOriginal())
+        || !birth.tenantReceipt().equals(request.tenantReceipt())
+        || !birth
+            .accountTenantCreationReceiptDigest()
+            .equals(request.accountTenantCreationReceiptDigest())
+        || !birth.registrationRequestId().equals(request.registrationRequestId())
+        || !birth.tenantSlug().equals(request.tenantSlug())
+        || !birth.worldSlug().equals(request.worldSlug())
+        || !birth.worldDisplayName().equals(request.worldDisplayName())) {
+      throw new IllegalStateException("Successor differs from the installed world");
+    }
+    return read(birth).orElseThrow();
+  }
+
+  private DeliveryClaim installedSource(DevInitialDraftCreationRequest request) {
+    var installed = installedDraft(request);
+    var claim = readSourceBinding(request, installed.digest());
+    if (claim.acknowledgedReceipt().isEmpty()) {
+      throw new IllegalStateException("Installed World source was never acknowledged");
+    }
+    return claim;
+  }
+
+  public DevInitialDraftCreationReceipt retainSuccessor(
+      DevInitialDraftCreationRequest request, DevOperatorGrant grant, Version version) {
+    requireFreshWrite(request, grant);
+    var receipt = actualReceipt(request, target(version), grant.digest(), installedSource(request));
+    dsl.execute(
+        """
+        INSERT INTO game_design_dev_successor_draft (
+            canonical_tenant_id, predecessor_version_id, canonical_version_id, version_id,
+            target_operation_id, operator_operation_id, request_digest, request_bytes,
+            grant_digest, grant_bytes, valid_before_epoch_millis, genesis_receipt_id,
+            reviewed_base_digest, receipt_digest, receipt_bytes)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        version.getCanonicalTenantId(),
+        request.predecessorVersionId(),
+        version.getCanonicalVersionId(),
+        version.getId(),
+        request.targetOperationId(),
+        request.operatorOperationId(),
+        request.digest(),
+        request.canonicalBytes(),
+        grant.digest(),
+        grant.canonicalBytes(),
+        grant.validBeforeEpochMillis(),
+        receipt.genesisReceiptId(),
+        receipt.reviewedBaseDigest(),
+        receipt.digest(),
+        receipt.canonicalBytes());
+    return read(request).orElseThrow();
   }
 
   /** Only the selected tenant's different immutable original, not a storage/readback failure. */

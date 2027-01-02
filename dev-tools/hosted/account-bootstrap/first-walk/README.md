@@ -69,6 +69,7 @@ Once `images` finishes, use a clean checkout of that same commit to resume, walk
 | `status` | Shows the installed version, each step and the registration last recorded in the local journal, also while the game is open. It does not query World's current registration. When a complete published image set is recorded, `recorded-service-release` is the SHA-256 of its release schema, commit and all image references (sorted-key compact JSON, UTF-8); otherwise it is `unavailable`. This is the retained installer receipt, not live readiness or web-image proof. Existing incomplete-update and restore notices still apply. |
 | `walk` | Repeats the walking proof. Like a repeat `install`, it checks both positions before moving either player. If someone has explored farther, use `play` to walk them back to either room named by the tool and try again. |
 | `play` | Keeps the game open so that you can log in and walk by hand; see below. |
+| `publish-world` | Publishes a second content version while the first stays open. See [Publish another version](#publish-another-version). |
 | `update` | Moves the installation to another version and keeps the world; see [Update](#update). |
 | `play --service` | Keeps the game open for a service manager; see [Always on](#always-on). |
 | `public` | Gives the game a public name; see [Always on](#always-on). |
@@ -87,6 +88,19 @@ kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind
 ```
 
 Use `get pods` in place of `logs ...` for an overview. Only read this way; don't change anything by hand, except for [stuck moves](#stuck-moves).
+
+## Publish another version
+
+From the installed checkout, supply the next built file. You can leave `play` or `play --service` running.
+
+```bash
+python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py publish-world \
+    --folder ~/.local/state/firemud-first-walk --world-content /path/to/next.json
+```
+
+The creator publishes a second release of the same game. Players stay in the original release. The command never launches a game, moves a character or changes the entrance. It prints the two version IDs after reading back the sealed release. Only one second release is supported here.
+
+The private `successor` directory holds the new content and its own operation IDs and receipts. Repeat the command after an interruption. Once the copy is recorded you may omit the file. Only an explicit content refusal before commit lets you replace it. The same [publication recovery limits](#steps) apply as for installation. An update, restart, backup or restore needs the publication to finish first. Backups include the directory. As with the original installation, restoring database state from before a publication does not restore local files. A missing release or mismatched receipt needs owner reconciliation.
 
 ## Update
 
@@ -235,7 +249,7 @@ A backup returns only to the installation it came from. World's launch is tied t
 - **No blind retries.** Operation IDs are written down before use. A lost reply is read back, or the same operation ID is repeated where its owner defines that as the exact retry. `publish` also keeps its sign-in and repeats it for a minute, because Account lets only that sign-in continue a publication that stopped halfway. When that minute ends, the tool stops retrying and leaves the journal unchanged until you run it again. If the clock reads earlier than the saved sign-in time, the tool stops and keeps the original sign-in. Check the clock before trying again. A launch claim that was never used is replaced only after its 30 seconds are over and Game Session shows no attempt for it.
 - **Keys.** A private key is mounted only in its own service's Pods; the tool refuses a manifest that says otherwise. The two CA keys, the operator key and the INITIAL signing key stay in the folder. Secrets reach `kubectl`, `psql` and `redis-cli` through standard input.
 - **INITIAL barrier.** The tool signs Game Session's INITIAL reads with this installation's own RSA key while `walk` or `play` runs. It answers for the exact accounts of its two players and for nobody else. When a PLAY starts and when it ends, the tool checks that World's registration is unchanged and that both Coordination Redis processes are still the registered ones. It doesn't compare the other services' Pods; the answers in between reread only their own row. `play` can't know when you type PLAY, so there one such check window follows another, each ending 30 seconds after the last answer. It refuses run-owned fixture trust, the fixture request format and a Redis that restarted after the registration.
-- **Content.** `--world-content` on the first run names the built content file of the world to publish: its zones, rooms, exits, starting room, the things that lie there and HELP topics. Without it the tool uses the small [`example-world.json`](example-world.json). The tool keeps a private copy and writes down its SHA-256 and the Git commit that holds it. The walking proof prints HELP and LOOK responses, so its stdout may include authored room names, descriptions, the names of things and HELP topic text. Treat proof stdout and any captured installation output containing it as private. Account checks the content, and the tool checks that the prepared Draft matches the authored content, including the permanent keys, starting room and exit destinations, before it commits. If Account refuses the file, it names the entry and the rule and nothing is published: correct the file and repeat with `--world-content`. The file can be replaced only after such a refusal. If a `prepare` or `commit` reply was lost, repeat the command with the same content.
+- **Content.** `--world-content` on the first run names the built content file of the world to publish: its zones, rooms, exits, starting room, [people, portable items, fixed objects](../../../../design/architecture/microservices/game-design-service/api-contracts.md) and HELP topics. Publishing keeps the descriptions, starting rooms and dialogue in the reviewed version. It does not run dialogue or evaluate visibility conditions. Without it the tool uses the small [`example-world.json`](example-world.json). The tool keeps a private copy and writes down its SHA-256 and the Git commit that holds it. The walking proof prints HELP and LOOK responses, so its stdout may include authored room names, descriptions, the names of things and HELP topic text. Treat proof stdout and any captured installation output containing it as private. Account checks the content, and the tool checks that the prepared Draft matches the authored content, including the permanent keys, starting room and exit destinations, before it commits. If Account refuses the file, it names the entry and the rule and nothing is published: correct the file and repeat with `--world-content`. The file can be replaced only after such a refusal. If a `prepare` or `commit` reply was lost, repeat the command with the same content.
 
 ## When a step was cut off
 

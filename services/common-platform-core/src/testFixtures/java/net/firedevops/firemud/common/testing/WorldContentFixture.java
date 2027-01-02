@@ -7,6 +7,26 @@ import net.firedevops.firemud.common.authoring.WorldContent.InvalidWorldContentE
 public final class WorldContentFixture {
   private WorldContentFixture() {}
 
+  /** Small, made-up population with an object in each family. */
+  public static String villageJson() {
+    return twoRoomsJson().replace("\"start\":", POPULATION + "\"start\":");
+  }
+
+  private static final String POPULATION =
+      """
+      "things":{
+        "tag":{"name":"a tag","names":["tag"],"carry":true,"examine":[{"say":"It is round."}]},
+        "dial":{"names":["dial"],"room":"garden","look":[{"say":"A dial stands here."}],
+          "present":["player:ready"],"examine":[{"say":"It has a needle."}]}
+      },
+      "people":{"attendant":{"name":"An attendant","names":["attendant"],"room":"hall",
+        "look":[{"when":["has:tag"],"say":"A nod."},{"say":"An attendant waits."}],
+        "examine":[{"say":"A neat uniform."}],"talk":[{"say":"Good day."}],
+        "asks":["work"],"topics":{"work":{"names":["work"],"lines":[{"say":"I work here.","give":{"tag":1}}]}},
+        "accepts":{"tag":[{"say":"Thanks.","remember":["player:ready"],"keep":true}]}}},
+      "defaults":{"unknown_topic":"No answer.","unwanted_gift":"No thanks."},
+      """;
+
   /** Two rooms, one step apart, and one HELP topic with another name. */
   public static WorldContent twoRooms() {
     return WorldContent.parse(twoRoomsJson());

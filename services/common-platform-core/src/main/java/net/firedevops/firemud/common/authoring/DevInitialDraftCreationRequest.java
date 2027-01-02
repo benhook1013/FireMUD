@@ -9,7 +9,10 @@ import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
 
-/** Original immutable initial-Draft inputs, not Account permission or a new Version identity. */
+/**
+ * Immutable inputs for the first Draft or a successor to a published Version, not Account
+ * permission or a new Version identity.
+ */
 public record DevInitialDraftCreationRequest(
     UUID operatorOperationId,
     UUID targetOperationId,
@@ -20,10 +23,44 @@ public record DevInitialDraftCreationRequest(
     UUID registrationRequestId,
     String tenantSlug,
     String worldSlug,
-    String worldDisplayName) {
+    String worldDisplayName,
+    UUID predecessorVersionId) {
+  static final String SUCCESSOR_DOMAIN = "dev-revised-draft-creation-request/v1";
   static final String CANONICAL_DOMAIN = "dev-initial-draft-creation-request/v2";
 
+  public DevInitialDraftCreationRequest(
+      UUID operatorOperationId,
+      UUID targetOperationId,
+      Binding tenantOriginal,
+      FreshTenantCreationEvidence tenantReceipt,
+      String accountTenantCreationReceiptDigest,
+      String notes,
+      UUID registrationRequestId,
+      String tenantSlug,
+      String worldSlug,
+      String worldDisplayName) {
+    this(
+        operatorOperationId,
+        targetOperationId,
+        tenantOriginal,
+        tenantReceipt,
+        accountTenantCreationReceiptDigest,
+        notes,
+        registrationRequestId,
+        tenantSlug,
+        worldSlug,
+        worldDisplayName,
+        null);
+  }
+
   public DevInitialDraftCreationRequest {
+    if (predecessorVersionId != null) {
+      DraftAuthorizationFenceBinding.requireUuid(predecessorVersionId);
+      if (predecessorVersionId.equals(operatorOperationId)
+          || predecessorVersionId.equals(targetOperationId)) {
+        throw new IllegalArgumentException("Distinct successor operation required");
+      }
+    }
     DraftAuthorizationFenceBinding.requireUuid(operatorOperationId);
     DraftAuthorizationFenceBinding.requireUuid(targetOperationId);
     Objects.requireNonNull(tenantOriginal);
@@ -106,7 +143,7 @@ public record DevInitialDraftCreationRequest(
         tenantReceipt.canonicalTenantId(),
         tenantOriginal.initiatingAccountId(),
         null,
-        null,
+        predecessorVersionId,
         accountTenantCreationReceiptDigest,
         digest());
   }
@@ -115,7 +152,7 @@ public record DevInitialDraftCreationRequest(
     var out = new ByteArrayOutputStream();
     for (String value :
         new String[] {
-          CANONICAL_DOMAIN,
+          predecessorVersionId == null ? CANONICAL_DOMAIN : SUCCESSOR_DOMAIN,
           operatorOperationId.toString(),
           targetOperationId.toString(),
           tenantOriginal.targetNamespace(),
@@ -142,6 +179,9 @@ public record DevInitialDraftCreationRequest(
           worldDisplayName
         }) {
       DraftAuthorizationFenceBinding.frame(out, value);
+    }
+    if (predecessorVersionId != null) {
+      DraftAuthorizationFenceBinding.frame(out, predecessorVersionId.toString());
     }
     return out.toByteArray();
   }

@@ -153,8 +153,25 @@ class DevInitialDraftExpiryPostgresIntegrationTest {
     }
   }
 
-  @Test
-  void aRequestGameDesignNeverReceivedIsRefusedForGoodAndFreesTheAccount() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void aRequestGameDesignNeverReceivedIsRefusedForGoodAndFreesTheAccount(boolean successor)
+      throws Exception {
+    if (successor) {
+      request =
+          new DevInitialDraftCreationRequest(
+              UUID.randomUUID(),
+              UUID.randomUUID(),
+              request.tenantOriginal(),
+              request.tenantReceipt(),
+              request.accountTenantCreationReceiptDigest(),
+              "New edition",
+              request.registrationRequestId(),
+              request.tenantSlug(),
+              request.worldSlug(),
+              request.worldDisplayName(),
+              UUID.randomUUID());
+    }
     var held = claim();
     var f = creator.sources();
     var sweeper = sweeper();

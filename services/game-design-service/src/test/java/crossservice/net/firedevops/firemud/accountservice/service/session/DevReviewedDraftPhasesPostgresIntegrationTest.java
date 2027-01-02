@@ -43,6 +43,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountDevReviewedD
 import net.firedevops.firemud.accountservice.service.session.AccountDevReviewedDraftPhase.PublishOutcome;
 import net.firedevops.firemud.automationscripting.sourceintake.OrdinaryDevAutomationPublicationRegistration;
 import net.firedevops.firemud.common.account.sourceintake.AccountSelectedOwnerIntakeWorldClosureAuthorizationGrpcClient;
+import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec;
@@ -85,6 +86,7 @@ import net.firedevops.firemud.gamedesign.publication.RealmPolicyPublicationServi
 import net.firedevops.firemud.gamedesign.publication.TemplateReferenceRepository;
 import net.firedevops.firemud.gamedesign.repository.AccountAuthorizedTenantCreationRepository;
 import net.firedevops.firemud.gamedesign.repository.DevInitialDraftCreationRepository;
+import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceDeliveryRepository;
 import net.firedevops.firemud.gamedesign.repository.GameRepository;
 import net.firedevops.firemud.gamedesign.repository.GameTenantCreationOriginalOutcomeRepository;
 import net.firedevops.firemud.gamedesign.repository.GameTenantCreationRepository;
@@ -644,6 +646,85 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   }
 
   @Test
+  void publishesSuccessorWithoutChangingTheFirstRelease() throws Exception {
+    deliverSource();
+    var first = initial;
+    var original = first.request();
+    var next =
+        new DevInitialDraftCreationRequest(
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            original.tenantOriginal(),
+            original.tenantReceipt(),
+            original.accountTenantCreationReceiptDigest(),
+            "Another edition",
+            original.registrationRequestId(),
+            original.tenantSlug(),
+            original.worldSlug(),
+            original.worldDisplayName(),
+            first.target().canonicalVersionId());
+    assertThat(DevInitialDraftCreationGrpcCodec.decodeRequest(next.canonicalBytes()))
+        .isEqualTo(next);
+    var owner =
+        draftOwner(
+            gameDesign,
+            action ->
+                new DevOperatorGrant(
+                    action, UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L));
+    assertThatThrownBy(() -> owner.create(next)).isInstanceOf(IllegalStateException.class);
+    var commit = UUID.randomUUID();
+    commit(commit);
+    var publish = UUID.randomUUID();
+    assertThat(phase.publish(creator, first, commit, publish).outcome())
+        .isEqualTo(PublishOutcome.PUBLISHED);
+    initial = owner.create(next);
+    assertThat(owner.create(next)).isEqualTo(initial);
+    assertThat(initial.source()).isEqualTo(first.source());
+    assertThat(initial.target().canonicalVersionId())
+        .isNotEqualTo(first.target().canonicalVersionId());
+    assertThat(owner.readCommitted(original)).contains(first);
+    deliverSource();
+    var revised =
+        WorldContent.parse(
+            WorldContentFixture.villageJson()
+                .replace("The test garden", "Revised garden")
+                .replace("Test Hall", "New Hall"));
+    var operation = UUID.randomUUID();
+    var reviewed = phase.prepare(initial, operation, revised);
+    assertThat(phase.commit(creator, initial, operation, revised, reviewed.digest()).outcome())
+        .isEqualTo(Outcome.COMMITTED);
+    var secondPublish = UUID.randomUUID();
+    assertThat(phase.publish(creator, initial, operation, secondPublish).outcome())
+        .isEqualTo(PublishOutcome.PUBLISHED);
+    assertThat(phase.publish(creator, initial, operation, secondPublish).outcome())
+        .isEqualTo(PublishOutcome.PUBLISHED);
+    assertThat(phase.publish(creator, first, commit, publish).outcome())
+        .isEqualTo(PublishOutcome.PUBLISHED);
+    assertThat(gameDesign.count("published_release_bundle")).isEqualTo(2);
+    assertThat(world.count("world_authored_version_identity")).isEqualTo(2);
+    assertThat(world.count("world_authored_source_intake")).isOne();
+    var published =
+        new RealmPolicyPublicationService(
+            new RealmPolicyPublicationRepository(gameDesign.dsl()), gameDesign.transactions());
+    for (var release : List.of(first, initial)) {
+      var target = release.target();
+      var content = release.equals(first) ? CONTENT : revised;
+      assertThat(
+              published
+                  .readPublishedHelpTopics(target.canonicalTenantId(), target.canonicalVersionId())
+                  .orElseThrow()
+                  .digest())
+          .isEqualTo(WorldHelpTopics.of(content).digest());
+      assertThat(
+              published
+                  .readPublishedThings(target.canonicalTenantId(), target.canonicalVersionId())
+                  .orElseThrow()
+                  .digest())
+          .isEqualTo(content.things().digest());
+    }
+  }
+
+  @Test
   void publishesTheCommittedWorldOnlyWhenAskedAndOnlyOnce() throws Exception {
     deliverSource();
     var commit = UUID.randomUUID();
@@ -930,15 +1011,19 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
       intake.init();
       versions.init();
       var source = initial.source();
-      intake.intake(
-          new WorldAuthoredSourceIntakeGrpcCodec.IntakeRequest(
-              1,
-              NAMESPACE,
-              initial.worldIntakeRequestId(),
-              source.canonicalTenantId(),
-              source.worldSlug(),
-              source.operationId(),
-              source.evidenceDigest()));
+      var receipt =
+          intake.intake(
+              new WorldAuthoredSourceIntakeGrpcCodec.IntakeRequest(
+                  1,
+                  NAMESPACE,
+                  initial.worldIntakeRequestId(),
+                  source.canonicalTenantId(),
+                  source.worldSlug(),
+                  source.operationId(),
+                  source.evidenceDigest()));
+      var deliveries = new GameAuthoredWorldSourceDeliveryRepository(gameDesign.dsl());
+      var claim = deliveries.read(source.operationId()).orElseThrow();
+      gameDesign.write().executeWithoutResult(status -> deliveries.acknowledge(claim, receipt));
       versions.associate(DevInitialDraftSourceDeliveryGrpcCodec.associationRequest(initial));
     }
   }

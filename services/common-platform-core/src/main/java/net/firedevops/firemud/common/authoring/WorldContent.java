@@ -278,11 +278,6 @@ public final class WorldContent {
             "things",
             "people",
             "defaults"));
-    for (var later : List.of("people", "defaults")) {
-      if (root.has(later) && !(root.get(later).isObject() && root.get(later).isEmpty())) {
-        throw invalid(later + ": not supported yet, so it must be empty");
-      }
-    }
     var zones = new TreeMap<String, String>();
     for (var entry : entries(root, "zones", MAX_ZONES)) {
       zones.put(entry.getKey(), name(entry.getValue(), "zone " + entry.getKey()));
@@ -369,7 +364,7 @@ public final class WorldContent {
     object.put("zones", zones);
     object.put("rooms", roomObjects);
     object.put("topics", WorldHelpTopics.objects(topics));
-    if (!things.things().isEmpty()) object.put("things", things.objects());
+    things.includeIn(object);
     var declared = new TreeMap<String, Region>();
     regions.forEach((key, region) -> {
       if (!region.name().isEmpty()) declared.put(key, region);

@@ -83,7 +83,10 @@ public final class DevInitialDraftCreationGrpcCodec {
   public static DevInitialDraftCreationRequest decodeRequest(byte[] canonical) {
     requireBound(canonical, MAX_REQUEST_BYTES);
     var reader = new FrameReader(canonical);
-    reader.expect(DevInitialDraftCreationRequest.CANONICAL_DOMAIN);
+    String domain = reader.text();
+    boolean successor = domain.equals(DevInitialDraftCreationRequest.SUCCESSOR_DOMAIN);
+    if (!successor && !domain.equals(DevInitialDraftCreationRequest.CANONICAL_DOMAIN))
+      throw invalid();
     var operatorId = uuid(reader.text());
     var targetId = uuid(reader.text());
     var binding =
@@ -119,7 +122,8 @@ public final class DevInitialDraftCreationGrpcCodec {
             uuid(reader.text()),
             reader.text(),
             reader.text(),
-            reader.text());
+            reader.text(),
+            successor ? uuid(reader.text()) : null);
     reader.requireEnd();
     if (!Arrays.equals(canonical, request.canonicalBytes())) throw invalid();
     return request;
