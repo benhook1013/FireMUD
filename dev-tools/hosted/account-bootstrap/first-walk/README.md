@@ -121,11 +121,13 @@ Data that was put back is marked before Game Session starts, so that it keeps ev
 | --- | --- |
 | 0 | The new version runs, or exactly these images were already installed. Other images of the installed commit count as a new version. |
 | 1 | It stopped before it changed anything, for a reason that can be fixed: a missing image, a wrong checkout, too little disk space. |
-| 10 | This version can't keep the installed world. Nothing was changed and the old version still runs. |
+| 10 | The installer refused this version on its compatibility checks. Nothing was changed and the old version still runs. |
 | 20 | The new version failed. The old version is back on its old data. |
 | 30 | The tool could not confirm the final journal write or finish putting the old version back. Keep the installation folder and the node. If the required copy is missing, recover it before retrying. Otherwise run `update` again to check the recorded version or finish recovery. |
 
 **Exit 10** means the installer refused the release and left the installed version running. It refuses installations made before characters had names and before coordination records and caches moved to separate Redis servers. It also refuses a release if an applied migration has changed or disappeared, or a new migration would run before one already applied. Other causes include a change to Game Session's Redis scripts, the settings or version of Coordination Redis, or the major version of PostgreSQL. A release can also require a key made only at installation, a change to the namespace, a volume or a volume claim, or a change that Kubernetes refuses to make to an installed object.
+
+Passing these checks and the post-update smoke verifies the checked migration and installation compatibility conditions, and that both players can log in, look around and remain at their previous positions. It is not proof that every saved item or other progress was preserved. The existing [service-owned migration and data-preservation requirements](../../../../design/architecture/system-architecture-database-migrations.md#version-aware-migration-checklist) still apply to releases that change saved data.
 
 An update or restore that would apply Account V1064, Game Design V1040, V1041 or V1042, or World V1082 or V1083 requires a new installation. These migrations change how the services read published worlds and leave the previous records in their old format. V1042 requires an item digest and byte count in the world header, even for a world without items. Later updates can keep a world already using the new format.
 
