@@ -1669,6 +1669,57 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
+  void regionalHealthMigrationPreservesAnAlreadySealedBatch() {
+    try (Fixture f = fixture("1097")) {
+      f.dsl.execute(
+          """
+          INSERT INTO gs_command_region
+            (tenant_id,game_instance_id,region_id,region_epoch,executor_fence,owner_server,
+             lease_token_correlation,owner_count,tick_interval_ms,state)
+          VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),1,'fence','fixture',
+                  repeat('a',64),1,250,'ACTIVE')
+          """);
+      f.dsl.execute(
+          """
+          INSERT INTO gs_command_batch
+            (tenant_id,game_instance_id,region_id,region_epoch,tick_id,batch_id,executor_fence,
+             owner_count,member_count,world_count,sealed_at)
+          SELECT tenant_id,game_instance_id,region_id,region_epoch,0,gen_random_uuid(),
+                 executor_fence,owner_count,1,0,statement_timestamp()
+          FROM gs_command_region
+          """);
+      f.dsl.execute(
+          "UPDATE gs_command_region SET open_batch_id=(SELECT batch_id FROM gs_command_batch)");
+      var region = f.rows(List.of("gs_command_region"));
+      var batch =
+          f.dsl
+              .fetchSingle("SELECT to_jsonb(b)::text FROM gs_command_batch b")
+              .get(0, String.class);
+      var previous = f.owner().capture(request());
+      var result = migration(f.source, f.schema, f.history, "1098").migrate();
+      assertThat(result.migrationsExecuted).isOne();
+      assertThat(f.rows(List.of("gs_command_region"))).isEqualTo(region);
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      """
+                      SELECT (to_jsonb(b)-'health_plan'-'health_allocation'-'health_receipt')::text
+                      FROM gs_command_batch b
+                      """)
+                  .get(0, String.class))
+          .isEqualTo(batch);
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      "SELECT ROW(health_plan,health_allocation,health_receipt) IS NULL FROM gs_command_batch")
+                  .get(0, Boolean.class))
+          .isTrue();
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch())
+          .isEqualTo(previous.catalog().catalogEpoch() + 1);
+    }
+  }
+
+  @Test
   void movementPlacementUpgradeRetainsOldEvidenceAndSealsTheNewRegionBridgeShape() {
     try (Fixture f = fixture("1075")) {
       f.populatePredecessor();

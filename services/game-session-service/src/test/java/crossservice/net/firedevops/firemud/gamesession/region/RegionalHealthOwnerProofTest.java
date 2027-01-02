@@ -211,9 +211,14 @@ class RegionalHealthOwnerProofTest {
       var receipt = takeover.dispatch(newOwner, batch.id(), services::applyHealth);
       assertThat(receipt.getAnswersCount()).isEqualTo(3);
       assertThat(takeover.read(newOwner, batch.id()).receipt()).contains(receipt);
-      assertThat(takeover.dispatch(newOwner, batch.id(), (ignored, allocation, writer) -> {
-        throw new AssertionError("Dispatch after recording the receipt");
-      })).isEqualTo(receipt);
+      assertThat(
+              takeover.dispatch(
+                  newOwner,
+                  batch.id(),
+                  (ignored, allocation, writer) -> {
+                    throw new AssertionError("Dispatch after recording the receipt");
+                  }))
+          .isEqualTo(receipt);
       var settled =
           calls.settle(
               SettleRegionRequest.newBuilder().setInstalling(newOwner).setOpenBatch(world).build(),

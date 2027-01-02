@@ -228,6 +228,31 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
+  void regionalHealthMigrationRetainsItemSetupAndPriorCatalogEvidence() {
+    try (var f = fixture("1033", HISTORY)) {
+      f.dsl.execute(
+          "INSERT INTO entity_item_setup VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),sha256('setup'))");
+      var setups = f.rows("entity_item_setup");
+      var previous = f.owner().read(request());
+      var epochs = f.rows("entity_runtime_family_catalog_epoch");
+      var snapshots = f.rows("entity_runtime_family_catalog_snapshot");
+      var result = migration(f.source(), f.schema(), HISTORY, "1034").load().migrate();
+      assertThat(result.migrationsExecuted).isOne();
+      assertThat(f.rows("entity_item_setup")).isEqualTo(setups);
+      assertThat(f.rows("entity_runtime_family_catalog_epoch")).containsAll(epochs).hasSize(10);
+      assertThat(f.rows("entity_runtime_family_catalog_snapshot")).isEqualTo(snapshots);
+      var installed = f.owner().read(request()).catalog();
+      assertThat(installed.catalogEpoch()).isEqualTo(previous.catalog().catalogEpoch() + 1);
+      assertFamily(
+          installed,
+          "entity_region_health_state",
+          Role.RUNTIME_PAYLOAD,
+          StateClass.CONDITIONAL_S1_S2,
+          FreshDisposition.BLOCKING_NAMESPACE_REMAP);
+    }
+  }
+
+  @Test
   void regionalItemsPreserveExistingEffectsAndCatalogEvidence() {
     try (var f = fixture("1030", HISTORY)) {
       var old = f.owner().read(request()).catalog();
