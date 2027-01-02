@@ -3,7 +3,9 @@ package net.firedevops.firemud.gamesession.region;
 import static net.firedevops.firemud.common.command.RegionCommandExamples.*;
 import static net.firedevops.firemud.common.command.RegionalWords.commandName;
 import static org.assertj.core.api.Assertions.*;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -45,6 +47,7 @@ import net.firedevops.firemud.common.command.CommandTransitions.State;
 import net.firedevops.firemud.common.command.RegionalWords;
 import net.firedevops.firemud.entitymanagement.v1.ItemAnswer;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionResponse;
 import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
@@ -72,6 +75,7 @@ import net.firedevops.firemud.gamesession.v1.TickNoticePayload;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.v1.MoveAnswer;
 import net.firedevops.firemud.worldmanagement.v1.MoveBatchAnswers;
+import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.jooq.DSLContext;
 import org.jooq.ExecuteListener;
@@ -653,6 +657,54 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
+  void logoutRecoveryCancelsWaitingMovesSpeechAndItemsButSettlesTheSealedTick() {
+    var leaving = player(OWNER, 4);
+    var walker = player(OWNER, 4);
+    var speaker = player(OWNER, 4);
+    place(leaving, "Ash", 101, 5);
+    place(walker, "Bryn", 101, 5);
+    place(speaker, "Cleo", 101, 5);
+    store.entityReady(OWNER);
+    store.save(List.of(action(leaving, GET_LAMP.getAction()), step(walker), say(speaker)));
+    var pick = pick(OWNER, 0);
+    var sealed = store.seal(pick, mixed(pick)).orElseThrow();
+    var saved =
+        store.save(
+            List.of(
+                step(next(leaving, 2)),
+                say(next(leaving, 3)),
+                action(next(leaving, 4), GET_LAMP.getAction())));
+    assertThat(saved).allMatch(reply -> reply.orElseThrow().decision() == Admission.ACCEPT);
+
+    var binding = address(leaving);
+    assertThatThrownBy(() -> brokenCommit(true).end(binding, EndReason.ENDED_BY_ACCOUNT))
+        .isInstanceOf(RuntimeException.class);
+    var recovery = connect();
+    assertThat(recovery.unfinishedEnds()).containsExactly(binding);
+    assertThat(recovery.drained()).isEmpty();
+    recovery.settleEnd(binding);
+    assertThat(scalar("select count(*) from gs_region_command where state='WAITING'")).isZero();
+    assertThat(
+            scalar(
+                "select count(*) from gs_command_history where state='NOT_APPLIED'"
+                    + " and reason='ENDED_BY_ACCOUNT'"))
+        .isEqualTo(3);
+    assertThat(recovery.drained()).isEmpty();
+    assertThat(scalar("select count(*) from gs_tick_notice where tick_id is null")).isOne();
+
+    var writer = installNext(recovery, sealed);
+    var items = itemAnswers(sealed);
+    var outcomes = recovery.finishItems(writer, sealed, answers(sealed), items);
+    assertThat(outcomes).hasSize(3).allMatch(o -> o.state() == State.APPLIED);
+    assertThat(connect().finishItems(writer, sealed, answers(sealed), items)).isEqualTo(outcomes);
+    assertThat(recovery.drained()).containsExactly(binding);
+    assertThat(recovery.unfinishedEnds()).isEmpty();
+    assertThat(scalar("select count(*) from gs_command_history")).isEqualTo(6);
+    assertThat(scalar("select count(*) from gs_tick_notice where tick_id=0")).isOne();
+    assertThat(scalar("select count(*) from gs_tick_notice")).isEqualTo(2);
+  }
+
+  @Test
   void aNewWorkerSettlesAnAcceptedAccountEndEvenIfTheCallerNeverReturns() {
     var c = player(OWNER, 1);
     save(c);
@@ -995,6 +1047,139 @@ class RegionCommandPostgresIntegrationTest {
       }
       assertThat(pick(OWNER, idle ? 1 : 0).getMovesCount()).isEqualTo(50);
     }
+  }
+
+  @Test
+  void quietRegionsAdvanceAtTheSchedulerCadenceAndResumeUnderANewOwner() {
+    var targets = new ArrayList<Target>();
+    targets.add(target(OWNER));
+    for (int i = 0; i < 3; i++) {
+      targets.add(
+          target(OWNER.toBuilder().setRegion(REGION.toBuilder().setRegionId(uuid())).build()));
+    }
+    var recovery = new PostgresRegionCommands(db, "commands", () -> targets, Duration.ofSeconds(5));
+    var sample = new ConcurrentLinkedQueue<Long>();
+    var advanced = new ConcurrentLinkedQueue<QuietAdvance>();
+    try (var clock = quietClock(recovery, sample, advanced)) {
+      clock.start();
+      await()
+          .atMost(Duration.ofSeconds(10))
+          .until(() -> scalar("select count(*) from gs_command_region where last_tick>=11") == 4);
+    }
+    var before = recovery.targets();
+    var last = quietTicks();
+    assertThat(before).hasSize(4);
+    assertThat(advanced).hasSizeGreaterThanOrEqualTo(48);
+    for (var target : targets) {
+      var ticks =
+          advanced.stream()
+              .filter(a -> a.turn().getOwner().getRegion().equals(target.region()))
+              .limit(12)
+              .toList();
+      assertThat(ticks).as("quiet ticks for %s", target.region()).hasSize(12);
+      // The first quiet tick may be immediate. A delayed clock can catch up for up to a
+      // second before RegionRun reanchors its due time, so measure eleven intervals
+      // with that tolerance instead of a flaky maximum or exact per-tick delay.
+      long minimumNanos = TimeUnit.MILLISECONDS.toNanos(11L * target.intervalMs() - 1000);
+      assertThat(ticks.getLast().observedNanos() - ticks.getFirst().observedNanos())
+          .as("quiet cadence for %s", target.region())
+          .isGreaterThanOrEqualTo(minimumNanos);
+    }
+    assertThat(sample).isNotEmpty();
+    var sorted = sample.stream().sorted().toList();
+    System.out.printf(
+        "QUIET REGIONS count=4 cadence=250ms advances=%d selections=%d median-us=%d max-us=%d%n",
+        advanced.size(),
+        sorted.size(),
+        TimeUnit.NANOSECONDS.toMicros(sorted.get(sorted.size() / 2)),
+        TimeUnit.NANOSECONDS.toMicros(sorted.getLast()));
+
+    advanced.clear();
+    try (var restarted = quietClock(recovery, new ConcurrentLinkedQueue<>(), advanced)) {
+      restarted.start();
+      await()
+          .atMost(Duration.ofSeconds(10))
+          .until(() -> {
+            var ticks = quietTicks();
+            return last.entrySet().stream()
+                .allMatch(e -> ticks.get(e.getKey()) >= e.getValue() + 2);
+          });
+    }
+    var after = quietTicks();
+    for (var target : before) {
+      var id = UUID.fromString(target.region().getRegionId());
+      var oldOwner = target.prior().orElseThrow();
+      var commits =
+          advanced.stream()
+              .map(QuietAdvance::turn)
+              .filter(t -> t.getOwner().getRegion().equals(target.region()))
+              .toList();
+      assertThat(commits)
+          .extracting(CommandTurn::getTickId)
+          .containsExactlyElementsOf(
+              java.util.stream.LongStream.rangeClosed(last.get(id) + 1L, after.get(id))
+                  .boxed()
+                  .toList());
+      assertThat(commits)
+          .allSatisfy(t -> {
+            assertThat(t.getOwner().getOwnerCount()).isEqualTo(oldOwner.getOwnerCount() + 1);
+            assertThat(t.getOwner().getExecutorFence()).isNotEqualTo(oldOwner.getExecutorFence());
+            assertThat(t.getOwner().getRegionEpoch()).isEqualTo(oldOwner.getRegionEpoch());
+          });
+      assertThat(recovery.pickOrAdvance(List.of(turn(oldOwner, after.get(id) + 1L)), BUDGET))
+          .isEmpty();
+    }
+    assertThat(quietTicks()).isEqualTo(after);
+    assertThat(scalar("select count(*) from gs_command_batch")).isZero();
+    assertThat(scalar("select count(*) from gs_tick_notice")).isZero();
+    assertThat(scalar("select count(*) from gs_command_history")).isZero();
+  }
+
+  private static Map<UUID, Integer> quietTicks() {
+    return db.fetch("select region_id,last_tick from gs_command_region")
+        .intoMap(
+            row -> row.get("region_id", UUID.class), row -> row.get("last_tick", Integer.class));
+  }
+
+  private record QuietAdvance(CommandTurn turn, long observedNanos) {}
+
+  private static RegionScheduler quietClock(
+      PostgresRegionCommands store,
+      ConcurrentLinkedQueue<Long> sample,
+      ConcurrentLinkedQueue<QuietAdvance> advanced) {
+    var commands = mock(RegionCommands.class);
+    when(commands.pickOrAdvance(any(), any()))
+        .thenAnswer(call -> {
+          long start = System.nanoTime();
+          var result = store.pickOrAdvance(call.getArgument(0), call.getArgument(1));
+          long observed = System.nanoTime();
+          sample.add(observed - start);
+          result.keySet().forEach(t -> advanced.add(new QuietAdvance(t, observed)));
+          return result;
+        });
+    var leases = mock(RegionLeases.class);
+    var grant = mock(RegionLeases.Lease.class);
+    when(grant.correlation()).thenReturn(TOKEN);
+    when(grant.current()).thenReturn(true);
+    when(leases.acquire(any(), anyLong(), anyLong())).thenReturn(Optional.of(grant));
+    var calls = mock(RegionCalls.class);
+    when(calls.settle(any(), any()))
+        .thenReturn(
+            SettleRegionResponse.newBuilder()
+                .setInstalledWithoutMoves(Empty.getDefaultInstance())
+                .build());
+    when(calls.settleItems(any(), any()))
+        .thenReturn(
+            RegionItemsServiceSettleRegionResponse.newBuilder()
+                .setInstalledWithoutItems(Empty.getDefaultInstance())
+                .build());
+    return new RegionScheduler(
+        commands,
+        store,
+        leases,
+        mock(RegionSessions.class),
+        calls,
+        new RegionSettings(250, 80, 60000, 8, 2, 4, 4, 3, 256, 128, 8));
   }
 
   @Test
@@ -1887,19 +2072,7 @@ class RegionCommandPostgresIntegrationTest {
     store.save(List.of(step(ash), action(bryn, GET_LAMP.getAction()), say(other)));
     var pick = pick(OWNER, 0);
     var sealed = store.seal(pick, mixed(pick)).orElseThrow();
-    var subset = sealed.entity().orElseThrow();
-    var member = subset.getMembers(0);
-    var entity =
-        ItemBatchAnswers.newBuilder()
-            .setBatchId(sealed.id())
-            .setDigest(subset.getDigest())
-            .addAnswers(
-                ItemAnswer.newBuilder()
-                    .setOrdinal(member.getOrdinal())
-                    .setCommandId(bryn.getCommandId())
-                    .setEffectId(member.getEffectId())
-                    .setApplied(Empty.getDefaultInstance()))
-            .build();
+    var entity = itemAnswers(sealed);
     var recovery = connect();
     var next = installNext(recovery, sealed);
     assertThatThrownBy(() -> recovery.finish(next, sealed, answers(sealed)))
@@ -1924,6 +2097,21 @@ class RegionCommandPostgresIntegrationTest {
         .isOne();
     assertThat(scalar("select count(*) from gs_tick_notice")).isOne();
     assertThat(scalar("select count(*) from gs_region_command")).isZero();
+  }
+
+  private static ItemBatchAnswers itemAnswers(Sealed sealed) {
+    var subset = sealed.entity().orElseThrow();
+    var result =
+        ItemBatchAnswers.newBuilder().setBatchId(sealed.id()).setDigest(subset.getDigest());
+    for (var member : subset.getMembersList()) {
+      result.addAnswers(
+          ItemAnswer.newBuilder()
+              .setOrdinal(member.getOrdinal())
+              .setCommandId(member.getMove().getCommandId())
+              .setEffectId(member.getEffectId())
+              .setApplied(Empty.getDefaultInstance()));
+    }
+    return result.build();
   }
 
   @Test
