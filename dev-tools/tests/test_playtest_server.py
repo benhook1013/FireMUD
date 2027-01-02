@@ -819,6 +819,9 @@ class Tick(unittest.TestCase):
                 self.server.save(blocked=None, changing=None)
 
     def test_retry_follows_an_update_that_was_cut_off_after_it_went_in(self):
+        # Confirm the fixture's initial selected release before preparing an update.
+        self.server.refresh_recorded_release()
+        self.assertEqual(self.server.state["installedRelease"], self.journal_record)
         self.publish(self.commits[1])
         self.server.prepare(*self.server.fetch_release())
         self.server.save(changing="update", blocked="needs-a-person")
