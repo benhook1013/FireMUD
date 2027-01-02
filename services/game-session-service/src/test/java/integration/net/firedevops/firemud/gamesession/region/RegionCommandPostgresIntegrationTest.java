@@ -2113,12 +2113,22 @@ class RegionCommandPostgresIntegrationTest {
     assertThat(finish).singleElement().matches(outcome -> outcome.state() == State.APPLIED);
     assertThat(connect().finishItems(nextOwner, sealed, Optional.empty(), answer))
         .isEqualTo(finish);
+    var notices = store.pending(20);
     assertThat(
-            store.pending(20).stream()
+            notices.stream()
                 .flatMap(notice -> notice.results().stream())
                 .filter(result -> result.commandId().equals(ash.getCommandId())))
         .singleElement()
-        .satisfies(result -> assertThat(result.address()).contains(address(ash)));
+        .satisfies(
+            result -> {
+              assertThat(result.address()).contains(address(ash));
+              assertThat(result.line().orElseThrow().getText()).isEqualTo("The gauge has a crack.");
+            });
+    assertThat(notices.stream().flatMap(notice -> notice.observers().stream()))
+        .noneMatch(
+            line ->
+                line.line().getKind().equals("EXAMINE")
+                    && line.recipients().contains(address(bryn)));
   }
 
   @Test
