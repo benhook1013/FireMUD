@@ -541,10 +541,27 @@ class Server:
             run(["docker", "pull", "--quiet", reference], stdout=subprocess.DEVNULL)
             source = output(["docker", "image", "inspect", "--format", f'{{{{index .Config.Labels "{SOURCE_LABEL}"}}}}', reference])
             require(source == commit, "An image in the release was built from another commit")
-        self.retain_desired_release(release, web)
+        # A manual preparation can run while a selected candidate still
+        # awaits its complete observation. Its desired record is part of the
+        # existing selection and retry contract, not metadata for this work.
+        preserve_selected = (self.state.get("desiredRelease") and self.state.get("desiredDirectory")
+                             and self.state.get("selectedDirectory") == self.state["desiredDirectory"]
+                             and self.state.get("installedRelease") != self.state["desiredRelease"])
+        if not preserve_selected:
+            self.retain_desired_release(release, web)
         record = release_record(release, web)
         target = self.target_for_release(record)
-        self._persist_release_records({**self.state, "desiredDirectory": target.name})
+        if preserve_selected:
+            # The new preparation is retained privately, but it is not an
+            # installed, desired, or selected release until the existing
+            # explicit selection workflow records it as one.
+            self._persist_release_records({**self.state, "preparedRelease": record,
+                                           "preparedDirectory": target.name})
+        else:
+            updated = {**self.state, "desiredDirectory": target.name}
+            updated.pop("preparedRelease", None)
+            updated.pop("preparedDirectory", None)
+            self._persist_release_records(updated)
         if not (target / "release.json").exists():
             run(["git", "-C", self.source, "worktree", "remove", "--force", target / "checkout"],
                 check=False, stderr=subprocess.DEVNULL)
@@ -711,6 +728,8 @@ class Server:
                 self.state.get("desiredDirectory")}
         if self.state.get("desiredRelease"):
             keep.add(self.state.get("previousDirectory"))
+        if self.state.get("preparedRelease"):
+            keep.add(self.state.get("preparedDirectory"))
         selected = self.current.resolve()
         if selected.parent == self.releases.resolve():
             keep.add(selected.name)
@@ -965,11 +984,7 @@ class Server:
                     require(observed is not None, "The installed version isn't certain; look at the install tool's status first")
                     target, record = ((prior_path, prior) if observed == prior else (desired_path, desired))
             else:
-                # Old status producers can confirm an unchanged legacy selection only.
-                versions = re.findall(r"^version: ([0-9a-f]{40})$", report.stdout, re.MULTILINE)
-                require(not desired and selected and current.name == commit and versions == [commit],
-                        "The installed version isn't certain; look at the install tool's status first")
-                target, record = current, selected
+                raise Stopped("The installed version isn't certain; look at the install tool's status first")
             if target != current or record["manifest"]["commit"] != commit or self.state.get("selectedDirectory", current.name) != target.name:
                 self.remember_backing(target)
                 self.use(target)

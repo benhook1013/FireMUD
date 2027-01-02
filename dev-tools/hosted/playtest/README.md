@@ -92,7 +92,7 @@ Use [the manual command](#run-the-install-tool-by-hand) with the extracted backu
 run_first_walk /var/lib/firemud-playtest/current restore --from "$backup_dir" --to "$save_dir"
 ```
 
-Only if the present world can be lost for good, replace `--to "$save_dir"` with `--discard-current`. If a restore was cut off, follow [the recovery instructions](../account-bootstrap/first-walk/README.md#backup). Accounts also go back to how they were. Repeat every block and password change made since the backup before you open the game. Once it has finished, run `systemctl enable firemud-playtest`, `/usr/bin/python3 /opt/firemud-playtest/playtest_server.py retry`, which starts the game, and `systemctl enable --now firemud-playtest-tick.timer`.
+Only if the present world can be lost for good, replace `--to "$save_dir"` with `--discard-current`. If a restore was cut off, follow [the recovery instructions](../account-bootstrap/first-walk/README.md#backup). Accounts also go back to how they were. Repeat every block and password change made since the backup before you open the game. Before reopening, follow the applicable [canonical restore-quarantine requirements](../../../design/architecture/system-architecture-backup-recovery.md#restore-mode-selection). Keep the game closed whenever any required evidence is missing or ambiguous. Only when the applicable recovery requirements are satisfied, run `systemctl enable firemud-playtest`, `/usr/bin/python3 /opt/firemud-playtest/playtest_server.py retry`, which starts the game, and `systemctl enable --now firemud-playtest-tick.timer`.
 
 ## Start a new world
 
