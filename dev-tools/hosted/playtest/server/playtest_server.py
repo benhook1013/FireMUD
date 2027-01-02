@@ -126,11 +126,153 @@ def read_release(text):
     return release
 
 
+def release_record(release, web):
+    """A separate recorded service receipt identity and exact published web image."""
+    recorded = read_release(json.dumps(release))
+    match = _IMAGE.fullmatch(web) if isinstance(web, str) else None
+    require(match and match[1] == "firemud-web-client", "The release has no exact web page image")
+    encoded = json.dumps(recorded, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return {"manifest": recorded, "serviceRelease": "sha256:" + hashlib.sha256(encoded).hexdigest(),
+            "webImage": web}
+
+
+def release_directory_name(record):
+    """A stable unique name for the complete published service and web identity."""
+    canonical = release_record(record.get("manifest"), record.get("webImage"))
+    require(canonical == record, "The retained release metadata is inconsistent")
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return canonical["manifest"]["commit"] + "-" + hashlib.sha256(encoded).hexdigest()
+
+
+def recorded_service_match(state, installer_status):
+    """Identify which retained records match the service receipt, not web or readiness."""
+    observed = recorded_installer_observation(installer_status)
+    if observed is None:
+        return ()
+    commit, identity = observed
+    matches = []
+    for name in ("installedRelease", "desiredRelease"):
+        record = state.get(name)
+        if not isinstance(record, dict):
+            continue
+        try:
+            canonical = release_record(record.get("manifest"), record.get("webImage"))
+        except (Stopped, TypeError, ValueError):
+            continue
+        if canonical == record and canonical["manifest"]["commit"] == commit and canonical["serviceRelease"] == identity:
+            matches.append(name)
+    return tuple(matches)
+
+
+def with_desired_release(state, release, web):
+    """A serializable state value; never replace the installed record during preparation."""
+    return {**state, "desiredRelease": release_record(release, web)}
+
+
+def observed_release_record(state, service_release, web_image):
+    """Identify retained records only with both independent exact observations.
+
+    This does not inspect a deployment or attest readiness. A service receipt
+    alone cannot distinguish two releases that differ only in their web image.
+    """
+    if not isinstance(service_release, str) or not isinstance(web_image, str):
+        return None
+    matches = []
+    for key in ("installedRelease", "desiredRelease"):
+        record = state.get(key)
+        if not isinstance(record, dict):
+            continue
+        try:
+            canonical = release_record(record.get("manifest"), record.get("webImage"))
+        except (Stopped, TypeError, ValueError):
+            continue
+        if (canonical == record and canonical["serviceRelease"] == service_release
+                and canonical["webImage"] == web_image):
+            matches.append(canonical)
+    if matches and all(record == matches[0] for record in matches):
+        return matches[0]
+    return None
+
+
+def recorded_installer_observation(status):
+    """Read the retained service receipt report, without inferring a live version."""
+    if not isinstance(status, str):
+        return None
+    lines = status.splitlines()
+    image_steps = [line for line in lines if line.startswith("images:")]
+    versions = [line.removeprefix("version: ") for line in lines if line.startswith("version:")]
+    identities = [line.removeprefix("recorded-service-release: ") for line in lines
+                  if line.startswith("recorded-service-release:")]
+    if (image_steps != ["images: DONE"] or len(versions) != 1 or len(identities) != 1
+            or not _COMMIT.fullmatch(versions[0]) or not re.fullmatch(r"sha256:[0-9a-f]{64}", identities[0])):
+        return None
+    # An interrupted installer operation leaves the receipt as history only.
+    if any(line.startswith(("update: was cut off", "backup: was cut off", "restore: incomplete"))
+           for line in lines):
+        return None
+    return versions[0], identities[0]
+
+
+def match_release_observation(state, installer_status, independently_observed_web=None):
+    """Match the recorded installer report and authoritative web observation.
+
+    A desired web configuration is not an observation. Until a caller has
+    an independent web-image receipt, the complete release remains unknown.
+    """
+    observed = recorded_installer_observation(installer_status)
+    if observed is None:
+        return None
+    commit, service_release = observed
+    result = observed_release_record(state, service_release, independently_observed_web)
+    return result if result is not None and result["manifest"]["commit"] == commit else None
+
+
 def image_id(reference):
     found = run(["docker", "image", "inspect", "--format", "{{.Id}}", reference], check=False,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     identifier = found.stdout.strip()
     return identifier if not found.returncode and re.fullmatch(r"sha256:[0-9a-f]{64}", identifier) else None
+
+
+def observed_owned_web_image(retained_web_images):
+    """Read the fixed web unit's running container and match its exact retained image.
+
+    The unit's selected WEB_IMAGE is not proof. Compare the container's own
+    pinned reference and image ID with the local immutable digest reference.
+    No readiness, installation or authorization decision is made here.
+    """
+    expected = set()
+    for reference in retained_web_images:
+        match = _IMAGE.fullmatch(reference) if isinstance(reference, str) else None
+        if match and match[1] == "firemud-web-client":
+            expected.add(reference)
+    if not expected:
+        return None
+    try:
+        found = run(["docker", "container", "inspect", "--format",
+                     "{{.Name}} {{.State.Running}} {{.Config.Image}} {{.Image}}", "firemud-playtest-web"],
+                    check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if found.returncode:
+            return None
+        fields = found.stdout.strip().split()
+        if len(fields) != 4:
+            return None
+        name, running, reference, identifier = fields
+        if (name != "/firemud-playtest-web" or running != "true" or reference not in expected
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", identifier)):
+            return None
+        return reference if image_id(reference) == identifier else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def observe_owned_release_record(state, installer_status):
+    """Combine an already collected installer report with independent web evidence."""
+    if recorded_installer_observation(installer_status) is None:
+        return None
+    records = (state.get("installedRelease"), state.get("desiredRelease"))
+    retained_web_images = [record.get("webImage") for record in records if isinstance(record, dict)]
+    return match_release_observation(state, installer_status, observed_owned_web_image(retained_web_images))
 
 
 def installer_tag(name, commit):
@@ -167,10 +309,16 @@ class Server:
 
     def publish_status(self):
         """Public: only commits of a public repository, times and one fixed word."""
-        state = (self.state.get("blocked") or (self.state.get("starting") and "starting") or (self.state.get("newWorld") and "needs-new-world")
+        pending_selection = (self.state.get("desiredRelease") and self.state.get("desiredDirectory")
+                             and self.state.get("selectedDirectory") == self.state["desiredDirectory"]
+                             and self.state.get("installedRelease") != self.state["desiredRelease"])
+        state = (self.state.get("blocked") or ((self.state.get("starting") or pending_selection) and "starting")
+                 or (self.state.get("newWorld") and "needs-new-world")
                  or (self.state.get("failed") and "update-failed") or "ok")
+        recorded = self.state.get("installedRelease")
         status = {
-            "commit": self.state.get("commit"), "updatedAt": self.state.get("updatedAt"),
+            "commit": recorded["manifest"]["commit"] if recorded else self.state.get("commit"),
+            "updatedAt": self.state.get("installedUpdatedAt", self.state.get("updatedAt")) if recorded else self.state.get("updatedAt"),
             "backupAt": self.state.get("backup"), "waitingCommit": self.state.get("waiting"), "state": state,
         }
         write_atomic(self.public / "status.json", json.dumps(status, sort_keys=True) + "\n", 0o644)
@@ -245,6 +393,135 @@ class Server:
         require(match and match[1] == "firemud-web-client", "The release has no exact web page image")
         return release, text, web
 
+    def _persist_release_records(self, updated):
+        """Save metadata privately without changing the existing public status."""
+        if updated != self.state:
+            write_atomic(self.state_file, json.dumps(updated, indent=2, sort_keys=True) + "\n", 0o644)
+            self.state = updated
+
+    def _release_observation(self, records):
+        # The status command already reports the retained installer journal.
+        # A missing report or web observation cannot establish a new record.
+        try:
+            status = self.tool(self.current / "checkout", "status", stdout=subprocess.PIPE)
+            if status.returncode:
+                return None
+            return observe_owned_release_record(records, status.stdout)
+        except (Stopped, OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def retain_desired_release(self, release, web):
+        """Before overwriting candidate metadata, retain any old installed metadata separately."""
+        updated = with_desired_release(self.state, release, web)
+        installed = self.state.get("commit")
+        if (not self.state.get("installedRelease") and not self.state.get("previousReleaseMetadata")
+                and isinstance(installed, str) and _COMMIT.fullmatch(installed)):
+            folder = self.current.resolve()
+            try:
+                previous = self.release_at(folder)
+                if previous["manifest"]["commit"] == installed:
+                    # Retain these bytes even when a legacy installation
+                    # cannot yet supply an exact recorded service receipt.
+                    updated["previousReleaseMetadata"] = previous
+                    observed = self._release_observation({"installedRelease": previous})
+                    if observed == previous:
+                        updated["installedRelease"] = previous
+                        updated["installedDirectory"] = folder.name
+                        updated["installedUpdatedAt"] = self.state.get("updatedAt")
+            except (Stopped, OSError, ValueError, TypeError, KeyError):
+                pass
+        self._persist_release_records(updated)
+
+    def refresh_recorded_release(self):
+        """Only an independently matched observation may advance recorded release metadata."""
+        if not self.state.get("desiredRelease"):
+            return
+        candidates = dict(self.state)
+        if not candidates.get("installedRelease"):
+            candidates["installedRelease"] = candidates.get("previousReleaseMetadata")
+        observed = self._release_observation(candidates)
+        if not observed or observed["manifest"]["commit"] != self.state.get("commit"):
+            return
+        updated = dict(self.state)
+        if observed == self.state.get("desiredRelease"):
+            current = self.current.resolve()
+            if (current.name != self.state.get("desiredDirectory")
+                    or self.release_at(current) != observed):
+                return
+            previous = self.state.get("installedRelease")
+            if previous and previous != observed:
+                updated["previousReleaseMetadata"] = previous
+            updated["installedRelease"] = observed
+            updated["installedUpdatedAt"] = self.state.get("updatedAt")
+            if updated.get("desiredDirectory"):
+                updated["installedDirectory"] = updated.pop("desiredDirectory")
+            updated.pop("desiredRelease", None)
+        elif not updated.get("installedRelease") and observed == updated.get("previousReleaseMetadata"):
+            current = self.current.resolve()
+            if current.parent != self.releases.resolve() or self.release_at(current) != observed:
+                return
+            updated["installedRelease"] = observed
+            updated["installedDirectory"] = current.name
+            updated["installedUpdatedAt"] = self.state.get("updatedAt")
+        changed = updated != self.state
+        self._persist_release_records(updated)
+        if changed:
+            self.publish_status()
+
+    def release_at(self, target):
+        """Read the exact retained release, with a directory name that binds its source and identity."""
+        require(target.parent.resolve() == self.releases.resolve() and not target.is_symlink(),
+                "The release directory is outside its owner")
+        record = release_record(read_release((target / "release.json").read_text(encoding="utf-8")),
+                                (target / "web-client").read_text(encoding="utf-8").strip())
+        require(target.name in (record["manifest"]["commit"], release_directory_name(record)),
+                "The retained release directory names another release")
+        return record
+
+    def target_for_release(self, record):
+        """Keep an existing commit directory immutable; a replacement gets a distinct identity directory."""
+        legacy = self.releases / record["manifest"]["commit"]
+        exact = self.releases / release_directory_name(record)
+        if exact.exists() or exact.is_symlink():
+            require(not exact.is_symlink(), "The retained release identity conflicts")
+            if (exact / "release.json").exists():
+                require(self.release_at(exact) == record, "The retained release identity conflicts")
+            else:
+                require(exact.name not in (self.state.get("selectedDirectory"), self.state.get("installedDirectory"))
+                        and self.current.resolve() != exact.resolve(), "The installed release metadata is incomplete")
+            return exact
+        if not legacy.exists() and not legacy.is_symlink():
+            return legacy
+        if (legacy / "release.json").exists():
+            if self.release_at(legacy) == record:
+                return legacy
+            return exact
+        # Never overwrite an existing commit directory to prepare a different artifact set.
+        return exact
+
+    def records_for_commit(self, commit):
+        require(_COMMIT.fullmatch(commit), "The release names no commit")
+        found = []
+        for target in self.releases.iterdir():
+            if target.name == commit or re.fullmatch(commit + r"-[0-9a-f]{64}", target.name):
+                if (target / "release.json").exists():
+                    found.append((target, self.release_at(target)))
+        return found
+
+    def selected_release(self, target):
+        """The existing game selection guard is still tied to state and exact owned directory."""
+        require(target.parent.resolve() == self.releases.resolve(), "The installed version isn't certain")
+        selected = self.state.get("selectedDirectory", self.state.get("commit"))
+        require(target.name == selected, "The installed version isn't certain")
+        record = self.release_at(target)
+        require(record["manifest"]["commit"] == self.state.get("commit"), "The installed version isn't certain")
+        if self.state.get("selectedDirectory"):
+            # A newly selected record has already been retained before startup.
+            require(record in (self.state.get("installedRelease"), self.state.get("desiredRelease"),
+                               self.state.get("previousReleaseMetadata")),
+                    "The selected release metadata isn't certain")
+        return record
+
     def prepare(self, release, text, web):
         """Everything slow, while the game stays open."""
         commit = release["commit"]
@@ -263,7 +540,10 @@ class Server:
             run(["docker", "pull", "--quiet", reference], stdout=subprocess.DEVNULL)
             source = output(["docker", "image", "inspect", "--format", f'{{{{index .Config.Labels "{SOURCE_LABEL}"}}}}', reference])
             require(source == commit, "An image in the release was built from another commit")
-        target = self.releases / commit
+        self.retain_desired_release(release, web)
+        record = release_record(release, web)
+        target = self.target_for_release(record)
+        self._persist_release_records({**self.state, "desiredDirectory": target.name})
         if not (target / "release.json").exists():
             run(["git", "-C", self.source, "worktree", "remove", "--force", target / "checkout"],
                 check=False, stderr=subprocess.DEVNULL)
@@ -273,19 +553,20 @@ class Server:
             target.chmod(0o755)
             run(["git", "-C", self.source, "worktree", "add", "--quiet", "--detach", target / "checkout", commit], **readable)
             os.sync()  # `release.json` below says that the checkout is complete, also after a power cut.
-        # Also when GitHub published the same commit again with rebuilt images.
-        write_atomic(target / "web-client", web + "\n", 0o644)
-        write_atomic(target / "release.json", text, 0o644)
+            write_atomic(target / "web-client", web + "\n", 0o644)
+            write_atomic(target / "release.json", text, 0o644)
+        else:
+            require(self.release_at(target) == record, "The retained release identity conflicts")
         return target
 
-    def use(self, commit):
+    def use(self, target):
         """Point the game and the page at one prepared release."""
+        record = self.release_at(target)
         link = self.root / "current.new"
         link.unlink(missing_ok=True)
-        link.symlink_to(self.releases / commit)
+        link.symlink_to(target)
         os.replace(link, self.current)
-        web = (self.releases / commit / "web-client").read_text(encoding="utf-8").strip()
-        write_atomic(self.root / "web.env", f"WEB_IMAGE={web}\n", 0o644)
+        write_atomic(self.root / "web.env", f"WEB_IMAGE={record['webImage']}\n", 0o644)
 
     def update(self):
         """One try. The install tool itself puts the old version back when the new one doesn't work."""
@@ -293,9 +574,22 @@ class Server:
             return
         release, text, web = self.fetch_release()
         commit = release["commit"]
-        if commit == self.state.get("commit") or commit == self.state.get("failed"):
+        record = release_record(release, web)
+        if record == self.state.get("installedRelease") or record == self.state.get("failedRelease"):
             return
-        if commit == self.state.get("fixable") and self.now() < self.state.get("fixableUntil", 0):
+        # Older state did not record artifact identity. Preserve its no-change
+        # behavior only when its retained current manifest and web match exactly.
+        previous = self.release_at(self.current.resolve())
+        if (not self.state.get("installedRelease") and record == previous
+                or self.state.get("failedRelease") is None and commit == self.state.get("failed")
+                and record == self.state.get("desiredRelease")):
+            return
+        if record == self.state.get("fixableRelease") and self.now() < self.state.get("fixableUntil", 0):
+            return
+        if (self.state.get("selectedDirectory") == self.state.get("desiredDirectory")
+                and self.state.get("desiredDirectory") and self.state.get("installedRelease") != previous):
+            # The candidate was selected for startup but has not been observed
+            # as a complete release. Do not overwrite its retained intent.
             return
         # Retire only unneeded candidates before the space check, keeping the installed and waiting releases.
         self.discard_old_releases()
@@ -306,23 +600,37 @@ class Server:
             self.discard_old_releases()
             return
         # A restart of the box in the middle leaves this mark, and the next tick then stops for a person.
-        self.save(waiting=commit, changing="update")
+        # Keep the prior identity independently of the current pointer, and
+        # use the installer's retained exact service receipt before and after apply.
+        records = {"installedRelease": previous, "desiredRelease": record}
+        before = self.tool(target / "checkout", "status", stdout=subprocess.PIPE)
+        if before.returncode or "installedRelease" not in recorded_service_match(records, before.stdout):
+            self.save(blocked="needs-a-person")
+            raise Stopped("The installed release receipt is not available; nothing changed")
+        self.save(waiting=commit, changing="update", previousReleaseMetadata=previous,
+                  previousDirectory=self.current.resolve().name)
         self.stop_game()
         code = self.tool(target / "checkout", "update", "--release", target / "release.json").returncode
-        # The tool can also fail after the new version went in, so its own record decides which one runs.
-        installed = self.installed_version(target / "checkout")
+        # A completed installer receipt reports services, not yet the web image.
+        # With a web-only replacement, the service receipt matches both records.
+        after = self.tool(target / "checkout", "status", stdout=subprocess.PIPE)
+        matches = () if after.returncode else recorded_service_match(records, after.stdout)
         if code == LOST_DATA:
             self.stop_for_restore()
-        elif installed == commit and code in (UPDATED, FIXABLE):
-            self.use(commit)
-            self.save(commit=commit, updatedAt=self.stamp(), waiting=None, changing=None, fixable=None,
-                      fixableUntil=None, failed=None, starting="game-and-page")
-            print(f"Now on {commit}")
-        elif installed != self.state["commit"]:
+        elif "desiredRelease" in matches and (code == UPDATED or code == FIXABLE and matches == ("desiredRelease",)):
+            self.use(target)
+            self.save(commit=commit, selectedDirectory=target.name,
+                      installedUpdatedAt=self.state.get("installedUpdatedAt", self.state.get("updatedAt")),
+                      updatedAt=self.stamp(), waiting=None,
+                      changing=None, fixable=None, fixableRelease=None, fixableUntil=None, failed=None,
+                      failedRelease=None, starting="game-and-page")
+            print(f"Selected {commit} for startup")
+        elif "installedRelease" not in matches:
             self.save(blocked="needs-a-person")
             raise Stopped(f"The update ended with {code} and the installed version isn't certain; the game stays closed")
         elif code == FIXABLE:
-            self.save(changing=None, starting="game", fixable=commit, fixableUntil=self.now() + _RETRY_SECONDS)
+            self.save(changing=None, starting="game", fixable=commit, fixableRelease=record,
+                      fixableUntil=self.now() + _RETRY_SECONDS)
             print("The update changed nothing and is tried again in an hour", file=sys.stderr)
         elif code == NEEDS_NEW_WORLD:
             # The old version stays open, with its backups. Later versions hold the same change.
@@ -330,7 +638,8 @@ class Server:
             print(f"{commit} can't keep this world, so the old version stays open and updates wait for a person", file=sys.stderr)
         elif code == ROLLED_BACK:
             # Only this version is skipped: a later one may hold the fix.
-            self.save(changing=None, starting="game", waiting=None, failed=commit)
+            self.save(changing=None, starting="game", waiting=None, failed=commit, failedRelease=record,
+                      desiredRelease=None, desiredDirectory=None)
             print(f"{commit} didn't work; the old version is back", file=sys.stderr)
         else:
             self.save(blocked="needs-a-person")
@@ -338,7 +647,9 @@ class Server:
         try:
             self.start_services()
         finally:
-            self.remember_backing(commit)
+            self.remember_backing(target)
+        if self.state.get("installedRelease") == record:
+            print(f"Now on {commit}")
         self.discard_old_releases()
 
     def stop_game(self):
@@ -351,7 +662,8 @@ class Server:
         starting = self.state.get("starting")
         if not starting:
             # Not before a start: after a restore, systemd still shows how the game ended before it.
-            self.notice_lost_data()
+            if self.notice_lost_data():
+                self.refresh_recorded_release()
             return
         started = run(["systemctl", "start", GAME_UNIT], check=False)
         if started.returncode:
@@ -360,6 +672,7 @@ class Server:
         if starting == "game-and-page":
             run(["systemctl", "restart", WEB_UNIT])
         self.save(starting=None)
+        self.refresh_recorded_release()
 
     def notice_lost_data(self):
         """The game's service has ended with the install tool's own exit code, and systemd leaves it stopped."""
@@ -372,40 +685,44 @@ class Server:
         self.save(blocked="needs-restore")
         raise Stopped("Coordination Redis has lost data, so nobody can play; restore the last good backup")
 
-    def remember_backing(self, commit):
+    def remember_backing(self, target):
         """The installer also tags three backing images outside release.json. Record their IDs at installation."""
+        commit = self.release_at(target)["manifest"]["commit"]
         ids = {name: image_id(installer_tag(name, commit)) for name in _BACKING}
-        write_atomic(self.releases / commit / "backing-images.json", json.dumps(ids), 0o644)
+        write_atomic(target / "backing-images.json", json.dumps(ids), 0o644)
 
     def discard_tags(self, target):
-        release = read_release((target / "release.json").read_text(encoding="utf-8"))
-        require(release["commit"] == target.name, "The retired release names another commit")
+        release = self.release_at(target)["manifest"]
         ids = {name: image_id(reference) for name, reference in release["images"].items()}
         saved = target / "backing-images.json"
         if saved.exists():
             backing = json.loads(saved.read_text(encoding="utf-8"))
             ids.update({name: backing.get(name) for name in _BACKING})
         for name, expected in ids.items():
-            alias = installer_tag(name, target.name)
+            alias = installer_tag(name, release["commit"])
             if expected and image_id(alias) == expected:
                 run(["docker", "image", "rm", alias], stdout=subprocess.DEVNULL)
 
     def discard_old_releases(self):
         """Keep what is installed and what is waiting. Only images that a release here named are removed."""
-        keep = {self.state.get("commit"), self.state.get("waiting")}
-        kept, old = set(), []
+        keep = {self.state.get("commit"), self.state.get("waiting"),
+                self.state.get("selectedDirectory"), self.state.get("installedDirectory"),
+                self.state.get("desiredDirectory")}
+        if self.state.get("desiredRelease"):
+            keep.add(self.state.get("previousDirectory"))
+        selected = self.current.resolve()
+        if selected.parent == self.releases.resolve():
+            keep.add(selected.name)
+        kept, old, kept_commits = set(), [], set()
         for target in self.releases.iterdir():
-            if not _COMMIT.fullmatch(target.name):
+            if not re.fullmatch(r"[0-9a-f]{40}(?:-[0-9a-f]{64})?", target.name):
                 continue
             images = set()
             if (target / "release.json").exists():
                 try:
-                    text = (target / "release.json").read_text(encoding="utf-8")
-                    release = json.loads(text) if target.name in keep else read_release(text)
-                    if target.name not in keep:
-                        require(release["commit"] == target.name, "The retired release names another commit")
-                    images = {*release["images"].values(),
-                              (target / "web-client").read_text(encoding="utf-8").strip()}
+                    record = self.release_at(target)
+                    release = record["manifest"]
+                    images = {*release["images"].values(), record["webImage"]}
                 except (Stopped, OSError, ValueError, KeyError, TypeError, AttributeError):
                     if target.name in keep:
                         raise
@@ -415,10 +732,14 @@ class Server:
                     continue
             if target.name in keep:
                 kept |= images
+                if images:
+                    kept_commits.add(release["commit"])
             else:
-                old.append((target, images))
-        for target, images in old:
-            if images:
+                old.append((target, images, release["commit"] if images else None))
+        for target, images, commit in old:
+            # A same-commit replacement may share tags even when its web image
+            # differs. Never remove its aliases while another retained release uses the commit.
+            if images and commit not in kept_commits:
                 self.discard_tags(target)
             for reference in images - kept:
                 run(["docker", "image", "rm", reference], check=False, stdout=subprocess.DEVNULL,
@@ -594,35 +915,82 @@ class Server:
 
     def adopt(self, commit):
         """After the first installation by hand: this is the version that is installed."""
-        require(_COMMIT.fullmatch(commit) and (self.releases / commit / "release.json").exists(),
-                "Prepare that release first")
-        replacing = self.state.get("commit") and self.state["commit"] != commit
-        self.remember_backing(commit)
-        self.use(commit)
-        self.save(commit=commit, updatedAt=self.stamp(), waiting=None, busySince=None,
+        records = self.records_for_commit(commit)
+        require(records, "Prepare that release first")
+        if len(records) == 1:
+            target, record = records[0]
+        else:
+            current = self.current.resolve()
+            matches = [(path, record) for path, record in records if path == current
+                       and self._release_observation({"installedRelease": record}) == record]
+            require(len(matches) == 1, "The requested commit names several releases; the installed release isn't certain")
+            target, record = matches[0]
+        replacing = self.state.get("commit") and self.current.resolve() != target.resolve()
+        self.remember_backing(target)
+        self.use(target)
+        self.save(commit=commit, selectedDirectory=target.name, desiredRelease=record, desiredDirectory=target.name,
+                  updatedAt=self.stamp(), waiting=None, busySince=None,
                   starting="game-and-page" if replacing else self.state.get("starting"))
 
     def retry(self):
         """After a cut-off update the tool may already have the new version, while `current` is still the old one."""
         commit = self.state.get("commit")
-        installed = commit and self.installed_version(self.current / "checkout")
-        if installed != commit:
-            require(installed and (self.releases / installed / "release.json").exists(),
-                    "The installed version isn't certain; look at the install tool's `status` first")
-            self.remember_backing(installed)
-            self.use(installed)
-            self.save(commit=installed, updatedAt=self.stamp(), waiting=None, starting="game-and-page")
+        current = self.current.resolve()
+        selected = self.release_at(current) if commit else None
+        prior_name = self.state.get("installedDirectory") or self.state.get("previousDirectory")
+        prior_path = self.releases / prior_name if prior_name else current
+        prior = self.release_at(prior_path) if selected else None
+        desired_name = self.state.get("desiredDirectory")
+        desired_path = self.releases / desired_name if desired_name else None
+        desired = self.state.get("desiredRelease")
+        if desired_path and desired and (desired_path / "release.json").exists():
+            require(self.release_at(desired_path) == desired, "The desired release metadata isn't certain")
+        else:
+            desired_path, desired = None, None
+        checkout = (desired_path or current) / "checkout"
+        report = self.tool(checkout, "status", stdout=subprocess.PIPE) if selected else None
+        if report is not None and not report.returncode:
+            records = {"installedRelease": prior, "desiredRelease": desired}
+            matches = recorded_service_match(records, report.stdout)
+            if matches == ("desiredRelease",):
+                target, record = desired_path, desired
+            elif matches == ("installedRelease",):
+                target, record = prior_path, prior
+            elif matches == ("installedRelease", "desiredRelease"):
+                if prior == desired:
+                    target, record = ((current, selected) if selected == prior else (prior_path, prior))
+                else:
+                    observed = observe_owned_release_record(records, report.stdout)
+                    require(observed is not None, "The installed version isn't certain; look at the install tool's status first")
+                    target, record = ((prior_path, prior) if observed == prior else (desired_path, desired))
+            else:
+                # Old status producers can confirm an unchanged legacy selection only.
+                versions = re.findall(r"^version: ([0-9a-f]{40})$", report.stdout, re.MULTILINE)
+                require(not desired and selected and current.name == commit and versions == [commit],
+                        "The installed version isn't certain; look at the install tool's status first")
+                target, record = current, selected
+            if target != current or record["manifest"]["commit"] != commit or self.state.get("selectedDirectory", current.name) != target.name:
+                self.remember_backing(target)
+                self.use(target)
+                commit = record["manifest"]["commit"]
+                self.save(commit=commit, selectedDirectory=target.name, desiredRelease=record,
+                          desiredDirectory=target.name, updatedAt=self.stamp(), waiting=None,
+                          starting="game-and-page")
+        elif selected:
+            raise Stopped("The installed version isn't certain; look at the install tool's status first")
         # An update that ended without a clear result has stopped the game's service, so start it in any case.
         self.save(blocked=None, changing=None, newWorld=None, failed=None, backupTried=None, fixable=None,
-                  fixableUntil=None, starting=self.state.get("starting") or (commit and "game"))
+                  failedRelease=None, fixableRelease=None, fixableUntil=None,
+                  starting=self.state.get("starting") or (commit and "game"))
         self.start_services()
 
     def open(self):
         """The game's service. The tool itself starts the stopped node and registers the game after a restart."""
         # systemd tries again every half minute, so the game opens by itself after `retry`.
         require(not self.state.get("changing") and not self.state.get("blocked"), "The game stays closed for a person")
-        require(self.current.resolve().name == self.state.get("commit"), "The installed version isn't certain")
-        checkout = self.current.resolve() / "checkout"
+        target = self.current.resolve()
+        self.selected_release(target)
+        checkout = target / "checkout"
         os.chdir(checkout)
         environment = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory",
                        "GIT_CONFIG_VALUE_0": str(checkout)}

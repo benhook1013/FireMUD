@@ -66,7 +66,7 @@ Once `images` finishes, use a clean checkout of that same commit to resume, walk
 
 | Command | Use |
 | --- | --- |
-| `status` | Shows the installed version, each step and the registration last recorded in the local journal, also while the game is open. It does not query World's current registration. |
+| `status` | Shows the installed version, each step and the registration last recorded in the local journal, also while the game is open. It does not query World's current registration. When a complete published image set is recorded, `recorded-service-release` is the SHA-256 of its release schema, commit and all image references (sorted-key compact JSON, UTF-8); otherwise it is `unavailable`. This is the retained installer receipt, not live readiness or web-image proof. Existing incomplete-update and restore notices still apply. |
 | `walk` | Repeats the walking proof. Like a repeat `install`, it checks both positions before moving either player. If someone has explored farther, use `play` to walk them back to either room named by the tool and try again. |
 | `play` | Keeps the game open so that you can log in and walk by hand; see below. |
 | `publish-world` | Publishes a second content version while the first stays open. See [Publish another version](#publish-another-version). |
