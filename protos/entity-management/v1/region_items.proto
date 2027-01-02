@@ -109,6 +109,8 @@ message ItemMutation {
   string container_id = 6;
   optional int64 container_version = 7;
   ItemFact.Holder container_holder = 8;
+  // Present only for EXAMINE, including when no connected player matched.
+  optional string examine_player = 9;
 }
 
 message SealedItem {
@@ -133,6 +135,7 @@ message ItemAnswer {
     google.protobuf.Empty applied = 4;
     string refused_reason = 5;
     google.protobuf.Empty never = 6;
+    string examination = 7;
   }
 }
 

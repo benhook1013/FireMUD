@@ -12252,6 +12252,7 @@ run-owned fixture grant. The read is the Account owner&#39;s distinct settlement
 | applied | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
 | refused_reason | [string](#string) |  |  |
 | never | [google.protobuf.Empty](#google-protobuf-Empty) |  |  |
+| examination | [string](#string) |  |  |
 
 
 
@@ -12371,6 +12372,7 @@ The enclosing pick binds the action, actor, place and command.
 | container_id | [string](#string) |  |  |
 | container_version | [int64](#int64) | optional |  |
 | container_holder | [ItemFact.Holder](#entity_management-v1-ItemFact-Holder) |  |  |
+| examine_player | [string](#string) | optional | Present only for EXAMINE, including when no connected player matched. |
 
 
 
@@ -17148,7 +17150,6 @@ Standalone and unregistered. Only the same-namespace Account workload may read.
 | world | [game_session.v1.LookWorkSpan](#game_session-v1-LookWorkSpan) |  |  |
 | entity | [game_session.v1.LookWorkSpan](#game_session-v1-LookWorkSpan) |  |  |
 | preferred_locale | [string](#string) |  |  |
-| inspect | [bool](#bool) |  |  |
 
 
 
@@ -17167,7 +17168,6 @@ Either the complete view or only the room where World says the player really is.
 | world | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
 | entity | [game_session.v1.LookProof](#game_session-v1-LookProof) |  |  |
 | corrected_room_instance_id | [int64](#int64) |  |  |
-| subjects | [entity_management.v1.RoomSubject](#entity_management-v1-RoomSubject) | repeated |  |
 | room_details | [string](#string) | repeated |  |
 
 
@@ -22377,6 +22377,7 @@ region and recipient. Delivery needs no history lookup.
 | KIND_WEAR | 8 |  |
 | KIND_REMOVE | 9 |  |
 | KIND_CREATE | 10 | Internal awards only. Never accept this action from a connection. |
+| KIND_EXAMINE | 11 |  |
 
 
 

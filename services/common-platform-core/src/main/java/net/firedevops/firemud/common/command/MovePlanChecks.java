@@ -108,6 +108,15 @@ public final class MovePlanChecks {
         || (action.hasQuantity() && action.getQuantity() <= 0)) {
       return false;
     }
+    if (action.getKind() == PlayerAction.Kind.KIND_EXAMINE) {
+      return !action.hasQuantity()
+          && action.getText().isEmpty()
+          && action.getTarget().isEmpty()
+          && action.getContainer().isEmpty()
+          && action.getItem().length() <= 128
+          && !RegionalWords.words(action.getItem()).isEmpty()
+          && action.getItem().equals(RegionalWords.singleLine(action.getItem()));
+    }
     if (ItemBatchContract.isItem(action.getKind())) {
       boolean container =
           action.getKind() == PlayerAction.Kind.KIND_PUT
@@ -191,7 +200,11 @@ public final class MovePlanChecks {
       var plan = plans.getPlans(i);
       if (!picked.getMoves(i).equals(plan.getMove())
           || !validPlan(plan)
-          || (plan.hasSpeech() && !listenersMatch(picked, plan))) {
+          || (plan.hasSpeech() && !listenersMatch(picked, plan))
+          || (plan.getItem().hasExaminePlayer()
+              && !plan.getItem()
+                  .getExaminePlayer()
+                  .equals(InspectionNames.player(picked, plan.getMove())))) {
         return false;
       }
     }

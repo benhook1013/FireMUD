@@ -36,8 +36,9 @@ public final class RegionalAudience {
             .setObserver(true);
     if (plan.hasRoute()) return movement(before, after, plan, line);
     var kind = move.getAction().getKind();
-    if (!plan.hasItem() || kind == Kind.KIND_CREATE || !commandName(kind).equals(line.getKind()))
-      return Map.of();
+    if (!plan.hasItem()
+        || (kind == Kind.KIND_CREATE || kind == Kind.KIND_EXAMINE)
+        || !commandName(kind).equals(line.getKind())) return Map.of();
     var occupants = room(before, move.getPlace().getRoomInstanceId());
     occupants.remove(self);
     var result = new HashMap<String, RegionalLine>();

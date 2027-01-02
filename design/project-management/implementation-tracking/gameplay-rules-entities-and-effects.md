@@ -155,6 +155,8 @@ The live command distinction is intentional: ordinary `LOOK` is room-context pro
 
 The admitted regional path reads visible authored people and fixed objects alongside ground items. See the [Entity room read](../../architecture/microservices/entity-management-service/api-contracts.md#regional-look) for published-version and snapshot checks.
 
+A selected authored EXAMINE line can set player facts that influence a viewer's next description. An exact replay returns the same text and preserves the original expiry. The [regional Entity item path](../../architecture/microservices/entity-management-service/runtime-and-data.md#regional-item-storage) also accepts sealed owner grants, with portable items and stacks visible through admitted INVENTORY. The authored award trigger belongs to TALK.
+
 ### Item Commands and Service Boundaries
 
 The authenticated live item command surface is `INVENTORY`, `INV HERE`, `GET`, `DROP`, `CONTAINER`, `PUT`, `TAKE`, `EQUIPMENT`, `WEAR`, and `REMOVE`. Game Session routes these through one bounded `ItemCommandHandler` seam to Game Logic; Game Logic performs gameplay-facing query, visibility, selector, and context validation; Entity Management remains authoritative for item, holder, equipment, and container persistence. Hidden inventory containers are implementation-owned rather than directly player-addressable. The current flow carries tenant/game/session/character and room context, and uses World Management room identity where required.

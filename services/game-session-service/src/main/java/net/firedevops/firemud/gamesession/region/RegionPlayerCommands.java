@@ -1,7 +1,6 @@
 package net.firedevops.firemud.gamesession.region;
 
 import static net.firedevops.firemud.common.command.RegionalWords.commandName;
-import static net.firedevops.firemud.common.command.RegionalWords.words;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Deadline;
@@ -262,7 +261,7 @@ public final class RegionPlayerCommands {
   private static boolean changesItems(Step step) {
     if (!step.direction().isEmpty()) return false;
     return switch (RegionIntake.decode(step.command().getNormalizedRequest()).getKind()) {
-      case KIND_GET, KIND_DROP, KIND_PUT, KIND_TAKE, KIND_WEAR, KIND_REMOVE -> true;
+      case KIND_GET, KIND_DROP, KIND_PUT, KIND_TAKE, KIND_WEAR, KIND_REMOVE, KIND_EXAMINE -> true;
       default -> false;
     };
   }
@@ -355,7 +354,7 @@ public final class RegionPlayerCommands {
     synchronized (inputLock) {
       if (stopped) return false;
       switch (command.type()) {
-        case MOVE, SAY, WHISPER, TELL, GET, DROP, PUT, TAKE, WEAR, REMOVE -> {
+        case MOVE, SAY, WHISPER, TELL, GET, DROP, PUT, TAKE, WEAR, REMOVE, EXAMINE -> {
           String direction = "";
           PlayerAction action = null;
           if (command.type() == TextCommandType.MOVE) {
@@ -413,13 +412,8 @@ public final class RegionPlayerCommands {
             workers.execute(this::nextGroup);
           }
         }
-        case LOOK, INVENTORY, EXAMINE -> {
-          String examination =
-              command.type() == TextCommandType.EXAMINE ? String.join(" ", command.args()) : "";
-          if (command.type() == TextCommandType.EXAMINE) {
-            if (examination.length() > 128 || words(examination).isEmpty())
-              return immediate(reply, failure("INVALID_ARGUMENT", "Usage: EXAMINE <name>"));
-          } else if (!command.args().isEmpty())
+        case LOOK, INVENTORY -> {
+          if (!command.args().isEmpty())
             return immediate(reply, failure("INVALID_ARGUMENT", "Usage: " + command.type().name()));
           if (reads.size() >= MAX_OUTSTANDING)
             return immediate(reply, failure("BUSY", "Too many room requests."));
@@ -429,8 +423,7 @@ public final class RegionPlayerCommands {
                   locale,
                   owner.getRegionEpoch(),
                   sequence,
-                  command.type() == TextCommandType.INVENTORY,
-                  examination);
+                  command.type() == TextCommandType.INVENTORY);
           reads.add(read);
           read.wake();
           workers.schedule(read::expire, 2, TimeUnit.SECONDS);
@@ -912,16 +905,7 @@ public final class RegionPlayerCommands {
 
     private final boolean inventory;
 
-    private final String examination;
-
-    Read(
-        Answer reply,
-        String locale,
-        long epoch,
-        long lastStep,
-        boolean inventory,
-        String examination) {
-      this.examination = examination;
+    Read(Answer reply, String locale, long epoch, long lastStep, boolean inventory) {
       this.inventory = inventory;
       this.reply = reply;
       this.locale = locale == null ? "" : locale;
@@ -1003,8 +987,7 @@ public final class RegionPlayerCommands {
                         hint,
                         locale,
                         deadline,
-                        RegionPlayerCommands.this::served,
-                        examination);
+                        RegionPlayerCommands.this::served);
       } catch (RuntimeException failure) {
         synchronized (inputLock) {
           if (!reads.remove(this)) return;

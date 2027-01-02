@@ -114,14 +114,14 @@ public final class WorldItemSetup {
         throw new IllegalArgumentException("Invalid item kind");
       }
     }
-    var closeDescriptions = new HashMap<String, String>();
+    var closeLines = new HashMap<String, String>();
     if (part != null) {
       part.things()
           .keySet()
-          .forEach(key ->
-              closeDescriptions.put(
-                  WorldThings.kindId(tenant, key).toString(),
-                  part.population().portableExamine(key)));
+          .forEach(key -> {
+            String id = WorldThings.kindId(tenant, key).toString();
+            closeLines.put(id, part.population().portableExamineLines(key));
+          });
     }
     var setup = JsonNodeFactory.instance.objectNode();
     var definitions = setup.putArray("definitions");
@@ -138,8 +138,8 @@ public final class WorldItemSetup {
               .put("slot", kind.getWornWhere());
       var words = definition.putArray("words");
       kind.getWordsList().forEach(words::add);
-      String examine = closeDescriptions.getOrDefault(kind.getKindId(), "");
-      if (!examine.isEmpty()) definition.put("examine", examine);
+      String authored = closeLines.getOrDefault(kind.getKindId(), "");
+      if (!authored.isEmpty()) definition.put("examine_lines", authored);
     }
     var placements = setup.putArray("ground");
     var entries = new HashMap<Long, Integer>();
@@ -250,15 +250,16 @@ public final class WorldItemSetup {
               "An item kind can't start or stop stacking or holding things");
         dsl.execute(
             """
-            INSERT INTO entity_item_kind (tenant_id,kind_id,game_version_id,name,plural,words,stacks,can_carry,holds,worn_where,examine_description)
-            SELECT ?,id,?,name,plural,words,stacks,portable,holds,nullif(slot,''),coalesce(examine,'')
-            FROM jsonb_to_recordset(?::jsonb) AS k(id uuid,name text,plural text,words text[],stacks boolean,portable boolean,holds int,slot text,examine text)
+            INSERT INTO entity_item_kind (tenant_id,kind_id,game_version_id,name,plural,words,stacks,can_carry,holds,worn_where,examine_lines)
+            SELECT ?,id,?,name,plural,words,stacks,portable,holds,nullif(slot,''),examine_lines::jsonb
+            FROM jsonb_to_recordset(?::jsonb) AS k(id uuid,name text,plural text,words text[],stacks boolean,portable boolean,holds int,slot text,examine_lines text)
             ORDER BY id ON CONFLICT DO NOTHING
             """,
             tenant,
             version,
             definitions.toString());
       }
+      var json = new tools.jackson.databind.ObjectMapper();
       var published =
           dsl.fetch(
                   """
@@ -269,10 +270,17 @@ public final class WorldItemSetup {
                   version)
               .map(row -> {
                 var kind = ItemReads.kind(row);
-                if (!row.get("examine_description", String.class)
-                    .equals(closeDescriptions.getOrDefault(kind.getKindId(), "")))
+                String expectedLines = closeLines.getOrDefault(kind.getKindId(), "");
+                String storedLines =
+                    row.get("examine_lines", org.jooq.JSONB.class) == null
+                        ? ""
+                        : row.get("examine_lines", org.jooq.JSONB.class).data();
+                if ((!expectedLines.isEmpty() || !storedLines.isEmpty())
+                    && (expectedLines.isEmpty()
+                        || storedLines.isEmpty()
+                        || !json.readTree(expectedLines).equals(json.readTree(storedLines))))
                   throw new IllegalArgumentException(
-                      "Different item description for this game version");
+                      "Different inspection lines for this game version");
                 return kind;
               });
       if (!published.equals(List.copyOf(byId.values())))

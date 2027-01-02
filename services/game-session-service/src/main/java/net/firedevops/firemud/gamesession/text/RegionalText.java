@@ -53,6 +53,7 @@ public final class RegionalText {
     String container = singleLine(line.getContainer());
     return switch (line.getKind()) {
       case "SAY", "WHISPER", "TELL" -> speech(line, who);
+      case "EXAMINE" -> observer ? "" : line.getText();
       case "GET" -> who + (observer ? " picks up " : " pick up ") + thing + ".";
       case "DROP" -> who + (observer ? " drops " : " drop ") + thing + ".";
       case "PUT" -> who + (observer ? " puts " : " put ") + thing + " in " + container + ".";

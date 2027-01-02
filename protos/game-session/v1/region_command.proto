@@ -149,6 +149,7 @@ message PlayerAction {
     KIND_REMOVE = 9;
     // Internal awards only. Never accept this action from a connection.
     KIND_CREATE = 10;
+    KIND_EXAMINE = 11;
   }
   Kind kind = 1;
   string text = 2;

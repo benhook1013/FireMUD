@@ -109,7 +109,7 @@ public final class MovePlanner {
       else
         switch (move.getAction().getKind()) {
           case KIND_CREATE -> throw Status.INVALID_ARGUMENT.asRuntimeException();
-          case KIND_SAY, KIND_WHISPER, KIND_TELL -> {}
+          case KIND_SAY, KIND_WHISPER, KIND_TELL, KIND_EXAMINE -> {}
           default -> items.addMoves(move);
         }
     }
@@ -205,6 +205,12 @@ public final class MovePlanner {
       SpeechPlanner.describeActor(plan, picked.getActorsList());
       switch (kind) {
         case KIND_SAY, KIND_WHISPER, KIND_TELL -> SpeechPlanner.plan(plan, picked.getActorsList());
+        case KIND_EXAMINE ->
+            plan.setItem(
+                net.firedevops.firemud.entitymanagement.v1.ItemMutation.newBuilder()
+                    .setExaminePlayer(
+                        net.firedevops.firemud.common.command.InspectionNames.player(
+                            picked, move)));
         default -> {
           var known = facts.hasNext() ? facts.next() : null;
           // Without any answer the region asks again. One unreadable actor holds up nobody else.

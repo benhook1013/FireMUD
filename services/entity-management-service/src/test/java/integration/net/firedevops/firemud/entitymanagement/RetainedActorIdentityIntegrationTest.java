@@ -468,7 +468,7 @@ class RetainedActorIdentityIntegrationTest {
             "1", "1000", "1001", "1002", "1003", "1004", "1005", "1006", "1007", "1008", "1009",
             "1010", "1011", "1012", "1014", "1015", "1016", "1017", "1018", "1019", "1020", "1021",
             "1022", "1023", "1024", "1025", "1026", "1027", "1028", "1029", "1030", "1031", "1032",
-            "1033");
+            "1033", "1035");
     assertThat(flyway.info().applied())
         .filteredOn(migration -> migration.getVersion() != null)
         .extracting(migration -> migration.getScript())
@@ -506,9 +506,10 @@ class RetainedActorIdentityIntegrationTest {
             "V1030__unique_character_names.sql",
             "V1031__region_items.sql",
             "V1032__room_population.sql",
-            "V1033__item_examine_description.sql");
+            "V1033__item_examine_description.sql",
+            "V1035__regional_player_facts.sql");
     assertThat(flyway.info().current().getVersion())
-        .isEqualTo(MigrationVersion.fromVersion("1033"));
+        .isEqualTo(MigrationVersion.fromVersion("1035"));
     assertThat(flyway.info().applied())
         .extracting(migration -> migration.getState())
         .doesNotContain(MigrationState.OUT_OF_ORDER);

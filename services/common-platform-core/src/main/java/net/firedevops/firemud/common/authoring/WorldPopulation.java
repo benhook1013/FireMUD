@@ -184,8 +184,9 @@ public final class WorldPopulation {
         throw invalid(where + ": keep must be boolean");
       if (line.has("remember")) {
         for (var fact : list(line.get("remember"), where)) {
-          if (!REMEMBER.matcher(WorldThings.label(fact, where)).matches())
-            throw invalid(where + ": invalid fact");
+          String source = WorldThings.label(fact, where);
+          if (source.startsWith("player:")) PlayerFactRules.remember(source);
+          if (!REMEMBER.matcher(source).matches()) throw invalid(where + ": invalid fact");
         }
       }
       if (line.has("give")) {
@@ -213,18 +214,12 @@ public final class WorldPopulation {
     if (!defaults.isEmpty()) content.put("defaults", defaults);
   }
 
-  public boolean hasPortableExamine() {
-    return !examine.isEmpty();
+  public String portableExamineLines(String key) {
+    return examine.containsKey(key) ? examine.get(key).toString() : "";
   }
 
-  public String portableExamine(String key) {
-    var lines = examine.get(key);
-    if (lines != null) {
-      for (var line : lines) {
-        if (!line.has("when") || line.get("when").isEmpty()) return line.get("say").asText();
-      }
-    }
-    return "";
+  public boolean hasPortableExamine() {
+    return !examine.isEmpty();
   }
 
   void includeExamine(String key, Map<String, Object> thing) {

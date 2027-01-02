@@ -19,6 +19,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
+import net.firedevops.firemud.entitymanagement.v1.ItemFact;
+import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.gamelogic.v1.LookExit;
 import net.firedevops.firemud.gamelogic.v1.LookResult;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
@@ -29,6 +31,7 @@ import net.firedevops.firemud.gamesession.client.RegionLookClient;
 import net.firedevops.firemud.gamesession.command.text.LookTextRenderer;
 import net.firedevops.firemud.gamesession.config.PresentationProperties;
 import net.firedevops.firemud.gamesession.presentation.LookViewOutput;
+import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.presentation.TextPlayerOutputRenderer;
 import net.firedevops.firemud.gamesession.region.RegionPlayerLook.Pending;
 import net.firedevops.firemud.gamesession.region.RegionPlayerLook.Target;
@@ -361,62 +364,42 @@ class RegionPlayerLookIntegrationTest {
   }
 
   @Test
-  void examineUsesOnlyTheCorrectedRoomAndChecksForTheOriginalSocket() {
-    var subject =
-        net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
-            .setName("Water gauge")
-            .addNames("gauge")
-            .setExamine("A red mark crosses the glass.")
-            .build();
-    var requests = new java.util.ArrayList<ResolveRegionLookRequest>();
-    when(client.look(any(), any()))
+  void inventoryUsesTheAdmittedActorsEntityProofAndSuppressesTheEndedConnection() {
+    var asked =
+        new java.util.ArrayList<net.firedevops.firemud.gamelogic.v1.ResolveInventoryRequest>();
+    when(client.inventory(any(), any()))
         .thenAnswer(call -> {
-          ResolveRegionLookRequest request = call.getArgument(0);
-          requests.add(request);
-          if (request.getFloor().getRoomInstanceId() == 101)
-            return ResolveRegionLookResponse.newBuilder()
-                .setCorrectedRoomInstanceId(102)
-                .addSubjects(subject.toBuilder().setExamine("Wrong room."))
-                .build();
-          return answer(request, 102).toBuilder().addSubjects(subject).build();
+          net.firedevops.firemud.gamelogic.v1.ResolveInventoryRequest request = call.getArgument(0);
+          asked.add(request);
+          var read = request.getRead();
+          return net.firedevops.firemud.gamelogic.v1.ResolveInventoryResponse.newBuilder()
+              .setProof(RegionLookEvidence.proof(read, read.getWork().getLastWorkTick(), "e"))
+              .addItems(
+                  ItemFact.newBuilder()
+                      .setHolder(ItemFact.Holder.HOLDER_CARRIED)
+                      .setQuantity(1)
+                      .setKind(ItemKind.newBuilder().setName("a lamp").setPlural("lamps")))
+              .addItems(
+                  ItemFact.newBuilder()
+                      .setHolder(ItemFact.Holder.HOLDER_CARRIED)
+                      .setQuantity(6)
+                      .setKind(ItemKind.newBuilder().setName("a coin").setPlural("coins")))
+              .build();
         });
-    assertThat(look.attempt(target(0), 101, "", patient(), served::get, "the gauge"))
+    var target = target(0);
+    assertThat(look.inventory(target, 101, patient(), served::get))
         .isInstanceOfSatisfying(
             View.class,
-            view -> {
-              assertThat(view.room()).isEqualTo(102);
-              assertThat(view.output())
-                  .isEqualTo(
-                      net.firedevops.firemud.gamesession.presentation.PlayerOutput.message(
-                          "A red mark crosses the glass."));
-            });
-    assertThat(requests).hasSize(2).allMatch(ResolveRegionLookRequest::getInspect);
+            view ->
+                assertThat(view.output())
+                    .isEqualTo(PlayerOutput.message("You are carrying a lamp and 6 coins.")));
+    assertThat(asked)
+        .singleElement()
+        .satisfies(request -> assertThat(request.getRead().getPlayer()).isEqualTo(target.player()));
     served.set(false);
-    assertThat(look.attempt(target(0), 101, "", patient(), served::get, "gauge"))
-        .isEqualTo(Pending.STOPPED);
-    assertThat(requests).hasSize(2);
-  }
-
-  @Test
-  void examineDoesNotChooseBetweenSameNamedVisibleObjects() {
-    var a =
-        net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
-            .setName("Copper dial")
-            .addNames("dial")
-            .setExamine("It is warm.");
-    var b =
-        net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
-            .setName("Steel dial")
-            .addNames("dial")
-            .setExamine("It is cold.");
-    when(client.look(any(), any()))
-        .thenAnswer(call ->
-            answer(call.getArgument(0), 101).toBuilder().addSubjects(a).addSubjects(b).build());
-    var view = (View) look.attempt(target(0), 101, "", patient(), served::get, "dial");
-    assertThat(view.output())
-        .isEqualTo(
-            net.firedevops.firemud.gamesession.presentation.PlayerOutput.message(
-                "Which do you mean? Copper dial or Steel dial."));
+    assertThat(look.inventory(target, 101, patient(), served::get)).isEqualTo(Pending.STOPPED);
+    assertThat(asked).hasSize(1);
+    verify(client, times(0)).look(any(), any());
   }
 
   @Test

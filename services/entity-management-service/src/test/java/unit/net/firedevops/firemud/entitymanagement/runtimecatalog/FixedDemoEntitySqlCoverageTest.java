@@ -65,6 +65,7 @@ class FixedDemoEntitySqlCoverageTest {
             "room_ground_inventory",
             "entity_item",
             "entity_room_population",
+            "entity_player_fact",
             "npcs",
             "item_visible_ref_counters",
             "entity_preseeded_actor_runtime_projections",

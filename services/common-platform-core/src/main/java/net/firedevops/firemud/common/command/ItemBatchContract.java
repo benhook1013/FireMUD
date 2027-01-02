@@ -32,14 +32,30 @@ public final class ItemBatchContract {
 
   static boolean isItem(Kind kind) {
     return switch (kind) {
-      case KIND_GET, KIND_DROP, KIND_PUT, KIND_TAKE, KIND_WEAR, KIND_REMOVE, KIND_CREATE -> true;
+      case KIND_GET,
+          KIND_DROP,
+          KIND_PUT,
+          KIND_TAKE,
+          KIND_WEAR,
+          KIND_REMOVE,
+          KIND_CREATE,
+          KIND_EXAMINE ->
+          true;
       default -> false;
     };
   }
 
   public static boolean validMutation(PlayerAction action, ItemMutation change) {
     var kind = action.getKind();
-    if (!change.getUnknownFields().asMap().isEmpty()
+    if (kind == Kind.KIND_EXAMINE) {
+      return change.hasExaminePlayer()
+          && change.equals(
+              ItemMutation.newBuilder().setExaminePlayer(change.getExaminePlayer()).build())
+          && (change.getExaminePlayer().isEmpty()
+              || RegionalWords.sameName(change.getExaminePlayer(), action.getItem()));
+    }
+    if (change.hasExaminePlayer()
+        || !change.getUnknownFields().asMap().isEmpty()
         || !uuid(change.getKindId())
         || change.getQuantity() <= 0
         || (action.hasQuantity() && change.getQuantity() != action.getQuantity())) {
@@ -133,7 +149,12 @@ public final class ItemBatchContract {
       }
       if (!(answer.hasNever()
           || (answer.hasRefusedReason() && !answer.getRefusedReason().isBlank())
-          || answer.hasApplied())) {
+          || (answer.hasApplied() && member.getMove().getAction().getKind() != Kind.KIND_EXAMINE)
+          || (answer.hasExamination()
+              && member.getMove().getAction().getKind() == Kind.KIND_EXAMINE
+              && !answer.getExamination().isBlank()
+              && answer.getExamination().codePointCount(0, answer.getExamination().length())
+                  <= 4000))) {
         return false;
       }
     }
@@ -188,6 +209,10 @@ public final class ItemBatchContract {
     string(out, action.getContainer());
     out.writeInt(action.getQuantity());
     var change = member.getMutation();
+    if (action.getKind() == Kind.KIND_EXAMINE) {
+      string(out, change.getExaminePlayer());
+      return;
+    }
     uuid(out, change.getKindId());
     out.writeInt(change.getQuantity());
     out.writeInt(change.getExpectedHolderValue());

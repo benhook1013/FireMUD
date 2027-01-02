@@ -94,7 +94,7 @@ class RegionLookResolverTest {
   }
 
   @Test
-  void lookShowsAuthoredLinesAndExamineGetsSubjectsFromTheSameReads() {
+  void lookShowsAuthoredLinesFromTheSameReads() {
     var subject =
         net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
             .setName("A miller")
@@ -111,10 +111,6 @@ class RegionLookResolverTest {
             projection);
     var ordinary = resolver.resolve(LOOK);
     assertThat(ordinary.getRoomDetailsList()).containsExactly("A miller waits.");
-    assertThat(ordinary.getSubjectsList()).isEmpty();
-    var inspecting = resolver.resolve(LOOK.toBuilder().setInspect(true).build());
-    assertThat(inspecting.getSubjectsList()).containsExactly(subject);
-    assertThat(inspecting.getEntity()).isEqualTo(ordinary.getEntity());
   }
 
   @Test

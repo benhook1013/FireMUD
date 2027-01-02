@@ -86,6 +86,7 @@ final class RegionAudience {
       var action = move.getAction();
       if (action.getKind() == PlayerAction.Kind.KIND_TELL
           || action.getKind() == PlayerAction.Kind.KIND_WHISPER) names.add(action.getTarget());
+      if (action.getKind() == PlayerAction.Kind.KIND_EXAMINE) names.add(action.getItem());
     }
     var members = new LinkedHashMap<String, Member>();
     // Keep the crowd sentinel even if every departure falls in the sample.
@@ -302,7 +303,11 @@ final class RegionAudience {
   }
 
   static Map<String, Line> lines(
-      DSLContext tx, Sealed batch, List<Outcome> outcomes, Map<String, Address> sealed) {
+      DSLContext tx,
+      Sealed batch,
+      List<Outcome> outcomes,
+      Map<String, Address> sealed,
+      Map<String, String> examinations) {
     var result = new HashMap<String, Line>();
     var rooms = new HashMap<Long, Integer>();
     var moves = new ArrayList<PickedMove>();
@@ -339,6 +344,8 @@ final class RegionAudience {
       var plan = batch.plans().get(i);
       var own = plan.getPresentation().toBuilder();
       if (plan.hasSpeech()) own.setText(plan.getMove().getAction().getText());
+      if (examinations.containsKey(outcome.commandId()))
+        own.setText(examinations.get(outcome.commandId()));
       var name = departed.get(outcome.commandId());
       if (name != null) own.setActor(playerName(name));
       if (outcome.state() != State.APPLIED) {
