@@ -36,11 +36,10 @@ public final class GrpcReconnects {
 
   // The channel reports the failure once and stays in it through every later attempt.
   private static void retryLater(ManagedChannel channel, Executor retryAfterWait) {
-    retryAfterWait.execute(
-        () -> {
-          if (channel.getState(false) == ConnectivityState.TRANSIENT_FAILURE)
-            channel.resetConnectBackoff();
-          watch(channel, retryAfterWait);
-        });
+    retryAfterWait.execute(() -> {
+      if (channel.getState(false) == ConnectivityState.TRANSIENT_FAILURE)
+        channel.resetConnectBackoff();
+      watch(channel, retryAfterWait);
+    });
   }
 }
