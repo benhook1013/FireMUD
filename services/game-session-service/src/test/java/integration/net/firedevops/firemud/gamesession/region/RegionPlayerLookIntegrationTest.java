@@ -486,6 +486,27 @@ class RegionPlayerLookIntegrationTest {
   }
 
   @Test
+  void examineMatchesTheRoomPopulationWithoutChangingTheLookDisplayLimit() {
+    crowd();
+    when(client.look(any(), any())).thenAnswer(call -> answer(call.getArgument(0), 101));
+    var line = shown((View) attempt(0)).players();
+    // Find one of the ordinary players counted rather than named in the LOOK summary.
+    var names = List.of(line.split("[,\\s]+"));
+    var omitted =
+        java.util.stream.IntStream.rangeClosed(2, 23)
+            .mapToObj(n -> "Person" + n)
+            .filter(name -> !names.contains(name))
+            .findFirst()
+            .orElseThrow();
+    var view = (View) look.attempt(target(0), 101, "", patient(), served::get, omitted);
+    assertThat(view.output())
+        .isEqualTo(
+            net.firedevops.firemud.gamesession.presentation.PlayerOutput.message(
+                omitted + " is here."));
+    assertThat(shown((View) attempt(0)).players()).isEqualTo(line);
+  }
+
+  @Test
   void everyoneWhoArrivedSeesTheirRoomAndThePeopleThereFromOneReadAndOneCall() throws Exception {
     crowd();
     db.execute(

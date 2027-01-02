@@ -347,6 +347,7 @@ public final class RegionPlayerLook {
     // Saved steps survive transfer, but the sequence restarts on the new binding. Only
     // steps from this binding can have been typed after this LOOK.
     // The same statement names the other people here, so they belong to the tick we describe.
+    // EXAMINE selects a name by the same PostgreSQL lower() rule as RegionalWords.sameName.
     if (deadline.isExpired()) return Pending.STEP_UNDER_WAY;
     var rows =
         timed(deadline)
@@ -390,6 +391,7 @@ public final class RegionPlayerLook {
                     AND o.display_name IS NOT NULL AND NOT o.place_stale
                     AND o.open_binding_generation IS NOT NULL
                     AND o.open_binding_generation = os.binding_generation
+                    AND (? OR lower(o.display_name) = lower(?))
                   ORDER BY o.actor_id LIMIT 20
                 ) here ON true
                 WHERE r.tenant_id = ? AND r.game_instance_id = ? AND r.region_id = ? AND r.region_epoch = ?
@@ -402,6 +404,8 @@ public final class RegionPlayerLook {
                 corrected,
                 room,
                 room,
+                examination.isEmpty(),
+                examination.strip(),
                 UUID.fromString(player.getTenantId()),
                 UUID.fromString(player.getGameInstanceId()),
                 target.regionId(),
