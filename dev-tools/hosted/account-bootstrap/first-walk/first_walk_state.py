@@ -106,7 +106,7 @@ def successor_publication_pending(folder):
 
 def require_maintenance_publication_idle(folder, command, journal):
     """Hold new maintenance while the independently journaled successor is unfinished."""
-    if command not in ("update", "restart-services", "backup", "restore"):
+    if command not in ("update", "restart-services", "backup", "restore", "public"):
         return
     if not successor_publication_pending(folder):
         return
