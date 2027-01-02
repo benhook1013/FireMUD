@@ -164,7 +164,7 @@ Exit criteria for Phase C:
 
 ## Redis Persistence
 
-On the [single pre-v1 playtest server](./decisions/adr-0188-one-kept-playtest-world-before-v1.md#decision), stop all services before a backup or restore. Always copy PostgreSQL and Coordination Redis together there. The cold-start rules below apply everywhere else.
+On the [single pre-v1 playtest server](./decisions/adr-0188-one-kept-playtest-world-before-v1.md#decision), stop all services before a backup or restore. Always copy PostgreSQL and Coordination Redis together there. This is the narrow exception to the cold-start requirement in [ADR 0153](./decisions/adr-0153-measured-online-backup-rpo-and-future-pitr-trigger.md#decision) as well as [ADR 0015](./decisions/adr-0015-online-backup-and-environment-wide-cold-start-recovery.md#decision). The cold-start rules below apply everywhere else.
 
 - Redis stores only transient state:
   - Coordination Redis stores volatile coordination state and uses AOF for crash recovery while the cluster is running.
