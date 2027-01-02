@@ -95,6 +95,7 @@ import net.firedevops.firemud.gamedesign.service.impl.OrdinaryDevGdsReviewedDraf
 import net.firedevops.firemud.gamedesign.service.impl.OrdinaryDevGdsSourceReadRegistration;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.StageWorldPartResponse;
 import net.firedevops.firemud.gamelogic.sourceintake.OrdinaryDevGameLogicPublicationRegistration;
 import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
 import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
@@ -157,7 +158,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   private static final String AUTOMATION_SERVICE = "automation-scripting-service";
   private static final String ASSET_ORIGIN = "https://assets.example.test/assets";
   private static final String DIGEST = "sha256:" + "a".repeat(64);
-  private static final WorldContent CONTENT = WorldContentFixture.twoRooms();
+  private static final WorldContent CONTENT = WorldContentFixture.twoRoomsWithThings();
   private static final Network NETWORK = Network.newNetwork();
 
   // Each owner is migrated once per test JVM; every case then works in its own copy.
@@ -182,7 +183,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   private final SimpleMeterRegistry ownerTimings = new SimpleMeterRegistry();
   private final AtomicLong firstUpload = new AtomicLong();
   private final AtomicLong commitSent = new AtomicLong();
-  private final AtomicInteger losePart = new AtomicInteger();
+  private final AtomicReference<String> losePartDigest = new AtomicReference<>();
   private final AtomicBoolean loseReply = new AtomicBoolean();
   private final AtomicReference<Runnable> beforePhase = new AtomicReference<>(() -> {});
   private GenuineWorldSourceProofPki pki;
@@ -575,9 +576,11 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     var operation = UUID.randomUUID();
     var reviewed = phase.prepare(initial, operation, content);
     int half = content.manifest().parts().size() / 2;
-    losePart.set(1 + half); // HELP goes to Game Design first.
+    // HELP and starting items use the same RPC. Target the actual World part's receipt.
+    losePartDigest.set(content.manifest().parts().get(half - 1).digest());
     assertThat(phase.commit(creator, initial, operation, content, reviewed.digest()).outcome())
         .isEqualTo(Outcome.UNRESOLVED);
+    assertThat(losePartDigest.get()).isNull();
     var held = retained(operation);
     assertThat(world.count("world_draft_part")).isEqualTo(half);
     var prepared =
@@ -667,6 +670,13 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
             .orElseThrow();
     assertThat(help.digest()).isEqualTo(WorldHelpTopics.of(CONTENT).digest());
     assertThat(help.topics().get("garden").aliases()).containsExactly("lawn");
+    var things =
+        new RealmPolicyPublicationService(
+                new RealmPolicyPublicationRepository(gameDesign.dsl()), gameDesign.transactions())
+            .readPublishedThings(
+                initial.target().canonicalTenantId(), initial.target().canonicalVersionId())
+            .orElseThrow();
+    assertThat(things.digest()).isEqualTo(CONTENT.things().digest());
 
     // A settled publication is read back, even without a usable sign-in.
     assertThat(phase.publish("not-a-current-creator", initial, commit, publish))
@@ -1026,9 +1036,10 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
       public <Q, R> ClientCall<Q, R> interceptCall(
           MethodDescriptor<Q, R> method, CallOptions options, Channel next) {
         var call = next.newCall(method, options);
-        if ("StageWorldPart".equals(method.getBareMethodName())) {
+        boolean staging = "StageWorldPart".equals(method.getBareMethodName());
+        if (staging) {
           firstUpload.compareAndSet(0, System.nanoTime());
-          if (losePart.get() <= 0 || losePart.decrementAndGet() != 0) return call;
+          if (losePartDigest.get() == null) return call;
         } else {
           if (!DevReviewedDraftPhaseServiceGrpc.SERVICE_NAME.equals(method.getServiceName()))
             return call;
@@ -1043,14 +1054,23 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
           public void start(Listener<R> listener, Metadata headers) {
             super.start(
                 new ForwardingClientCallListener.SimpleForwardingClientCallListener<>(listener) {
+                  private volatile boolean drop = !staging;
+
                   @Override
                   public void onMessage(R message) {
-                    // The owner has answered; the caller never learns it.
+                    if (staging && message instanceof StageWorldPartResponse part) {
+                      String target = losePartDigest.get();
+                      drop =
+                          part.getDigest().equals(target)
+                              && losePartDigest.compareAndSet(target, null);
+                    }
+                    if (!drop) super.onMessage(message);
                   }
 
                   @Override
                   public void onClose(Status status, Metadata trailers) {
-                    super.onClose(Status.UNAVAILABLE, new Metadata());
+                    if (drop) super.onClose(Status.UNAVAILABLE, new Metadata());
+                    else super.onClose(status, trailers);
                   }
                 },
                 headers);

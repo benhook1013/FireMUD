@@ -219,7 +219,8 @@ public final class OrdinaryGameplayAdmissionOwner {
 
   /**
    * Waits for one of the few completion turns, so that more players than that can type PLAY in the
-   * same moment. A caller that gets no turn in time has changed nothing and can repeat its PLAY.
+   * same moment. A caller that gets no turn in time has completed nothing; its prepared attempt
+   * stays and the next PLAY repeats it.
    */
   <T> T inTurn(long waitMillis, Supplier<T> completion) {
     try {

@@ -9,12 +9,14 @@ option java_package = "net.firedevops.firemud.entitymanagement.v1";
 option java_multiple_files = true;
 option java_outer_classname = "RegionItemsProto";
 
-// Only Game Logic reads. Only Game Session applies and settles.
+// Only Game Logic reads. Only Game Session sets up, applies and settles.
 service RegionItemsService {
   // One snapshot, one bounded reply per command in request order.
   rpc ReadItemFacts(ReadItemFactsRequest) returns (stream ReadItemFactsResponse);
   rpc ReadCarried(ReadCarriedRequest) returns (ReadCarriedResponse);
   rpc ApplyItemBatch(ApplyItemBatchRequest) returns (ApplyItemBatchResponse);
+  // Once for every new world, before it opens. The same request again changes nothing.
+  rpc SetUpWorldItems(SetUpWorldItemsRequest) returns (SetUpWorldItemsResponse);
   rpc SettleRegion(RegionItemsServiceSettleRegionRequest) returns (RegionItemsServiceSettleRegionResponse);
 }
 
@@ -29,6 +31,23 @@ message ItemKind {
   string worn_where = 8;
   string game_version_id = 9;
 }
+
+message StartingItem {
+  int64 room_instance_id = 1;
+  // Position in the request's kinds.
+  int32 kind = 2;
+  int32 quantity = 3;
+}
+
+message SetUpWorldItemsRequest {
+  string tenant_id = 1;
+  string game_instance_id = 2;
+  string game_version_id = 3;
+  repeated ItemKind kinds = 4;
+  repeated StartingItem ground = 5;
+}
+
+message SetUpWorldItemsResponse {}
 
 message ItemFact {
   enum Holder {

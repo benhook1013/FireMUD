@@ -4,11 +4,14 @@ import com.google.protobuf.ByteString;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.WorldHelpTopics;
+import net.firedevops.firemud.common.authoring.WorldThings;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.gamedesign.v1.ListPublishedRealmEntryPoliciesRequest;
 import net.firedevops.firemud.gamedesign.v1.ListPublishedRealmEntryPoliciesResponse;
 import net.firedevops.firemud.gamedesign.v1.ReadPublishedHelpTopicsRequest;
 import net.firedevops.firemud.gamedesign.v1.ReadPublishedHelpTopicsResponse;
+import net.firedevops.firemud.gamedesign.v1.ReadPublishedThingsRequest;
+import net.firedevops.firemud.gamedesign.v1.ReadPublishedThingsResponse;
 import net.firedevops.firemud.gamedesign.v1.ResolvePublishedRealmEntryPolicyRequest;
 import net.firedevops.firemud.gamedesign.v1.ResolvePublishedRealmEntryPolicyResponse;
 
@@ -113,6 +116,47 @@ public final class PublishedRealmEntryPolicyReadGrpcCodec {
     if (!request.helpTopicsDigest().equals(topics.digest())) {
       throw new IllegalArgumentException("HELP topics differ from the publication's digest");
     }
+  }
+
+  public static ReadPublishedThingsRequest toThingsRequest(ListRequest request) {
+    Objects.requireNonNull(request, "request");
+    return ReadPublishedThingsRequest.newBuilder()
+        .setSchemaVersion(SCHEMA_VERSION)
+        .setTargetNamespace(request.targetNamespace())
+        .setReadRequestId(request.readRequestId().toString())
+        .setCanonicalTenantId(request.canonicalTenantId().toString())
+        .setCanonicalVersionId(request.canonicalVersionId().toString())
+        .build();
+  }
+
+  public static ListRequest fromRequest(ReadPublishedThingsRequest wire) {
+    Objects.requireNonNull(wire, "wire");
+    if (!wire.getUnknownFields().asMap().isEmpty() || wire.getSchemaVersion() != SCHEMA_VERSION) {
+      throw new IllegalArgumentException("Closed schema-1 things request required");
+    }
+    return new ListRequest(
+        wire.getTargetNamespace(),
+        canonicalUuid(wire.getReadRequestId(), "readRequestId"),
+        canonicalUuid(wire.getCanonicalTenantId(), "canonicalTenantId"),
+        canonicalUuid(wire.getCanonicalVersionId(), "canonicalVersionId"));
+  }
+
+  public static ReadPublishedThingsResponse toResponse(ListRequest request, WorldThings things) {
+    return ReadPublishedThingsResponse.newBuilder()
+        .setRequest(toThingsRequest(request))
+        .setThings(ByteString.copyFrom(things.canonicalBytes()))
+        .build();
+  }
+
+  public static WorldThings fromResponse(
+      ListRequest request, ReadPublishedThingsResponse response) {
+    Objects.requireNonNull(response, "response");
+    if (!response.getUnknownFields().asMap().isEmpty()
+        || !response.hasRequest()
+        || !request.equals(fromRequest(response.getRequest()))) {
+      throw new IllegalArgumentException("Things response changed the exact request");
+    }
+    return WorldThings.fromStored(response.getThings().toByteArray());
   }
 
   public static ResolvePublishedRealmEntryPolicyRequest toRequest(ResolveRequest request) {

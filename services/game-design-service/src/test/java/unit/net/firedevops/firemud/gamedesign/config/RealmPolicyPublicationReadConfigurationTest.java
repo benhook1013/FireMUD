@@ -91,6 +91,8 @@ class RealmPolicyPublicationReadConfigurationTest {
                         .getFullMethodName(),
                     PublishedRealmEntryPolicyServiceGrpc.getReadPublishedHelpTopicsMethod()
                         .getFullMethodName(),
+                    PublishedRealmEntryPolicyServiceGrpc.getReadPublishedThingsMethod()
+                        .getFullMethodName(),
                     "gamedesign.v1.GameDesignService/ResolveLaunchDescriptor",
                     "gamedesign.v1.GameDesignService/GetLaunchDescriptor",
                     "gamedesign.v1.GameDesignService/GetCompleteLaunchBinding",

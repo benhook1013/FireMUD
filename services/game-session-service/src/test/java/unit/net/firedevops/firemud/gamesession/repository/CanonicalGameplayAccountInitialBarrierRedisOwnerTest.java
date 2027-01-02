@@ -223,8 +223,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
 
   @Test
   @SuppressWarnings({"unchecked", "rawtypes"})
-  void missingPhysicalValueAfterPossibleDispatchRefusesWithoutFreshScriptAttempt()
-      throws Exception {
+  void missingPhysicalValueAfterRecordedOpenRefusesWithoutFreshScriptAttempt() throws Exception {
     UUID requestId = UUID.randomUUID();
     UUID callerContextId = UUID.randomUUID();
     UUID initializerId = UUID.randomUUID();
@@ -246,18 +245,17 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
             BigInteger.valueOf(8),
             BigInteger.valueOf(4),
             DIGEST,
-            CanonicalGameplayAccountInitialBarrierInitializerRepository.State.DISPATCH_POSSIBLE,
+            CanonicalGameplayAccountInitialBarrierInitializerRepository.State.OPEN_INSTALLED,
             DIGEST,
             DIGEST,
             DIGEST,
             1_000L,
             1_100L,
             31_000L,
-            null,
+            DIGEST,
             DIGEST);
 
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
-    when(repository.beginOrRead(any(), any(), any(), any())).thenReturn(snapshot);
     when(repository.readTargetWithPending(accountId, tenantId, namespaceId))
         .thenReturn(Optional.of(snapshot));
     when(repository.readCurrent(requestId)).thenReturn(snapshot);
@@ -312,14 +310,23 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     assertThat(proof)
         .isEqualTo(
             new CanonicalGameplayAccountInitialOpenProof.Refused(
-                CanonicalGameplayAccountInitialOpenProof.Reason.REMOTE_OUTCOME_UNCERTAIN));
-    verify(repository).beginOrRead(eq(original), any(), eq(tenantId), eq(namespaceId));
+                CanonicalGameplayAccountInitialOpenProof.Reason
+                    .PHYSICAL_VALUE_MISSING_OR_CONFLICTING));
+    verify(repository, org.mockito.Mockito.never()).recordDispatchPossible(any(), any());
     verify(commands).type(any(byte[].class));
     verifyNoInteractions(catalog);
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"absent", "own pending", "earlier LOGIN pending"})
+  @ValueSource(
+      strings = {
+        "absent",
+        "own pending",
+        "earlier LOGIN pending",
+        "deadline during claim",
+        "PLAY deadline live",
+        "PLAY deadline during claim"
+      })
   @SuppressWarnings({"unchecked", "rawtypes"})
   void possibleDispatchIsPersistedBeforeEvalAndMissingAfterwardNeverGetsAFreshCreate(String target)
       throws Exception {
@@ -330,7 +337,10 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     UUID tenantId = UUID.randomUUID();
     UUID namespaceId = UUID.randomUUID();
     var original = new InitialGameplayLoginAttemptCoordinates(requestId, callerContextId, 17L);
-    boolean retainedPending = !"absent".equals(target);
+    boolean expires = "deadline during claim".equals(target);
+    boolean playExpires = "PLAY deadline during claim".equals(target);
+    boolean playDeadline = playExpires || "PLAY deadline live".equals(target);
+    boolean retainedPending = target.endsWith("pending");
     boolean laterLogin = "earlier LOGIN pending".equals(target);
     var never =
         snapshot(
@@ -367,7 +377,29 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
 
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
     when(repository.beginOrRead(any(), any(), any(), any())).thenReturn(never);
-    when(repository.recordDispatchPossible(requestId, before)).thenReturn(possible);
+    var budget =
+        new java.util.concurrent.atomic.AtomicReference<
+            CanonicalGameplayOriginalNewCapacityExecutionBudget>();
+    when(repository.forBudget(any()))
+        .thenAnswer(call -> {
+          budget.set(call.getArgument(0));
+          return repository;
+        });
+    var playWorker = new java.util.concurrent.atomic.AtomicReference<Thread>();
+    when(repository.recordDispatchPossible(requestId, before))
+        .thenAnswer(ignored -> {
+          if (expires) {
+            when(before.observationDeadline()).thenReturn(Deadline.after(0, TimeUnit.NANOSECONDS));
+          }
+          if (playDeadline) playWorker.set(Thread.currentThread());
+          if (playExpires) {
+            // The commit itself finishes, but only once PLAY has no time left.
+            while (!budget.get().operationDeadline().isExpired()) {
+              java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+            }
+          }
+          return possible;
+        });
     when(repository.readTargetWithPending(accountId, tenantId, namespaceId))
         .thenReturn(retainedPending ? Optional.of(never) : Optional.empty());
     when(repository.readCurrent(requestId))
@@ -386,12 +418,17 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(assignment.tenantGameplayTag()).thenReturn("g8-" + "b".repeat(32));
     var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
     when(receiver.observeForInitialAccountBarrier(requestId)).thenReturn(before);
+    when(receiver.observeForInitialAccountBarrier(eq(requestId), any())).thenReturn(before);
+    when(tenantTags.forCapacityExecution(any())).thenReturn(tenantTags);
 
     RedisClient redis = mock(RedisClient.class);
     StatefulRedisConnection<byte[], byte[]> connection = mock(StatefulRedisConnection.class);
     RedisAsyncCommands<byte[], byte[]> commands = mock(RedisAsyncCommands.class);
     when(connection.isOpen()).thenReturn(true);
     when(connection.async()).thenReturn(commands);
+    when(connection.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+    when(connection.getOptions())
+        .thenReturn(io.lettuce.core.ClientOptions.builder().autoReconnect(false).build());
     doReturn(future("gamesession_coord_app")).when(commands).aclWhoami();
     when(commands.scriptLoad(any(byte[].class)))
         .thenAnswer(invocation -> {
@@ -420,26 +457,45 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
         new CanonicalGameplayAccountInitialBarrierRedisOwner(
             redis, catalog, repository, tenantTags, receiver);
 
-    var proof =
-        owner.verifyOrInitialize(
-            laterLogin
-                ? new InitialGameplayLoginAttemptCoordinates(
-                    UUID.randomUUID(), UUID.randomUUID(), 18L)
-                : original,
-            fixtureLogin(accountId),
-            tenantId,
-            namespaceId);
-
-    assertThat(proof)
-        .isEqualTo(
-            new CanonicalGameplayAccountInitialOpenProof.Refused(
-                CanonicalGameplayAccountInitialOpenProof.Reason.REMOTE_OUTCOME_UNCERTAIN));
-    assertThat(connectionAttempts.get()).isEqualTo(2);
+    var login =
+        laterLogin
+            ? new InitialGameplayLoginAttemptCoordinates(UUID.randomUUID(), UUID.randomUUID(), 18L)
+            : original;
+    if (playExpires) {
+      assertThatThrownBy(() ->
+              owner.verifyOrInitialize(
+                  login,
+                  fixtureLogin(accountId),
+                  tenantId,
+                  namespaceId,
+                  Deadline.after(2, TimeUnit.SECONDS)))
+          .isInstanceOf(
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      // PLAY's caller returns at the deadline; its worker decides about the create afterwards.
+      assertThat(playWorker.get().join(java.time.Duration.ofSeconds(5))).isTrue();
+      assertThat(before.observationDeadline().isExpired()).isFalse();
+    } else {
+      var proof =
+          playDeadline
+              ? owner.verifyOrInitialize(
+                  login,
+                  fixtureLogin(accountId),
+                  tenantId,
+                  namespaceId,
+                  Deadline.after(10, TimeUnit.SECONDS))
+              : owner.verifyOrInitialize(login, fixtureLogin(accountId), tenantId, namespaceId);
+      assertThat(proof)
+          .isEqualTo(
+              new CanonicalGameplayAccountInitialOpenProof.Refused(
+                  CanonicalGameplayAccountInitialOpenProof.Reason.REMOTE_OUTCOME_UNCERTAIN));
+      assertThat(connectionAttempts.get()).isEqualTo(2);
+    }
     // The later LOGIN finishes the retained target and never begins one of its own.
     verify(repository, org.mockito.Mockito.times(laterLogin ? 0 : 1))
         .beginOrRead(any(), any(), any(), any());
     verify(repository).recordDispatchPossible(requestId, before);
-    verify(commands).evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
+    verify(commands, org.mockito.Mockito.times(expires || playExpires ? 0 : 1))
+        .evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
   }
 
   @ParameterizedTest

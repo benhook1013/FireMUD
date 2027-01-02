@@ -1,5 +1,5 @@
 -- Create the one INITIAL OPEN account barrier at its exact captured NO_ACTIVE control epoch.
--- This script is create-only. Retries after a possible dispatch must verify by readback instead.
+-- This script is create-only. Until SQL records the OPEN, the same value may be sent again.
 local prefix = 'session:game:account-admission:'
 local fields = {
   'schema', 'accountId', 'tenantId', 'playableStateNamespaceId', 'tenantGameplayTag',

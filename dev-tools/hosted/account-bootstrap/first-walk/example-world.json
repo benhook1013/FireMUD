@@ -15,6 +15,23 @@
       "exits": {"east": "forest-clearing"}
     }
   },
+  "things": {
+    "chalk": {
+      "name": "a stick of chalk",
+      "plural": "sticks of chalk",
+      "names": ["chalk", "stick"],
+      "carry": true,
+      "stacks": true,
+      "starts": {"schoolroom": 6}
+    },
+    "satchel": {
+      "name": "a canvas satchel",
+      "names": ["satchel", "bag"],
+      "carry": true,
+      "holds": 10,
+      "starts": {"schoolroom": 1}
+    }
+  },
   "topics": {
     "clearing": {
       "title": "The forest clearing",

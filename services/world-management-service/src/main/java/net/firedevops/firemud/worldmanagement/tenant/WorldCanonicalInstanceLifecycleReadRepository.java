@@ -6,6 +6,7 @@ import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -120,6 +121,27 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
           requireReadOnlyRepeatableReadOwnerTransaction();
           return readInCurrentOwnerTransaction(request, false);
         }));
+  }
+
+  /** Every authored room of one prepared instance, with the runtime room made from it. */
+  Map<UUID, Long> preparedRooms(UUID tenant, UUID instance, UUID version) {
+    requireNoActiveTransaction("World prepared rooms read");
+    var rooms = new HashMap<UUID, Long>();
+    transaction.executeWithoutResult(status ->
+        dsl.fetch(
+                """
+                SELECT m.template_id, m.runtime_room_instance_id
+                FROM world_canonical_preparation_start_location s
+                JOIN world_canonical_instance_topology_identity m
+                  ON m.world_instance_id=s.world_instance_id AND m.family='ROOM'
+                WHERE s.canonical_game_instance_id=? AND s.canonical_tenant_id=?
+                  AND s.canonical_version_id=?
+                """,
+                instance,
+                tenant,
+                version)
+            .forEach(row -> rooms.put(row.get(0, UUID.class), row.get(1, Long.class))));
+    return rooms;
   }
 
   /** Reads one authored lifecycle and its current first-walk registration in one snapshot. */

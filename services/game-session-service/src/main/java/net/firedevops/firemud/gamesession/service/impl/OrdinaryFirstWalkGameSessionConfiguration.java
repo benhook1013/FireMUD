@@ -75,6 +75,9 @@ class OrdinaryFirstWalkGameSessionConfiguration {
     var gameDesign = new ServiceEndpointsProperties();
     gameDesign.setGameDesignService(
         FirstWalkWorkload.endpoint("game-design-service", FirstWalkPorts.GAME_DESIGN_LAUNCH_READ));
+    var entity = new ServiceEndpointsProperties();
+    entity.setEntityManagementService(
+        FirstWalkWorkload.endpoint("entity-management-service", FirstWalkPorts.ENTITY_REGION_LOOK));
     return OrdinaryDevLaunchOwnerManualFactory.create(
         true,
         NS,
@@ -86,7 +89,8 @@ class OrdinaryFirstWalkGameSessionConfiguration {
             world(FirstWalkPorts.WORLD_LAUNCH),
             world(FirstWalkPorts.WORLD_READ),
             account(FirstWalkPorts.ACCOUNT_LAUNCH_PROTECTION),
-            account(6565)),
+            account(6565),
+            entity),
         workload.tls(),
         workload.channels());
   }

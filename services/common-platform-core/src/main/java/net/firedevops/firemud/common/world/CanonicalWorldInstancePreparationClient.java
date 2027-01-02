@@ -2,7 +2,10 @@ package net.firedevops.firemud.common.world;
 
 import io.grpc.ManagedChannel;
 import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
@@ -15,6 +18,7 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import net.firedevops.firemud.common.world.CanonicalWorldInstancePreparationGrpcCodec.OriginalOperationInput;
+import net.firedevops.firemud.worldmanagement.v1.ReadPreparedRoomsRequest;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstancePreparationServiceGrpc;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -90,6 +94,35 @@ public final class CanonicalWorldInstancePreparationClient
       throw new IllegalStateException(
           "World returned invalid canonical instance preparation evidence", invalid);
     }
+  }
+
+  /**
+   * The runtime room of every authored room in one prepared instance, by the authored room's ID.
+   */
+  public Map<UUID, Long> preparedRooms(UUID tenant, UUID instance, UUID version) {
+    var request =
+        ReadPreparedRoomsRequest.newBuilder()
+            .setTargetNamespace(workloadNamespace)
+            .setCanonicalTenantId(tenant.toString())
+            .setCanonicalGameInstanceId(instance.toString())
+            .setCanonicalVersionId(version.toString())
+            .build();
+    var response =
+        requireStub()
+            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+            .readPreparedRooms(request);
+    if (!response.getUnknownFields().asMap().isEmpty() || !request.equals(response.getRequest())) {
+      throw new IllegalStateException("World answered for another prepared instance");
+    }
+    var rooms = new HashMap<UUID, Long>();
+    for (var room : response.getRoomsList()) {
+      if (room.getRoomInstanceId() <= 0
+          || rooms.put(UUID.fromString(room.getRoomTemplateId()), room.getRoomInstanceId())
+              != null) {
+        throw new IllegalStateException("World returned contradictory prepared rooms");
+      }
+    }
+    return Map.copyOf(rooms);
   }
 
   @Override

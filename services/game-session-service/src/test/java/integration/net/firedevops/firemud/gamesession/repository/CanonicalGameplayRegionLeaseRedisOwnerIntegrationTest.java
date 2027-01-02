@@ -502,7 +502,7 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         String deadline = Long.toString(frozenExpiry);
         for (String action : java.util.List.of("PROBE", "INITIALIZE")) {
           byte[][] args = {
-            ascii("gs_region_timeline_init/v4"),
+            ascii("gs_region_timeline_init/v5"),
             ascii(action),
             ascii(token),
             ascii("1"),
@@ -511,6 +511,8 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             // Request a TTL longer than the remaining deadline so the cap is observable.
             ascii("120000"),
             ascii("-1"),
+            ascii(""),
+            ascii(""),
             ascii(Long.toString(frozenExpiry)),
             ascii("1"),
             ascii(deadline)
@@ -531,8 +533,8 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             assertThat(redis.admin().pttl(keys[1])).isEqualTo(-1L);
 
             args[1] = ascii("VERIFY");
-            args[8] = ascii("0");
-            args[9] = ascii("0");
+            args[10] = ascii("0");
+            args[11] = ascii("0");
             assertThat(
                     commands.<Long>evalsha(
                         sha, io.lettuce.core.ScriptOutputType.INTEGER, keys, args))

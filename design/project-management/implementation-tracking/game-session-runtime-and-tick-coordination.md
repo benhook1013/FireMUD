@@ -6,6 +6,8 @@ This is a non-normative implementation tracker for Game Session runtime and tick
 
 ## Current Status
 
+The [regional command path](../../architecture/system-architecture-ticks.md#planning-sealing-and-finishing) in playable-dev can seal one tick containing movement, speech and item changes. Game Session saves World's and Entity's answers with the tick and its notices. Before activation it places the published starting items in the prepared rooms. This remains a single-front-end installation subject to the [player access restriction](./player-experience-commands-and-communication.md#current-gaps).
+
 Local session-state reception strips raw delegation JWTs from Redis writes and returned legacy context/movement projections, and presence remains `PLAYER` without independently verified grants. The owning [Player Access record](./player-access-and-session.md#session-secret-and-presence-containment) and [Player Experience record](./player-experience-commands-and-communication.md#communication-social-and-presence) retain detailed scope, qualified receiving proof and cleanup/authority gaps. This does not install canonical bindings, recover credentials, grant gameplay capabilities or activate runtime admission.
 
 ### Historical StartSession receiver transport denials

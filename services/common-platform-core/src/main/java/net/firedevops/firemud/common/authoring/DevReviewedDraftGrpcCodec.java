@@ -71,6 +71,7 @@ public final class DevReviewedDraftGrpcCodec {
       var manifest = binding.world().orElseThrow(DevReviewedDraftGrpcCodec::invalid);
       boolean first =
           manifest.topicsDigest().equals(digest)
+              || manifest.thingsDigest().equals(digest)
               || manifest.parts().getFirst().digest().equals(digest);
       return new Upload(
           binding.commitId(),
@@ -143,11 +144,16 @@ public final class DevReviewedDraftGrpcCodec {
                           new String(header, StandardCharsets.UTF_8), wire.getBindingDigest())));
       if (upload.header().isEmpty()) return upload;
       var binding = upload.header().orElseThrow();
+      // Decoding replaces malformed UTF-8, so the original bytes must be the canonical ones.
+      if (!Arrays.equals(header, binding.canonicalBytes())) throw invalid();
       if (!upload.equals(Upload.forPart(binding, wire.getDigest()))) throw invalid();
       var manifest = binding.world().orElseThrow();
       if (wire.getDigest().equals(manifest.topicsDigest())) {
         if (bytes.length != manifest.topicsBytes()) throw invalid();
         WorldHelpTopics.fromStored(bytes);
+      } else if (wire.getDigest().equals(manifest.thingsDigest())) {
+        if (bytes.length != manifest.thingsBytes()) throw invalid();
+        WorldThings.fromStored(bytes);
       } else {
         manifest.parts().getFirst().verify(bytes);
       }

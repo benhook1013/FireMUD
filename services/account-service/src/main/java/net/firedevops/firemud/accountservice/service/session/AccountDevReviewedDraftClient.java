@@ -67,13 +67,14 @@ final class AccountDevReviewedDraftClient {
     }
   }
 
-  /** Stream from the creator's file. The Account reservation never stores room or HELP bytes. */
+  /** Stream from the creator's file. The Account reservation never stores the content itself. */
   void stage(DraftCommitBinding binding, WorldContent content) {
     outsideSql();
     if (!binding.world().orElseThrow().equals(content.manifest()))
       throw new IllegalStateException("Content differs from the reserved Draft");
     var topics = WorldHelpTopics.of(content);
     sendPart(binding, topics.digest(), topics.canonicalBytes());
+    sendPart(binding, content.things().digest(), content.things().canonicalBytes());
     WorldManifest.split(content, (part, bytes) -> sendPart(binding, part.digest(), bytes));
   }
 

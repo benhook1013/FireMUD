@@ -1,6 +1,7 @@
 package unit.net.firedevops.firemud.gamedesign.publication;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -17,6 +18,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.WorldHelpTopics;
@@ -42,6 +46,8 @@ import net.firedevops.firemud.gamedesign.v1.ListPublishedRealmEntryPoliciesReque
 import net.firedevops.firemud.gamedesign.v1.ListPublishedRealmEntryPoliciesResponse;
 import net.firedevops.firemud.gamedesign.v1.ReadPublishedHelpTopicsRequest;
 import net.firedevops.firemud.gamedesign.v1.ReadPublishedHelpTopicsResponse;
+import net.firedevops.firemud.gamedesign.v1.ReadPublishedThingsRequest;
+import net.firedevops.firemud.gamedesign.v1.ReadPublishedThingsResponse;
 import net.firedevops.firemud.gamedesign.v1.ResolvePublishedRealmEntryPolicyRequest;
 import net.firedevops.firemud.gamedesign.v1.ResolvePublishedRealmEntryPolicyResponse;
 import org.junit.jupiter.api.Test;
@@ -222,6 +228,89 @@ class RealmPolicyPublicationGrpcServiceTest {
     when(owner.readPublishedHelpTopics(any(UUID.class), any(UUID.class)))
         .thenThrow(new IllegalStateException("ISOLATED changed source"));
     assertThat(callHelp(handler, wire, peer).error).isEqualTo(Status.Code.FAILED_PRECONDITION);
+  }
+
+  @Test
+  void whatAWorldStartsWithReachesOnlyGameSession() throws Exception {
+    var things = WorldContentFixture.twoRoomsWithThings().things();
+    var request =
+        new PublishedRealmEntryPolicyReadGrpcCodec.ListRequest(
+            NAMESPACE, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID());
+    var wire = PublishedRealmEntryPolicyReadGrpcCodec.toThingsRequest(request);
+    var owner = mock(RealmPolicyPublicationService.class);
+    var handler = new RealmPolicyPublicationGrpcService(owner, NAMESPACE);
+    var peer = peer("game-session-service", NAMESPACE);
+
+    assertThatThrownBy(() -> callThings(handler, wire, peer("account-service", NAMESPACE)))
+        .hasMessageStartingWith("PERMISSION_DENIED");
+    verifyNoInteractions(owner);
+    when(owner.readPublishedThings(request.canonicalTenantId(), request.canonicalVersionId()))
+        .thenReturn(Optional.of(things));
+    var read =
+        PublishedRealmEntryPolicyReadGrpcCodec.fromResponse(
+            request, callThings(handler, wire, peer));
+    assertThat(read.digest()).isEqualTo(things.digest());
+    when(owner.readPublishedThings(request.canonicalTenantId(), request.canonicalVersionId()))
+        .thenReturn(Optional.empty());
+    assertThatThrownBy(() -> callThings(handler, wire, peer)).hasMessageStartingWith("NOT_FOUND");
+  }
+
+  private static ReadPublishedThingsResponse callThings(
+      RealmPolicyPublicationGrpcService handler,
+      ReadPublishedThingsRequest request,
+      GrpcPeerIdentity peer)
+      throws Exception {
+    var collector = new TerminalCollector<ReadPublishedThingsResponse>();
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
+        .run(() -> handler.readPublishedThings(request, collector));
+    try {
+      return collector.answer.get(1, TimeUnit.SECONDS);
+    } catch (ExecutionException refused) {
+      throw (Exception) refused.getCause();
+    }
+  }
+
+  @Test
+  void terminalCollectorWaitsForCompletion() {
+    var collector = new TerminalCollector<String>();
+    collector.onNext("payload");
+    assertThat(collector.answer.isDone()).isFalse();
+    collector.onCompleted();
+    assertThat(collector.answer.join()).isEqualTo("payload");
+  }
+
+  @Test
+  void terminalCollectorRetainsErrorAfterPayload() {
+    var collector = new TerminalCollector<String>();
+    collector.onNext("payload");
+    var failure = new IllegalStateException("failed");
+    collector.onError(failure);
+    assertThatThrownBy(collector.answer::join).hasCause(failure);
+  }
+
+  private static final class TerminalCollector<T> implements StreamObserver<T> {
+    private final CompletableFuture<T> answer = new CompletableFuture<>();
+    private T response;
+
+    @Override
+    public void onNext(T value) {
+      response = value;
+    }
+
+    @Override
+    public void onError(Throwable failure) {
+      answer.completeExceptionally(failure);
+    }
+
+    @Override
+    public void onCompleted() {
+      if (response == null) {
+        answer.completeExceptionally(new IllegalStateException("Missing response"));
+      } else {
+        answer.complete(response);
+      }
+    }
   }
 
   private static PublishedRealmEntryPolicyReadGrpcCodec.HelpTopicsRequest helpRequest(

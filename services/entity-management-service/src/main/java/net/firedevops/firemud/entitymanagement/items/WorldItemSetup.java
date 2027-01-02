@@ -1,6 +1,7 @@
 package net.firedevops.firemud.entitymanagement.items;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -8,6 +9,7 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
+import net.firedevops.firemud.entitymanagement.v1.SetUpWorldItemsRequest;
 import org.jooq.DSLContext;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -30,6 +32,27 @@ public final class WorldItemSetup {
     this.dsl = dsl;
     this.write = new TransactionTemplate(transactions);
     this.groundLimit = groundLimit;
+  }
+
+  void install(SetUpWorldItemsRequest request) {
+    if (!request.getUnknownFields().asMap().isEmpty())
+      throw new IllegalArgumentException("Unknown setup fields");
+    var kinds = request.getKindsList();
+    install(
+        UUID.fromString(request.getTenantId()),
+        UUID.fromString(request.getGameInstanceId()),
+        UUID.fromString(request.getGameVersionId()),
+        kinds,
+        request.getGroundList().stream()
+            .map(start -> {
+              if (start.getKind() < 0 || start.getKind() >= kinds.size())
+                throw new IllegalArgumentException("Unknown starting kind");
+              return new Placement(
+                  start.getRoomInstanceId(),
+                  UUID.fromString(kinds.get(start.getKind()).getKindId()),
+                  start.getQuantity());
+            })
+            .toList());
   }
 
   public void install(
@@ -75,7 +98,15 @@ public final class WorldItemSetup {
     var entries = new HashMap<Long, Integer>();
     var stacks = new HashSet<String>();
     int count = 0;
-    for (var placement : ground) {
+    // The digest covers this order, so a repeat may list the same things differently.
+    var ordered =
+        ground.stream()
+            .sorted(
+                Comparator.comparingLong(Placement::roomInstanceId)
+                    .thenComparing(Placement::kindId)
+                    .thenComparingInt(Placement::quantity))
+            .toList();
+    for (var placement : ordered) {
       var kind = byId.get(placement.kindId().toString());
       int n = placement.quantity();
       long room = placement.roomInstanceId();

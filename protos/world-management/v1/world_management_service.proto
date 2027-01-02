@@ -70,6 +70,8 @@ service WorldAuthoredSourceIntakeService {
 service WorldCanonicalInstancePreparationService {
   rpc PrepareCanonicalWorldInstance(PrepareCanonicalWorldInstanceRequest)
       returns (PrepareCanonicalWorldInstanceResponse);
+  // Which runtime room a prepared instance made from each authored room.
+  rpc ReadPreparedRooms(ReadPreparedRoomsRequest) returns (ReadPreparedRoomsResponse);
 }
 
 // Explicitly unwired Account-authenticated read of one original StartSession World terminal.
@@ -138,6 +140,23 @@ message PrepareCanonicalWorldInstanceResponse {
   PrepareCanonicalWorldInstanceRequest request = 1;
   ReadWorldCanonicalInstanceLifecycleResponse lifecycle = 2;
   shared.v1.ErrorDetail error = 3;
+}
+
+message ReadPreparedRoomsRequest {
+  string target_namespace = 1;
+  string canonical_tenant_id = 2;
+  string canonical_game_instance_id = 3;
+  string canonical_version_id = 4;
+}
+
+message PreparedRoom {
+  string room_template_id = 1;
+  int64 room_instance_id = 2;
+}
+
+message ReadPreparedRoomsResponse {
+  ReadPreparedRoomsRequest request = 1;
+  repeated PreparedRoom rooms = 2;
 }
 
 message IntakeAuthoredWorldSourceRequest {

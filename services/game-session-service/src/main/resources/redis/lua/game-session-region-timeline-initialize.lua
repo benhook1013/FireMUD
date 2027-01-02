@@ -1,8 +1,10 @@
 -- Proves a truly absent timeline, then initializes its complete baseline with the first lease.
+-- The caller may instead name one earlier start that never got an owner. Its untouched baseline,
+-- and nothing else, is then replaced once no lease is left.
 -- Redis TIME refuses PROBE/INITIALIZE after the caller's frozen operation deadline.
 local leaseKey = KEYS[1]
 local metaKey = KEYS[2]
-if #KEYS ~= 2 or #ARGV ~= 11 or ARGV[1] ~= 'gs_region_timeline_init/v4' then return -1 end
+if #KEYS ~= 2 or #ARGV ~= 13 or ARGV[1] ~= 'gs_region_timeline_init/v5' then return -1 end
 local action = ARGV[2]
 local token = ARGV[3]
 local expectedEpoch = ARGV[4]
@@ -10,9 +12,12 @@ local operationId = ARGV[5]
 local sourceDigest = ARGV[6]
 local ttl = ARGV[7]
 local minimumCommittedTickId = ARGV[8]
-local absoluteLeaseExpiryMillis = ARGV[9]
-local mayCreate = ARGV[10]
-local absoluteDeadlineMillis = ARGV[11]
+local replacedOperationId = ARGV[9]
+local replacedSourceDigest = ARGV[10]
+local absoluteLeaseExpiryMillis = ARGV[11]
+local mayCreate = ARGV[12]
+local absoluteDeadlineMillis = ARGV[13]
+local replaces = replacedOperationId ~= ''
 
 local function validUuid(value)
   return string.len(value) == 36
@@ -36,12 +41,12 @@ local function nonnegativeInt64(value)
     and not (string.len(value) == 19 and value > '9223372036854775807')
 end
 
-local function validTimelineMeta()
+local function validTimelineMeta(expectedOperationId, expectedSourceDigest)
   if redis.call('TYPE', metaKey).ok ~= 'hash'
     or redis.call('PTTL', metaKey) ~= -1
     or redis.call('HGET', metaKey, 'region_epoch') ~= expectedEpoch
-    or redis.call('HGET', metaKey, 'first_timeline_operation_id') ~= operationId
-    or redis.call('HGET', metaKey, 'first_timeline_source_digest') ~= sourceDigest then return false end
+    or redis.call('HGET', metaKey, 'first_timeline_operation_id') ~= expectedOperationId
+    or redis.call('HGET', metaKey, 'first_timeline_source_digest') ~= expectedSourceDigest then return false end
   local tickId = redis.call('HGET', metaKey, 'current_tick_id')
   local state = redis.call('HGET', metaKey, 'current_tick_state')
   local terminalAt = redis.call('HGET', metaKey, 'current_tick_terminal_at_ms')
@@ -64,6 +69,17 @@ local function validTimelineMeta()
   return false
 end
 
+-- The named start's own baseline, before any tick. The movement script refuses a tick `-1` that
+-- carries any of these fields, so replacing one would leave a region that can't move.
+local function replaceableMeta()
+  for _, field in ipairs({'batch_id', 'effect_id', 'request_digest', 'original_fence',
+    'original_token_correlation', 'effect_count'}) do
+    if redis.call('HGET', metaKey, 'current_tick_' .. field) then return false end
+  end
+  return redis.call('HGET', metaKey, 'current_tick_id') == '-1'
+    and validTimelineMeta(replacedOperationId, replacedSourceDigest)
+end
+
 local tag1 = string.match(leaseKey, '^tick%-executor%-lease:{([^{}:]+)}$')
 local tag2 = string.match(metaKey, '^tick:{([^{}:]+)}:meta$')
 local tagTenant, tagGame, tagRegion =
@@ -82,6 +98,11 @@ if not tag1 or tag1 ~= tag2
   or expectedEpoch ~= '1'
   or not validUuid(operationId)
   or not string.match(sourceDigest, '^[0-9a-f]+$') or string.len(sourceDigest) ~= 64
+  or (replaces and (action == 'VERIFY'
+    or not validUuid(replacedOperationId) or replacedOperationId == operationId
+    or not string.match(replacedSourceDigest, '^[0-9a-f]+$')
+    or string.len(replacedSourceDigest) ~= 64))
+  or (not replaces and replacedSourceDigest ~= '')
   or not positiveInt64(ttl)
   or (minimumCommittedTickId ~= '-1'
     and (action ~= 'VERIFY' or not nonnegativeInt64(minimumCommittedTickId)))
@@ -130,23 +151,26 @@ local function canCreateLease()
 end
 
 if action == 'PROBE' then
-  if leaseType == 'none' and metaType == 'none' then
-    if not canCreateMeta() or not canCreateLease() then return -4 end
-    return 4
-  end
-  return 0
+  -- A named start that is missing was lost. It never counts as absence.
+  local free = metaType == 'none' and not replaces
+    or metaType == 'hash' and replaces and replaceableMeta()
+  if leaseType ~= 'none' or not free then return 0 end
+  if not canCreateMeta() or not canCreateLease() then return -4 end
+  return replaces and 5 or 4
 end
 
 if action == 'VERIFY' then
-  if not validTimelineMeta()
+  if not validTimelineMeta(operationId, sourceDigest)
     or leaseType ~= 'string'
     or redis.call('PTTL', leaseKey) <= 0
     or redis.call('GET', leaseKey) ~= token then return 0 end
   return 3
 end
 
-if metaType == 'none' then
-  if leaseType ~= 'none' or mayCreate ~= '1' then return 0 end
+local replacing = metaType == 'hash' and replaces and leaseType == 'none' and mayCreate == '1'
+  and replaceableMeta()
+if metaType == 'none' or replacing then
+  if leaseType ~= 'none' or mayCreate ~= '1' or (replaces and not replacing) then return 0 end
   -- Validate both writes before either key changes.
   if not canCreateMeta() or not canCreateLease() then return -4 end
   redis.call('HSET', metaKey,
@@ -155,7 +179,7 @@ if metaType == 'none' then
     'current_tick_state', 'APPLIED',
     'first_timeline_operation_id', operationId,
     'first_timeline_source_digest', sourceDigest)
-elseif not validTimelineMeta() or leaseType == 'none' then
+elseif not validTimelineMeta(operationId, sourceDigest) or leaseType == 'none' then
   -- Existing metadata without its original live lease cannot authorize a different grant.
   return 0
 end

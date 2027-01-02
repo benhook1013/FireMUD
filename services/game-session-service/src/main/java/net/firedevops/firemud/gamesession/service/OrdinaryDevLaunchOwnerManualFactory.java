@@ -23,6 +23,7 @@ import net.firedevops.firemud.gamesession.client.GameDesignFreshTenantCreationCl
 import net.firedevops.firemud.gamesession.client.GameDesignPublishedRealmPolicyClient;
 import net.firedevops.firemud.gamesession.client.GrpcAccountStartSessionAdmissionProtectionClient;
 import net.firedevops.firemud.gamesession.client.WorldCanonicalInitialAdmissionHoldClient;
+import net.firedevops.firemud.gamesession.client.WorldItemSetupClient;
 import net.firedevops.firemud.gamesession.repository.AccountInitialAdmissionProtectionBindingRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunchAssociationRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalHumanRuntimeCompletionRepository;
@@ -61,13 +62,15 @@ public final class OrdinaryDevLaunchOwnerManualFactory {
       ServiceEndpointsProperties world,
       ServiceEndpointsProperties worldRegistration,
       ServiceEndpointsProperties account,
-      ServiceEndpointsProperties accountAuthority) {
+      ServiceEndpointsProperties accountAuthority,
+      ServiceEndpointsProperties entity) {
     public Endpoints {
       Objects.requireNonNull(gameDesign, "gameDesign");
       Objects.requireNonNull(world, "world");
       Objects.requireNonNull(worldRegistration, "worldRegistration");
       Objects.requireNonNull(account, "account");
       Objects.requireNonNull(accountAuthority, "accountAuthority");
+      Objects.requireNonNull(entity, "entity");
     }
   }
 
@@ -198,6 +201,9 @@ public final class OrdinaryDevLaunchOwnerManualFactory {
             endpoints.account(), tls, channels, namespace);
     components.opened.push(accountSettlement);
     accountSettlement.init();
+    var itemSetup = new WorldItemSetupClient(endpoints.entity(), tls, channels, namespace);
+    components.opened.push(itemSetup);
+    itemSetup.init();
 
     var authoredSources = new GameSessionAuthoredWorldSourceRepository(dsl);
     var catalogs = new GameSessionCanonicalRealmCatalogRepository(dsl);
@@ -260,7 +266,8 @@ public final class OrdinaryDevLaunchOwnerManualFactory {
             worldPreparation,
             worldActivation,
             worldHold,
-            accountSettlement),
+            accountSettlement,
+            new WorldStartingItems(policies, worldPreparation, itemSetup)),
         transactions);
   }
 }
