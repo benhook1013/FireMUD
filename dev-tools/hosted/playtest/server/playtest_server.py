@@ -503,9 +503,10 @@ class Server:
         require(_COMMIT.fullmatch(commit), "The release names no commit")
         found = []
         for target in self.releases.iterdir():
-            if target.name == commit or re.fullmatch(commit + r"-[0-9a-f]{64}", target.name):
-                if (target / "release.json").exists():
-                    found.append((target, self.release_at(target)))
+            if (target.name == commit or re.fullmatch(commit + r"-[0-9a-f]{64}", target.name)) and (
+                target / "release.json"
+            ).exists():
+                found.append((target, self.release_at(target)))
         return found
 
     def selected_release(self, target):
