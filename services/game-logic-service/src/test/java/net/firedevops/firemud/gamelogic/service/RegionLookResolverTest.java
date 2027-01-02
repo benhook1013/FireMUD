@@ -5,7 +5,9 @@ import static net.firedevops.firemud.common.command.RegionCommandExamples.LOOK;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import io.grpc.Context;
@@ -338,6 +340,46 @@ class RegionLookResolverTest {
   }
 
   @Test
+  void aBatchDoesNotTurnSharedCancellationDuringProjectionIntoAnEmptyAnswer() {
+    try (var context = Context.current().withCancellation()) {
+      var cancellingProjection = spy(projection);
+      doAnswer(
+              call -> {
+                var result = call.callRealMethod();
+                context.cancel(null);
+                return result;
+              })
+          .when(cancellingProjection)
+          .project(any(), any(), any());
+      var resolver =
+          batches(
+              request ->
+                  ReadLookRoomsResponse.newBuilder()
+                      .addAnswers(room(request.getReads(0).getRead()))
+                      .build(),
+              request ->
+                  ReadLookContentsResponse.newBuilder()
+                      .addGrounds(LookGround.getDefaultInstance())
+                      .addAnswers(
+                          LookContents.newBuilder()
+                              .setProof(entities(request.getReads(0)).getProof())
+                              .setGround(0))
+                      .build(),
+              cancellingProjection);
+      context.run(() ->
+          assertThatThrownBy(() ->
+                  resolver.resolveAll(
+                      ResolveRegionLooksRequest.newBuilder().addLooks(LOOK).build()))
+              .isInstanceOfSatisfying(
+                  StatusRuntimeException.class,
+                  failure -> {
+                    assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
+                    assertThat(failure.getStatus().getDescription()).isNull();
+                  }));
+    }
+  }
+
+  @Test
   void aBatchStaysWithinOneRegionTickAndSixtyFourPlayers() {
     var resolver =
         batches(
@@ -380,6 +422,13 @@ class RegionLookResolverTest {
   private RegionLookResolver batches(
       Function<ReadLookRoomsRequest, ReadLookRoomsResponse> world,
       Function<ReadLookContentsRequest, ReadLookContentsResponse> entity) {
+    return batches(world, entity, projection);
+  }
+
+  private static RegionLookResolver batches(
+      Function<ReadLookRoomsRequest, ReadLookRoomsResponse> world,
+      Function<ReadLookContentsRequest, ReadLookContentsResponse> entity,
+      LookAggregationService projection) {
     var sources = mock(RegionLookResolver.Sources.class);
     when(sources.rooms(any(), any()))
         .thenAnswer(call -> completedFuture(world.apply(call.getArgument(0))));

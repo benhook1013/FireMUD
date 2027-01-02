@@ -114,6 +114,7 @@ public final class RegionLookResolver implements RegionPlanningRpc.RegionLook {
         }
         var response = ResolveRegionLooksResponse.newBuilder();
         for (int n = 0; n < looks.size(); n++) {
+          checkTime(deadline);
           var here = lying.getAnswers(n);
           ResolveRegionLookResponse answer;
           try {
@@ -122,6 +123,9 @@ public final class RegionLookResolver implements RegionPlanningRpc.RegionLook {
           } catch (StatusRuntimeException noView) {
             answer = ResolveRegionLookResponse.getDefaultInstance();
           }
+          // A per-player evidence refusal is local, but a batch deadline or
+          // caller cancellation must not become an empty successful answer.
+          checkTime(deadline);
           response.addAnswers(answer);
         }
         return response.build();
