@@ -322,7 +322,7 @@ public final class WorldContent {
 
   /** Every kind of thing, with where it starts. */
   public WorldThings things() {
-    return things;
+    return things.copy();
   }
 
   /** The one encoding of this content. It leaves out what the engine does not use yet. */
