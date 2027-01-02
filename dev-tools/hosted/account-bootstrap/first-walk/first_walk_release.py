@@ -61,6 +61,18 @@ def read_release(path):
     return body
 
 
+def recorded_service_release_identity(receipt):
+    """Fingerprint the complete recorded published image set, not live service state."""
+    head, images = receipt.get("head"), receipt.get("release")
+    if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+            or not isinstance(images, dict) or set(images) != set(IMAGES)
+            or not all(isinstance(value, str) and _REFERENCE.fullmatch(value) for value in images.values())):
+        return None
+    body = {"schema": SCHEMA, "commit": head, "images": images}
+    encoded = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "sha256:" + sha256(encoded).hexdigest()
+
+
 def _version(text):
     """Flyway compares versions as numbers, so 1.0 is 1."""
     parts = [int(part) for part in re.split(r"[._]", text)]
