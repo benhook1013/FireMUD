@@ -59,12 +59,9 @@ public final class PublishedWorldSelectorFixtures {
             original.appliedCommitId(),
             original.contentDigest(),
             digestSchemaVersion,
-            original.worldAffectedTuples());
+            original.worldAffectedTuplesDigest());
     return new WorldPublishedStartLocationEvidence(
-        request,
-        base.selectorReceiptBytes(),
-        base.originalAccountBindingBytes(),
-        base.appliedResultBytes());
+        request, base.selectorReceiptBytes(), base.appliedResultDigest());
   }
 
   /** The Draft that {@link #evidence(TargetProof, String)} selects. */

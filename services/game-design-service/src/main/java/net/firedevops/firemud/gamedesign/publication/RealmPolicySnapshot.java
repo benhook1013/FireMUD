@@ -41,6 +41,13 @@ public record RealmPolicySnapshot(
     return canonicalJson().getBytes(StandardCharsets.UTF_8);
   }
 
+  /** What a publication keeps of this snapshot. */
+  byte[] publishedBytes() {
+    return net.firedevops.firemud.common.gamedesign.RealmPolicySnapshot.fromStored(canonicalJson())
+        .published()
+        .canonicalBytes();
+  }
+
   public static RealmPolicySnapshot fromStored(String json) {
     var node = RealmPolicySource.tree(json);
     RealmPolicySource.fields(
@@ -74,7 +81,7 @@ public record RealmPolicySnapshot(
       var out = new ByteArrayOutputStream();
       DraftAuthorizationFenceBinding.frame(out, "game-design-realm-policy-source-capture/v1");
       DraftAuthorizationFenceBinding.frame(out, operation.canonicalBytes());
-      DraftAuthorizationFenceBinding.frame(out, snapshot.canonicalBytes());
+      DraftAuthorizationFenceBinding.frame(out, snapshot.publishedBytes());
       return out.toByteArray();
     }
   }

@@ -97,13 +97,13 @@ class WorldPublishedStartLocationGrpcCodecTest {
             evidence.request().appliedCommitId(),
             evidence.request().contentDigest(),
             evidence.request().digestSchemaVersion(),
-            evidence.request().worldAffectedTuples());
+            evidence.request().worldAffectedTuplesDigest());
     assertThatThrownBy(() ->
-            new WorldPublishedStartLocationEvidence(
+            WorldPublishedStartLocationEvidence.fromOwnerBytes(
                 changedIntake,
                 evidence.selectorReceiptBytes(),
-                evidence.originalAccountBindingBytes(),
-                evidence.appliedResultBytes()))
+                owner.fullBinding(),
+                owner.result()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("intake request");
   }
@@ -111,7 +111,9 @@ class WorldPublishedStartLocationGrpcCodecTest {
   @Test
   void requestCarrierSupportsSchemaFourAndUnboundedCanonicalDraftEpoch() throws Exception {
     WorldPublishedStartLocationEvidence.Request base = evidence().request();
-    var tuple = base.worldAffectedTuples().getFirst();
+    var tuple =
+        new WorldPublishedStartLocationEvidence.OwnedAffectedTuple(
+            "WORLD_MANAGEMENT", "region", "test-region", "aggregate", "test-region", "0");
     var largeEpochTuple =
         new WorldPublishedStartLocationEvidence.OwnedAffectedTuple(
             tuple.owner(),
@@ -141,7 +143,18 @@ class WorldPublishedStartLocationGrpcCodecTest {
 
     assertThat(roundTrip).isEqualTo(carrierRequest);
     assertThat(roundTrip.digestSchemaVersion()).isEqualTo(4);
-    assertThat(roundTrip.worldAffectedTuples().getFirst().expectedEpoch()).isEqualTo(LARGE_EPOCH);
+
+    var nextEpochTuple =
+        new WorldPublishedStartLocationEvidence.OwnedAffectedTuple(
+            tuple.owner(),
+            tuple.aggregateType(),
+            tuple.aggregateId(),
+            tuple.scopeType(),
+            tuple.scopeId(),
+            LARGE_EPOCH.substring(0, LARGE_EPOCH.length() - 1) + "1");
+    assertThat(
+            WorldPublishedStartLocationEvidence.OwnedAffectedTuple.digest(List.of(nextEpochTuple)))
+        .isNotEqualTo(carrierRequest.worldAffectedTuplesDigest());
 
     assertInvalidExpectedEpoch(tuple, null);
     assertInvalidExpectedEpoch(tuple, "-1");

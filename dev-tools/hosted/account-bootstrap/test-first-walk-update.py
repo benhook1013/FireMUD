@@ -456,6 +456,23 @@ class UpdateTest(unittest.TestCase):
                 self.assertEqual((self.tool.events, self.head(), self.tool.journal.state("update")), ([], OLD, None))
                 self.packaged.update(ROW)
 
+    def test_older_world_is_refused_before_stopping_services_or_copying_data(self):
+        for service, version in ((layout.ACCOUNT, 1064), (layout.GAME_DESIGN, 1040), (layout.WORLD, 1082)):
+            with self.subTest(service=service, version=version):
+                added = {**ROW, (version,): ROW[(1,)]}
+
+                def migrations(image, _, owner=service, rows=added):
+                    return rows if image == owner else ROW
+
+                with (
+                    patch.object(updates, "image_migrations", migrations),
+                    self.assertRaisesRegex(updates.NeedsNewWorld, f"{service}.*V{version} requires a new installation"),
+                ):
+                    updates.update(self.tool, release())
+                self.assertEqual((self.tool.events, self.head(), self.tool.journal.state("update")), ([], OLD, None))
+                self.assertEqual(updates.world_conflicts(service, added, {**added, (version + 10,): ROW[(1,)]}), [])
+                self.assertEqual(updates.world_conflicts(layout.GAME_SESSION, ROW, added), [])
+
     def test_too_little_disk_space_changes_nothing(self):
         self.tool.cluster.room_left = False
         with self.assertRaisesRegex(RuntimeError, "disk space"):

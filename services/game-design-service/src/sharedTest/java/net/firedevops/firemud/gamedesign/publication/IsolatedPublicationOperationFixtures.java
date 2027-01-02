@@ -227,10 +227,9 @@ public final class IsolatedPublicationOperationFixtures {
                 draft.commitId().toString(),
                 seed.request().contentDigest(),
                 worldDigestSchemaVersion,
-                seed.request().worldAffectedTuples()),
+                seed.request().worldAffectedTuplesDigest()),
             seed.selectorReceiptBytes(),
-            seed.originalAccountBindingBytes(),
-            seed.appliedResultBytes());
+            seed.appliedResultDigest());
     if (historicalV1) {
       var original = new ByteArrayOutputStream();
       DraftAuthorizationFenceBinding.frame(original, "game-design-publication-operation/v1");

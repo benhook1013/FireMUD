@@ -6609,7 +6609,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       var frame = new ByteArrayOutputStream();
       DraftAuthorizationFenceBinding.frame(frame, "game-design-realm-policy-source-capture/v1");
       DraftAuthorizationFenceBinding.frame(frame, operation.canonicalBytes());
-      DraftAuthorizationFenceBinding.frame(frame, capture.canonicalBytes());
+      DraftAuthorizationFenceBinding.frame(frame, capture.published().canonicalBytes());
       var policies = List.of(policy);
       String digest =
           RealmPolicyPublishedEvidence.computePolicySetDigest(

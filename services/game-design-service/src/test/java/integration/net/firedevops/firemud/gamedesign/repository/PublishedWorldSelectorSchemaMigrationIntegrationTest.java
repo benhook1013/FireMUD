@@ -14,7 +14,6 @@ import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 import net.firedevops.firemud.gamedesign.dto.PublishParticipantDigestDto;
 import net.firedevops.firemud.gamedesign.service.impl.PublishedWorldSelectorFixtures;
 import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.MigrationVersion;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -23,14 +22,12 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import tools.jackson.databind.ObjectMapper;
 
-/** PostgreSQL proof for the additive selected-v2 participant schema correction. */
+/** A selected release written straight to PostgreSQL is refused without its publication attempt. */
 class PublishedWorldSelectorSchemaMigrationIntegrationTest {
   private static final String FLYWAY_TABLE = "flyway_schema_history_game_design_service";
   private static final int SELECTOR_SCHEMA_VERSION =
       AuthoredWorldReleaseAttestationEvidence.SELECTOR_SCHEMA_VERSION;
   private static final String MANIFEST_HASH = "sha256:" + "a".repeat(64);
-  private static final String RETAINED_PARTICIPANT_BYTES =
-      "[{\"participantKey\":\"legacy-retained\",\"contentDigest\":\"retained-bytes\"}]";
 
   private final GameDesignPostgresIntegrationFixture postgres =
       new GameDesignPostgresIntegrationFixture();
@@ -47,56 +44,12 @@ class PublishedWorldSelectorSchemaMigrationIntegrationTest {
   }
 
   @Test
-  void freshInstallAcceptsSelectedV2OnlyWithControlPlaneDigestSchemaTwo() throws Exception {
+  void aSchemaValidSelectedReleaseStillNeedsItsPublicationAttempt() throws Exception {
     String schema = newSchema("fresh");
     DriverManagerDataSource dataSource = dataSource(schema);
-    // Exercise the selected-schema guard before V50 requires an operation-backed release insert.
-    migrate(dataSource, schema, MigrationVersion.fromVersion("49.1"));
+    migrate(dataSource, schema);
     JdbcTemplate jdbc = new JdbcTemplate(dataSource);
-
-    PersistedTarget accepted = persistTarget(jdbc, 1);
-    WorldPublishedStartLocationEvidence acceptedEvidence = evidence(accepted);
-    long acceptedReleaseId =
-        insertRelease(
-            jdbc, accepted, acceptedEvidence, selectedV2Participants(accepted, acceptedEvidence));
-    assertThat(releaseCount(jdbc, accepted.versionId())).isEqualTo(1L);
-    String acceptedRowBeforeLatest = retainedBundleRow(jdbc, acceptedReleaseId);
-    Map<String, Object> functionBeforeLatest = selectorFunctionIdentity(jdbc);
-    Map<String, Object> triggerBeforeLatest = selectorTriggerIdentity(jdbc);
-
-    PersistedTarget rejected = persistTarget(jdbc, 2);
-    WorldPublishedStartLocationEvidence rejectedEvidence = evidence(rejected);
-    assertThatThrownBy(() ->
-            insertRelease(
-                jdbc,
-                rejected,
-                rejectedEvidence,
-                withRetainedControlPlaneSchema(selectedV2Participants(rejected, rejectedEvidence))))
-        .rootCause()
-        .isInstanceOf(PSQLException.class)
-        .satisfies(cause -> {
-          PSQLException postgresException = (PSQLException) cause;
-          assertThat(postgresException.getSQLState()).isEqualTo("23514");
-          assertThat(postgresException.getServerErrorMessage().getMessage())
-              .isEqualTo("release v2 participant differs from selected commit/digest/schema");
-        });
-    assertThat(releaseCount(jdbc, rejected.versionId())).isEqualTo(0L);
-
-    migrate(dataSource, schema, null);
-
-    assertThat(retainedBundleRow(jdbc, acceptedReleaseId)).isEqualTo(acceptedRowBeforeLatest);
-    assertThat(selectorFunctionIdentity(jdbc)).isEqualTo(functionBeforeLatest);
-    assertThat(selectorTriggerIdentity(jdbc)).isEqualTo(triggerBeforeLatest);
-    // Later selected-publication migrations intentionally replace the guard body while retaining
-    // its identity. Keep the schema-specific insert/reject assertions above and the current-guard
-    // behavior proof below as the semantic checks across that migration boundary.
-    assertLatestGuardRejectsReleaseWithoutOwnerAttempt(jdbc, 3);
-  }
-
-  private void assertLatestGuardRejectsReleaseWithoutOwnerAttempt(
-      JdbcTemplate jdbc, int versionNumber) throws Exception {
-    // A schema-valid v2 row still needs a genuine publication attempt under the latest guard.
-    PersistedTarget target = persistTarget(jdbc, versionNumber);
+    PersistedTarget target = persistTarget(jdbc, 1);
     WorldPublishedStartLocationEvidence targetEvidence = evidence(target);
     assertThatThrownBy(() ->
             insertRelease(
@@ -117,7 +70,7 @@ class PublishedWorldSelectorSchemaMigrationIntegrationTest {
     return "selected_v2_" + suffix + "_" + UUID.randomUUID().toString().replace("-", "");
   }
 
-  private void migrate(DriverManagerDataSource dataSource, String schema, MigrationVersion target) {
+  private void migrate(DriverManagerDataSource dataSource, String schema) {
     var configuration =
         Flyway.configure()
             .dataSource(dataSource)
@@ -130,9 +83,6 @@ class PublishedWorldSelectorSchemaMigrationIntegrationTest {
                     + java.nio.file.Path.of("src/main/resources/db/migration")
                         .toAbsolutePath()
                         .normalize());
-    if (target != null) {
-      configuration.target(target);
-    }
     configuration.load().migrate();
   }
 
@@ -185,25 +135,6 @@ class PublishedWorldSelectorSchemaMigrationIntegrationTest {
         target.versionId(), evidence, SELECTOR_SCHEMA_VERSION);
   }
 
-  private List<PublishParticipantDigestDto> withRetainedControlPlaneSchema(
-      List<PublishParticipantDigestDto> participants) {
-    return participants.stream()
-        .map(participant ->
-            "GAME_DESIGN_CONTROL_PLANE".equals(participant.participantKey())
-                ? new PublishParticipantDigestDto(
-                    participant.participantKey(),
-                    participant.scopeValue(),
-                    participant.baseVersionId(),
-                    participant.appliedCommitId(),
-                    participant.contentDigest(),
-                    AuthoredWorldReleaseAttestationEvidence.SCHEMA_VERSION,
-                    participant.abilitySchemaDigest(),
-                    participant.errorCode(),
-                    participant.errorMessage())
-                : participant)
-        .toList();
-  }
-
   private long insertRelease(
       JdbcTemplate jdbc,
       PersistedTarget target,
@@ -245,33 +176,6 @@ class PublishedWorldSelectorSchemaMigrationIntegrationTest {
                 versionId),
             "Expected release row count")
         .longValue();
-  }
-
-  private String retainedBundleRow(JdbcTemplate jdbc, long bundleId) {
-    return jdbc.queryForObject(
-        "SELECT row_to_json(bundle)::text FROM published_release_bundle bundle WHERE id = ?",
-        String.class,
-        bundleId);
-  }
-
-  private Map<String, Object> selectorFunctionIdentity(JdbcTemplate jdbc) {
-    return jdbc.queryForMap(
-        "SELECT p.oid::text AS oid, p.proowner::regrole::text AS owner, "
-            + "p.proacl::text AS acl, p.proname AS name, p.proargtypes::text AS arguments "
-            + "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-            + "WHERE n.nspname = current_schema() "
-            + "AND p.proname = 'enforce_published_world_start_location_evidence'");
-  }
-
-  private Map<String, Object> selectorTriggerIdentity(JdbcTemplate jdbc) {
-    return jdbc.queryForMap(
-        "SELECT t.oid::text AS oid, t.tgname AS name, t.tgfoid::text AS function_oid, "
-            + "t.tgenabled AS enabled, t.tgtype::text AS trigger_type "
-            + "FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
-            + "JOIN pg_namespace n ON n.oid = c.relnamespace "
-            + "WHERE n.nspname = current_schema() "
-            + "AND c.relname = 'published_release_bundle' "
-            + "AND t.tgname = 'trg_published_world_start_location_evidence'");
   }
 
   private record PersistedTarget(

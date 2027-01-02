@@ -144,7 +144,7 @@ public final class PublishedRealmPolicyEvidenceFixture {
     byte[] receipt =
         Base64.getDecoder().decode(applied.get("startLocationReceiptBase64").textValue());
     var world =
-        new WorldPublishedStartLocationEvidence(
+        WorldPublishedStartLocationEvidence.fromOwnerBytes(
             worldRequest, receipt, committed.fullBinding(), committed.result());
     var account = selectionAccount(selection);
     // Explicit stipulated consumer input; this fixture does not execute World's inventory producer.
@@ -634,7 +634,6 @@ public final class PublishedRealmPolicyEvidenceFixture {
               .toList();
       var snapshot = new LinkedHashMap<String, Object>();
       snapshot.put("schema", PublishedRealmEntryPolicySetEvidence.SNAPSHOT_SCHEMA);
-      snapshot.put("bindingJson", binding.canonicalJson());
       snapshot.put("bindingDigest", binding.digest());
       snapshot.put("sourceEpoch", sourceEpoch);
       snapshot.put("policies", entries);

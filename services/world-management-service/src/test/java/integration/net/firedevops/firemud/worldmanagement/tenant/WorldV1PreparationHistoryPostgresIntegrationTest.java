@@ -458,7 +458,7 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
                 alternateCommit.toString(),
                 alternate.digest(),
                 selected.digestSchemaVersion(),
-                selected.worldAffectedTuples()),
+                selected.worldAffectedTuplesDigest()),
             alternate.applied().startLocationReceipt().orElseThrow().canonicalBytes(),
             alternate.applied().application().operation().accountBindingBytes(),
             alternate.applied().canonicalBytes());

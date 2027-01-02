@@ -63,10 +63,6 @@ public final class AuthoredDraftPublishSelection {
     return binding.selectedCommit();
   }
 
-  public DraftCommitBinding selectedCommitContent() {
-    return binding.selectedCommitContent();
-  }
-
   public UUID fenceRequestId() {
     return binding.fenceRequestId();
   }

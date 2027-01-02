@@ -210,11 +210,22 @@ public final class RegionalSpeedServices implements AutoCloseable {
       sql.execute(
           prefix(
               WORLD_MIGRATIONS.resolve("V1081__region_move_answers.sql"),
-              "INSERT INTO world_runtime_family_classification",
+              "CREATE OR REPLACE FUNCTION world_guard_character_movement()",
               "speed"));
+      // Match the migrated character_location shape. Move both the guard and its search_path
+      // into speed so it checks the fixture's own movement receipts.
       sql.execute(
-          "create trigger guard before update on character_location for each row execute function"
-              + " world_guard_character_movement()");
+          """
+          DO $fixture$
+          BEGIN
+            EXECUTE replace(
+                pg_get_functiondef('world_management_service.world_guard_character_movement()'::regprocedure),
+                'world_management_service', 'speed');
+          END;
+          $fixture$;
+          CREATE TRIGGER guard BEFORE UPDATE ON speed.character_location
+              FOR EACH ROW EXECUTE FUNCTION speed.world_guard_character_movement();
+          """);
       sql.execute(
           prefix(
               Path.of(
