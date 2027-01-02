@@ -119,6 +119,8 @@ public final class RegionPlayerCommands {
   private final RegionPlayerLook look;
   private final ScheduledExecutorService workers;
   private final Supplier<RegionOwner> refresh;
+  private final Health health;
+  private HealthRead readingHealth;
   private final ArrayDeque<Step> unsaved = new ArrayDeque<>();
   // The only command IDs eligible for a reply. Remove on acknowledged write, never on timeout.
   private final LinkedHashMap<String, Step> unanswered = new LinkedHashMap<>();
@@ -291,6 +293,28 @@ public final class RegionPlayerCommands {
       RegionPlayerLook look,
       ScheduledExecutorService workers,
       Supplier<RegionOwner> refresh) {
+    this(binding, owner, served, waiting, intake, look, workers, refresh, null);
+  }
+
+  @FunctionalInterface
+  public interface Health {
+    net.firedevops.firemud.entitymanagement.v1.HealthValue read(
+        PlayerExecutionContext player, Supplier<RegionOwner> owner, Deadline deadline);
+  }
+
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "Immutable region owner protobuf and shared command services")
+  public RegionPlayerCommands(
+      Binding binding,
+      RegionOwner owner,
+      BooleanSupplier served,
+      BooleanSupplier waiting,
+      RegionIntake intake,
+      RegionPlayerLook look,
+      ScheduledExecutorService workers,
+      Supplier<RegionOwner> refresh,
+      Health health) {
     if (!owner.getRegion().equals(binding.address().region()))
       throw new IllegalArgumentException("Wrong region");
     this.binding = binding;
@@ -301,6 +325,7 @@ public final class RegionPlayerCommands {
     this.look = look;
     this.workers = workers;
     this.refresh = refresh;
+    this.health = health;
     sequence = binding.lastSequence();
     path = binding.path();
     room = binding.room();
@@ -328,6 +353,10 @@ public final class RegionPlayerCommands {
         if (read.running != null) read.running.interrupt();
       }
       reads.clear();
+      if (readingHealth != null) {
+        readingHealth.running.interrupt();
+        readingHealth = null;
+      }
     }
   }
 
@@ -412,6 +441,20 @@ public final class RegionPlayerCommands {
             workers.execute(this::nextGroup);
           }
         }
+        case STATUS -> {
+          if (health == null) return false;
+          if (!command.args().isEmpty())
+            return immediate(reply, failure("INVALID_ARGUMENT", "Usage: STATUS"));
+          if (readingHealth != null)
+            return immediate(reply, failure("BUSY", "A status request is already under way."));
+          var read = new HealthRead(reply);
+          readingHealth = read;
+          workers.schedule(
+              read::expire,
+              read.deadline.timeRemaining(TimeUnit.NANOSECONDS),
+              TimeUnit.NANOSECONDS);
+          read.running.start();
+        }
         case LOOK, INVENTORY, EXAMINE -> {
           String examination =
               command.type() == TextCommandType.EXAMINE ? String.join(" ", command.args()) : "";
@@ -440,6 +483,47 @@ public final class RegionPlayerCommands {
       }
     }
     return true;
+  }
+
+  private final class HealthRead implements Runnable {
+    private final Answer reply;
+    private final Deadline deadline = Deadline.after(2, TimeUnit.SECONDS);
+    private final Thread running = Thread.ofVirtual().unstarted(this);
+
+    HealthRead(Answer reply) {
+      this.reply = reply;
+    }
+
+    private TextCommandInterpretationResult unavailable() {
+      return failure("ACTOR_STATE_UNAVAILABLE", "Health is unavailable.");
+    }
+
+    void expire() {
+      synchronized (inputLock) {
+        if (readingHealth != this) return;
+        readingHealth = null;
+        running.interrupt();
+      }
+      Thread.startVirtualThread(() -> {
+        if (served()) reply.write(unavailable());
+      });
+    }
+
+    @Override
+    public void run() {
+      TextCommandInterpretationResult result;
+      try {
+        result = RegionalHealthOutput.status(health.read(binding.player(), refresh, deadline));
+      } catch (RuntimeException unavailable) {
+        result = unavailable();
+      }
+      synchronized (inputLock) {
+        if (readingHealth != this) return;
+        readingHealth = null;
+        if (deadline.isExpired()) result = unavailable();
+      }
+      if (served()) reply.write(result);
+    }
   }
 
   /** One timer per connection. No more reminders until all outstanding moves are answered. */

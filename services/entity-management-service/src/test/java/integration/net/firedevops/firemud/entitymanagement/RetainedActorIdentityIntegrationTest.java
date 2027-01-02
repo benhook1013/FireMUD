@@ -506,9 +506,10 @@ class RetainedActorIdentityIntegrationTest {
             "V1030__unique_character_names.sql",
             "V1031__region_items.sql",
             "V1032__room_population.sql",
-            "V1033__item_examine_description.sql");
+            "V1033__item_examine_description.sql",
+            "V1034__regional_health.sql");
     assertThat(flyway.info().current().getVersion())
-        .isEqualTo(MigrationVersion.fromVersion("1033"));
+        .isEqualTo(MigrationVersion.fromVersion("1034"));
     assertThat(flyway.info().applied())
         .extracting(migration -> migration.getState())
         .doesNotContain(MigrationState.OUT_OF_ORDER);

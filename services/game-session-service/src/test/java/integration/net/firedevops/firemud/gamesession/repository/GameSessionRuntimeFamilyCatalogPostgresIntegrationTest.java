@@ -150,7 +150,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(35);
+      assertThat(catalog.catalogEpoch()).isEqualTo(36);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -288,7 +288,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1094",
               "catalog-installation:1095",
               "catalog-installation:1096",
-              "catalog-installation:1097")
+              "catalog-installation:1097",
+              "catalog-installation:1098")
           .noneMatch(identity ->
               identity.contains(":1057:")
                   || identity.contains(":1058:")
@@ -324,7 +325,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1094:")
                   || identity.contains(":1095:")
                   || identity.contains(":1096:")
-                  || identity.contains(":1097:"));
+                  || identity.contains(":1097:")
+                  || identity.contains(":1098:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -485,7 +487,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                 + " game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(35);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(36);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -649,7 +651,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1094",
               "1095",
               "1096",
-              "1097")) {
+              "1097",
+              "1098")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =
@@ -694,7 +697,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(35);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(36);
     }
   }
 
@@ -1662,6 +1665,57 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(f.count("game_session_run_owned_fixture_runtime_completion")).isZero();
       assertThat(f.owner().readExact(current.request())).isEqualTo(current);
       migration(f.source, f.schema, f.history, "1070").validate();
+    }
+  }
+
+  @Test
+  void regionalHealthMigrationPreservesAnAlreadySealedBatch() {
+    try (Fixture f = fixture("1097")) {
+      f.dsl.execute(
+          """
+          INSERT INTO gs_command_region
+            (tenant_id,game_instance_id,region_id,region_epoch,executor_fence,owner_server,
+             lease_token_correlation,owner_count,tick_interval_ms,state)
+          VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),1,'fence','fixture',
+                  repeat('a',64),1,250,'ACTIVE')
+          """);
+      f.dsl.execute(
+          """
+          INSERT INTO gs_command_batch
+            (tenant_id,game_instance_id,region_id,region_epoch,tick_id,batch_id,executor_fence,
+             owner_count,member_count,world_count,sealed_at)
+          SELECT tenant_id,game_instance_id,region_id,region_epoch,0,gen_random_uuid(),
+                 executor_fence,owner_count,1,0,statement_timestamp()
+          FROM gs_command_region
+          """);
+      f.dsl.execute(
+          "UPDATE gs_command_region SET open_batch_id=(SELECT batch_id FROM gs_command_batch)");
+      var region = f.rows(List.of("gs_command_region"));
+      var batch =
+          f.dsl
+              .fetchSingle("SELECT to_jsonb(b)::text FROM gs_command_batch b")
+              .get(0, String.class);
+      var previous = f.owner().capture(request());
+      var result = migration(f.source, f.schema, f.history, "1098").migrate();
+      assertThat(result.migrationsExecuted).isOne();
+      assertThat(f.rows(List.of("gs_command_region"))).isEqualTo(region);
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      """
+                      SELECT (to_jsonb(b)-'health_plan'-'health_allocation'-'health_receipt')::text
+                      FROM gs_command_batch b
+                      """)
+                  .get(0, String.class))
+          .isEqualTo(batch);
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      "SELECT ROW(health_plan,health_allocation,health_receipt) IS NULL FROM gs_command_batch")
+                  .get(0, Boolean.class))
+          .isTrue();
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch())
+          .isEqualTo(previous.catalog().catalogEpoch() + 1);
     }
   }
 

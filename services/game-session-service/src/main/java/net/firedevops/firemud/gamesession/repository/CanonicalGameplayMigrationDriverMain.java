@@ -625,7 +625,8 @@ public final class CanonicalGameplayMigrationDriverMain {
         Map.entry("1094", "V1094__region_commands.sql"),
         Map.entry("1095", "V1095__region_actions.sql"),
         Map.entry("1096", "V1096__replace_unfinished_region_start.sql"),
-        Map.entry("1097", "V1097__region_command_actor_index.sql"));
+        Map.entry("1097", "V1097__region_command_actor_index.sql"),
+        Map.entry("1098", "V1098__sealed_regional_health.sql"));
   }
 
   private static List<MigrationSourceIdentity> migrationSourceInventory(Flyway flyway) {

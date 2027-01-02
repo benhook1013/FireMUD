@@ -50,6 +50,7 @@ public final class DirectTextHelp {
     TAKE("TAKE <item> FROM <container>", "Take something out of a container.", Place.WORLD),
     WEAR("WEAR <item>", "Put on something you carry.", Place.WORLD),
     REMOVE("REMOVE <item>", "Take off something you wear.", Place.WORLD),
+    STATUS("STATUS", "See your current health.", Place.WORLD),
     AFK(
         "AFK [ON|OFF]",
         "Mark yourself as away. AFK OFF or your next action clears it.",

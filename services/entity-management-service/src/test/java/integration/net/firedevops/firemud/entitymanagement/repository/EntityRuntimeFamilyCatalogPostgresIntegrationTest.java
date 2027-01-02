@@ -63,13 +63,13 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
   void actualCombinedMigrationsYieldExactCompleteCensusIncludingOwnInfrastructure() {
     try (var f = fixture(null, HISTORY)) {
       var catalog = f.owner().read(request()).catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(9);
+      assertThat(catalog.catalogEpoch()).isEqualTo(10);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
                   .map(EntityRuntimeFamilyCatalog.SchemaFact::identity)
                   .toList())
-          .hasSize(69)
+          .hasSize(73)
           .containsExactlyInAnyOrderElementsOf(
               f.dsl
                   .fetch(
@@ -77,7 +77,7 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
                       f.schema)
                   .getValues(0, String.class));
       assertThat(catalog.families().stream().filter(family -> family.component().isEmpty()).count())
-          .isEqualTo(69);
+          .isEqualTo(73);
       var roster = new HashMap<String, Long>();
       for (var row :
           f.dsl.fetch(
@@ -93,8 +93,14 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
       var installation =
           new Installation("dev", "entity_fixture", 1, f.schema, 2, 3, "observer", 4, roster);
       assertThat(installation.relationIds())
-          .hasSize(16)
-          .containsKeys("entity_item", "entity_room_population");
+          .hasSize(17)
+          .containsKeys("entity_item", "entity_room_population", "entity_region_health_state");
+      assertFamily(
+          catalog,
+          "entity_region_health_state",
+          Role.RUNTIME_PAYLOAD,
+          StateClass.CONDITIONAL_S1_S2,
+          FreshDisposition.BLOCKING_NAMESPACE_REMAP);
       assertFamily(
           catalog,
           "entity_item",
@@ -154,7 +160,7 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
               "1", "1000", "1001", "1002", "1003", "1004", "1005", "1006", "1007", "1008", "1009",
               "1010", "1011", "1012", "1014", "1015", "1016", "1017", "1018", "1019", "1020",
               "1021", "1022", "1023", "1024", "1025", "1026", "1027", "1028", "1029", "1030",
-              "1031", "1032", "1033");
+              "1031", "1032", "1033", "1034");
     }
   }
 
@@ -218,6 +224,31 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
           Role.PROJECTION,
           StateClass.S3,
           FreshDisposition.PROJECTION_S3_RETAIN_LINEAGE);
+    }
+  }
+
+  @Test
+  void regionalHealthMigrationRetainsItemSetupAndPriorCatalogEvidence() {
+    try (var f = fixture("1033", HISTORY)) {
+      f.dsl.execute(
+          "INSERT INTO entity_item_setup VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),sha256('setup'))");
+      var setups = f.rows("entity_item_setup");
+      var previous = f.owner().read(request());
+      var epochs = f.rows("entity_runtime_family_catalog_epoch");
+      var snapshots = f.rows("entity_runtime_family_catalog_snapshot");
+      var result = migration(f.source(), f.schema(), HISTORY, "1034").load().migrate();
+      assertThat(result.migrationsExecuted).isOne();
+      assertThat(f.rows("entity_item_setup")).isEqualTo(setups);
+      assertThat(f.rows("entity_runtime_family_catalog_epoch")).containsAll(epochs).hasSize(10);
+      assertThat(f.rows("entity_runtime_family_catalog_snapshot")).isEqualTo(snapshots);
+      var installed = f.owner().read(request()).catalog();
+      assertThat(installed.catalogEpoch()).isEqualTo(previous.catalog().catalogEpoch() + 1);
+      assertFamily(
+          installed,
+          "entity_region_health_state",
+          Role.RUNTIME_PAYLOAD,
+          StateClass.CONDITIONAL_S1_S2,
+          FreshDisposition.BLOCKING_NAMESPACE_REMAP);
     }
   }
 
@@ -599,11 +630,11 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
           .isInstanceOf(EntityRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       f.dsl.execute(
           "INSERT INTO entity_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
-              + " SELECT 10,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (SELECT entity_runtime_family_catalog_bytes(10) AS bytes) revised");
+              + " SELECT 11,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (SELECT entity_runtime_family_catalog_bytes(11) AS bytes) revised");
       assertThatThrownBy(() -> f.owner().read(read))
           .isInstanceOf(EntityRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       var revised = f.owner().read(request());
-      assertThat(revised.catalog().catalogEpoch()).isEqualTo(10);
+      assertThat(revised.catalog().catalogEpoch()).isEqualTo(11);
       assertThat(revised.catalog().digest()).isNotEqualTo(original.catalog().digest());
       assertThat(
               f.dsl
@@ -760,7 +791,7 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThatThrownBy(() ->
               f.dsl.execute(
                   "INSERT INTO entity_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
-                      + " SELECT 10,catalog_bytes,catalog_digest FROM entity_runtime_family_catalog_epoch WHERE catalog_epoch=9"))
+                      + " SELECT 11,catalog_bytes,catalog_digest FROM entity_runtime_family_catalog_epoch WHERE catalog_epoch=10"))
           .hasMessageContaining("exact classified installed schema");
     }
   }
