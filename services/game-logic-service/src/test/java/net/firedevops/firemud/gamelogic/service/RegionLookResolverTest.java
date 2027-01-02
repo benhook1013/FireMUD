@@ -388,6 +388,47 @@ class RegionLookResolverTest {
   }
 
   @Test
+  void batchLookShowsAuthoredLinesFromSharedGround() {
+    var subject =
+        net.firedevops.firemud.entitymanagement.v1.RoomSubject.newBuilder()
+            .setName("A miller")
+            .addNames("miller")
+            .setLook("A miller waits.")
+            .setExamine("Her coat is dusty.")
+            .build();
+    var otherViewer =
+        LOOK.toBuilder()
+            .setPlayer(
+                LOOK.getPlayer().toBuilder()
+                    .setCharacterId(java.util.UUID.randomUUID().toString()))
+            .build();
+    var resolver =
+        batches(
+            request -> {
+              var response = ReadLookRoomsResponse.newBuilder();
+              for (var read : request.getReadsList()) response.addAnswers(room(read.getRead()));
+              return response.build();
+            },
+            request -> {
+              var response =
+                  ReadLookContentsResponse.newBuilder()
+                      .addGrounds(LookGround.newBuilder().addSubjects(subject));
+              for (var read : request.getReadsList())
+                response.addAnswers(
+                    LookContents.newBuilder().setProof(entities(read).getProof()).setGround(0));
+              return response.build();
+            });
+    var answers =
+        resolver
+            .resolveAll(
+                ResolveRegionLooksRequest.newBuilder().addLooks(LOOK).addLooks(otherViewer).build())
+            .getAnswersList();
+    assertThat(answers).hasSize(2);
+    assertThat(answers.get(0).getRoomDetailsList()).containsExactly("A miller waits.");
+    assertThat(answers.get(1).getRoomDetailsList()).containsExactly("A miller waits.");
+  }
+
+  @Test
   void aBatchDoesNotTurnSharedCancellationDuringProjectionIntoAnEmptyAnswer() {
     try (var context = Context.current().withCancellation()) {
       var cancellingProjection = spy(projection);
