@@ -142,6 +142,9 @@ public final class RegionPlayerCommands {
   private long latestItemSequence;
   // WEAR can finish before an earlier GET, so the latest sequence doesn't show every change.
   private long itemRevision;
+  // EXAMINE can reveal facts used by LOOK, but never changes carried items.
+  private long latestFactSequence;
+  private long factRevision;
   private boolean saving;
   // A TELL can come from any region of the world, and each counts its own ticks.
   private final Map<String, Source> lastHeard = new HashMap<>();
@@ -263,9 +266,15 @@ public final class RegionPlayerCommands {
   private static boolean changesItems(Step step) {
     if (!step.direction().isEmpty()) return false;
     return switch (RegionIntake.decode(step.command().getNormalizedRequest()).getKind()) {
-      case KIND_GET, KIND_DROP, KIND_PUT, KIND_TAKE, KIND_WEAR, KIND_REMOVE, KIND_EXAMINE -> true;
+      case KIND_GET, KIND_DROP, KIND_PUT, KIND_TAKE, KIND_WEAR, KIND_REMOVE -> true;
       default -> false;
     };
+  }
+
+  private static boolean examines(Step step) {
+    return step.direction().isEmpty()
+        && RegionIntake.decode(step.command().getNormalizedRequest()).getKind()
+            == PlayerAction.Kind.KIND_EXAMINE;
   }
 
   /** Five lines at once, then one a second. */
@@ -809,6 +818,9 @@ public final class RegionPlayerCommands {
           if (result.state() == State.APPLIED && changesItems(step)) {
             itemRevision++;
             latestItemSequence = Math.max(latestItemSequence, step.command().getSessionSequence());
+          } else if (result.state() == State.APPLIED && examines(step)) {
+            factRevision++;
+            latestFactSequence = Math.max(latestFactSequence, step.command().getSessionSequence());
           }
           results.put(id, result);
         }
@@ -986,6 +998,7 @@ public final class RegionPlayerCommands {
     private RegionPlayerLook.View awaitingNotice;
     private long observedRevision;
     private long observedItemRevision;
+    private long observedFactRevision;
 
     private final boolean inventory;
 
@@ -1057,6 +1070,7 @@ public final class RegionPlayerCommands {
         if (awaitingNotice == null) {
           observedRevision = roomRevision;
           observedItemRevision = itemRevision;
+          observedFactRevision = factRevision;
         }
       }
       RegionPlayerLook.Outcome result;
@@ -1101,6 +1115,9 @@ public final class RegionPlayerCommands {
         return false;
       // What a player carries doesn't depend on the room.
       if (inventory) return true;
+      // Newly remembered facts can change visible subjects and LOOK descriptions.
+      if (observedFactRevision != factRevision && latestFactSequence > view.finishedThrough())
+        return false;
       // A snapshot can cover delayed predecessor notices, but never a correction
       // by another LOOK or a later step that happens to end in the same room.
       return observedRevision == roomRevision

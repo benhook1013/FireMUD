@@ -922,6 +922,49 @@ class RegionPlayerCommandsTest {
     else assertThat(result.commandResult().errorCode()).isEqualTo("STEP_UNDER_WAY");
   }
 
+  @ParameterizedTest
+  @CsvSource({"true, 0, true", "false, 0, false", "false, 1, true"})
+  void examineCompletionOnlyInvalidatesAnUncoveredLook(
+      boolean inventory, long finishedThrough, boolean accepted) throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var snapshot = PlayerOutput.message("The existing lamp.", "message.gameplay.received");
+    org.mockito.stubbing.Answer<RegionPlayerLook.Outcome> held =
+        call -> {
+          started.countDown();
+          assertThat(release.await(4, TimeUnit.SECONDS)).isTrue();
+          return new RegionPlayerLook.View(101, snapshot, finishedThrough);
+        };
+    when(look.inventory(any(), anyLong(), any(), any())).thenAnswer(held);
+    when(look.attempt(any(), anyLong(), any(), any(), any())).thenAnswer(held);
+    var answer = new CompletableFuture<TextCommandInterpretationResult>();
+    player.receive(
+        inventory
+            ? new TextCommand(TextCommandType.INVENTORY, List.of(), "inventory")
+            : new TextCommand(TextCommandType.LOOK, List.of(), "look"),
+        answer::complete);
+    try {
+      assertThat(started.await(1, TimeUnit.SECONDS)).isTrue();
+      assertThat(
+              player.receive(
+                  new TextCommand(TextCommandType.EXAMINE, List.of("lamp"), "examine lamp"),
+                  replies::add))
+          .isTrue();
+      var examine = take();
+      assertThat(connections.deliver(notice(applied(examine, 101)))).isTrue();
+    } finally {
+      release.countDown();
+    }
+    var result = answer.get(1, TimeUnit.SECONDS);
+    assertThat(result.commandResult().accepted()).isEqualTo(accepted);
+    if (accepted) assertThat(result.outputs()).containsExactly(snapshot);
+    else {
+      assertThat(result.commandResult().errorCode()).isEqualTo("STEP_UNDER_WAY");
+      assertThat(result.outputs()).doesNotContain(snapshot);
+    }
+  }
+
   /** WEAR can finish before an earlier GET, which then changes what a held read has seen. */
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
