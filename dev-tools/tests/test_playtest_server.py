@@ -303,6 +303,42 @@ class RecordedReleaseState(unittest.TestCase):
         self.assertEqual(server.state["desiredRelease"], candidate)
 
 
+    def test_manual_preparation_preserves_unobserved_selection_metadata(self):
+        old, selected, newer = "a" * 40, "b" * 40, "c" * 40
+        prior = playtest.release_record(playtest.read_release(release_text(old)), WEB)
+        desired = playtest.release_record(playtest.read_release(release_text(selected)), WEB)
+        newer_release = playtest.read_release(release_text(newer))
+        prepared = playtest.release_record(newer_release, WEB)
+        server = playtest.Server.__new__(playtest.Server)
+        server.root = Path("/fixture")
+        server.source = server.root / "source.git"
+        server.releases = server.root / "releases"
+        server.current = server.releases / selected
+        server.state_file = server.root / "state.json"
+        target = server.releases / newer
+        original = {"commit": selected, "installedRelease": prior, "installedDirectory": old,
+                    "desiredRelease": desired, "desiredDirectory": selected,
+                    "selectedDirectory": selected, "previousReleaseMetadata": prior,
+                    "starting": "game-and-page", "newWorld": True}
+        server.state = dict(original)
+        with (mock.patch.object(playtest.shutil, "disk_usage", return_value=mock.Mock(free=playtest._FREE_BYTES + 1)),
+              mock.patch.object(playtest, "run", return_value=subprocess.CompletedProcess([], 0)),
+              mock.patch.object(playtest, "output", return_value=newer),
+              mock.patch.object(server, "target_for_release", return_value=target),
+              mock.patch.object(Path, "exists", return_value=True),
+              mock.patch.object(server, "release_at", return_value=prepared),
+              mock.patch.object(playtest, "write_atomic") as persist):
+            self.assertEqual(server.prepare(newer_release, release_text(newer), WEB), target)
+            persist.assert_called_once()
+            self.assertEqual(json.loads(persist.call_args.args[1]), server.state)
+        self.assertEqual(server.state, {**original, "preparedRelease": prepared, "preparedDirectory": newer})
+        selected_report = (f"images: DONE\nversion: {selected}\n"
+                           f"recorded-service-release: {desired['serviceRelease']}\n")
+        prepared_report = (f"images: DONE\nversion: {newer}\n"
+                           f"recorded-service-release: {prepared['serviceRelease']}\n")
+        self.assertEqual(playtest.recorded_service_match(server.state, selected_report), ("desiredRelease",))
+        self.assertEqual(playtest.recorded_service_match(server.state, prepared_report), ())
+
     def test_public_status_does_not_claim_unobserved_selected_release(self):
         old, new = "a" * 40, "b" * 40
         prior = playtest.release_record(playtest.read_release(release_text(old)), WEB)
