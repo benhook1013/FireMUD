@@ -23,6 +23,8 @@ import net.firedevops.firemud.gamelogic.v1.LookExit;
 import net.firedevops.firemud.gamelogic.v1.LookResult;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
+import net.firedevops.firemud.gamelogic.v1.ResolveRegionLooksRequest;
+import net.firedevops.firemud.gamelogic.v1.ResolveRegionLooksResponse;
 import net.firedevops.firemud.gamesession.client.RegionLookClient;
 import net.firedevops.firemud.gamesession.command.text.LookTextRenderer;
 import net.firedevops.firemud.gamesession.config.PresentationProperties;
@@ -422,6 +424,133 @@ class RegionPlayerLookIntegrationTest {
     var named = List.of(line.replace(" and 2 others are here.", "").split(", "));
     assertThat(named).hasSize(20).doesNotContain("Person2", "Person24", "Person25");
     assertThat(queries.get()).isOne();
+  }
+
+  @Test
+  void everyoneWhoArrivedSeesTheirRoomAndThePeopleThereFromOneReadAndOneCall() throws Exception {
+    crowd();
+    db.execute(
+        "UPDATE gs_command_actor SET room_instance_id = 101, location_version = 1,"
+            + " lifecycle_epoch = 1, display_name = 'Ash' WHERE display_name IS NULL");
+    // The last one in the next room, two in the crowded one, and one who has just walked on.
+    var arrivals =
+        List.of(
+            new RegionPlayerLook.Arrival(target(0), 101, "en-NZ"),
+            new RegionPlayerLook.Arrival(person("Person24"), 102, "mi"),
+            new RegionPlayerLook.Arrival(person("Person3"), 101, ""),
+            new RegionPlayerLook.Arrival(person("Person4"), 103, ""),
+            new RegionPlayerLook.Arrival(person("Person5"), 101, ""));
+    var wrong = arrivals.get(4).target().player();
+    when(client.looks(any(), any()))
+        .thenAnswer(call -> {
+          ResolveRegionLooksRequest request = call.getArgument(0);
+          assertThat(request.getLooksList())
+              .extracting(ResolveRegionLookRequest::getPreferredLocale)
+              .containsExactly("en-NZ", "mi", "", "");
+          var response = ResolveRegionLooksResponse.newBuilder();
+          for (var asked : request.getLooksList()) {
+            var answer = answer(asked, asked.getFloor().getRoomInstanceId()).toBuilder();
+            // One player's answer carries another region's proof.
+            if (asked.getPlayer().equals(wrong))
+              answer.getWorldBuilder().getFloorBuilder().setRegionEpoch(2);
+            response.addAnswers(answer);
+          }
+          return response.build();
+        });
+    var seen = look.arrivals(arrivals, patient());
+    assertThat(seen).hasSize(5);
+    var crowded = seen.getFirst().view().get(20, TimeUnit.SECONDS).orElseThrow();
+    assertThat(crowded.room()).isEqualTo(101);
+    assertThat(shown(crowded).players()).endsWith(" and 3 others are here.");
+    assertThat(shown(crowded).players()).doesNotContain("Ash");
+    var quiet = seen.get(1).view().get().orElseThrow();
+    assertThat(quiet.room()).isEqualTo(102);
+    assertThat(shown(quiet).players()).isEmpty();
+    var third = seen.get(2).view().get().orElseThrow();
+    assertThat(shown(third).players())
+        .endsWith(" and 3 others are here.")
+        .doesNotContain("Person3,");
+    assertThat(List.of(shown(third).players().replace(" and 3 others are here.", "").split(", ")))
+        .hasSize(20);
+    assertThat(seen.get(3).view().get()).isEmpty();
+    assertThat(seen.get(4).view().get()).isEmpty();
+    assertThat(queries.get()).isOne();
+    verify(client).looks(any(), any());
+  }
+
+  @Test
+  void anArrivalWaitingForAnEarlierStepOrWithoutItsOwnConnectionHasNoView() throws Exception {
+    db.execute(
+        "UPDATE gs_command_actor SET room_instance_id = 101, location_version = 1, lifecycle_epoch = 1");
+    save(1, 10);
+    assertThat(arrive(target(1))).isEmpty();
+    db.execute("DELETE FROM gs_region_command");
+    db.execute("UPDATE gs_command_session SET front_end_generation = 4");
+    assertThat(arrive(target(1))).isEmpty();
+    verifyNoInteractions(client);
+    db.execute("UPDATE gs_command_session SET front_end_generation = 3");
+    when(client.looks(any(), any())).thenThrow(new IllegalStateException("offline"));
+    assertThatThrownBy(() -> arrive(target(1)))
+        .isInstanceOf(java.util.concurrent.ExecutionException.class);
+  }
+
+  @Test
+  void aLargeNoticeIsReadInGroupsOfSixtyFour() throws Exception {
+    db.execute(
+        "UPDATE gs_command_actor SET room_instance_id = 101, location_version = 1, lifecycle_epoch = 1");
+    var sizes = new java.util.concurrent.ConcurrentLinkedQueue<Integer>();
+    when(client.looks(any(), any()))
+        .thenAnswer(call -> {
+          ResolveRegionLooksRequest request = call.getArgument(0);
+          sizes.add(request.getLooksCount());
+          return ResolveRegionLooksResponse.newBuilder()
+              .addAllAnswers(
+                  java.util.Collections.nCopies(
+                      request.getLooksCount(), ResolveRegionLookResponse.getDefaultInstance()))
+              .build();
+        });
+    var all =
+        look.arrivals(
+            java.util.Collections.nCopies(65, new RegionPlayerLook.Arrival(target(0), 101, "")),
+            patient());
+    assertThat(all).hasSize(65);
+    for (var one : all) assertThat(one.view().get(20, TimeUnit.SECONDS)).isEmpty();
+    assertThat(sizes).containsExactlyInAnyOrder(64, 1);
+  }
+
+  /** These check what is read, not how fast a loaded machine reads it. */
+  private static Deadline patient() {
+    return Deadline.after(20, TimeUnit.SECONDS);
+  }
+
+  private java.util.Optional<View> arrive(Target target) throws Exception {
+    return look.arrivals(List.of(new RegionPlayerLook.Arrival(target, 101, "")), patient())
+        .getFirst()
+        .view()
+        .get(20, TimeUnit.SECONDS);
+  }
+
+  private Target person(String name) {
+    var row =
+        db.fetchSingle(
+            """
+            SELECT s.* FROM gs_command_session s JOIN gs_command_actor a
+              USING (tenant_id, game_instance_id, namespace_id, actor_id) WHERE a.display_name = ?
+            """,
+            name);
+    var player =
+        LOOK.getPlayer().toBuilder()
+            .setCharacterId(row.get("actor_id", String.class))
+            .setAccountId(row.get("subject_id", String.class))
+            .setSessionId(row.get("session_id", String.class))
+            .build();
+    var holder =
+        CommandHolder.newBuilder()
+            .setSessionId(player.getSessionId())
+            .setBindingGeneration("1")
+            .setFrontEndGeneration(3)
+            .build();
+    return new Target(player, holder, "front", target(0).regionId(), 1, 0);
   }
 
   private static LookViewOutput shown(View view) {

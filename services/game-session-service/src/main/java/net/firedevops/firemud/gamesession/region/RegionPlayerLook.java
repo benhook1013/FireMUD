@@ -3,15 +3,22 @@ package net.firedevops.firemud.gamesession.region;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Deadline;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import java.math.BigInteger;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.command.CommandTransitions;
 import net.firedevops.firemud.common.command.CommandTransitions.LookDecision;
 import net.firedevops.firemud.common.command.CommandTransitions.PrecedingStep;
@@ -20,6 +27,7 @@ import net.firedevops.firemud.common.command.RegionLookEvidence;
 import net.firedevops.firemud.gamelogic.v1.ResolveInventoryRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
+import net.firedevops.firemud.gamelogic.v1.ResolveRegionLooksRequest;
 import net.firedevops.firemud.gamesession.client.RegionLookClient;
 import net.firedevops.firemud.gamesession.presentation.LookViewOutput;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
@@ -33,7 +41,9 @@ import net.firedevops.firemud.gamesession.v1.LookWorkSpan;
 import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
 import org.jooq.DSLContext;
 import org.jooq.ExecuteListener;
+import org.jooq.Record;
 import org.postgresql.jdbc.PgStatement;
+import tools.jackson.databind.node.JsonNodeFactory;
 
 /** One LOOK attempt. The connection retries WAIT on a save or finish, outside the input reader. */
 public final class RegionPlayerLook {
@@ -106,6 +116,39 @@ public final class RegionPlayerLook {
 
   public record View(long room, PlayerOutput output, long finishedThrough) implements Outcome {}
 
+  /** A player whose step just finished, and the room it led to. */
+  public record Arrival(Target target, long room, String locale) {}
+
+  /** A late view is not shown, so the deadline goes with it. Empty when there is none to show. */
+  public record Arriving(Deadline deadline, Future<Optional<View>> view) {}
+
+  /**
+   * What everyone moved by one batch sees, in the given order. Each group of players shares one
+   * read here and one call to Game Logic. Nothing is tried again.
+   */
+  public List<Arriving> arrivals(List<Arrival> arrivals) {
+    return arrivals(arrivals, Deadline.after(1, TimeUnit.SECONDS));
+  }
+
+  List<Arriving> arrivals(List<Arrival> arrivals, Deadline deadline) {
+    var views = new ArrayList<Arriving>(arrivals.size());
+    for (int from = 0; from < arrivals.size(); from += RegionLookEvidence.MAX_BATCH) {
+      var group =
+          List.copyOf(
+              arrivals.subList(
+                  from, Math.min(arrivals.size(), from + RegionLookEvidence.MAX_BATCH)));
+      var read =
+          CompletableFuture.supplyAsync(
+              () -> bounded(group.getFirst().target(), deadline, () -> together(group, deadline)),
+              Thread::startVirtualThread);
+      for (int i = 0; i < group.size(); i++) {
+        int n = i;
+        views.add(new Arriving(deadline, read.thenApply(seen -> seen.get(n))));
+      }
+    }
+    return views;
+  }
+
   public Outcome attempt(
       Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
     return read(target, room, locale, deadline, stillServed, false);
@@ -145,6 +188,13 @@ public final class RegionPlayerLook {
       BooleanSupplier stillServed,
       boolean inventory) {
     if (deadline.isExpired()) return Pending.STEP_UNDER_WAY;
+    return bounded(
+        target,
+        deadline,
+        () -> resolve(target, room, false, locale, deadline, stillServed, inventory));
+  }
+
+  private <T> T bounded(Target target, Deadline deadline, Supplier<T> read) {
     var world =
         worlds.computeIfAbsent(
             target.player().getGameInstanceId(), ignored -> new Semaphore(16, true));
@@ -152,7 +202,7 @@ public final class RegionPlayerLook {
     try {
       acquire(server, deadline);
       try {
-        return resolve(target, room, false, locale, deadline, stillServed, inventory);
+        return read.get();
       } finally {
         server.release();
       }
@@ -171,6 +221,24 @@ public final class RegionPlayerLook {
     }
   }
 
+  private DSLContext timed(Deadline deadline) {
+    return dsl.configuration()
+        .deriveAppending(
+            ExecuteListener.onExecuteStart(ctx -> {
+              // Pool checkout and statement preparation consume the same deadline.
+              long remaining = deadline.timeRemaining(TimeUnit.MILLISECONDS);
+              if (remaining <= 0) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+              try {
+                var jdbc = ctx.statement();
+                if (jdbc == null) throw Status.UNAVAILABLE.asRuntimeException();
+                jdbc.unwrap(PgStatement.class).setQueryTimeoutMs(Math.min(1000, remaining));
+              } catch (SQLException failure) {
+                throw Status.UNAVAILABLE.withCause(failure).asRuntimeException();
+              }
+            }))
+        .dsl();
+  }
+
   private Outcome resolve(
       Target target,
       long room,
@@ -187,21 +255,7 @@ public final class RegionPlayerLook {
     // The same statement names the other people here, so they belong to the tick we describe.
     if (deadline.isExpired()) return Pending.STEP_UNDER_WAY;
     var rows =
-        dsl.configuration()
-            .deriveAppending(
-                ExecuteListener.onExecuteStart(ctx -> {
-                  // Pool checkout and statement preparation consume the same two seconds.
-                  long remaining = deadline.timeRemaining(TimeUnit.MILLISECONDS);
-                  if (remaining <= 0) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
-                  try {
-                    var jdbc = ctx.statement();
-                    if (jdbc == null) throw Status.UNAVAILABLE.asRuntimeException();
-                    jdbc.unwrap(PgStatement.class).setQueryTimeoutMs(Math.min(1000, remaining));
-                  } catch (SQLException failure) {
-                    throw Status.UNAVAILABLE.withCause(failure).asRuntimeException();
-                  }
-                }))
-            .dsl()
+        timed(deadline)
             .resultQuery(
                 """
                 SELECT r.state, r.last_tick, r.world_work_tick, r.entity_work_tick, a.last_settled_sequence,
@@ -271,17 +325,7 @@ public final class RegionPlayerLook {
     if (!"ACTIVE".equals(row.get("state", String.class)))
       throw Status.UNAVAILABLE.asRuntimeException();
     long tick = row.get("last_tick", Long.class);
-    var steps = new ArrayList<PrecedingStep>(3);
-    if (row.get("last_settled_sequence", Long.class) < target.lastStepSequence()) {
-      steps.add(new PrecedingStep(Step.UNSAVED, 0));
-    }
-    if (Boolean.TRUE.equals(row.get("sealed", Boolean.class))) {
-      steps.add(new PrecedingStep(Step.SEALED, 0));
-    }
-    Long first = row.get("first_step", Long.class);
-    if (first != null) steps.add(new PrecedingStep(Step.WAITING, first));
-    LookDecision decision =
-        CommandTransitions.look(steps, Math.incrementExact(tick), deadline.isExpired());
+    LookDecision decision = decide(row, target.lastStepSequence(), deadline);
     if (decision == LookDecision.WAIT)
       return Boolean.TRUE.equals(row.get("inherited", Boolean.class))
           ? Pending.WAIT_INHERITED
@@ -290,20 +334,9 @@ public final class RegionPlayerLook {
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
 
     if (!corrected && row.get("own_room") != null) room = row.get("own_room", Long.class);
-    var floor =
-        LookFloor.newBuilder()
-            .setRegion(
-                CommandRegion.newBuilder()
-                    .setTenantId(player.getTenantId())
-                    .setGameInstanceId(player.getGameInstanceId())
-                    .setRegionId(target.regionId().toString()))
-            .setRegionEpoch(target.epoch())
-            .setCommittedTick(tick)
-            .setRoomInstanceId(room)
-            .build();
+    var floor = floor(target, tick, room);
     var work = span(row.get("entity_work_tick", Long.class), tick);
-    Long waiting = row.get("first_waiting", Long.class);
-    long finished = waiting == null ? target.lastStepSequence() : waiting - 1;
+    long finished = finished(row, target);
     if (inventory) {
       var read = LookRead.newBuilder().setPlayer(player).setFloor(floor).setWork(work);
       var inventoryResult =
@@ -317,14 +350,7 @@ public final class RegionPlayerLook {
     }
     var others =
         rows.stream().filter(r -> r.get("actor_id") != null).map(RegionAudience::actor).toList();
-    var request =
-        ResolveRegionLookRequest.newBuilder()
-            .setPlayer(player)
-            .setFloor(floor)
-            .setWorld(span(row.get("world_work_tick", Long.class), tick))
-            .setEntity(work)
-            .setPreferredLocale(locale)
-            .build();
+    var request = request(target, floor, row, locale);
     var response = logic.look(request, deadline);
     if (!stillServed.getAsBoolean()) return Pending.STOPPED;
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
@@ -339,6 +365,210 @@ public final class RegionPlayerLook {
     if (corrected || actual < 0 || actual == room)
       throw Status.FAILED_PRECONDITION.asRuntimeException();
     return resolve(target, actual, true, locale, deadline, stillServed, false);
+  }
+
+  private static LookDecision decide(Record row, long lastStepSequence, Deadline deadline) {
+    var steps = new ArrayList<PrecedingStep>(3);
+    if (row.get("last_settled_sequence", Long.class) < lastStepSequence) {
+      steps.add(new PrecedingStep(Step.UNSAVED, 0));
+    }
+    if (Boolean.TRUE.equals(row.get("sealed", Boolean.class))) {
+      steps.add(new PrecedingStep(Step.SEALED, 0));
+    }
+    Long first = row.get("first_step", Long.class);
+    if (first != null) steps.add(new PrecedingStep(Step.WAITING, first));
+    return CommandTransitions.look(
+        steps, Math.incrementExact(row.get("last_tick", Long.class)), deadline.isExpired());
+  }
+
+  private static LookFloor floor(Target target, long tick, long room) {
+    return LookFloor.newBuilder()
+        .setRegion(
+            CommandRegion.newBuilder()
+                .setTenantId(target.player().getTenantId())
+                .setGameInstanceId(target.player().getGameInstanceId())
+                .setRegionId(target.regionId().toString()))
+        .setRegionEpoch(target.epoch())
+        .setCommittedTick(tick)
+        .setRoomInstanceId(room)
+        .build();
+  }
+
+  private static long finished(Record row, Target target) {
+    Long waiting = row.get("first_waiting", Long.class);
+    return waiting == null ? target.lastStepSequence() : waiting - 1;
+  }
+
+  private static ResolveRegionLookRequest request(
+      Target target, LookFloor floor, Record row, String locale) {
+    long tick = floor.getCommittedTick();
+    return ResolveRegionLookRequest.newBuilder()
+        .setPlayer(target.player())
+        .setFloor(floor)
+        .setWorld(span(row.get("world_work_tick", Long.class), tick))
+        .setEntity(span(row.get("entity_work_tick", Long.class), tick))
+        .setPreferredLocale(locale)
+        .build();
+  }
+
+  // The same checks as one LOOK, for every mover in one snapshot. Each lookup is by key, and the
+  // first mover in each room brings the people there for the others.
+  private static final String ARRIVALS =
+      """
+      WITH mover AS MATERIALIZED (
+        SELECT q.n, r.state, r.last_tick, r.world_work_tick, r.entity_work_tick, a.tenant_id, a.game_instance_id,
+               a.region_id, a.region_epoch, a.room_instance_id AS own_room, a.last_settled_sequence,
+               a.display_name IS NOT NULL AND NOT a.place_stale AS listed, a.actor_id AS own_actor,
+               prior.sealed, prior.first_step, prior.first_waiting,
+               min(q.n) OVER (PARTITION BY a.room_instance_id) AS lead
+        FROM jsonb_to_recordset(?::jsonb) q(n int, ns uuid, actor uuid, subject uuid, session uuid,
+          generation numeric, server text, front_end bigint, last_step bigint, room bigint)
+        CROSS JOIN LATERAL (
+          SELECT * FROM gs_command_region
+          WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ? AND region_epoch = ? OFFSET 0
+        ) r
+        CROSS JOIN LATERAL (
+          SELECT * FROM gs_command_actor
+          WHERE tenant_id = r.tenant_id AND game_instance_id = r.game_instance_id
+            AND namespace_id = q.ns AND actor_id = q.actor OFFSET 0
+        ) a
+        CROSS JOIN LATERAL (
+          SELECT * FROM gs_command_session
+          WHERE tenant_id = r.tenant_id AND game_instance_id = r.game_instance_id
+            AND namespace_id = q.ns AND actor_id = q.actor OFFSET 0
+        ) s
+        CROSS JOIN LATERAL (
+          SELECT bool_or(c.state = 'IN_BATCH') AS sealed,
+                 min(c.session_sequence) FILTER (WHERE c.state = 'WAITING' AND c.own) AS first_waiting,
+                 min(c.first_tick) FILTER (WHERE c.state = 'WAITING') AS first_step
+          FROM (
+            SELECT w.*, w.session_id = s.session_id AND w.binding_generation = s.binding_generation
+                AND w.front_end_generation = s.front_end_generation AS own
+            FROM gs_region_command w
+            WHERE w.tenant_id = a.tenant_id AND w.game_instance_id = a.game_instance_id
+              AND w.region_id = a.region_id AND w.region_epoch = a.region_epoch
+              AND w.namespace_id = a.namespace_id AND w.actor_id = a.actor_id
+          ) c
+          WHERE c.source_kind = 'PLAYER' AND (c.state = 'WAITING' OR c.batch_id = r.open_batch_id)
+            AND (NOT c.own OR c.session_sequence <= q.last_step)
+        ) prior
+        WHERE a.region_id = r.region_id AND a.region_epoch = r.region_epoch AND a.room_instance_id = q.room
+          AND s.binding_generation = a.open_binding_generation AND s.subject_id = q.subject
+          AND s.session_id = q.session AND s.binding_generation = q.generation
+          AND s.connection_server = q.server AND s.front_end_generation = q.front_end
+          AND s.end_reason IS NULL
+      )
+      SELECT m.n, m.lead, m.state, m.last_tick, m.world_work_tick, m.entity_work_tick, m.last_settled_sequence,
+             m.sealed, m.first_step, m.first_waiting, m.listed, m.own_actor, here.*
+      FROM mover m
+      LEFT JOIN LATERAL (
+        SELECT o.actor_id, o.display_name, o.room_instance_id, o.place_stale, os.away, count(*) OVER () AS total
+        FROM gs_command_actor o CROSS JOIN LATERAL (
+          SELECT * FROM gs_command_session
+          WHERE tenant_id = o.tenant_id AND game_instance_id = o.game_instance_id
+            AND namespace_id = o.namespace_id AND actor_id = o.actor_id AND end_reason IS NULL
+          LIMIT 1
+        ) os
+        WHERE m.n = m.lead AND o.tenant_id = m.tenant_id AND o.game_instance_id = m.game_instance_id
+          AND o.region_id = m.region_id AND o.region_epoch = m.region_epoch
+          AND o.room_instance_id = m.own_room AND o.display_name IS NOT NULL AND NOT o.place_stale
+          AND o.open_binding_generation IS NOT NULL
+          AND o.open_binding_generation = os.binding_generation
+        ORDER BY o.actor_id LIMIT 21
+      ) here ON true
+      ORDER BY m.n, here.actor_id
+      """;
+
+  /** Anyone without a clear answer gets none. Their step has already been confirmed. */
+  private List<Optional<View>> together(List<Arrival> arrivals, Deadline deadline) {
+    var players = JsonNodeFactory.instance.arrayNode();
+    for (int n = 0; n < arrivals.size(); n++) {
+      var target = arrivals.get(n).target();
+      var holder = target.holder();
+      players
+          .addObject()
+          .put("n", n)
+          .put("ns", target.player().getPlayableStateNamespaceId())
+          .put("actor", target.player().getCharacterId())
+          .put("subject", target.player().getAccountId())
+          .put("session", holder.getSessionId())
+          .put("generation", new BigInteger(holder.getBindingGeneration()))
+          .put("server", target.server())
+          .put("front_end", holder.getFrontEndGeneration())
+          .put("last_step", target.lastStepSequence())
+          .put("room", arrivals.get(n).room());
+    }
+    // One batch belongs to one region and epoch. A mover from any other finds no row.
+    var region = arrivals.getFirst().target();
+    var rows =
+        timed(deadline)
+            .resultQuery(
+                ARRIVALS,
+                players.toString(),
+                UUID.fromString(region.player().getTenantId()),
+                UUID.fromString(region.player().getGameInstanceId()),
+                region.regionId(),
+                region.epoch())
+            .fetch()
+            .intoGroups(row -> row.get("n", Integer.class));
+    var asked = new ArrayList<Integer>();
+    var requests = ResolveRegionLooksRequest.newBuilder();
+    for (int n = 0; n < arrivals.size(); n++) {
+      var arrival = arrivals.get(n);
+      var own = rows.get(n);
+      if (own == null) continue;
+      var row = own.getFirst();
+      if (!"ACTIVE".equals(row.get("state", String.class))
+          || decide(row, arrival.target().lastStepSequence(), deadline) != LookDecision.READ)
+        continue;
+      asked.add(n);
+      var floor = floor(arrival.target(), row.get("last_tick", Long.class), arrival.room());
+      requests.addLooks(request(arrival.target(), floor, row, arrival.locale()));
+    }
+    var views =
+        new ArrayList<Optional<View>>(Collections.nCopies(arrivals.size(), Optional.empty()));
+    if (asked.isEmpty()) return views;
+    var response = logic.looks(requests.build(), deadline);
+    if (response.getAnswersCount() != asked.size()
+        || !response.getUnknownFields().asMap().isEmpty())
+      throw Status.FAILED_PRECONDITION.asRuntimeException();
+    for (int i = 0; i < asked.size(); i++) {
+      int n = asked.get(i);
+      var answer = response.getAnswers(i);
+      // Empty, or World has a newer room for this player.
+      if (!answer.hasLook()) continue;
+      var row = rows.get(n).getFirst();
+      var target = arrivals.get(n).target();
+      try {
+        views.set(
+            n,
+            Optional.of(
+                view(
+                    requests.getLooks(i),
+                    answer,
+                    others(row, rows.get(row.get("lead", Integer.class))),
+                    true,
+                    finished(row, target))));
+      } catch (StatusRuntimeException unproven) {
+        // Only this player goes without.
+      }
+    }
+    return views;
+  }
+
+  /** The people in the room as this player sees them, without the player. */
+  private static String others(Record self, List<Record> here) {
+    var people =
+        here.stream()
+            .filter(r -> r.get("actor_id") != null)
+            .filter(r -> !Objects.equals(r.get("actor_id"), self.get("own_actor")))
+            .limit(20)
+            .map(RegionAudience::actor)
+            .toList();
+    int total =
+        here.getFirst().get("actor_id") == null ? 0 : here.getFirst().get("total", Integer.class);
+    if (self.get("listed", Boolean.class)) total--;
+    return RegionalText.players(people, Math.max(0, total - people.size()));
   }
 
   private static LookWorkSpan span(long work, long tick) {
