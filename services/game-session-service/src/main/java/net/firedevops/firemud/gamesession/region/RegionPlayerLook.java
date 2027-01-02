@@ -39,17 +39,32 @@ import net.firedevops.firemud.gamesession.v1.LookFloor;
 import net.firedevops.firemud.gamesession.v1.LookRead;
 import net.firedevops.firemud.gamesession.v1.LookWorkSpan;
 import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
+import org.jooq.Configuration;
 import org.jooq.DSLContext;
 import org.jooq.ExecuteListener;
 import org.jooq.Record;
+import org.jooq.impl.DefaultConnectionProvider;
 import org.postgresql.jdbc.PgStatement;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import tools.jackson.databind.node.JsonNodeFactory;
 
 /** One LOOK attempt. The connection retries WAIT on a save or finish, outside the input reader. */
 public final class RegionPlayerLook {
-  // Each attempt runs on a virtual thread. Wait for its world before borrowing server capacity.
-  private final Semaphore server = new Semaphore(64, true);
-  private final ConcurrentHashMap<String, Semaphore> worlds = new ConcurrentHashMap<>();
+  private static final Logger LOG = LoggerFactory.getLogger(RegionPlayerLook.class);
+
+  // Total physical read capacity is unchanged. Optional arrivals cannot take the last slot.
+  private static final int SERVER_READS = 64;
+  private static final int WORLD_READS = 16;
+
+  private record ReadSlots(Semaphore all, Semaphore arrivals) {
+    ReadSlots(int total) {
+      this(new Semaphore(total, true), new Semaphore(total - 1, true));
+    }
+  }
+
+  private final ReadSlots server = new ReadSlots(SERVER_READS);
+  private final ConcurrentHashMap<String, ReadSlots> worlds = new ConcurrentHashMap<>();
   private final DSLContext dsl;
   private final RegionLookClient logic;
   private final TypedLooks typed;
@@ -139,10 +154,7 @@ public final class RegionPlayerLook {
           List.copyOf(
               arrivals.subList(
                   from, Math.min(arrivals.size(), from + RegionLookEvidence.MAX_BATCH)));
-      var read =
-          CompletableFuture.supplyAsync(
-              () -> bounded(group.getFirst().target(), deadline, () -> together(group, deadline)),
-              Thread::startVirtualThread);
+      var read = arrivalRead(group, deadline);
       for (int i = 0; i < group.size(); i++) {
         int n = i;
         views.add(new Arriving(deadline, read.thenApply(seen -> seen.get(n))));
@@ -196,21 +208,85 @@ public final class RegionPlayerLook {
         () -> resolve(target, room, false, locale, deadline, stillServed, inventory));
   }
 
+  private ReadSlots world(Target target) {
+    return worlds.computeIfAbsent(
+        target.player().getGameInstanceId(), ignored -> new ReadSlots(WORLD_READS));
+  }
+
   private <T> T bounded(Target target, Deadline deadline, Supplier<T> read) {
-    var world =
-        worlds.computeIfAbsent(
-            target.player().getGameInstanceId(), ignored -> new Semaphore(16, true));
+    var world = world(target).all();
     acquire(world, deadline);
     try {
-      acquire(server, deadline);
+      acquire(server.all(), deadline);
       try {
         return read.get();
       } finally {
-        server.release();
+        server.all().release();
       }
     } finally {
       world.release();
     }
+  }
+
+  // Optional views have bounded worker admission before a thread is created.
+  // A timed-out caller does not give physical capacity back while the worker owns a loan.
+  private CompletableFuture<List<Optional<View>>> arrivalRead(
+      List<Arrival> group, Deadline deadline) {
+    List<Optional<View>> empty = Collections.nCopies(group.size(), Optional.empty());
+    var result = new CompletableFuture<List<Optional<View>>>();
+    var custody = new RegionLookWorkerCustody();
+    var loan = new RegionLookSnapshotLoan();
+    var world = world(group.getFirst().target());
+    if (deadline.isExpired() || !world.arrivals().tryAcquire()) {
+      return CompletableFuture.completedFuture(empty);
+    }
+    if (!server.arrivals().tryAcquire()) {
+      world.arrivals().release();
+      return CompletableFuture.completedFuture(empty);
+    }
+    try {
+      Thread.startVirtualThread(() -> {
+        boolean worldHeld = false;
+        boolean serverHeld = false;
+        List<Optional<View>> seen = empty;
+        Throwable failed = null;
+        try {
+          if (custody.begin(!deadline.isExpired())) {
+            acquire(world.all(), deadline);
+            worldHeld = true;
+            acquire(server.all(), deadline);
+            serverHeld = true;
+            if (custody.canContinue(!deadline.isExpired())) {
+              seen = together(group, deadline, loan, custody);
+            }
+          }
+        } catch (RuntimeException | Error failure) {
+          failed = failure;
+        } finally {
+          // A provider return that could not be verified does not free physical slots.
+          if (custody.workerFinished(loan.returnConfirmed())) {
+            if (serverHeld) server.all().release();
+            if (worldHeld) world.all().release();
+            server.arrivals().release();
+            world.arrivals().release();
+          } else if (!loan.returnConfirmed()) {
+            LOG.warn("Regional arrival read resource return unconfirmed; retaining admission");
+          }
+        }
+        if (failed != null) {
+          result.completeExceptionally(failed);
+        } else {
+          result.complete(custody.claimResult(!deadline.isExpired()) ? seen : empty);
+        }
+      });
+    } catch (RuntimeException | Error notStarted) {
+      if (custody.workerNotStarted()) {
+        server.arrivals().release();
+        world.arrivals().release();
+      }
+      result.completeExceptionally(notStarted);
+    }
+    return result;
   }
 
   private static void acquire(Semaphore slots, Deadline deadline) {
@@ -224,7 +300,11 @@ public final class RegionPlayerLook {
   }
 
   private DSLContext timed(Deadline deadline) {
-    return dsl.configuration()
+    return timed(dsl.configuration(), deadline);
+  }
+
+  private static DSLContext timed(Configuration configuration, Deadline deadline) {
+    return configuration
         .deriveAppending(
             ExecuteListener.onExecuteStart(ctx -> {
               // Pool checkout and statement preparation consume the same deadline.
@@ -482,7 +562,11 @@ public final class RegionPlayerLook {
       """;
 
   /** Anyone without a clear answer gets none. Their step has already been confirmed. */
-  private List<Optional<View>> together(List<Arrival> arrivals, Deadline deadline) {
+  private List<Optional<View>> together(
+      List<Arrival> arrivals,
+      Deadline deadline,
+      RegionLookSnapshotLoan loan,
+      RegionLookWorkerCustody custody) {
     var players = JsonNodeFactory.instance.arrayNode();
     for (int n = 0; n < arrivals.size(); n++) {
       var target = arrivals.get(n).target();
@@ -502,17 +586,25 @@ public final class RegionPlayerLook {
     }
     // One batch belongs to one region and epoch. A mover from any other finds no row.
     var region = arrivals.getFirst().target();
+    // Only this snapshot borrows SQL, entirely on its arrival worker. jOOQ uses the
+    // same loan; the original provider returns it once, before the Game Logic read.
     var rows =
-        timed(deadline)
-            .resultQuery(
-                ARRIVALS,
-                players.toString(),
-                UUID.fromString(region.player().getTenantId()),
-                UUID.fromString(region.player().getGameInstanceId()),
-                region.regionId(),
-                region.epoch())
-            .fetch()
-            .intoGroups(row -> row.get("n", Integer.class));
+        loan.read(
+            dsl.configuration().connectionProvider(),
+            () -> custody.canContinue(!deadline.isExpired()),
+            connection ->
+                timed(
+                        dsl.configuration().derive(new DefaultConnectionProvider(connection)),
+                        deadline)
+                    .resultQuery(
+                        ARRIVALS,
+                        players.toString(),
+                        UUID.fromString(region.player().getTenantId()),
+                        UUID.fromString(region.player().getGameInstanceId()),
+                        region.regionId(),
+                        region.epoch())
+                    .fetch()
+                    .intoGroups(row -> row.get("n", Integer.class)));
     var asked = new ArrayList<Integer>();
     var requests = ResolveRegionLooksRequest.newBuilder();
     for (int n = 0; n < arrivals.size(); n++) {
@@ -529,7 +621,7 @@ public final class RegionPlayerLook {
     }
     var views =
         new ArrayList<Optional<View>>(Collections.nCopies(arrivals.size(), Optional.empty()));
-    if (asked.isEmpty()) return views;
+    if (asked.isEmpty() || !custody.canContinue(!deadline.isExpired())) return views;
     var response = logic.looks(requests.build(), deadline);
     if (response.getAnswersCount() != asked.size()
         || !response.getUnknownFields().asMap().isEmpty())
