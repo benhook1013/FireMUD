@@ -1040,7 +1040,11 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   private static void saveServiceCommand() {
-    db.execute(
+    saveServiceCommand(db);
+  }
+
+  private static void saveServiceCommand(DSLContext context) {
+    context.execute(
         """
         insert into gs_region_command(tenant_id,game_instance_id,region_id,region_epoch,namespace_id,actor_id,
              command_id,command_revision,actor_order,due_tick_id,first_tick,accepted_at,priority,cost,
@@ -3119,10 +3123,14 @@ class RegionCommandPostgresIntegrationTest {
       crowd(single, 500, 0);
       // Use the same valid waiting service-command fixture for each copied actor.
       // A scan of the entire crowd's queue must not slip under the per-save limit.
-      saveServiceCommand();
-      assertThat(scalar("select count(*) from gs_region_command where state='WAITING'"))
+      // Keep the setup reads and measured writes on the backend flushed by rowsRead.
+      saveServiceCommand(single);
+      assertThat(
+              single
+                  .fetchSingle("select count(*) from gs_region_command where state='WAITING'")
+                  .get(0, Integer.class))
           .isEqualTo(501);
-      db.execute("analyze " + CROWDED);
+      single.execute("analyze " + CROWDED);
       single.execute(
           """
           insert into gs_command_history(tenant_id,game_instance_id,command_id,actor_id,region_id,region_epoch,
