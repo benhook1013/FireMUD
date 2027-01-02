@@ -51,20 +51,25 @@ final class OrdinaryDevCurrentJoinAccountOwner {
 
   /**
    * Proves the player's INITIAL barrier OPEN for this realm, creating it for a player who has never
-   * entered it and finishing one that an interrupted first PLAY left. A target that may already
-   * have been written is only read back, never created again.
+   * entered it and finishing one that an interrupted first PLAY left. Until it is recorded as
+   * installed, a target that can't be read back may be sent again; after that it is only read.
    */
   void requireInitialOpen(
-      CurrentJoin join, CanonicalGameplayLoginResult login, Identity registration) {
+      CurrentJoin join,
+      CanonicalGameplayLoginResult login,
+      Identity registration,
+      Deadline preparation) {
     var target = join.scope().publicTarget();
     initial.loadTrust();
-    var owner = owner(target, registration, Deadline.after(OBSERVATION_SECONDS, TimeUnit.SECONDS));
+    var observation = Deadline.after(OBSERVATION_SECONDS, TimeUnit.SECONDS).minimum(preparation);
+    var owner = owner(target, registration, observation);
     var proof =
         owner.verifyOrInitialize(
             join.scope().original(),
             login,
             target.canonicalTenantId(),
-            target.playableStateNamespaceId());
+            target.playableStateNamespaceId(),
+            observation);
     if (!(proof instanceof CanonicalGameplayAccountInitialOpenProof.CurrentOpen)) {
       if (proof instanceof CanonicalGameplayAccountInitialOpenProof.Refused refused) {
         logger.warn("INITIAL Account barrier refused reason={}", refused.reason());

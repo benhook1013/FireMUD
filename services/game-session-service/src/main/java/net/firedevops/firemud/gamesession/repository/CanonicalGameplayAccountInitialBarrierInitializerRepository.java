@@ -44,6 +44,8 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
   private final Clock clock;
   private final AccountControlBirth birth;
 
+  private final CanonicalGameplayOriginalNewCapacityExecutionBudget budget;
+
   private enum AccountControlBirth {
     NONE,
     PRISTINE_FIXTURE,
@@ -60,6 +62,15 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
 
   private CanonicalGameplayAccountInitialBarrierInitializerRepository(
       DSLContext dsl, Clock clock, AccountControlBirth birth) {
+    this(dsl, clock, birth, null);
+  }
+
+  private CanonicalGameplayAccountInitialBarrierInitializerRepository(
+      DSLContext dsl,
+      Clock clock,
+      AccountControlBirth birth,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    this.budget = budget;
     this.dsl = Objects.requireNonNull(dsl, "dsl");
     this.clock = Objects.requireNonNull(clock, "clock");
     this.birth = birth;
@@ -81,7 +92,7 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
   CanonicalGameplayAccountInitialBarrierInitializerRepository forBudget(
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     return new CanonicalGameplayAccountInitialBarrierInitializerRepository(
-        budget.sql(dsl), clock, birth);
+        budget.sql(dsl), clock, birth, budget);
   }
 
   /**
@@ -229,6 +240,7 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
       transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      if (budget != null) budget.boundPostgresReadTransaction(transaction);
       Record row = readInitializer(transaction, originalRequestId, false);
       if (row == null) throw conflict("Exact original INITIAL account target is missing");
       InitializerSnapshot snapshot = toSnapshot(row);
@@ -247,6 +259,7 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
       transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      if (budget != null) budget.boundPostgresReadTransaction(transaction);
       InitializerSnapshot snapshot = readRequiredCurrent(transaction, originalRequestId, false);
       AccountControlSource current = readCurrentNoActiveControl(transaction, snapshot.accountId());
       requireSameCurrentSource(snapshot, current);
@@ -293,6 +306,7 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
       transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      if (budget != null) budget.boundPostgresReadTransaction(transaction);
       var rows =
           transaction.fetch(
               "SELECT i.initializer_id, i.original_request_id, i.original_caller_context_id,"
@@ -358,8 +372,9 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
   }
 
   /**
-   * Commits the one-time remote-attempt state and its qualified pre-dispatch source before Redis is
-   * called. No subsequent path can receive another create permission.
+   * Commits the possible-dispatch state and its qualified pre-dispatch source before Redis is
+   * called. Until OPEN is recorded as installed, the same value may be claimed again after the
+   * account's control, target and protected incarnation are checked under lock.
    */
   InitializerSnapshot recordDispatchPossible(
       UUID originalRequestId,
@@ -379,6 +394,15 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
       requireSameCurrentSource(current, source);
       requireOriginalJournalStillCurrent(transaction, current);
       requireInitialObservationMatches(current, beforeIncarnation);
+      if (current.state() == State.DISPATCH_POSSIBLE
+          && beforeIncarnation.incarnationDigest().equals(current.beforeIncarnationDigest())
+          && beforeIncarnation
+              .acceptedAttestationDigest()
+              .equals(current.beforeAcceptedAttestationDigest())) {
+        // Nobody is admitted before OPEN_INSTALLED. The same create-only value may be sent again:
+        // an earlier or later write of it, or a CLOSE, makes the other one do nothing.
+        return current;
+      }
       if (current.state() != State.NEVER_DISPATCHED) {
         throw conflict("INITIAL remote attempt was already possible and cannot be reissued");
       }
@@ -717,7 +741,8 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     return InitialObservationContext.from(snapshot);
   }
 
-  private static BigInteger lockInventoryRevision(DSLContext transaction) {
+  private BigInteger lockInventoryRevision(DSLContext transaction) {
+    if (budget != null) budget.boundPostgresReadTransaction(transaction);
     Record row =
         transaction.fetchOne(
             "SELECT inventory_revision FROM "
