@@ -1,6 +1,7 @@
 -- LOOK, intake, sealing and finish all look up one character's commands. Without this index the
 -- planner can choose any index of a nearly empty queue and then read the whole region's commands.
--- Nothing looks commands up by due tick alone, so this replaces that index. Lead with the actor:
+-- Tick selection uses the two region-led partial indexes, so this replaces the general waiting
+-- index. Lead with the actor:
 -- leading with the world would also tempt the planner to use it for lookups by command ID.
 
 -- [jooq ignore start]

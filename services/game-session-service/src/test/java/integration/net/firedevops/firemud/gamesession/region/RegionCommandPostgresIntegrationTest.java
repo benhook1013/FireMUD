@@ -3150,6 +3150,41 @@ class RegionCommandPostgresIntegrationTest {
     }
   }
 
+  @Test
+  void pickingOneRegionDoesNotReadOtherRegionsWaitingCommands() throws Exception {
+    try (var one = new HikariDataSource()) {
+      one.setJdbcUrl(POOL.getJdbcUrl());
+      one.setUsername(POOL.getUsername());
+      one.setPassword(POOL.getPassword());
+      one.setMaximumPoolSize(1);
+      var single = DSL.using(one, SQLDialect.POSTGRES);
+      store =
+          new PostgresRegionCommands(
+              single, "commands", () -> List.of(target(OWNER)), Duration.ofSeconds(5));
+      autovacuum(false);
+      var other = OWNER.toBuilder().setRegion(REGION.toBuilder().setRegionId(uuid())).build();
+      activate(other);
+      player(other, 1);
+      saveServiceCommand(single);
+      single.execute(
+          """
+          insert into gs_region_command
+          select (jsonb_populate_record(c,jsonb_build_object('command_id',uuidv7(),
+            'actor_id',gen_random_uuid(),'depends_on_place',n%2=0))).*
+          from gs_region_command c cross join generate_series(1,2000) n
+          """);
+      var input = step(player(OWNER, 4));
+      assertThat(store.save(List.of(input)).getFirst().orElseThrow().decision())
+          .isEqualTo(Admission.ACCEPT);
+      single.execute("analyze " + CROWDED);
+      rowsRead(single);
+      assertThat(pick(OWNER, 0).getMovesCount()).isOne();
+      assertThat(rowsRead(single)).isLessThan(100);
+    } finally {
+      autovacuum(true);
+    }
+  }
+
   /** Copies the only player into this world many times and into each other world 100 times. */
   private static void crowd(DSLContext single, int people, int otherWorlds) {
     single.execute(
