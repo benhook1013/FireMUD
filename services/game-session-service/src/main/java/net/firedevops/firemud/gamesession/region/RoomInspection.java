@@ -12,13 +12,14 @@ final class RoomInspection {
   private RoomInspection() {}
 
   static boolean hasReference(String reference) {
-    return !RegionalWords.singleLine(reference).isBlank();
+    return reference.codePointCount(0, reference.length()) <= 128
+        && !RegionalWords.singleLine(reference).isBlank();
   }
 
   static PlayerOutput output(
       String reference, List<RoomSubject> subjects, List<ConnectedActor> players) {
-    var query = RegionalWords.words(reference);
     if (!hasReference(reference)) return PlayerOutput.message("Usage: EXAMINE <name>");
+    var query = RegionalWords.words(reference);
     var exact = new ArrayList<RoomSubject>();
     var partial = new ArrayList<RoomSubject>();
     for (var subject : subjects) {
