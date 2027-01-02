@@ -45,6 +45,10 @@ message SetUpWorldItemsRequest {
   string game_version_id = 3;
   repeated ItemKind kinds = 4;
   repeated StartingItem ground = 5;
+  // The exact published part when it holds people or fixed things. Each referenced room
+  // has its own instance number from World's preparation of this instance.
+  bytes published_population = 6;
+  map<string, int64> population_rooms = 7;
 }
 
 message SetUpWorldItemsResponse {}

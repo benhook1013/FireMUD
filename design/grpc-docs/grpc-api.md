@@ -743,6 +743,7 @@ for conventions on schema evolution and error handling. See each service's
     - [RegionItemsServiceSettleRegionResponse](#entity_management-v1-RegionItemsServiceSettleRegionResponse)
     - [SealedItem](#entity_management-v1-SealedItem)
     - [SetUpWorldItemsRequest](#entity_management-v1-SetUpWorldItemsRequest)
+    - [SetUpWorldItemsRequest.PopulationRoomsEntry](#entity_management-v1-SetUpWorldItemsRequest-PopulationRoomsEntry)
     - [SetUpWorldItemsResponse](#entity_management-v1-SetUpWorldItemsResponse)
     - [StartingItem](#entity_management-v1-StartingItem)
 
@@ -12496,6 +12497,24 @@ The enclosing pick binds the action, actor, place and command.
 | game_version_id | [string](#string) |  |  |
 | kinds | [ItemKind](#entity_management-v1-ItemKind) | repeated |  |
 | ground | [StartingItem](#entity_management-v1-StartingItem) | repeated |  |
+| published_population | [bytes](#bytes) |  | The exact published part when it holds people or fixed things. Each referenced room has its own instance number from World&#39;s preparation of this instance. |
+| population_rooms | [SetUpWorldItemsRequest.PopulationRoomsEntry](#entity_management-v1-SetUpWorldItemsRequest-PopulationRoomsEntry) | repeated |  |
+
+
+
+
+
+
+<a name="entity_management-v1-SetUpWorldItemsRequest-PopulationRoomsEntry"></a>
+
+### SetUpWorldItemsRequest.PopulationRoomsEntry
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| key | [string](#string) |  |  |
+| value | [int64](#int64) |  |  |
 
 
 

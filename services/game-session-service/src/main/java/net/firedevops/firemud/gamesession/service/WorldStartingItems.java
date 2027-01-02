@@ -4,10 +4,10 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import net.firedevops.firemud.common.authoring.WorldItemPlan;
 import net.firedevops.firemud.common.authoring.WorldManifest;
 import net.firedevops.firemud.common.authoring.WorldThings;
 import net.firedevops.firemud.common.world.CanonicalWorldInstancePreparationClient;
-import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.entitymanagement.v1.SetUpWorldItemsRequest;
 import net.firedevops.firemud.gamesession.client.GameDesignPublishedRealmPolicyClient;
 import net.firedevops.firemud.gamesession.client.WorldItemSetupClient;
@@ -39,47 +39,21 @@ public final class WorldStartingItems {
     var things = published.readPublishedThings(tenant, version);
     boolean anyPlaced =
         things.things().values().stream().anyMatch(thing -> !thing.starts().isEmpty());
-    var rooms = anyPlaced ? world.preparedRooms(tenant, instance, version) : Map.<UUID, Long>of();
+    var population = things.population();
+    var rooms =
+        anyPlaced || !population.people().isEmpty() || !population.fixed().isEmpty()
+            ? world.preparedRooms(tenant, instance, version)
+            : Map.<UUID, Long>of();
     entity.setUp(request(tenant, instance, version, things, rooms));
   }
 
   static SetUpWorldItemsRequest request(
       UUID tenant, UUID instance, UUID version, WorldThings things, Map<UUID, Long> rooms) {
-    var request =
-        SetUpWorldItemsRequest.newBuilder()
-            .setTenantId(tenant.toString())
-            .setGameInstanceId(instance.toString())
-            .setGameVersionId(version.toString());
-    things
-        .things()
-        .forEach((key, thing) -> {
-          int kind = request.getKindsCount();
-          request.addKinds(
-              ItemKind.newBuilder()
-                  .setKindId(WorldThings.kindId(tenant, key).toString())
-                  .setGameVersionId(version.toString())
-                  .setName(thing.name())
-                  .setPlural(thing.plural())
-                  .addAllWords(thing.names())
-                  .setStacks(thing.stacks())
-                  .setCanCarry(true)
-                  .setHolds(thing.holds())
-                  .setWornWhere(thing.worn()));
-          thing
-              .starts()
-              .forEach((room, quantity) -> {
-                var number = rooms.get(WorldManifest.placeId(tenant, "room", room));
-                if (number == null) {
-                  throw new IllegalStateException(
-                      "World prepared no room for a published starting place");
-                }
-                request
-                    .addGroundBuilder()
-                    .setRoomInstanceId(number)
-                    .setKind(kind)
-                    .setQuantity(quantity);
-              });
-        });
-    return request.build();
+    return WorldItemPlan.request(
+        tenant,
+        instance,
+        version,
+        things,
+        key -> rooms.get(WorldManifest.placeId(tenant, "room", key)));
   }
 }
