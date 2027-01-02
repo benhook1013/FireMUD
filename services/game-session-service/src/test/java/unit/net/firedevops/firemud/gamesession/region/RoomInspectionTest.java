@@ -25,6 +25,26 @@ class RoomInspectionTest {
   }
 
   @Test
+  void matchesWholeArticleOnlyAuthoredNamesAndAliases() {
+    var subject =
+        RoomSubject.newBuilder()
+            .setName("An")
+            .addNames("An")
+            .addNames("traveler")
+            .addNames("The")
+            .setExamine("The traveler smiles.")
+            .build();
+    var subjects = List.of(subject, RoomSubject.newBuilder().setName("a lamp").build());
+
+    for (String reference : List.of("An", "an", "traveler", "THE")) {
+      assertThat(RoomInspection.output(reference, subjects, List.of()))
+          .isEqualTo(PlayerOutput.message("The traveler smiles."));
+    }
+    assertThat(RoomInspection.output("a", subjects, List.of()))
+        .isEqualTo(PlayerOutput.message("You don't see that here."));
+  }
+
+  @Test
   void acceptsEquivalentAsciiAndSupplementaryLetterNames() {
     String ascii = "A".repeat(70);
     String letter = new String(Character.toChars(0x10400));

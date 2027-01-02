@@ -23,7 +23,15 @@ final class RoomInspection {
     var exact = new ArrayList<RoomSubject>();
     var partial = new ArrayList<RoomSubject>();
     for (var subject : subjects) {
-      if (query.isEmpty()) continue;
+      if (query.isEmpty()) {
+        String typed = reference.strip();
+        if (RegionalWords.sameName(subject.getName(), typed)
+            || subject.getNamesList().stream()
+                .anyMatch(alias -> RegionalWords.sameName(alias, typed))) {
+          exact.add(subject);
+        }
+        continue;
+      }
       var name = RegionalWords.words(subject.getName());
       if (name.equals(query)
           || subject.getNamesList().stream().map(RegionalWords::words).anyMatch(query::equals)) {
