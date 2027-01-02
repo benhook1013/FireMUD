@@ -211,7 +211,7 @@ class FolderTest(unittest.TestCase):
         successor = state.Journal(state.private_folder(folder / "successor"))
         successor.operation("draft-operator")
         main = state.Journal(folder)
-        for command in ("backup", "restore", "update", "restart-services"):
+        for command in ("backup", "restore", "update", "restart-services", "public"):
             with self.subTest(command=command), self.assertRaisesRegex(RuntimeError, "Finish publish-world"):
                 state.require_maintenance_publication_idle(folder, command, main)
         for command in ("publish-world", "play", "walk", "reregister", "status", "discard"):
@@ -220,6 +220,31 @@ class FolderTest(unittest.TestCase):
         state.require_maintenance_publication_idle(folder, "restart-services", main)
         main.attempt("update")
         state.require_maintenance_publication_idle(folder, "update", main)
+
+    def test_maintenance_methods_hold_new_work_before_side_effects(self):
+        # Exercise only the method-entry check; no services or address changes.
+        tool = Mock()
+        tool.journal.state.return_value = None
+        with patch.object(state, "successor_publication_pending", return_value=True):
+            for method in (installer.FirstWalkInstall.restart_services, installer.FirstWalkInstall.public):
+                with self.subTest(method=method.__name__), self.assertRaisesRegex(RuntimeError, "Finish publish-world"):
+                    method(tool)
+            tool.require_installed_checkout.assert_not_called()
+            tool.bind.assert_not_called()
+            tool.journal.attempt.assert_not_called()
+
+    def test_retained_restart_can_reach_existing_recovery_entry(self):
+        tool = Mock()
+        tool.journal.state.return_value = "ATTEMPTED"
+        tool.require_installed_checkout.side_effect = RuntimeError("fixture stop")
+        with patch.object(state, "successor_publication_pending", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "fixture stop"):
+                installer.FirstWalkInstall.restart_services(tool)
+            with self.assertRaisesRegex(RuntimeError, "Finish publish-world"):
+                installer.FirstWalkInstall.public(tool)
+        tool.require_installed_checkout.assert_called_once_with()
+        tool.bind.assert_not_called()
+        tool.journal.attempt.assert_not_called()
 
     def test_replacing_related_operations_writes_one_snapshot(self):
         journal = state.Journal.__new__(state.Journal)

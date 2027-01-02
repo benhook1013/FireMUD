@@ -631,6 +631,7 @@ SELECT json_build_object(
 
     def public(self):
         """Give the installation its public name, now and for every later version."""
+        require_maintenance_publication_idle(self.folder, "public", self.journal)
         require_origin(self.options.origin)
         self.bind()
         self._finish_update()
@@ -660,6 +661,7 @@ SELECT json_build_object(
 
     def restart_services(self):
         """Stop and start every service on the same volumes, then register the new processes."""
+        require_maintenance_publication_idle(self.folder, "restart-services", self.journal)
         self.require_installed_checkout()
         self.bind()
         self._finish_update()
