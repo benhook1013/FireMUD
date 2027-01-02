@@ -26,6 +26,7 @@ import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveInventoryRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveInventoryResponse;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import net.firedevops.firemud.gamesession.v1.PlayerAction.Kind;
 import net.firedevops.firemud.worldmanagement.v1.MoveRouteAnswer;
 import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesResponse;
@@ -109,7 +110,7 @@ public final class MovePlanner {
       else
         switch (move.getAction().getKind()) {
           case KIND_CREATE -> throw Status.INVALID_ARGUMENT.asRuntimeException();
-          case KIND_SAY, KIND_WHISPER, KIND_TELL, KIND_EXAMINE -> {}
+          case KIND_SAY, KIND_WHISPER, KIND_TELL -> {}
           default -> items.addMoves(move);
         }
     }
@@ -205,17 +206,18 @@ public final class MovePlanner {
       SpeechPlanner.describeActor(plan, picked.getActorsList());
       switch (kind) {
         case KIND_SAY, KIND_WHISPER, KIND_TELL -> SpeechPlanner.plan(plan, picked.getActorsList());
-        case KIND_EXAMINE ->
-            plan.setItem(
-                net.firedevops.firemud.entitymanagement.v1.ItemMutation.newBuilder()
-                    .setExaminePlayer(
-                        net.firedevops.firemud.common.command.InspectionNames.player(
-                            picked, move)));
         default -> {
           var known = facts.hasNext() ? facts.next() : null;
           // Without any answer the region asks again. One unreadable actor holds up nobody else.
           if (known == null) plan.setRefusalReason("ITEM_UNAVAILABLE");
           else if (known.getUnreadable()) plan.setRefusalReason("ITEMS_UNREADABLE");
+          else if (kind == Kind.KIND_EXAMINE)
+            // Only check readiness here. Entity selects the description in ordered apply.
+            plan.setItem(
+                net.firedevops.firemud.entitymanagement.v1.ItemMutation.newBuilder()
+                    .setExaminePlayer(
+                        net.firedevops.firemud.common.command.InspectionNames.player(
+                            picked, move)));
           else planner.plan(plan, known.getItemsList());
         }
       }

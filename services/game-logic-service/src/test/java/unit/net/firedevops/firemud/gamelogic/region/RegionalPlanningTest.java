@@ -185,6 +185,60 @@ class RegionalPlanningTest {
   }
 
   @Test
+  void examinationSharesTheBoundedItemReadAndKeepsItsOrderedMutation() {
+    var examine =
+        NORTH.toBuilder()
+            .clearDirection()
+            .setPlace(GET_LAMP.getPlace())
+            .setAction(PlayerAction.newBuilder().setKind(Kind.KIND_EXAMINE).setItem("lamp"))
+            .build();
+    var request =
+        PlanMovesRequest.newBuilder()
+            .setTurn(TURN)
+            .addMoves(examine)
+            .addMoves(GET_LAMP)
+            .addActors(ASH)
+            .addActors(BRYN)
+            .build();
+    var planner =
+        new MovePlanner(
+            new PlanningReads(
+                (query, limit) -> {
+                  throw new AssertionError("no route read");
+                },
+                (query, limit) -> {
+                  assertThat(query.getMovesList()).containsExactly(examine, GET_LAMP);
+                  assertThat(query.getTurn()).isEqualTo(TURN);
+                  return List.of(
+                          ReadItemFactsResponse.newBuilder()
+                              .setTurn(TURN)
+                              .addFacts(ItemFacts.newBuilder().setCommandId(examine.getCommandId()))
+                              .build(),
+                          ReadItemFactsResponse.newBuilder()
+                              .setTurn(TURN)
+                              .addFacts(
+                                  ItemFacts.newBuilder()
+                                      .setCommandId(GET_LAMP.getCommandId())
+                                      .addItems(LAMP))
+                              .build())
+                      .iterator();
+                },
+                (query, limit) -> {
+                  throw new AssertionError("no carried read");
+                }),
+            region -> {
+              throw new AssertionError("no walking delay");
+            });
+    var plans = planner.plan(request).getPlansList();
+    assertThat(plans).hasSize(2);
+    assertThat(plans.getFirst().getMove()).isEqualTo(examine);
+    assertThat(plans.getFirst().getItem().hasExaminePlayer()).isTrue();
+    assertThat(plans.getFirst().getItem().getExaminePlayer()).isEmpty();
+    assertThat(plans.getFirst().getPresentation().getText()).isEmpty();
+    assertThat(plans.getLast().getItem()).isEqualTo(PICKUP.getItem());
+  }
+
+  @Test
   void oneReadPerParticipantStartsBeforeEitherWaitAndResultsStayInOrder() {
     var planner =
         parallel((query, limit) ->
