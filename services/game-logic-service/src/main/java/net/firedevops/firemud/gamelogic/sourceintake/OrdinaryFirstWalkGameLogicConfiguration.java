@@ -15,6 +15,7 @@ import net.firedevops.firemud.gamelogic.client.RegionLookSources;
 import net.firedevops.firemud.gamelogic.region.RegionPlanningRpc;
 import net.firedevops.firemud.gamelogic.region.RegionalPlanningConfiguration;
 import net.firedevops.firemud.gamelogic.service.LookAggregationService;
+import net.firedevops.firemud.gamelogic.service.RegionLookResolver;
 import org.jooq.DSLContext;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -49,7 +50,7 @@ class OrdinaryFirstWalkGameLogicConfiguration {
   @Bean
   RegionPlanningRpc.RegionLook regionLook(
       RegionLookSources sources, LookAggregationService projection) {
-    return sources.resolver(projection)::resolve;
+    return new RegionLookResolver(sources, projection);
   }
 
   @Bean

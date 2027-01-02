@@ -28,6 +28,6 @@ public final class RegionalSpeedWorld {
     for (var instance : instances) registry.withFirstWalkLaunch(instance, () -> true);
     var moves = new RegionMoveRepository(sql, manager, new WorldFirstWalkConsumerGuard(registry));
     var look = new RegionLookRoom(sql, new ObjectMapper());
-    return RegionMovesGrpcService.bind("playable-dev", moves, Optional.of(look::read));
+    return RegionMovesGrpcService.bind("playable-dev", moves, Optional.of(look));
   }
 }
