@@ -114,6 +114,22 @@ class RecordedReleaseState(unittest.TestCase):
             state, status.replace(release["commit"], "a" * 40), WEB))
 
 
+    def test_retry_requires_recorded_service_receipt_for_existing_release(self):
+        release = playtest.read_release(release_text("b" * 40))
+        commit = release["commit"]
+        record = playtest.release_record(release, WEB)
+        server = mock.Mock()
+        server.state = {"commit": commit}
+        server.current.resolve.return_value = Path("/fixture/releases") / commit
+        server.release_at.return_value = record
+        server.tool.return_value = subprocess.CompletedProcess(
+            [], 0, f"images: DONE\nversion: {commit}\n", "")
+        with self.assertRaises(playtest.Stopped):
+            playtest.Server.retry(server)
+        server.use.assert_not_called()
+        server.save.assert_not_called()
+        server.start_services.assert_not_called()
+
     def test_owned_web_image_observation_compares_the_running_container(self):
         identifier = "sha256:" + "b" * 64
         result = subprocess.CompletedProcess([], 0, f"/firemud-playtest-web true {WEB} {identifier}\n", "")

@@ -984,11 +984,7 @@ class Server:
                     require(observed is not None, "The installed version isn't certain; look at the install tool's status first")
                     target, record = ((prior_path, prior) if observed == prior else (desired_path, desired))
             else:
-                # Old status producers can confirm an unchanged legacy selection only.
-                versions = re.findall(r"^version: ([0-9a-f]{40})$", report.stdout, re.MULTILINE)
-                require(not desired and selected and current.name == commit and versions == [commit],
-                        "The installed version isn't certain; look at the install tool's status first")
-                target, record = current, selected
+                raise Stopped("The installed version isn't certain; look at the install tool's status first")
             if target != current or record["manifest"]["commit"] != commit or self.state.get("selectedDirectory", current.name) != target.name:
                 self.remember_backing(target)
                 self.use(target)
