@@ -80,6 +80,17 @@ public final class WorldThings {
     digest = CommandSource.sha256(canonicalBytes);
   }
 
+  private WorldThings(WorldThings source) {
+    this.things = source.things; // An unmodifiable map of immutable Thing records.
+    this.population = source.population.copy();
+    this.canonicalBytes = source.canonicalBytes.clone();
+    this.digest = source.digest;
+  }
+
+  WorldThings copy() {
+    return new WorldThings(this);
+  }
+
   public static WorldThings empty() {
     return parse(JSON.createObjectNode(), WorldContent::isKey);
   }

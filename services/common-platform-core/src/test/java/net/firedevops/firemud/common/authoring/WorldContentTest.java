@@ -18,6 +18,22 @@ class WorldContentTest {
   private static final String SOURCE = WorldContentFixture.twoRoomsJson();
 
   @Test
+  void thingsReturnsDetachedSnapshotsWithTheSamePublishedContent() {
+    var content = WorldContent.parse(WorldContentFixture.villageJson());
+    var first = content.things();
+    var second = content.things();
+
+    assertThat(second).isNotSameAs(first);
+    assertThat(second.population()).isNotSameAs(first.population());
+    assertThat(second.things()).isEqualTo(first.things());
+    assertThat(second.population().people()).isEqualTo(first.population().people());
+    assertThat(second.population().fixed()).isEqualTo(first.population().fixed());
+    assertThat(second.canonicalBytes()).containsExactly(first.canonicalBytes());
+    assertThat(second.digest()).isEqualTo(first.digest());
+    assertThat(WorldThings.fromStored(second.canonicalBytes()).digest()).isEqualTo(first.digest());
+  }
+
+  @Test
   void publicationKeepsPeopleFixedObjectsAndExamineTextInTheReviewedPart() {
     var source = WorldContentFixture.villageJson();
     var content = WorldContent.parse(source);

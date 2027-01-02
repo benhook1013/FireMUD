@@ -24,6 +24,19 @@ public final class WorldPopulation {
 
   private WorldPopulation() {}
 
+  WorldPopulation copy() {
+    var result = new WorldPopulation();
+    copyDefinitions(people, result.people);
+    copyDefinitions(fixed, result.fixed);
+    copyDefinitions(examine, result.examine);
+    copyDefinitions(defaults, result.defaults);
+    return result;
+  }
+
+  private static void copyDefinitions(Map<String, JsonNode> source, Map<String, JsonNode> target) {
+    source.forEach((key, value) -> target.put(key, value.deepCopy()));
+  }
+
   /** Only immutable strings leave this object. The full definitions stay in the published part. */
   public record Entry(String key, String room, String definition) {
     @Override
