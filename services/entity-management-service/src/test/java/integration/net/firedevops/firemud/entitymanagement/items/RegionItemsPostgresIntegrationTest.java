@@ -30,10 +30,14 @@ import net.firedevops.firemud.common.command.ItemBatchContract;
 import net.firedevops.firemud.common.command.RegionCommandExamples;
 import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.entitymanagement.EntityManagementServiceApplication;
+import net.firedevops.firemud.entitymanagement.health.RegionHealthRepository;
 import net.firedevops.firemud.entitymanagement.items.WorldItemSetup.Placement;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
 import net.firedevops.firemud.entitymanagement.service.impl.RegionLookEntities;
 import net.firedevops.firemud.entitymanagement.testing.WalkItems;
+import net.firedevops.firemud.entitymanagement.v1.HealthActor;
+import net.firedevops.firemud.entitymanagement.v1.HealthContribution;
+import net.firedevops.firemud.entitymanagement.v1.HealthTarget;
 import net.firedevops.firemud.entitymanagement.v1.ItemAnswer;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatch;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
@@ -45,6 +49,7 @@ import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookContentsRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesRequest;
 import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceSettleRegionRequest;
+import net.firedevops.firemud.entitymanagement.v1.SealedHealthPlan;
 import net.firedevops.firemud.entitymanagement.v1.SealedItem;
 import net.firedevops.firemud.gamesession.v1.ActorPlace;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
@@ -210,6 +215,148 @@ class RegionItemsPostgresIntegrationTest {
 
   private static ItemFact find(List<ItemFact> all, ItemKind kind) {
     return all.stream().filter(i -> i.getKind().equals(kind)).findFirst().orElseThrow();
+  }
+
+  @Test
+  void sealedHealthReplayAfterOwnerReplacementKeepsBothActorsAndRejectsAnotherPlan() {
+    var player = healthActor(UUID.fromString(ash.getCharacterId()), 17, 20);
+    var creature = healthActor(UUID.randomUUID(), 11, 11);
+    var plan = healthPlan(player, creature);
+    var original = new RegionHealthRepository(dsl);
+    original.allocate(plan, owner); // Discard the allocation response as if the caller stopped.
+    var allocation = new RegionHealthRepository(dsl).allocate(plan, owner);
+    assertThat(allocation.getEffectIdsCount()).isEqualTo(2);
+    assertThat(
+            dsl.fetchSingle(
+                    "select count(*) from entity_region_health_effect where tenant_id=?", tenant)
+                .get(0, Integer.class))
+        .isEqualTo(2);
+    var receipt = original.apply(plan, allocation, owner); // Commit before losing the apply reply.
+    var past = owner;
+    install(successor(owner));
+    var restarted = new RegionHealthRepository(dsl);
+    assertThatThrownBy(() -> restarted.apply(plan, allocation, past))
+        .isInstanceOf(StatusRuntimeException.class);
+    assertThat(restarted.allocate(plan, owner)).isEqualTo(allocation);
+    assertThat(restarted.apply(plan, allocation, owner)).isEqualTo(receipt);
+    assertThat(receipt.getAnswersList())
+        .anySatisfy(answer -> {
+          assertThat(answer.getActor()).isEqualTo(player);
+          assertThat(answer.getValue().getCurrent()).isEqualTo(14);
+        })
+        .anySatisfy(answer -> {
+          assertThat(answer.getActor()).isEqualTo(creature);
+          assertThat(answer.getValue().getCurrent()).isEqualTo(7);
+        });
+    assertThat(receipt.getAnswersList())
+        .allSatisfy(answer -> {
+          assertThat(answer.getValue().getRevision()).isOne();
+          assertThat(health(answer.getActor()).get("current_hp", Integer.class))
+              .isEqualTo(answer.getValue().getCurrent());
+        });
+    var secondBatch = plan.toBuilder().setBatchId(UUID.randomUUID().toString()).build();
+    assertThatThrownBy(() -> restarted.allocate(secondBatch, owner))
+        .isInstanceOf(StatusRuntimeException.class);
+    var altered = plan.toBuilder();
+    altered.getTargetsBuilder(0).getContributionsBuilder(0).setDelta(-99);
+    assertThatThrownBy(() -> restarted.allocate(altered.build(), owner))
+        .isInstanceOf(StatusRuntimeException.class);
+  }
+
+  @Test
+  void lateRevisionConflictRollsBackEarlierHealthGuardAndAnswer() {
+    var first = healthActor(UUID.fromString("04000000-0000-4000-8000-000000000001"), 17, 20);
+    var last = healthActor(UUID.fromString("04000000-0000-4000-8000-000000000002"), 11, 11);
+    var plan = healthPlan(first, last);
+    var repository = new RegionHealthRepository(dsl);
+    var allocation = repository.allocate(plan, owner);
+    dsl.execute(
+        "update entity_region_health_state set revision=1 where tenant_id=? and actor_id=?",
+        tenant,
+        UUID.fromString(last.getActorId()));
+    assertThatThrownBy(() -> repository.apply(plan, allocation, owner))
+        .isInstanceOf(StatusRuntimeException.class);
+    assertThat(health(first).get("current_hp", Integer.class)).isEqualTo(17);
+    assertThat(health(first).get("revision", Long.class)).isZero();
+    assertThat(health(last).get("current_hp", Integer.class)).isEqualTo(11);
+    assertThat(
+            dsl.fetchSingle(
+                    "select count(*) from entity_region_health_tick_guard where tenant_id=?",
+                    tenant)
+                .get(0, Integer.class))
+        .isZero();
+    assertThat(
+            dsl.fetchSingle(
+                    "select count(*) from entity_region_health_effect where tenant_id=? and answer is not null",
+                    tenant)
+                .get(0, Integer.class))
+        .isZero();
+  }
+
+  private HealthActor healthActor(UUID actor, int current, int maximum) {
+    dsl.execute(
+        """
+        insert into entity_region_health_state
+          (tenant_id,game_instance_id,namespace_id,actor_id,region_id,minimum_hp,current_hp,maximum_hp,revision)
+        values (?,?,?,?,?,0,?,?,0)
+        """,
+        tenant,
+        instance,
+        namespace,
+        actor,
+        UUID.fromString(owner.getRegion().getRegionId()),
+        current,
+        maximum);
+    return HealthActor.newBuilder()
+        .setNamespaceId(namespace.toString())
+        .setActorId(actor.toString())
+        .build();
+  }
+
+  private org.jooq.Record health(HealthActor actor) {
+    return dsl.fetchSingle(
+        """
+        select current_hp,revision from entity_region_health_state
+        where tenant_id=? and game_instance_id=? and namespace_id=? and actor_id=?
+        """,
+        tenant,
+        instance,
+        namespace,
+        UUID.fromString(actor.getActorId()));
+  }
+
+  private SealedHealthPlan healthPlan(HealthActor player, HealthActor creature) {
+    var attack = dsl.fetchSingle("select uuidv7()").get(0, UUID.class).toString();
+    var response = dsl.fetchSingle("select uuidv7()").get(0, UUID.class).toString();
+    var targets =
+        List.of(
+            HealthTarget.newBuilder()
+                .setActor(player)
+                .setExpectedRevision(0)
+                .addContributions(
+                    HealthContribution.newBuilder()
+                        .setAdmittedActionId(response)
+                        .setSlot(0)
+                        .setDelta(-3))
+                .build(),
+            HealthTarget.newBuilder()
+                .setActor(creature)
+                .setExpectedRevision(0)
+                .addContributions(
+                    HealthContribution.newBuilder()
+                        .setCommandRootEffectId(attack)
+                        .setSlot(0)
+                        .setDelta(-4))
+                .build());
+    return SealedHealthPlan.newBuilder()
+        .setSchema(1)
+        .setBatchId(UUID.randomUUID().toString())
+        .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(0))
+        .addAllTargets(
+            targets.stream()
+                .sorted(java.util.Comparator.comparing(t -> t.getActor().getActorId()))
+                .toList())
+        .build();
   }
 
   private static String id() {

@@ -63,13 +63,13 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
   void actualCombinedMigrationsYieldExactCompleteCensusIncludingOwnInfrastructure() {
     try (var f = fixture(null, HISTORY)) {
       var catalog = f.owner().read(request()).catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(8);
+      assertThat(catalog.catalogEpoch()).isEqualTo(9);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
                   .map(EntityRuntimeFamilyCatalog.SchemaFact::identity)
                   .toList())
-          .hasSize(69)
+          .hasSize(73)
           .containsExactlyInAnyOrderElementsOf(
               f.dsl
                   .fetch(
@@ -77,7 +77,7 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
                       f.schema)
                   .getValues(0, String.class));
       assertThat(catalog.families().stream().filter(family -> family.component().isEmpty()).count())
-          .isEqualTo(69);
+          .isEqualTo(73);
       var roster = new HashMap<String, Long>();
       for (var row :
           f.dsl.fetch(
@@ -93,8 +93,8 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
       var installation =
           new Installation("dev", "entity_fixture", 1, f.schema, 2, 3, "observer", 4, roster);
       assertThat(installation.relationIds())
-          .hasSize(16)
-          .containsKeys("entity_item", "entity_room_population");
+          .hasSize(17)
+          .containsKeys("entity_item", "entity_room_population", "entity_region_health_state");
       assertFamily(
           catalog,
           "entity_item",
@@ -154,7 +154,7 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
               "1", "1000", "1001", "1002", "1003", "1004", "1005", "1006", "1007", "1008", "1009",
               "1010", "1011", "1012", "1014", "1015", "1016", "1017", "1018", "1019", "1020",
               "1021", "1022", "1023", "1024", "1025", "1026", "1027", "1028", "1029", "1030",
-              "1031", "1032");
+              "1031", "1032", "1034");
     }
   }
 
@@ -209,7 +209,7 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
           "INSERT INTO entity_item_setup VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),sha256('setup'))");
       var setups = f.rows("entity_item_setup");
       var epochs = f.rows("entity_runtime_family_catalog_epoch");
-      migration(f.source(), f.schema(), HISTORY, null).load().migrate();
+      migration(f.source(), f.schema(), HISTORY, "1032").load().migrate();
       assertThat(f.rows("entity_item_setup")).isEqualTo(setups);
       assertThat(f.rows("entity_runtime_family_catalog_epoch")).containsAll(epochs).hasSize(8);
       assertFamily(

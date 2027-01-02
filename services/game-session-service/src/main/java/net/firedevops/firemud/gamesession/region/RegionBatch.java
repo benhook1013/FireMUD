@@ -195,10 +195,12 @@ final class RegionBatch {
                   ?,?::bytea,?::bytea,?,case when ? then statement_timestamp() end)
                 on conflict(tenant_id,game_instance_id,region_id) do update
                   set (region_epoch,tick_id,batch_id,executor_fence,owner_count,member_count,world_count,world_manifest,
-                       world_digest,entity_count,entity_manifest,entity_digest,sealed_at,attempts,last_attempt_at,finished_at,retry_state)=
+                       world_digest,entity_count,entity_manifest,entity_digest,sealed_at,attempts,last_attempt_at,finished_at,retry_state,
+                       health_plan,health_allocation,health_receipt)=
                       (excluded.region_epoch,excluded.tick_id,excluded.batch_id,excluded.executor_fence,excluded.owner_count,
                        excluded.member_count,excluded.world_count,excluded.world_manifest,excluded.world_digest,
-                       excluded.entity_count,excluded.entity_manifest,excluded.entity_digest,excluded.sealed_at,excluded.attempts,excluded.last_attempt_at,null,null)
+                       excluded.entity_count,excluded.entity_manifest,excluded.entity_digest,excluded.sealed_at,excluded.attempts,
+                       excluded.last_attempt_at,null,null,null,null,null)
                   where gs_command_batch.finished_at is not null
                 """,
                 scope.getTenantId(),
@@ -257,7 +259,8 @@ final class RegionBatch {
     return candidate;
   }
 
-  private record Open(Sealed batch, List<Record> rows, Map<String, Address> listeners) {}
+  private record Open(
+      Sealed batch, List<Record> rows, Map<String, Address> listeners, boolean healthReady) {}
 
   static Optional<Sealed> recover(DSLContext tx, Record region) {
     return region.get("open_batch_id") == null
@@ -351,7 +354,11 @@ final class RegionBatch {
                   ItemBatchContract.manifest(part), header.get("entity_manifest", byte[].class)));
       items = Optional.of(part);
     }
-    return new Open(new Sealed(id, turn, plans, world, items), rows, listeners);
+    return new Open(
+        new Sealed(id, turn, plans, world, items),
+        rows,
+        listeners,
+        RegionHealthJournal.ready(header));
   }
 
   static List<Outcome> finish(
@@ -398,7 +405,7 @@ final class RegionBatch {
     lockSessionsAndActors(
         tx, scope, batch.plans().stream().map(p -> new ActorKey(p.getMove())).toList());
     var open = read(tx, region);
-    require(open.batch().equals(batch));
+    require(open.batch().equals(batch) && open.healthReady());
     var ends = new ArrayList<End>();
     var outcomes = new ArrayList<Outcome>();
     var steps = new ArrayList<Step>();

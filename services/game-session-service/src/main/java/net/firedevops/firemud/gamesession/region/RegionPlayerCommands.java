@@ -119,6 +119,8 @@ public final class RegionPlayerCommands {
   private final RegionPlayerLook look;
   private final ScheduledExecutorService workers;
   private final Supplier<RegionOwner> refresh;
+  private final Health health;
+  private Thread readingHealth;
   private final ArrayDeque<Step> unsaved = new ArrayDeque<>();
   // The only command IDs eligible for a reply. Remove on acknowledged write, never on timeout.
   private final LinkedHashMap<String, Step> unanswered = new LinkedHashMap<>();
@@ -291,6 +293,28 @@ public final class RegionPlayerCommands {
       RegionPlayerLook look,
       ScheduledExecutorService workers,
       Supplier<RegionOwner> refresh) {
+    this(binding, owner, served, waiting, intake, look, workers, refresh, null);
+  }
+
+  @FunctionalInterface
+  public interface Health {
+    net.firedevops.firemud.entitymanagement.v1.HealthValue read(
+        PlayerExecutionContext player, Supplier<RegionOwner> owner, Deadline deadline);
+  }
+
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "Immutable region owner protobuf and shared command services")
+  public RegionPlayerCommands(
+      Binding binding,
+      RegionOwner owner,
+      BooleanSupplier served,
+      BooleanSupplier waiting,
+      RegionIntake intake,
+      RegionPlayerLook look,
+      ScheduledExecutorService workers,
+      Supplier<RegionOwner> refresh,
+      Health health) {
     if (!owner.getRegion().equals(binding.address().region()))
       throw new IllegalArgumentException("Wrong region");
     this.binding = binding;
@@ -301,6 +325,7 @@ public final class RegionPlayerCommands {
     this.look = look;
     this.workers = workers;
     this.refresh = refresh;
+    this.health = health;
     sequence = binding.lastSequence();
     path = binding.path();
     room = binding.room();
@@ -328,6 +353,7 @@ public final class RegionPlayerCommands {
         if (read.running != null) read.running.interrupt();
       }
       reads.clear();
+      if (readingHealth != null) readingHealth.interrupt();
     }
   }
 
@@ -412,6 +438,16 @@ public final class RegionPlayerCommands {
             workers.execute(this::nextGroup);
           }
         }
+        case STATUS -> {
+          if (health == null) return false;
+          if (!command.args().isEmpty())
+            return immediate(reply, failure("INVALID_ARGUMENT", "Usage: STATUS"));
+          if (readingHealth != null)
+            return immediate(reply, failure("BUSY", "A status request is already under way."));
+          var deadline = Deadline.after(2, TimeUnit.SECONDS);
+          readingHealth = Thread.ofVirtual().unstarted(() -> readHealth(reply, deadline));
+          readingHealth.start();
+        }
         case LOOK, INVENTORY -> {
           if (!command.args().isEmpty())
             return immediate(reply, failure("INVALID_ARGUMENT", "Usage: " + command.type().name()));
@@ -434,6 +470,24 @@ public final class RegionPlayerCommands {
       }
     }
     return true;
+  }
+
+  private void readHealth(Answer reply, Deadline deadline) {
+    try {
+      TextCommandInterpretationResult result;
+      try {
+        var hp = health.read(binding.player(), refresh, deadline);
+        if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+        result = RegionalHealthOutput.status(hp);
+      } catch (RuntimeException unavailable) {
+        result = failure("ACTOR_STATE_UNAVAILABLE", "Health is unavailable.");
+      }
+      if (served()) reply.write(result);
+    } finally {
+      synchronized (inputLock) {
+        readingHealth = null;
+      }
+    }
   }
 
   /** One timer per connection. No more reminders until all outstanding moves are answered. */

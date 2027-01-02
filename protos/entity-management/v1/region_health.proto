@@ -1,0 +1,78 @@
+syntax = "proto3";
+
+package entity_management.v1;
+
+import "game-session/v1/region_command.proto";
+import "shared/v1/player_execution_context.proto";
+
+option java_package = "net.firedevops.firemud.entitymanagement.v1";
+option java_multiple_files = true;
+option java_outer_classname = "RegionHealthProto";
+
+// Private read for the admitted connection holder. Only Game Session can call it.
+service RegionHealthService {
+  rpc ReadRegionHealth(ReadRegionHealthRequest) returns (ReadRegionHealthResponse);
+}
+
+message ReadRegionHealthRequest {
+  game_session.v1.RegionOwner owner = 1;
+  shared.v1.PlayerExecutionContext player = 2;
+}
+
+message ReadRegionHealthResponse {
+  game_session.v1.RegionOwner owner = 1;
+  HealthActor actor = 2;
+  HealthValue value = 3;
+}
+
+message HealthActor {
+  string namespace_id = 1;
+  string actor_id = 2;
+}
+
+message HealthContribution {
+  oneof source {
+    string command_root_effect_id = 1;
+    string admitted_action_id = 2;
+  }
+  optional uint32 slot = 3;
+  sint32 delta = 4;
+}
+
+message HealthTarget {
+  HealthActor actor = 1;
+  optional int64 expected_revision = 2;
+  repeated HealthContribution contributions = 3;
+}
+
+// Game Session retains these exact bytes in the sealed work. The original turn never changes.
+message SealedHealthPlan {
+  uint32 schema = 1;
+  game_session.v1.CommandTurn turn = 2;
+  string batch_id = 3;
+  // In namespace and actor order. Slots in each target are in source and slot order.
+  repeated HealthTarget targets = 4;
+}
+
+message HealthAllocation {
+  bytes plan_digest = 1;
+  // One opaque Entity-allocated UUIDv7 for each target, in plan order.
+  repeated string effect_ids = 2;
+}
+
+message HealthValue {
+  int32 current = 1;
+  int32 maximum = 2;
+  int64 revision = 3;
+}
+
+message HealthAnswer {
+  HealthActor actor = 1;
+  string effect_id = 2;
+  HealthValue value = 3;
+}
+
+message HealthReceipt {
+  HealthAllocation allocation = 1;
+  repeated HealthAnswer answers = 2;
+}

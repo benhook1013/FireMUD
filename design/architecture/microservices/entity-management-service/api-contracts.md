@@ -4,6 +4,12 @@ This document defines the Entity Management REST and gRPC surfaces, design-time 
 
 The authoritative REST schema source lives in [../../../../services/entity-management-service/src/main/resources/openapi.yaml](../../../../services/entity-management-service/src/main/resources/openapi.yaml). Proto definitions are the authoritative gRPC source.
 
+## Regional health read
+
+`RegionHealthService.ReadRegionHealth` is a private read for Game Session on the regional listener. It checks the current Entity region owner and the current canonical player assignment in one PostgreSQL snapshot. A successful response binds the exact owner, namespace and actor to the current HP, maximum HP and revision. An unprovisioned actor or an unmatched assignment or owner returns a failed precondition.
+
+The [regional HP handoff](../../system-architecture-transactions.md#command-atomicity-and-outcome-aggregation) owns allocation and replay. The health read does not allocate an effect or advance the region.
+
 ## Owner-local runtime-family catalog read
 
 `EntityRuntimeFamilyCatalogReadService.ReadEntityRuntimeFamilyCatalog` is the narrow internal read in [entity_runtime_family_catalog_read.proto](../../../../protos/entity-management/v1/entity_runtime_family_catalog_read.proto). It returns exact as-of Entity-local schema/classification evidence under the [runtime/data catalog contract](./runtime-and-data.md#owner-local-runtime-family-catalog), not a mode-specific manifest, actor-state inventory or initialization success. The handler, repository and Game Session client are manually composed for the [disposable Kind PLAY catalog capture](../game-session-service/api-contracts.md#owner-local-runtime-family-catalog-clients). Current source/proof status belongs to the [Entity implementation tracker](../../../project-management/implementation-tracking/gameplay-rules-entities-and-effects.md#entity-owner-local-runtime-family-catalog-prerequisite).

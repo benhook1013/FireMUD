@@ -20,10 +20,14 @@ import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.security.PrivateMethodAccess;
+import net.firedevops.firemud.entitymanagement.health.RegionHealthRepository;
 import net.firedevops.firemud.entitymanagement.items.RegionItemRepository;
 import net.firedevops.firemud.entitymanagement.items.RegionItemsRpc;
 import net.firedevops.firemud.entitymanagement.items.WorldItemSetup;
+import net.firedevops.firemud.entitymanagement.v1.HealthAllocation;
+import net.firedevops.firemud.entitymanagement.v1.HealthReceipt;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
+import net.firedevops.firemud.entitymanagement.v1.SealedHealthPlan;
 import net.firedevops.firemud.gamelogic.client.RegionLookSources;
 import net.firedevops.firemud.gamelogic.region.MovePlanner;
 import net.firedevops.firemud.gamelogic.region.RegionPlanningRpc;
@@ -32,7 +36,9 @@ import net.firedevops.firemud.gamelogic.service.LookResultRenderer;
 import net.firedevops.firemud.gamelogic.service.RegionLookResolver;
 import net.firedevops.firemud.gamelogic.v1.RegionPlanningServiceGrpc;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
+import net.firedevops.firemud.gamesession.client.RegionHealthClient;
 import net.firedevops.firemud.gamesession.client.RegionLookClient;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import net.firedevops.firemud.worldmanagement.tenant.RegionalSpeedWorld;
@@ -103,6 +109,10 @@ public final class RegionalSpeedServices implements AutoCloseable {
             schema)
         + prefix(
             Path.of("src/main/resources/db/migration/V1097__region_command_actor_index.sql"),
+            "DO $migration$",
+            schema)
+        + prefix(
+            Path.of("src/main/resources/db/migration/V1098__sealed_regional_health.sql"),
             "DO $migration$",
             schema);
   }
@@ -238,6 +248,12 @@ public final class RegionalSpeedServices implements AutoCloseable {
               "INSERT INTO entity_runtime_family_classification",
               "speed"));
       sql.execute(commandSchema("speed"));
+      sql.execute(
+          prefix(
+              Path.of(
+                  "../entity-management-service/src/main/resources/db/migration/V1034__regional_health.sql"),
+              "INSERT INTO entity_runtime_family_classification",
+              "speed"));
       sql.execute("analyze");
     }
   }
@@ -282,6 +298,8 @@ public final class RegionalSpeedServices implements AutoCloseable {
   private final LoopbackMtlsTestPki.Pki pki;
   private final RegionGrpcCalls calls;
   private final RegionLookClient client;
+  private final RegionHealthClient health;
+  private final RegionHealthRepository healthStorage;
 
   public RegionalSpeedServices(
       Path scratch, DataSource world, DataSource itemSource, List<UUID> instances)
@@ -309,6 +327,7 @@ public final class RegionalSpeedServices implements AutoCloseable {
       endpoints.setWorldManagementService(
           start(WORLD, service, GrpcRequestBytePolicy.worldRegionMoves()));
       var itemDb = DSL.using(new TransactionAwareDataSourceProxy(itemSource), SQLDialect.POSTGRES);
+      healthStorage = new RegionHealthRepository(itemDb);
       var itemTransactions = new DataSourceTransactionManager(itemSource);
       var repository = new RegionItemRepository(itemDb, itemTransactions, 100, 200);
       var setup = new WorldItemSetup(itemDb, itemTransactions, 200);
@@ -352,6 +371,9 @@ public final class RegionalSpeedServices implements AutoCloseable {
       client = new RegionLookClient(endpoints, sessionTls, factory);
       cleanup.push(client);
       client.init();
+      health = new RegionHealthClient(endpoints, sessionTls, factory);
+      cleanup.push(health);
+      health.init();
     } catch (Exception failure) {
       close();
       throw failure;
@@ -391,6 +413,19 @@ public final class RegionalSpeedServices implements AutoCloseable {
 
   public RegionPlayerLook look(DSLContext db) {
     return new RegionPlayerLook(db, client);
+  }
+
+  public RegionPlayerCommands.Health health() {
+    return health::read;
+  }
+
+  public HealthAllocation allocateHealth(SealedHealthPlan plan, RegionOwner writer) {
+    return healthStorage.allocate(plan, writer);
+  }
+
+  public HealthReceipt applyHealth(
+      SealedHealthPlan plan, HealthAllocation allocation, RegionOwner writer) {
+    return healthStorage.apply(plan, allocation, writer);
   }
 
   @Override
